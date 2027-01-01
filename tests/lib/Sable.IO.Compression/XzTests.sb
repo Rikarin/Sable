@@ -357,3 +357,33 @@ fn aStreamPastTheDictionaryAndItsWindowRoundTrips() throws {
     let bytes = repeatingLetters(9_500_000, kinds: 4, seed: 11)
     assert((try Xz.decompress(Xz.compress(bytes, level: 4))) == bytes)
 }
+
+/// A stream of one stored block after a branch filter of an id, with a start,
+/// and no check.
+fn filtered(_ id: U8, start: U32) -> U8[] {
+    let data = U8[](repeating: 0, count: 16)
+    fn little(_ value: U32) -> U8[] => (0..<4).map { U8(value >> U32(8 * $0) & 0xFF) }
+    fn summed(_ bytes: U8[]) -> U8[] => join(bytes, little(Crc32.hash(bytes)))
+    let header = summed(join([4, 1, id, 4], join(little(start), [0x21, 1, 16, 0, 0, 0, 0, 0])))
+    let chunk = join([1, 0, 15], join(data, [0]))
+    let index = summed([0, 1, U8(header.count + chunk.count), 16])
+    let end: U8[] = [1, 0, 0, 0, 0, 0]
+    var all = join([0xFD, 0x37, 0x7A, 0x58, 0x5A, 0], summed([0, 0]))
+    for part in [header, chunk, index, little(Crc32.hash(end)), end, [0x59, 0x5A]] {
+        all.append(contentsOf: part)
+    }
+
+    return all
+}
+
+@test(arguments: [(4, 1), (5, 4), (7, 4), (8, 2), (9, 4), (10, 4)])
+fn aBranchFilterStartsAtAMultipleOfItsAlignment(_ id: U8, _ alignment: U32) throws {
+    for start in [0, 1, 2, 3, 4, 5, 6, 4096, 4098, 4099, 0xFFFF_FFFC, 0xFFFF_FFFF] as U32[] {
+        let packed = filtered(id, start: start)
+        if start % alignment == 0 {
+            expect((try Xz.decompress(packed)).count == 16, "filter \(id) from \(start)")
+        } else {
+            expectThrows(CompressionError.Corrupt("a branch filter's start is no multiple of \(alignment)"), "filter \(id) from \(start)") { _ = try Xz.decompress(packed) }
+        }
+    }
+}

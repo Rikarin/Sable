@@ -255,6 +255,11 @@ def build_harness(sable, scratch, folder):
     return benchmarks
 
 
+def unescaped(text):
+    """The text a port's `check` line says, its `\\n`, `\\t` and `\\\\` undone in one pass."""
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m[1], m[1]), text)
+
+
 class Runner:
     def __init__(self, tools, scratch, arguments):
         self.tools, self.scratch = tools, scratch
@@ -319,7 +324,7 @@ class Runner:
             elif kind == "allocated":
                 allocated = float(fields[0]), None
             elif kind == "check":
-                check = fields[0].replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+                check = unescaped(fields[0])
         if not samples or check is None:
             raise Failure("measured nothing")
         if language in ("rust", "c", "go"):

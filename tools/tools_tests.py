@@ -3132,8 +3132,86 @@ class TheWindowsInstallScript(unittest.TestCase):
             self.assertEqual([str(path.relative_to(root / "home")) for path in (root / "home").rglob("*") if path.is_file()], [os.path.join("toolchains", "3.0.0", "sable.exe")])
 
 
+class TheIssuesACommitNames(unittest.TestCase):
+    """#6091: what release/notes.py reads of a commit's message."""
+
+    def test_each_is_read(self):
+        issues_of = load("release/notes.py").issues_of
+        for message, fixes, parts in (
+            ("Fixes #1, #2 and #3", ["#1", "#2", "#3"], []), ("Fixes #1, #2, and #3", ["#1", "#2", "#3"], []), ("Fixes: #4", ["#4"], []),
+            ("Part of: #5, and #6.\nFixes #7\nFixes #8", ["#7", "#8"], ["#5", "#6"]), ("Fixes the case of #9", [], []), ("Fixes #1 and the rest, #2", ["#1"], []),
+        ):
+            self.assertEqual(issues_of(message), (fixes, parts), message)
 
 
+class AGeneratedWorkspace(unittest.TestCase):
+    """#6113, #6114: incremental/genworkspace.py."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = pathlib.Path(scratch.name)
+        self.script = load("incremental/genworkspace.py")
+
+    def files(self, name, *options):
+        self.script.main([str(self.root / name), *options])
+        return {path.relative_to(self.root / name).as_posix(): path.read_bytes() for path in (self.root / name).rglob("*") if path.is_file()}
+
+    def refused(self, *arguments):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as end:
+            self.script.main([str(argument) for argument in arguments])
+        self.assertEqual(end.exception.code, 2)
+        return said.getvalue()
+
+    def test_the_same_options_give_the_same_workspace(self):
+        (self.root / "b").mkdir()
+        made = self.files("a", "--packages", "3", "--units", "2")
+        self.assertEqual(made, self.files("b", "--packages", "3", "--units", "2"))
+        self.assertIn("is not empty", self.refused(self.root / "a", "--packages", "3", "--units", "1"))
+        self.assertEqual(made, {path.relative_to(self.root / "a").as_posix(): path.read_bytes() for path in (self.root / "a").rglob("*") if path.is_file()})
+
+    def test_a_count_that_makes_no_sense_is_refused(self):
+        for option, least in (("--packages", 1), ("--units", 1), ("--files", 1), ("--deps", 0)):
+            for value in (str(least - 1), "x"):
+                self.assertIn(f"is not a count of {least} or more", self.refused(self.root / "c", f"{option}={value}"))
+        self.assertFalse((self.root / "c").exists())
+
+    def test_no_dependencies_are_none(self):
+        manifests = [text for name, text in self.files("d", "--packages", "3", "--units", "1", "--deps", "0").items() if re.fullmatch(r"pkg\d/package\.sb", name)]
+        self.assertEqual(len(manifests), 3)
+        for text in manifests:
+            self.assertIn(b"dependencies: []", text)
+        self.assertIn(b'"../pkg1"', self.files("e", "--packages", "3", "--units", "1", "--deps", "1")["pkg2/package.sb"])
+
+
+class TheCheckOfAPort(unittest.TestCase):
+    def test_its_escapes_are_undone_in_one_pass(self):
+        # As support/dotnet/Program.cs writes it (#6053).
+        for text in ("a\\nb", "a\nb\tc", "\\", "\\\\t\t", "C:\\new\\table\n"):
+            written = text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+            self.assertEqual(compare.unescaped(written), text)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc")), "no C compiler, or no posix_spawn")
+class TheTimeAProgramTakesToStart(unittest.TestCase):
+    """#6095: startup/spawn.c timed a program that fails."""
+
+    def test_one_that_fails_is_not_timed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spawn = os.path.join(directory, "spawn")
+            subprocess.run([os.environ.get("CC", "cc"), "-Wall", "-Wextra", "-Werror", os.path.join(HERE, "startup", "spawn.c"), "-o", spawn], check=True)
+            for name, text in (("three", "exit 3"), ("killed", "kill -9 $$")):
+                with open(os.path.join(directory, name), "w", encoding="utf-8") as file:
+                    file.write(f"#!/bin/sh\n{text}\n")
+                os.chmod(file.name, 0o755)
+            for program, why in (("three", "exited with 3 in run 1"), ("killed", "was ended by signal 9"), ("none", "No such file")):
+                done = subprocess.run([spawn, os.path.join(directory, program)], capture_output=True, encoding="utf-8", timeout=120)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn(why, done.stderr)
+            done = subprocess.run([spawn, shutil.which("true")], capture_output=True, encoding="utf-8", timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("median", done.stdout)
 
 
 if __name__ == "__main__":

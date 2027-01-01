@@ -29,7 +29,7 @@ import git_environment  # noqa: E402
 
 git_environment.leave_repository()
 
-REFERENCE = re.compile(r"\b(Fixes|Part of)\s+((?:#\d+(?:,\s*|\s+and\s+|\s*))+)", re.IGNORECASE)
+REFERENCE = re.compile(r"\b(Fixes|Part of)(?::\s*|\s+)((?:#\d+(?:,?\s+and\s+|,\s*|\s*))+)", re.IGNORECASE)
 VERSION_COMMIT = re.compile(r"^Version \d+\.\d+\.\d+$")
 
 # '@name', in single quotes or bare; not an address's or a path's.

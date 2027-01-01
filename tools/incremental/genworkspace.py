@@ -4,12 +4,13 @@ each a few hundred to a few thousand lines of ordinary Sable (structs,
 unions, classes, generics, closures, loops, string interpolation), and an
 `app` package whose binary uses all of them.
 
-    genworkspace.py <directory> [--packages 100] [--units 12] [--deps 3] [--seed 1]
+    genworkspace.py <directory> [--packages 100] [--units 12] [--files 4] [--deps 3] [--seed 1]
 
-Each unit is ~90 lines; a package has --units units spread over several
-files, so 12 units is ~1,100 lines a package. Package i depends on up to
+The directory is made, or is an empty one. Each unit is ~90 lines; a package
+has --units units spread over at most --files files, so 12 units is ~1,100 lines a package. Package i depends on up to
 --deps packages with a smaller index, chosen by a seeded PRNG, so the graph
-is a DAG with a long critical path as well as wide layers.
+is a DAG with a long critical path as well as wide layers: one of them is
+the package before. With --deps 0 no package depends on another.
 """
 
 import argparse
@@ -141,15 +142,28 @@ def write(path: str, text: str) -> None:
         f.write(text)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("directory")
-    parser.add_argument("--packages", type=int, default=100)
-    parser.add_argument("--units", type=int, default=12)
-    parser.add_argument("--files", type=int, default=4)
-    parser.add_argument("--deps", type=int, default=3)
-    parser.add_argument("--seed", type=int, default=1)
-    args = parser.parse_args()
+def at_least(least: int):
+    """The type of an option that is a count of so many or more."""
+    def count(text: str) -> int:
+        if not text.isascii() or not text.isdigit() or int(text) < least:
+            raise argparse.ArgumentTypeError(f"'{text}' is not a count of {least} or more")
+        return int(text)
+    return count
+
+
+def main(arguments=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("directory", help="where the workspace goes: not there yet, or empty")
+    parser.add_argument("--packages", type=at_least(1), default=100, help="how many library packages (100)")
+    parser.add_argument("--units", type=at_least(1), default=12, help="the units of ~90 lines in each package (12)")
+    parser.add_argument("--files", type=at_least(1), default=4, help="the files a package's units are spread over, at most, beside its lib.sb (4)")
+    parser.add_argument("--deps", type=at_least(0), default=3, help="how many packages before it each depends on, at most (3)")
+    parser.add_argument("--seed", type=int, default=1, help="chooses the dependencies; the same one gives the same workspace (1)")
+    args = parser.parse_args(arguments)
+    if os.path.isdir(args.directory) and os.listdir(args.directory):
+        parser.error(f"{args.directory} is not empty: what an earlier workspace left there would be built too")
+    if os.path.exists(args.directory) and not os.path.isdir(args.directory):
+        parser.error(f"{args.directory} is a file")
     rng = random.Random(args.seed)
 
     root = args.directory
@@ -157,7 +171,7 @@ def main() -> None:
     for p in range(args.packages):
         deps = sorted(rng.sample(range(p), min(p, args.deps))) if p > 0 else []
         # Bias towards the previous package, for a long critical path.
-        if p > 0 and p - 1 not in deps:
+        if p > 0 and args.deps > 0 and p - 1 not in deps:
             deps = sorted(deps[1:] + [p - 1])
         name = f"pkg{p}"
         members.append(name)

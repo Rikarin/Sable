@@ -56,7 +56,9 @@ extension StringProtocol {
         return piece.base.normalizing(piece.startIndex.utf8Offset, piece.endIndex.utf8Offset, form) ?? self.toString()
     }
 
-    /// Whether the text is already in the normalization form.
+    /// Whether the text is already in the normalization form: read only as
+    /// far as the first scalar that is not, with nothing allocated for a text
+    /// in NFD or NFKD.
     ///
     /// ```sable
     /// assert("caf\u{E9}".isNormalized(.NFC))
@@ -68,34 +70,33 @@ extension StringProtocol {
         }
 
         let piece = self.asSubstring
-        guard let other = piece.base.normalizing(piece.startIndex.utf8Offset, piece.endIndex.utf8Offset, form) else {
-            return true
-        }
-
-        return piece == other
+        return piece.base.normalizing(piece.startIndex.utf8Offset, piece.endIndex.utf8Offset, form, asking: true) == none
     }
 }
 
 // Over the text from a byte up to another, and not a Substring, which would
 // hold the text once more.
 extension String {
-    // The text in the form; none when it is in it already.
-    fn normalizing(_ start: Int, _ end: Int, _ form: NormalizationForm) -> String? {
+    // The text in the form; none when it is in it already. Where that alone
+    // is asked, an empty text stands for what the form is.
+    fn normalizing(_ start: Int, _ end: Int, _ form: NormalizationForm, asking: Bool = false) -> String? {
         return match form {
-            case .NFC  => self.composing(start, end, compatibility: false)
-            case .NFKC => self.composing(start, end, compatibility: true)
-            case .NFD  => self.decomposing(start, end, compatibility: false)
-            case .NFKD => self.decomposing(start, end, compatibility: true)
+            case .NFC  => self.composing(start, end, compatibility: false, asking: asking)
+            case .NFKC => self.composing(start, end, compatibility: true, asking: asking)
+            case .NFD  => self.decomposing(start, end, compatibility: false, asking: asking)
+            case .NFKD => self.decomposing(start, end, compatibility: true, asking: asking)
         }
     }
 
     // The text composed, or none when it is already.
-    fn composing(_ origin: Int, _ end: Int, compatibility: Bool) -> String? {
+    fn composing(_ origin: Int, _ end: Int, compatibility: Bool, asking: Bool) -> String? {
         // The text before 'copied' has been written; 'writer' is made when some is.
         var writer: StringWriter? = none
         var copied = origin
         // Where the piece being read starts.
         var piece = copied
+        // The scalars of a piece that takes more than a pair's composite.
+        var scalars: Int[] = []
         var i = copied
         while i < end {
             let word = textWindow(self, i, end)
@@ -122,13 +123,29 @@ extension String {
             let start = joins == .Yes ? piece : i
             let next = i + width
             let nextJoins = next < end && joinsBefore(self, next, end, compatibility: compatibility)
+            // What the piece composes to, and where it ends; -1 when it is
+            // itself.
             var composite = -2
-            if joins == .Yes && start < i && !nextJoins {
-                // The usual piece: a scalar, and one mark that may compose
-                // with it.
+            var past = next
+            if joins == .Yes && start < i {
                 let (first, firstWidth) = scalarIn(textWindow(self, start, end))
-                if start + firstWidth == i && scalarJoins(first, compatibility: compatibility) == .No
+                if start + firstWidth == i && beginsHangulSyllable(first) {
+                    composite = compose(first, code)
+                    if composite >= 0 && nextJoins {
+                        // Its final consonant, where that is next.
+                        let (final, finalWidth) = scalarIn(textWindow(self, next, end))
+                        let whole = compose(composite, final)
+                        composite = whole >= 0 ? whole : composite
+                        past = whole >= 0 ? next + finalWidth : next
+                    }
+
+                    if composite < 0 || (past < end && joinsBefore(self, past, end, compatibility: compatibility)) {
+                        composite = -2
+                    }
+                } else if !nextJoins && start + firstWidth == i && scalarJoins(first, compatibility: compatibility) == .No
                     && isWhole(first, compatibility: compatibility) && isWhole(code, compatibility: compatibility) {
+                    // The usual piece: a scalar, and one mark that may compose
+                    // with it.
                     composite = compose(first, code)
                     if composite == -1 {
                         i = next
@@ -137,19 +154,36 @@ extension String {
                 }
             }
 
+            if composite == -2 {
+                scalars.removeAll(keepingCapacity: true)
+                past = self.composePiece(from: start, past: next, end, compatibility: compatibility, into: &scalars)
+            }
+
+            if asking {
+                if composite >= 0 || !self.isScalars(from: start, to: past, scalars) {
+                    return ""
+                }
+
+                i = past
+                piece = i
+                continue
+            }
+
             unsafe {
                 var output = writer ?? StringWriter.allocate(capacity: end - origin)
                 output.append(utf8: self, from: copied, to: start)
                 if composite >= 0 {
                     output.append(codePoint: composite)
-                    i = next
                 } else {
-                    i = self.composePiece(from: start, past: next, end, compatibility: compatibility, into: &output)
+                    for scalar in scalars {
+                        output.append(codePoint: scalar)
+                    }
                 }
 
                 writer = output
             }
 
+            i = past
             copied = i
             piece = i
         }
@@ -165,9 +199,8 @@ extension String {
     }
 
     // The piece from 'start', which is read at least as far as 'past',
-    // normalized and written: where it ends.
-    fn composePiece(from start: Int, past: Int, _ end: Int, compatibility: Bool, into output: inout StringWriter) -> Int {
-        var scalars: Int[] = []
+    // normalized, as scalars put in the empty array: where it ends.
+    fn composePiece(from start: Int, past: Int, _ end: Int, compatibility: Bool, into scalars: inout Int[]) -> Int {
         var i = start
         while i < end && (i < past || joinsBefore(self, i, end, compatibility: compatibility)) {
             let (code, width) = scalarIn(textWindow(self, i, end))
@@ -177,16 +210,33 @@ extension String {
 
         putInCanonicalOrder(&scalars)
         composeCanonically(&scalars)
-        for scalar in scalars {
-            output.append(codePoint: scalar)
-        }
-
         return i
     }
 
+    // Whether the text from a byte up to another is the scalars.
+    fn isScalars(from start: Int, to end: Int, _ scalars: Int[:]) -> Bool {
+        var i = start
+        for scalar in scalars {
+            if i >= end {
+                return false
+            }
+
+            let (code, width) = scalarIn(textWindow(self, i, end))
+            if code != scalar {
+                return false
+            }
+
+            i += width
+        }
+
+        return i == end
+    }
+
     // The text decomposed, or none when it is already.
-    fn decomposing(_ origin: Int, _ end: Int, compatibility: Bool) -> String? {
+    fn decomposing(_ origin: Int, _ end: Int, compatibility: Bool, asking: Bool) -> String? {
         var writer: StringWriter? = none
+        // Scalars being put in order.
+        var scalars: Int[] = []
         var copied = origin
         // The combining class of the last scalar.
         var lastClass: U64 = 0
@@ -204,11 +254,15 @@ extension String {
             let (code, width) = scalarIn(word)
             let known = normalizationOf(code)
             let scalarClass = known & 0xFF
-            let whole = (known & normalizationLength) == 0 && !isHangulSyllable(code) && (!compatibility || compatibilityOf(code) == 0)
+            let whole = (known & normalizationLength) == 0 && !isHangulSyllable(code) && (!compatibility || !hasCompatibility(code))
             if whole && (scalarClass == 0 || scalarClass >= lastClass) {
                 lastClass = scalarClass
                 i += width
                 continue
+            }
+
+            if asking {
+                return ""
             }
 
             unsafe {
@@ -216,12 +270,28 @@ extension String {
                 output.append(utf8: self, from: copied, to: i)
                 i += width
                 copied = i
-                let pair = Int(known >> 8 & 0x1FFF)
-                if (known & normalizationLength) == 0x40_0000 && (!compatibility || compatibilityOf(code) == 0) && combiningClassOf(decomposed(pair)) == 0 {
-                    // The usual decomposition: a base, and one mark.
-                    output.append(codePoint: decomposed(pair))
-                    output.append(codePoint: decomposed(pair + 1))
-                    lastClass = normalizationOf(decomposed(pair + 1)) & 0xFF
+                let first = Int(known >> 8 & 0x1FFF)
+                let length = Int(known >> 21 & 7)
+                if length != 0 && (!compatibility || !hasCompatibility(code)) && combiningClassOf(decomposed(first)) == 0 {
+                    // The usual decomposition: a base, and its marks in order.
+                    for at in first..<first + length {
+                        output.append(codePoint: decomposed(at))
+                    }
+
+                    lastClass = length == 1 ? 0 : normalizationOf(decomposed(first + length - 1)) & 0xFF
+                    writer = output
+                    continue
+                }
+
+                if isHangulSyllable(code) {
+                    let syllable = code - hangulBase
+                    output.append(codePoint: leadingBase + syllable / (vowelCount * trailingCount))
+                    output.append(codePoint: vowelBase + syllable % (vowelCount * trailingCount) / trailingCount)
+                    if syllable % trailingCount != 0 {
+                        output.append(codePoint: trailingBase + syllable % trailingCount)
+                    }
+
+                    lastClass = 0
                     writer = output
                     continue
                 }
@@ -229,7 +299,11 @@ extension String {
                 // The marks after the last starter, in their order: what was
                 // written of them taken back, and what follows put with it,
                 // to the next starter, so that they are taken back once.
-                var scalars: Int[] = []
+                scalars.removeAll(keepingCapacity: true)
+                if decomposesToMark(code, compatibility: compatibility) {
+                    takeMarks(&output, into: &scalars)
+                }
+
                 decompose(code, compatibility: compatibility, into: &scalars)
                 while i < end {
                     let (mark, markWidth) = scalarIn(textWindow(self, i, end))
@@ -242,15 +316,6 @@ extension String {
                 }
 
                 copied = i
-                if combiningClassOf(scalars[0]) != 0 {
-                    var marks = takeMarks(&output)
-                    for scalar in scalars {
-                        marks.append(scalar)
-                    }
-
-                    scalars = marks
-                }
-
                 putInCanonicalOrder(&scalars)
                 for scalar in scalars {
                     output.append(codePoint: scalar)
@@ -362,9 +427,8 @@ fn decomposesToMark(_ code: Int, compatibility: Bool) -> Bool {
     return (known & normalizationLength) != 0 && combiningClassOf(decomposed(Int(known >> 8 & 0x1FFF))) != 0
 }
 
-/// The marks the writer ends in, in order, taken back.
-fn takeMarks(_ output: inout StringWriter) -> Int[] {
-    var marks: Int[] = []
+/// The marks the writer ends in, in order, taken back into the empty array.
+fn takeMarks(_ output: inout StringWriter, into marks: inout Int[]) {
     while let last = output.removeLastScalar() {
         if combiningClassOf(last) == 0 {
             output.append(codePoint: last)
@@ -375,7 +439,6 @@ fn takeMarks(_ output: inout StringWriter) -> Int[] {
     }
 
     marks.reverse()
-    return marks
 }
 
 /// The eight bytes of the text from an offset before its end, the first the
@@ -423,6 +486,17 @@ fn scalarIn(_ word: U64) -> (code: Int, width: Int) {
     }
 
     return (code: (lead & 0x07) << 18 | (bits >> 8 & 0x3F) << 12 | (bits >> 16 & 0x3F) << 6 | bits >> 24 & 0x3F, width: 4)
+}
+
+/// Whether the scalar has a compatibility decomposition of its own.
+@inline(always)
+fn hasCompatibility(_ code: Int) -> Bool => (compatibilityOf(code) >> 14 & 0x1F) != 0
+
+/// Whether the scalar is a leading consonant, or a syllable, which a vowel or
+/// a final consonant may compose with.
+@inline(always)
+fn beginsHangulSyllable(_ code: Int) -> Bool {
+    return (code >= leadingBase && code < leadingBase + 19) || isHangulSyllable(code)
 }
 
 @inline(always)

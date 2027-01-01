@@ -5444,7 +5444,8 @@ int64_t sable_task_statistic(int64_t which) {
             for (int i = 0; i < ALIVE_LISTS; i++) {
                 spin_lock(&alive_lists[i].lock);
                 for (SableTask *task = alive_lists[i].head; task != NULL; task = task->next_alive) {
-                    alive++;
+                    // One that has ended is there until nothing can reach it.
+                    alive += !__atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
                 }
 
                 spin_unlock(&alive_lists[i].lock);

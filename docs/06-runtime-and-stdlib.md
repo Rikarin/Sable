@@ -4076,7 +4076,8 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   made from one; a `DiagnosticBag` collects them, `SyntaxTree.diagnostics`
   gives the tree's own as `Diagnostic`s, and `DiagnosticFormatter` writes
   them as `path(line,col): error CODE: message` with the source line
-  underlined.
+  underlined, by the columns of a terminal, and after it the other places the
+  diagnostic is about (`additionalLocations`), each with its line.
 - **Text.** `SourceText` is a text with its line index (`LinePosition`:
   line and UTF-16 column from 0, as an editor counts) and, when made by
   `withChanges`, the edits that made it: `changes(since:)` is what a reparse

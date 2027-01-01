@@ -549,3 +549,56 @@ fn anEmptyAcceptTakesAnything(_ value: String, _ status: HttpStatus) async {
     expect((await app.handle(request(.get, "/n", headers: fields))).status == status)
     expect(Negotiation.accepts(fields, "application/json") == (status == .ok))
 }
+
+/// The fewest objects a request takes of a few.
+async fn fewestObjects(_ app: WebApplication, _ path: String) -> Int {
+    let request = HttpServerRequest(.get, path)
+    var fewest = Int.max
+    for _ in 0..<20 {
+        let before = MemoryStatistics.current().allocations
+        _ = await app.handle(request)
+        let taken = MemoryStatistics.current().allocations - before
+        fewest = taken < fewest ? taken : fewest
+    }
+
+    return fewest
+}
+
+@test
+async fn aMiddlewareThatOnlyGoesOnTakesNoObjectOfARequest() {
+    fn application(_ count: Int) -> WebApplication {
+        let app = WebApplication()
+        for _ in 0..<count {
+            app.use { context, next in try await next.run(context) }
+        }
+
+        app.get("/") { () in "x" }
+        return app
+    }
+
+    let least = await fewestObjects(application(0), "/")
+    expect(await fewestObjects(application(16), "/") == least)
+}
+
+@test
+async fn whatIsAddedAfterARequestCounts() throws {
+    let app = WebApplication()
+    app.get("/a") { () in "a" }
+    expect((await app.handle(HttpServerRequest(.get, "/a"))).status == .ok)
+    expect((await app.handle(HttpServerRequest(.get, "/b"))).status == .notFound)
+    app.get("/b") { () in "b" }
+    expect((await app.handle(HttpServerRequest(.get, "/b"))).status == .ok)
+    app.use { context, next in
+        var response = try await next.run(context)
+        response.headers.add("X-Order", "outer")
+        return response
+    }
+
+    app.use { context, next in
+        var response = try await next.run(context)
+        response.headers.add("X-Order", "inner")
+        return response
+    }
+
+    expect((await app.handle(HttpServerRequest(.get, "/a"))).headers.values(for: "X-Order") == ["inner", "outer"])
+}

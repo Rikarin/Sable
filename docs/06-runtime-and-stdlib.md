@@ -7468,12 +7468,16 @@ names the middleware (`EndpointError.Unchecked`); one that allows anonymous
 callers needs no `AuthorizationMiddleware`. A time limit in the metadata that
 is no number of milliseconds, one or more, is an error of the routes, found as
 the application starts (`RouteError.InvalidTimeout`). A middleware that reads the request otherwise hands
-on another (`HttpServerRequest.replacing`, `context.request`).
+on another (`HttpServerRequest.replacing`, `context.request`); one of another
+path or method is routed again, and what was checked before (authorization, an
+antiforgery token, a rate limit, a time limit) is not checked for it, so that
+what writes a path anew comes before the middleware that check.
 
 | Middleware | ASP.NET Core | Secure defaults |
 |---|---|---|
 | `HostFilteringMiddleware` | `UseHostFiltering` | no host until named; no empty `Host`, nor one that is no host with a port or without, whatever is named; the refusal says nothing |
-| `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named; a scheme or host that is not valid passed over alone, the same proxy's address taken |
+| `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named, `X-Forwarded-Prefix` until asked for; a scheme, host or prefix that is not valid passed over alone, the same proxy's address taken |
+| `PathBaseMiddleware` | `UsePathBase` | takes a prefix ("/shop") off the path, which is then routed without it; `url(name:)`, redirects, sign-ins, cookies' paths and the OpenAPI document's server begin with it (`RequestContext.pathBase`), and it is always one '/' and its segments, so that no link is another host's |
 | `HttpsRedirectionMiddleware`, `HstsMiddleware` | `UseHttpsRedirection`, `UseHsts` | 307 (keeps method and body, not remembered); HSTS 30 days, over HTTPS only, not subdomains, not preloaded, never for loopback |
 | `CorsMiddleware` (`CorsPolicy`) | `UseCors` | no origin, simple methods and fields only (`Content-Type` is named to be allowed), no credentials; any origin with credentials refused (`CorsError`); `Vary: Origin`; a preflight held to the policy of the endpoint which answers the method it asks for |
 | `StaticFileMiddleware` | `UseStaticFiles`, `UseDefaultFiles`, `UseDirectoryBrowser` | unknown media types, hidden names (".env", ".git"), Windows' short names ("PRIVAT~1") and paths out of the root are not served; no directory listing; `ETag`, `Last-Modified`, 304/412, one byte range (206/416), `.br`/`.gz` beside a file; a file on disk read as it is sent (`FileSystem.openFile`), and not opened where none of it is |

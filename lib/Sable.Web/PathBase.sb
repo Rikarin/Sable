@@ -1,0 +1,73 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Text
+import Sable.Web.Server
+
+/// The middleware that takes a prefix off each request's path, and keeps it
+/// as the path base (`RequestContext.pathBase`): for an application served
+/// under "/shop" by a proxy that passes the whole path on. One that takes the
+/// prefix off itself says so by `X-Forwarded-Prefix`
+/// (`ForwardedHeadersOptions.forwardPrefix`). ASP.NET Core's `UsePathBase`.
+///
+/// The routes, and every other path the application is told of (a scheme's
+/// sign-in page, static files'), are without the prefix. It comes before the
+/// other middleware, after `ForwardedHeadersMiddleware`. The prefix is whole
+/// segments, matched as a route's are, whatever their case; a request that
+/// is not under it goes on as it is.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(PathBaseMiddleware("/shop"))
+/// app.get("/items/{id}") { (context: RequestContext) in
+///     context.url(name: "item", ["id": "8"])!
+/// }.named("item")
+/// let response = await app.handle(HttpServerRequest(.get, "/shop/items/7"))
+/// assert(try! await response.body.text() == "/shop/items/8")
+/// ```
+@immutable
+public final class PathBaseMiddleware: Middleware {
+    /// The prefix, with one '/' first and none last; "" for none.
+    public let base: String
+    let segments: String[]
+
+    public init(_ base: String) {
+        self.base = RequestContext.base(base)
+        segments = Router.segments(self.base).map { $0.asciiLowercased() }
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let request = context.request
+        if let (taken, rest) = divided(request.path), !taken.isEmpty {
+            context.pathBase += taken
+            context.request = request.replacing(target: request.query.isEmpty ? rest : rest + "?" + request.query)
+        }
+
+        return try await next.run(context)
+    }
+
+    /// The path's prefix as it was sent, and the rest; none if it is not
+    /// under the base.
+    fn divided(_ path: String) -> (String, String)? {
+        let bytes = path.utf8Bytes()
+        var at = 0
+        for segment in segments {
+            if at == bytes.count || bytes[at] != 0x2F {
+                return none
+            }
+
+            var end = at + 1
+            while end < bytes.count && bytes[end] != 0x2F {
+                end += 1
+            }
+
+            if Router.decoded(.fromUtf8Lossy(bytes[at + 1..<end])).asciiLowercased() != segment {
+                return none
+            }
+
+            at = end
+        }
+
+        return (.fromUtf8Lossy(bytes[..<at]), at == bytes.count ? "/" : .fromUtf8Lossy(bytes[at...]))
+    }
+}

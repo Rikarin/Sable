@@ -2054,3 +2054,27 @@ async fn aProvidersSchemesNeedNoClock() throws {
     expect(try await OpenIdConnectScheme.discover(authority: "https://id.test", options: oidcOptions(), client: client).configuration.issuer == "https://id.test")
     expect(try await JwtBearerScheme.discover(authority: "https://id.test", audience: "orders", algorithms: [.Es256], client: client).validator.algorithms == [.Es256])
 }
+
+@test
+fn aProvidersSignInComesBackUnderThePathBase() async throws {
+    let state = Mutex(ProviderState([newKey("k1")]))
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let client = providerClient(state, clock)
+    var options = oidcOptions()
+    options.redirectUri = none
+    let oidc = try await OpenIdConnectScheme.discover(authority: issuer, options: options, client: client, clock: clock)
+    let app = WebApplication()
+    app.use(PathBaseMiddleware("/shop"))
+    app.use(AuthenticationMiddleware(Authentication([CookieScheme(clock: clock), oidc], challengeScheme: "OpenIdConnect")))
+    app.use(AuthorizationMiddleware())
+    app.get("/account") { (principal: Principal) in principal.name ?? "" }.requireAuthorization()
+    // Its jar sends a cookie to the paths under the cookie's own alone, as a
+    // browser does: the correlation is the callback's.
+    let browser = TestServer(app, baseAddress: "https://app.test/").client()
+    let challenge = try await browser.get("/shop/account")
+    expect(challenge.headers["Set-Cookie"]!.contains("; Path=/shop/signin-oidc;"))
+    let callback = try await throughProvider(challenge, client)
+    expect(callback.hasPrefix("https://app.test/shop/signin-oidc?code="))
+    expect((try await browser.get(callback)).headers["Location"] == "/shop/account")
+    expect(try await browser.getText("/shop/account") == "Ada")
+}

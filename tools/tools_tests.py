@@ -2078,6 +2078,8 @@ class AProgramThatGrows(unittest.TestCase):
                 mock.patch.object(sizes, "links_here", return_value=True),
                 mock.patch.object(compare, "two_sides", return_value={"base": ("base", {}), "branch": ("branch", {})}),
                 mock.patch.object(compare, "since_base", return_value=("base", list(changed), None)),
+                # "base" is no commit: git is asked for it where the directory is one of the repository's.
+                mock.patch.object(compare, "allowed_at", return_value={}),
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
             ):
                 code = compare.sizes_over_base(arguments, [name])

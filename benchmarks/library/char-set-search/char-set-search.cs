@@ -1,6 +1,7 @@
 // Port of char-set-search.sb.
 [Benchmark("library/char-set-search", "search")]
 [Benchmark("library/char-set-search", "make")]
+[Benchmark("library/char-set-search", "named")]
 static class LibraryCharSetSearch {
     static string TextOf(int count, int first, int step) {
         checked {
@@ -17,6 +18,20 @@ static class LibraryCharSetSearch {
         if (what == "make") {
             var twice = TextOf(4000, 0x4E00, 3);
             return () => System.Buffers.SearchValues.Create(twice).Contains('\u4E03') ? "true" : "false";
+        }
+
+        if (what == "named") {
+            var words = string.Concat(Enumerable.Repeat("some words, 123 of them \u2003", 4000));
+            return () => {
+                var spaces = 0;
+                foreach (var character in words) {
+                    if (char.IsWhiteSpace(character) && !char.IsAsciiLetterOrDigit(character)) {
+                        spaces++;
+                    }
+                }
+
+                return $"{spaces}";
+            };
         }
 
         var set = System.Buffers.SearchValues.Create(TextOf(2000, 0x4E00, 3));

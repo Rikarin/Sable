@@ -1004,7 +1004,7 @@ static void *directory_open(const char *name, FileError *error) {
     return entries;
 }
 
-static char *directory_next(void *directory, int *kind, FileError *error) {
+static const char *directory_next(void *directory, int *kind, FileError *error) {
     for (;;) {
         errno = 0;
         struct dirent *entry = readdir(directory);
@@ -1032,11 +1032,7 @@ static char *directory_next(void *directory, int *kind, FileError *error) {
             default: *kind = -1; break;
         }
 
-        char *name = strdup(entry->d_name);
-        if (name == NULL) {
-            sable_trap("out of memory");
-        }
-        return name;
+        return entry->d_name;
     }
 }
 

@@ -1164,6 +1164,7 @@ typedef struct DirectoryReader {
     HANDLE find;
     WIN32_FIND_DATAW entry;
     bool first; // 'entry' is still to be given
+    char name[MAX_PATH * 3]; // the last one's, no unit of which is more than three bytes
 } DirectoryReader;
 
 static bool change_directory(const char *name, FileError *error) {
@@ -1215,7 +1216,7 @@ static void *directory_open(const char *name, FileError *error) {
     return reader;
 }
 
-static char *directory_next(void *directory, int *kind, FileError *error) {
+static const char *directory_next(void *directory, int *kind, FileError *error) {
     DirectoryReader *reader = directory;
     for (;;) {
         if (reader->find == INVALID_HANDLE_VALUE) {
@@ -1238,7 +1239,8 @@ static char *directory_next(void *directory, int *kind, FileError *error) {
         bool link = (entry->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_link_tag(entry->dwReserved0);
         bool socket = (entry->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_socket_tag(entry->dwReserved0);
         *kind = link ? FILE_KIND_LINK : socket ? FILE_KIND_SOCKET : entry->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? FILE_KIND_DIRECTORY : FILE_KIND_FILE;
-        return from_wide(entry->cFileName);
+        wide_to_wtf8((const uint16_t *)entry->cFileName, reader->name);
+        return reader->name;
     }
 }
 

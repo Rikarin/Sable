@@ -1061,10 +1061,10 @@ static bool fs_space(const char *name, DriveSpace *space, FileError *error);
 static char *fs_drives(size_t *length, FileError *error);
 
 // A directory's entries, one at a time and in no order, '.' and '..' left
-// out: the next one's name, which the caller frees, and its kind, -1 where
+// out: the next one's name, good until the next call, and its kind, -1 where
 // the directory does not say; NULL at the end, or with why.
 static void *directory_open(const char *name, FileError *error);
-static char *directory_next(void *directory, int *kind, FileError *error);
+static const char *directory_next(void *directory, int *kind, FileError *error);
 static void directory_close(void *directory);
 
 // ---- Watching ----------------------------------------------------------------

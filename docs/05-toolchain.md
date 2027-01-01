@@ -774,7 +774,9 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
   process is ended a little later if it does not. The limit is the test
   process's own (`Runtime.watchdog`), so it holds when the harness is run by
   itself too — and not while a debugger is attached.
-- `traps`, or `traps: "text"`: it passes by trapping.
+- `traps`, or `traps: "text"`: it passes by trapping, with the text in what the
+  trap said, not only in something else the test wrote; what a panic hook of
+  the test's own wrote counts too. `expectPanic("text")` looks the same way.
 - `leaks: "why"`: it leaks by design (what a panic `Task.catchingPanic`
   caught held). Under `SABLE_CHECK_LEAKS` what it leaves alive is reported
   and does not fail it; leaking nothing does, so that the mark comes off

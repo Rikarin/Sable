@@ -62,37 +62,45 @@ public struct LogSinkError: Error {
     }
 }
 
-/// How a sink is given its events: in batches of as many as `size`, sent
-/// as soon as they are logged (none waiting for another) or, with a
-/// `period`, once that many are queued or the period has passed; at most
-/// `queueLimit` waiting, the newest dropped and counted past that, and a
-/// batch no larger, so that a full queue is sent and not kept for a period; a
+/// How a sink is given its events: in batches of as many as `maxBatchSize`, sent
+/// as soon as they are logged (none waiting for another) or, with an
+/// `interval`, once that many are queued or the interval has passed; at most
+/// `maxQueueSize` waiting, the newest dropped and counted past that, and a
+/// batch no larger, so that a full queue is sent and not kept for an interval; a
 /// failed batch tried again `retries` times, `backoff` apart and doubling.
 /// Serilog's `PeriodicBatchingSink` options.
 ///
 /// ```sable
-/// let batching = LogBatching.size(1000, every: .seconds(2))
-/// assert(batching.size == 1000 && batching.period == .seconds(2) && LogBatching().period == none)
+/// let batching = LogBatching(maxBatchSize: 500, interval: .seconds(2))
+/// assert(batching.maxQueueSize == 100_000 && LogBatching().maxBatchSize == 1000 && LogBatching().interval == none)
 /// ```
 @derive(Equatable, Debug)
 public struct LogBatching: Sendable {
-    public var size: Int = 1000
+    public var maxBatchSize: Int
 
     /// How long events are waited for to fill a batch; none, or no time at
     /// all (zero or less), to send them as they are logged.
-    public var period: Duration? = none
-    public var queueLimit: Int = 100_000
-    public var retries: Int = 3
-    public var backoff: Duration = .milliseconds(100)
+    public var interval: Duration?
+    public var maxQueueSize: Int
+    public var retries: Int
+    public var backoff: Duration
 
-    public init() { }
+    public init(
+        maxBatchSize: Int = 1000, interval: Duration? = none, maxQueueSize: Int = 100_000, retries: Int = 3, backoff: Duration = .milliseconds(100)
+    ) {
+        self.maxBatchSize = maxBatchSize
+        self.interval = interval
+        self.maxQueueSize = maxQueueSize
+        self.retries = retries
+        self.backoff = backoff
+    }
 
     // The events of a batch that is not waited for longer: of a size past the
     // queue's limit there never were as many.
     var most: Int {
         get {
-            let limit = queueLimit < 1 ? 1 : queueLimit
-            let least = size < 1 ? 1 : size
+            let limit = maxQueueSize < 1 ? 1 : maxQueueSize
+            let least = maxBatchSize < 1 ? 1 : maxBatchSize
             return waits && limit < least ? limit : least
         }
     }
@@ -100,20 +108,12 @@ public struct LogBatching: Sendable {
     // Whether a batch is waited for.
     var waits: Bool {
         get {
-            guard let wait = period else {
+            guard let wait = interval else {
                 return false
             }
 
             return wait > .zero
         }
-    }
-
-    /// Batches of as many as the size, sent each period.
-    public static fn size(_ size: Int, every period: Duration) -> LogBatching {
-        var made = LogBatching()
-        made.size = size
-        made.period = period
-        return made
     }
 }
 
@@ -248,7 +248,7 @@ public final class LogDelivery: Sendable {
             }
         }
 
-        if waits, let period = batching.period {
+        if waits, let period = batching.interval {
             ticker = Task.detached {
                 while !queue.isClosed {
                     do {
@@ -295,7 +295,7 @@ public final class LogDelivery: Sendable {
             }
         }
 
-        let limit = batching.queueLimit < 1 ? 1 : batching.queueLimit
+        let limit = batching.maxQueueSize < 1 ? 1 : batching.maxQueueSize
         // Sent each period, the task is woken by a batch's worth; sent as
         // they come, by the first event it has not taken.
         let wakeAt = batching.waits ? batching.most : 1
@@ -331,7 +331,7 @@ public final class LogDelivery: Sendable {
             }
             case .Full => {
                 counts.dropped.add(1)
-                SelfLog.write("a sink's queue is full (\(batching.queueLimit)): events are dropped")
+                SelfLog.write("a sink's queue is full (\(batching.maxQueueSize)): events are dropped")
             }
             case .Closed => {
                 counts.dropped.add(1)

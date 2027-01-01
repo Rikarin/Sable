@@ -5089,7 +5089,7 @@ parts; "No" is not done, and "—" does not apply.
   `@t`, `@tr`, `@sp`, `@p['any name']`). Its other functions, arithmetic,
   `if`, wildcards (`Items[?]`) and object literals are not there.
 - **Sinks never block the caller.** Each has a bounded queue and a task that
-  sends it batches (a size and a period; a period of zero is none), retries with backoff and jitter, and counts
+  sends it batches (a size and an interval; an interval of zero is none), retries with backoff and jitter, and counts
   what it emitted, dropped and failed (`deliveries`); what is logged as a
   pipeline closes is sent or counted as dropped. A `DurableLogBuffer`
   keeps batches in files until the sink takes them, so a restart while the
@@ -5116,7 +5116,7 @@ parts; "No" is not done, and "—" does not apply.
   backtrace's frames are. JSON (CLEF, `JsonEventFormatter`,
   `JsonLogFormatter`) has its own escapes and is as it was, and
   `LogEvent.message` is the text itself.
-- **Rolling files** by interval and size, keeping the newest `retain`;
+- **Rolling files** by interval and size, keeping the newest `maxFiles`;
   processes sharing one file append whole batches.
 - **Configured from a file**: `LoggerConfiguration.from(section)` reads
   Serilog's settings shape (`MinimumLevel`, `Enrich`, `Properties`,

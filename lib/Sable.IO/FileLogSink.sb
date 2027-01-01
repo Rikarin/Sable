@@ -2,14 +2,20 @@ module Sable.IO
 
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.Time
 
 /// The sink that appends each record, a line, to a file, and rolls it over
 /// once it would grow past a size: the file renamed with ".1" after it, an
-/// older ".1" to ".2", and so on, the oldest past the number kept removed.
+/// older ".1" to ".2", and so on, the oldest of more than `maxFiles` removed.
 /// Where one of them cannot be renamed, as on Windows while another program
 /// holds it open, all stay as they are, the file is written on past its size,
 /// and the next record tries again. (".rolling" and ".dropped" after the
 /// file's name are the names two of them have in between.)
+///
+/// On the disk the file is held open from one record to the next, each written
+/// to the system before `write` returns. One that another program renamed or
+/// removed, as `logrotate` does, is written on until that is noticed, within
+/// `checkInterval` at the next record: then the path is opened again.
 ///
 /// Into the disk's file system, or another's (`InMemoryFileSystem`, for a
 /// test). What it cannot write it counts, and the program goes on. Here,
@@ -17,7 +23,7 @@ import Sable.Diagnostics
 ///
 /// ```sable
 /// let files = InMemoryFileSystem()
-/// let sink = FileLogSink("logs/app.log", files: files, maxBytes: 40, keep: 2)
+/// let sink = FileLogSink("logs/app.log", files: files, maxBytes: 40, maxFiles: 3)
 /// let log = Logger("app", sinks: [sink])
 /// for i in 0..<4 {
 ///     log.info("event number \(i)")
@@ -36,31 +42,39 @@ public final class FileLogSink: LogSink {
     /// The size past which it is rolled over; none for never.
     public let maxBytes: Int?
 
-    /// How many files rolled over are kept.
-    public let keep: Int
+    /// How many files are kept, the one written among them; none for all.
+    /// One is kept at least.
+    public let maxFiles: Int?
+
+    /// How long the file is written before it is seen whether it is still
+    /// the one of the path: zero for no time, and so at each record.
+    public let checkInterval: Duration
 
     let files: any FileSystem
 
     // The path as the system takes it, UTF-8 or not.
     let file: String
 
-    // The file's size, once known, and how many writes have failed.
+    // The file, its size, once known, and how many writes have failed.
     let state: Mutex<FileLogState> = Mutex(FileLogState())
 
     /// A sink appending to the file, its directory made where it is not,
-    /// in the simple form, unless told otherwise, rolled over past 10 MB.
+    /// in the simple form, unless told otherwise, rolled over past 100 MB,
+    /// with four rolled over before it.
     public init(
         _ path: some PathLike,
         formatter: any LogFormatter = SimpleLogFormatter(),
         files: any FileSystem = DiskFileSystem(),
-        maxBytes: Int? = 10_485_760,
-        keep: Int = 4
+        maxBytes: Int? = 104_857_600,
+        maxFiles: Int? = 5,
+        checkInterval: Duration = .seconds(1)
     ) {
         file = path.systemText
         self.formatter = formatter
         self.files = files
         self.maxBytes = maxBytes
-        self.keep = keep < 0 ? 0 : keep
+        self.maxFiles = maxFiles
+        self.checkInterval = checkInterval
     }
 
     /// How many records could not be written.
@@ -77,30 +91,62 @@ public final class FileLogSink: LogSink {
 
     fn append(_ line: String, _ state: inout FileLogState) -> Bool {
         do {
+            if state.handle != none && state.checked.elapsed >= checkInterval {
+                try check(&state)
+            }
+
             if state.size < 0 {
-                state.size = try self.openedSize()
+                try open(&state)
             }
 
             if let limit = maxBytes {
                 if state.size > 0 && state.size + line.utf8Count > limit {
-                    do {
-                        try roll()
-                        state.size = 0
-                    } catch {
-                        // Written on, and rolled once it can be.
-                        state.size = try openedSize()
-                    }
+                    // Not open while it is renamed.
+                    state.close()
+                    // Where it cannot be, it is written on, and rolled once
+                    // it can.
+                    try? roll()
+                    try open(&state)
                 }
             }
 
-            try files.append(file, line)
+            if let handle = state.handle {
+                try File.write(line, to: handle)
+            } else {
+                try files.append(file, line)
+            }
+
             state.size += line.utf8Count
             return true
         } catch {
-            // Its size is found again before the next write.
-            state.size = -1
+            // Opened, and its size found, again before the next write.
+            state.close()
             return false
         }
+    }
+
+    // Lets go of a file that is no longer the one of the path, and takes the
+    // size of one that is, which another program may write to as well.
+    fn check(_ state: inout FileLogState) throws(IoError) {
+        guard let handle = state.handle else {
+            return
+        }
+
+        let held = try handle.metadata()
+        if let there = try? files.metadata(file), there.isSameFile(as: held) {
+            state.size = held.size
+            state.checked = .now()
+        } else {
+            state.close()
+        }
+    }
+
+    // Finds the file's size, and opens it where the file system can.
+    fn open(_ state: inout FileLogState) throws(IoError) {
+        let size = try openedSize()
+        state.handle = try files.openAppending(file)
+        state.checked = .now()
+        state.size = size
     }
 
     // The file's size, or 0 with its directory made where it is not.
@@ -123,7 +169,7 @@ public final class FileLogSink: LogSink {
     // it cannot be renamed, nothing else has been. Where another cannot, all
     // that was done is undone.
     fn roll() throws(IoError) {
-        if keep == 0 {
+        if let most = maxFiles, most <= 1 {
             try files.removeFile(file)
             return
         }
@@ -144,8 +190,10 @@ public final class FileLogSink: LogSink {
     }
 
     // Makes the file the first of those rolled over: each moves one on, up
-    // to the first name that is free, or, with none, the oldest is removed.
+    // to the first name that is free, or, with none of those there may be,
+    // the oldest is removed.
     fn moveOn(_ moved: String) throws(IoError) {
+        let keep = (maxFiles ?? Int.max) - 1
         var free = 1
         while free <= keep && files.exists(file + ".\(free)") {
             free += 1
@@ -185,6 +233,19 @@ public final class FileLogSink: LogSink {
 }
 
 struct FileLogState {
+    // Below 0 where the file is to be opened.
     var size: Int = -1
     var failures: Int = 0
+
+    // None where the file system has none to give.
+    var handle: FileHandle? = none
+
+    // When the handle's file was last seen to be the path's.
+    var checked: Instant = .now()
+
+    mutating fn close() {
+        handle?.close()
+        handle = none
+        size = -1
+    }
 }

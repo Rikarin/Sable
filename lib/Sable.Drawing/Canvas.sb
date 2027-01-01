@@ -117,6 +117,25 @@ public struct Canvas {
         raster = Rasterizer()
     }
 
+    /// A canvas of the image's size that draws on its pixels, premultiplied
+    /// if they are not: a caption or a watermark on a photo.
+    ///
+    /// ```sable
+    /// let photo = Image(width: 4, height: 1, fill: Rgba8(r: 200, g: 100, b: 50))
+    /// var canvas = Canvas(photo)
+    /// assert(canvas.image == photo)
+    /// canvas.fill(.rect(RectF(x: 0, y: 0, width: 2, height: 1)), with: .Solid(.black))
+    /// assert(canvas.image[1, 0] == Rgba8(r: 0, g: 0, b: 0) && canvas.image[2, 0] == photo[2, 0])
+    /// ```
+    public init(_ image: Image<Rgba8>) {
+        width = image.width
+        height = image.height
+        // Without the padding a longer stride has.
+        surface = (image.stride == image.width ? image : image.view.toImage()).premultiplied()
+        layerBounds = Rect(x: 0, y: 0, width: image.width, height: image.height)
+        raster = Rasterizer()
+    }
+
     /// How many pixels across.
     public let width: Int
 
@@ -365,6 +384,8 @@ public struct Canvas {
     /// canvas.restore()
     /// assert(canvas.transform == .identity && canvas.clip == none)
     /// ```
+    ///
+    /// `saving(_:)` does both about a closure.
     public mutating fn save() {
         saved.append(CanvasState(transform: transform, blendMode: blendMode, antialias: antialias, clipMask: clipMask, clipBounds: clipBounds))
     }
@@ -378,6 +399,41 @@ public struct Canvas {
         }
 
         bringBack(saved.removeLast())
+    }
+
+    /// Brings back, after `body`, what it changed of the transform, the clip,
+    /// the blend mode and `antialias`, as between `save` and `restore`, also
+    /// where it throws. Layers it began and did not end are ended.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 4, height: 4)
+    /// canvas.saving { c in
+    ///     c.transform = Matrix3x2(scale: Vector2(2, 2))
+    ///     c.fill(.rect(RectF(x: 1, y: 1, width: 1, height: 1)), with: .Solid(.black))
+    /// }
+    /// assert(canvas.transform == .identity && canvas.image[3, 3].a == 255)
+    /// ```
+    public mutating fn saving(_ body: (inout Canvas) throws -> Void) rethrows {
+        let open = layers.count
+        let depth = saved.count
+        save()
+        defer {
+            endLayers(to: open)
+            if saved.count > depth {
+                let state = saved[depth]
+                saved.removeLast(saved.count - depth)
+                bringBack(state)
+            }
+        }
+
+        try body(&self)
+    }
+
+    /// Ends the innermost layers until so many are open.
+    mutating fn endLayers(to open: Int) {
+        while layers.count > open {
+            endLayer()
+        }
     }
 
     mutating fn bringBack(_ state: CanvasState) {
@@ -564,7 +620,8 @@ public struct Canvas {
     }
 
     /// Draws what `body` draws on a layer, as between `beginLayer` and
-    /// `endLayer`.
+    /// `endLayer`. The layer is ended where `body` throws, too, with what
+    /// was drawn by then, and so are those it began and did not end.
     ///
     /// ```sable
     /// var canvas = Canvas(width: 1, height: 1, background: .rgba(0.5, 0.5, 0.5))
@@ -573,10 +630,14 @@ public struct Canvas {
     /// }
     /// assert(canvas.image[0, 0] == Rgba8(r: 128, g: 0, b: 0))
     /// ```
-    public mutating fn layer(opacity: F32 = 1, blend: BlendMode = .SourceOver, _ body: (inout Canvas) -> Void) {
+    public mutating fn layer(opacity: F32 = 1, blend: BlendMode = .SourceOver, _ body: (inout Canvas) throws -> Void) rethrows {
+        let open = layers.count
         beginLayer(opacity: opacity, blend: blend)
-        body(&self)
-        endLayer()
+        defer {
+            endLayers(to: open)
+        }
+
+        try body(&self)
     }
 }
 

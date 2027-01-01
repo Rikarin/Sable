@@ -260,7 +260,7 @@ public struct Http1 {
             var i = from
             while i < to {
                 if !Http1.isTargetByte(bytes[i]) {
-                    throw .InvalidRequest("the target has white space or a control character")
+                    throw .MalformedRequest("the target has white space or a control character")
                 }
 
                 i += 1
@@ -539,7 +539,7 @@ public struct Http1 {
     }
 
     /// The request head of the bytes, up to the empty line that ends it:
-    /// `InvalidRequest` for one that is not right, as one whose target
+    /// `MalformedRequest` for one that is not right, as one whose target
     /// `requestHead` would not write, with a control character.
     ///
     /// ```sable
@@ -554,7 +554,7 @@ public struct Http1 {
     /// the same bytes: a connection's requests mostly repeat their fields.
     static fn parseRequestHead<B: Http1Bytes>(_ bytes: B, reusing previous: Http1RequestHead?) throws(HttpError) -> Http1RequestHead {
         guard let (end, next) = Http1.line(bytes, 0), end > 0 else {
-            throw .InvalidRequest("the request line is empty")
+            throw .MalformedRequest("the request line is empty")
         }
 
         // method SP request-target SP HTTP-version, of exactly two spaces.
@@ -577,25 +577,25 @@ public struct Http1 {
         }
 
         if first < 0 || second < 0 {
-            throw .InvalidRequest("'\(bytes.text(0, end))' is not a request line")
+            throw .MalformedRequest("'\(bytes.text(0, end))' is not a request line")
         }
 
         if !Http1.isToken(bytes, 0, first) {
-            throw .InvalidRequest("'\(bytes.text(0, first))' is not a method")
+            throw .MalformedRequest("'\(bytes.text(0, first))' is not a method")
         }
 
         guard let version = Http1.version(bytes, second + 1, end) else {
-            throw .InvalidRequest("'\(bytes.text(second + 1, end))' is not a version of HTTP/1")
+            throw .MalformedRequest("'\(bytes.text(second + 1, end))' is not a version of HTTP/1")
         }
 
         let target = try Http1.text(bytes, first + 1, second, reusing: previous?.target, isTarget: true)
-        let headers = try Http1.fields(bytes, from: next, reusing: previous?.headers, { HttpError.InvalidRequest($0) })
+        let headers = try Http1.fields(bytes, from: next, reusing: previous?.headers, { HttpError.MalformedRequest($0) })
         return Http1RequestHead(Http1.method(bytes, 0, first), target, version: version, headers: headers)
     }
 
     /// How a request's body is framed: chunked, by its length, or none.
     public static fn requestFraming(_ head: Http1RequestHead) throws(HttpError) -> Http1Framing {
-        return try framing(head.headers, otherwise: .None, { HttpError.InvalidRequest($0) })
+        return try framing(head.headers, otherwise: .None, { HttpError.MalformedRequest($0) })
     }
 
     /// How the body of a response to a request of the method is framed: a
@@ -1107,8 +1107,10 @@ public final class Http1Reader: AsyncReader {
     }
 
     /// The next request's head; none if the stream ended before it.
+    /// `MalformedRequest` for one that is not right, longer than the limit or
+    /// cut short.
     public fn readRequestHead(limit: Int = 65536) async throws(HttpError) -> Http1RequestHead? {
-        guard let (from, to) = try await headRange(limit: limit, { HttpError.InvalidRequest($0) }) else {
+        guard let (from, to) = try await headRange(limit: limit, { HttpError.MalformedRequest($0) }) else {
             return none
         }
 
@@ -1604,8 +1606,9 @@ final class Http1BodyStream: AsyncReader {
             bytes.append(10)
         }
 
+        let isRequest = reader.lastRequest != none
         do {
-            trailers.headers = try Http1.fields(Http1Run(bytes), from: 0, reusing: none, { HttpError.InvalidResponse($0) })
+            trailers.headers = try Http1.fields(Http1Run(bytes), from: 0, reusing: none, { isRequest ? .MalformedRequest($0) : .InvalidResponse($0) })
         } catch {
             throw error.asIoError
         }

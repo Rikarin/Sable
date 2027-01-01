@@ -249,6 +249,57 @@ fn meansAndSoftmax() {{
 }}
 """)
 
+# Several axes at once, products, running sums and the spread.
+solid = (arange((2, 3, 4)) * 7) % 11 - 3
+emit(f"""fn solid() -> Tensor<Int> => Tensor(shape: [2, 3, 4], elements: {elements_text(solid)})
+
+fn solidFloats() -> Tensor<F64> => solid().map {{ F64($0) / 4 }}
+""")
+for n, axes in enumerate([(0, 1), (1, 2), (0, 2), (0, -1, 1), (2, 0), (1,), ()]):
+    lines = []
+    for op in ("sum", "min", "max"):
+        result = getattr(solid, op)(axis=axes)
+        lines.append(f"    expectTensor(solid().{op}(axes: {shape_text(axes)}), {shape_text(np.shape(result))}, {elements_text(result)})")
+        lines.append(f"    expectTensor(solid().view.transposed().{op}(axes: {shape_text([2 - a % 3 for a in axes])}), {shape_text(np.shape(result)[::-1])}, {elements_text(np.transpose(result))})")
+    kept = solid.sum(axis=axes, keepdims=True)
+    lines.append(f"    expectTensor(solid().sum(axes: {shape_text(axes)}, keepingDimensions: true), {shape_text(kept.shape)}, {elements_text(kept)})")
+    result = (solid / 4).mean(axis=axes)
+    lines.append(f"    expectClose(solidFloats().mean(axes: {shape_text(axes)}), {shape_text(np.shape(result))}, {elements_text(result)})")
+    emit(f"""@test
+fn severalAxes{n}() {{
+{chr(10).join(lines)}
+}}
+""")
+for axis in (0, 1, -1):
+    name = str(axis).replace("-", "Minus")
+    product = solid.prod(axis=axis)
+    running = solid.cumsum(axis=axis)
+    real = solid / 4
+    emit(f"""@test
+fn productsRunningSumsAndSpreadAxis{name}() {{
+    expectTensor(solid().product(axis: {axis}), {shape_text(product.shape)}, {elements_text(product)})
+    expectTensor(solid().cumulativeSum(axis: {axis}), {shape_text(running.shape)}, {elements_text(running)})
+    expectClose(solidFloats().cumulativeSum(axis: {axis}), {shape_text(running.shape)}, {elements_text(real.cumsum(axis=axis))})
+    expectClose(solidFloats().variance(axis: {axis}), {shape_text(product.shape)}, {elements_text(real.var(axis=axis, ddof=1))})
+    expectClose(solidFloats().variance(axis: {axis}, .Population), {shape_text(product.shape)}, {elements_text(real.var(axis=axis))})
+    expectClose(solidFloats().standardDeviation(axis: {axis}), {shape_text(product.shape)}, {elements_text(real.std(axis=axis, ddof=1))})
+    expectClose(solidFloats().standardDeviation(axis: {axis}, .Population, keepingDimension: true), {shape_text(real.std(axis=axis, keepdims=True).shape)}, {elements_text(real.std(axis=axis))})
+}}
+""")
+
+# Products of views: a stack's matrices, and a transposed one.
+left = arange((2, 3, 4))
+right = arange((2, 4, 3), 5)
+emit(f"""@test
+fn productsOfViews() {{
+    let (a, b) = (arange([2, 3, 4]), arange([2, 4, 3], from: 5))
+    expectTensor(.matmul(a[.At(0)], b[.At(0)]), [3, 3], {elements_text(left[0] @ right[0])})
+    expectTensor(.matmul(a[.At(1)], a[.At(0)].transposed()), [3, 3], {elements_text(left[1] @ left[0].T)})
+    expectTensor(.matmul(b.view, a.view), {shape_text((right @ left).shape)}, {elements_text(right @ left)})
+    expect(Tensor.dot(a[.At(1), .At(2)], b[.At(0), .All, .At(1)]) == {np.dot(left[1, 2], right[0, :, 1])})
+}}
+""")
+
 # ---- Matrix products -----------------------------------------------------------
 products = [((2, 3), (3, 4)), ((3,), (3, 2)), ((2, 3), (3,)), ((3,), (3,)), ((2, 2, 3), (3, 2)), ((1, 2, 3), (4, 3, 2)),
             ((5, 7), (7, 17)), ((9, 1), (1, 33))]

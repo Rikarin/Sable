@@ -53,16 +53,26 @@ extension TensorView {
     }
 }
 
-/// The sums along an axis, of any number type: each run's, from zero, where
-/// the axis is the contiguous one or the rest is short; else each place of the
-/// rest added to a slice at a time, which goes along the rest's own runs.
-fn sums<T: Numeric>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool) -> Tensor<T> {
+/// Each run along an axis folded, from a start, where the axis is the
+/// contiguous one or the rest is short; else each place of the rest combined
+/// with a slice at a time, which goes along the rest's own runs.
+@inline(always)
+fn folded<T>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool, from start: T, _ combine: (T, T) -> T) -> Tensor<T> {
     let at = normalizedAxis(axis, rank: view.rank)
     guard let along = slicedRuns(view, axis: at) else {
-        return view.reduced(axis: at, keepingDimension: keepingDimension) { runSum($0, $1, $2, $3) }
+        return view.reduced(axis: at, keepingDimension: keepingDimension) { storage, first, step, count in
+            var total = start
+            var p = first
+            for _ in 0..<count {
+                total = combine(total, storage[p])
+                p += step
+            }
+
+            return total
+        }
     }
 
-    var made = T[](repeating: T.zero, count: elementCount(along.rest))
+    var made = T[](repeating: start, count: elementCount(along.rest))
     let x = view.storage
     var runs = Runs(along.rest, along.restStrides, view.offset)
     for k in 0..<along.length {
@@ -70,17 +80,20 @@ fn sums<T: Numeric>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool) ->
         var o = 0
         while runs.next() {
             var p = runs.a
-            var i = 0
-            while i < runs.length {
-                made[o] = made[o] + x[p]
+            for _ in 0..<runs.length {
+                made[o] = combine(made[o], x[p])
                 p += runs.aStep
                 o += 1
-                i += 1
             }
         }
     }
 
     return Tensor(storage: made, shape: along.shape(keeping: keepingDimension, at: at), layout: .RowMajor)
+}
+
+/// The sums along an axis, of any number type, from zero.
+fn sums<T: Numeric>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool) -> Tensor<T> {
+    return folded(view, axis: axis, keepingDimension: keepingDimension, from: T.zero) { $0 + $1 }
 }
 
 /// The sums along an axis of F32s or F64s, by Sable.Math's kernels: each

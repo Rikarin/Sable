@@ -4441,7 +4441,10 @@ A `Tensor` owns its elements and is a value, copied on write.
   each pair equal or one of them 1), basic indexing (`.At` drops the
   dimension, a negative place counts from the end, a slice's bounds are
   held to the dimension, `.NewAxis`), reductions along an axis with or
-  without `keepingDimension`, `argmax` the first greatest, and `matmul`'s
+  without `keepingDimension` (`sum`, `product`, `mean`, `min`, `max`, `variance`
+  and `standardDeviation`, a sample's unless told), or along several at once
+  (`sum(axes: [1, 2])`, and `mean`, `min` and `max`), running sums
+  (`cumulativeSum(axis:)`), `argmax` the first greatest, and `matmul`'s
   vectors and stacks. A NaN is passed over by `min`, `max`, `argmin` and
   `argmax`, of the whole and along an axis, unless there is nothing else:
   NumPy's `nanmin` and `nanmax`, as an array's `min()` does. `tools/conformance/tensors/numpy_cases.py` writes

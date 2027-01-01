@@ -27,9 +27,9 @@ public struct Baggage: Sendable {
     public let names: String[]
     public let values: String[]
 
-    /// The most members `extract` takes of a header, and the most bytes of
-    /// it they come from: a request's baggage is sent on with every request
-    /// made for it, so its sender may not make it any size. W3C Baggage
+    /// The most members `inject` writes and `extract` takes of a header, and
+    /// the most bytes of it they are: a request's baggage is sent on with
+    /// every request made for it, so its sender may not make it any size. W3C Baggage
     /// (§3.3.2) asks for 64 members and 8,192 bytes at least; these are what
     /// OpenTelemetry's other SDKs take.
     public static let maxMembers: Int = 180
@@ -109,24 +109,43 @@ public struct Baggage: Sendable {
     }
 
     /// The 'baggage' header: "name=value,…", each percent-encoded where
-    /// it must be. Nothing for empty baggage.
+    /// it must be. Nothing for empty baggage. What `extract` would drop is
+    /// not sent: the members past the first `maxMembers`, and from the first
+    /// that would make the header longer than `maxBytes`.
+    ///
+    /// ```sable
+    /// var sent: [String: String] = [:]
+    /// Baggage().setting("tenant", "acme").setting("notes", "n".repeated(9000)).inject { name, value in sent[name] = value }
+    /// assert(sent["baggage"] == "tenant=acme")
+    /// ```
     public fn inject(_ put: (String, String) -> Void) {
         if isEmpty {
             return
         }
 
         let header = TextBuilder()
-        for i in 0..<names.count {
+        var length = 0
+        for i in 0..<names.prefix(Baggage.maxMembers).count {
+            let name = Baggage.encoded(names[i])
+            let value = Baggage.encoded(values[i])
+            let separator = i > 0 ? 1 : 0
+            length += separator + name.utf8Count + 1 + value.utf8Count
+            if length > Baggage.maxBytes {
+                break
+            }
+
             if i > 0 {
                 header.append(',')
             }
 
-            header.append(Baggage.encoded(names[i]))
+            header.append(name)
             header.append('=')
-            header.append(Baggage.encoded(values[i]))
+            header.append(value)
         }
 
-        put("baggage", header.build())
+        if !header.isEmpty {
+            put("baggage", header.build())
+        }
     }
 
     /// The current baggage's header set, if it has any.

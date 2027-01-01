@@ -737,3 +737,133 @@ public fn f(_ n: Int) throws -> Int {
 
     return n
 }
+
+//=== a-closure-of-a-generic-method-is-inlined-where-a-protocol-calls-it
+//@ steps
+//@ timeout: 900
+// (#6829) A library's generic method, specialized for another module through
+// 'any Files', makes a closure compiled once for every type: its code reads
+// the types from its context and hands that on. Inlined, it is handed the
+// context made there, as the object it is declared to take: in a call that
+// throws, one that does not, and one that is awaited.
+sable test --release | grep -o test result: .* failed
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "two",
+    version: "0.1.0",
+    targets: [.library(path: "src/lib.sb")],
+}
+//--- src/lib.sb
+module Two
+
+import Sable.IO
+
+public struct Virtual: PathLike {
+    public let text: String
+
+    public init(_ text: String) {
+        self.text = text
+    }
+
+    public var filePath: FilePath => FilePath(text)
+}
+
+fn telling<R>(_ path: Virtual, _ body: () throws(IoError) -> R) throws(IoError) -> R {
+    do {
+        return try body()
+    } catch {
+        throw .NotFound(path: path.text)
+    }
+}
+
+fn counting<R>(_ path: Virtual, _ body: () -> R) -> (R, Int) => (body(), path.text.count)
+
+async fn waiting<R>(_ path: Virtual, _ body: async () throws(IoError) -> R) throws(IoError) -> R {
+    do {
+        return try await body()
+    } catch {
+        throw .NotFound(path: path.text)
+    }
+}
+
+public protocol Files {
+    fn read(_ path: some PathLike) throws(IoError) -> U8[]
+    fn has(_ path: some PathLike) -> Bool
+    async fn load(_ path: some PathLike) throws(IoError) -> U8[]
+}
+
+public final class Folder: Files {
+    let folder: FilePath
+
+    public init(_ folder: FilePath) {
+        self.folder = folder
+    }
+
+    fn existing(_ path: Virtual) throws(IoError) -> FilePath => folder.appending(path.text)
+
+    public fn read(_ asked: some PathLike) throws(IoError) -> U8[] {
+        let path = Virtual(asked.filePath.string ?? "")
+        return try telling(path) { try File.readBytes(try existing(path)) }
+    }
+
+    public fn has(_ asked: some PathLike) -> Bool {
+        let path = Virtual(asked.filePath.string ?? "")
+        return counting(path) { File.exists(folder.appending(path.text)) }.0
+    }
+
+    public async fn load(_ asked: some PathLike) throws(IoError) -> U8[] {
+        let path = Virtual(asked.filePath.string ?? "")
+        return try await waiting(path) { try File.readBytes(try existing(path)) }
+    }
+}
+
+public final class All: Files {
+    let files: any Files
+
+    public init(_ files: any Files) {
+        self.files = files
+    }
+
+    public fn read(_ asked: some PathLike) throws(IoError) -> U8[] {
+        let path = Virtual(asked.filePath.string ?? "")
+        let files = files
+        return try telling(path) { try files.read(path) }
+    }
+
+    public fn has(_ asked: some PathLike) -> Bool {
+        let path = Virtual(asked.filePath.string ?? "")
+        let files = files
+        return counting(path) { files.has(path) }.0
+    }
+
+    public async fn load(_ asked: some PathLike) throws(IoError) -> U8[] {
+        let path = Virtual(asked.filePath.string ?? "")
+        let files = files
+        return try await waiting(path) { try await files.load(path) }
+    }
+}
+//--- tests/FolderTests.sb
+module FolderTests
+
+import Sable.IO
+import Sable.Testing
+import Two
+
+@test
+async fn readsNothing() {
+    let all = All(Folder(FilePath("no-such-folder")))
+    expect((try? all.read(Virtual("no-such-file"))) == none)
+    expect(!all.has(Virtual("no-such-file")))
+    expect((try? await all.load(Virtual("no-such-file"))) == none)
+}
+
+@test
+async fn readsWhatIsThere() {
+    let all = All(Folder(FilePath("src")))
+    let bytes = require(try? all.read(Virtual("lib.sb")))
+    expect(bytes.count > 1000)
+    expect(all.has(Virtual("lib.sb")))
+    expect((try? await all.load(Virtual("lib.sb"))) == bytes)
+}

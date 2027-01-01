@@ -5662,7 +5662,14 @@ that commits across every resource enlisted in it, or across none.
   voted, the transaction takes no more. They are told the outcome after the
   durable ones. A resource that throws from `prepare` is rolled back with the
   rest; one that voted `ReadOnly` hears no more.
-- **Timeouts are a scope's,** on the clock given (a `TestClock` in tests),
+- **`onEnd(_:)`** gives a transaction work to run once it has ended and every
+  resource has been told, with the `TransactionStatus` it ended in: .NET's
+  `TransactionCompleted`, for a message that is sent or a cache that is
+  cleared only once the work is committed. It runs in the order given, with no
+  transaction current, and the scope, or `commit()`, returns or throws after
+  it.
+- **Timeouts are a scope's** or a transaction's made by hand,
+  on the clock given (a `TestClock` in tests),
   monotonic otherwise: a timer task rolls the transaction back at the
   deadline, its resources told at once, though the work goes on, and the
   scope's end checks again. The time runs until the last resource has voted:
@@ -5681,7 +5688,12 @@ that commits across every resource enlisted in it, or across none.
 - **A transaction made by hand,** `Transaction(isolation:)`, is .NET's
   `CommittableTransaction`: made current for some work with `run`, and
   committed with `commit()` by its maker; a scope's own is committed by
-  its scope alone.
+  its scope alone. `Transaction(timeout:)` is rolled back where it has not
+  ended by then. One that its maker lets go of before it ends is not rolled
+  back by that, as a `deinit` can wait for nothing: its resources are told
+  nothing and keep what they hold, their locks too. Only its timeout, whose
+  task holds the transaction until it ends, rolls one back that is
+  forgotten.
 - **`UnitOfWork`** gathers changes, each the work that makes it and the
   work that undoes it, and makes them in order in a `Required` scope on
   `commit()`; where one throws, or the transaction rolls back after, those

@@ -29,7 +29,10 @@ import Sable.Time
 /// ```
 ///
 /// A transaction made with `Transaction()` is committed by whoever made it
-/// (`commit()`), and made current for some work with `run`.
+/// (`commit()`), and made current for some work with `run`. One that its
+/// maker lets go of without ending it is not rolled back by that: its
+/// resources are told nothing, and keep what they hold. Given a `timeout`, it
+/// is rolled back then, whether anything still holds it or not.
 @immutable
 public final class Transaction: Sendable {
     /// How much of other transactions' work this one sees.
@@ -42,6 +45,9 @@ public final class Transaction: Sendable {
     // a scope's own.
     let committable: Bool
 
+    // The time of one made with `Transaction(timeout:)`, if it has one.
+    let limit: (any ScopeTimer)?
+
     let state: Mutex<TransactionState>
 
     static let ambient: TaskLocal<Transaction?> = TaskLocal(none)
@@ -52,7 +58,8 @@ public final class Transaction: Sendable {
     static let finishing: TaskLocal<Transaction?> = TaskLocal(none)
 
     // The transactions a resource of which is told to roll back where this is
-    // read: what it does then does not wait for the others to be told.
+    // read, or whose `onEnd` work runs there: what is done then does not wait
+    // for the others.
     static let rollingBack: TaskLocal<Int[]> = TaskLocal([])
 
     /// A transaction that commits when `commit()` is called: .NET's
@@ -65,12 +72,55 @@ public final class Transaction: Sendable {
     /// assert(transaction.status == .Committed)
     /// ```
     public convenience init(isolation: IsolationLevel = .ReadCommitted) {
-        self.init(isolation, committable: true)
+        self.init(isolation, committable: true, limit: none)
     }
 
-    init(_ isolation: IsolationLevel, committable: Bool) {
+    /// A transaction that commits when `commit()` is called, and is rolled
+    /// back if it has not by the timeout, of a `TimeoutError`: .NET's
+    /// `CommittableTransaction(TimeSpan)`. The time is the monotonic clock's,
+    /// and runs from here until the last resource has voted to commit, as a
+    /// scope's does; one that its maker forgets is rolled back then as well.
+    /// Given none, zero or less, it has rolled back already.
+    ///
+    /// ```sable
+    /// let transaction = Transaction(timeout: .seconds(30))
+    /// try! await transaction.commit()
+    /// assert(transaction.status == .Committed)
+    /// assert(Transaction(timeout: .zero).status == .Aborted)
+    /// ```
+    public convenience init(isolation: IsolationLevel = .ReadCommitted, timeout: Duration) {
+        self.init(isolation: isolation, timeout: timeout, clock: MonotonicClock())
+    }
+
+    /// A transaction with a timeout on the clock: a `TestClock` in a test.
+    ///
+    /// ```sable
+    /// let clock = TestClock()
+    /// let transaction = Transaction(timeout: .seconds(30), clock: clock)
+    /// await clock.advance(by: .seconds(31))
+    /// assert((try? await transaction.commit()) == none)
+    /// assert(transaction.status == .Aborted)
+    /// ```
+    public convenience init<C: Clock>(isolation: IsolationLevel = .ReadCommitted, timeout: Duration, clock: C) {
+        let timer = ClockTimer(clock, timeout)
+        self.init(isolation, committable: true, limit: timer)
+        let transaction = self
+        state.withLock { (s: inout TransactionState) in
+            if let late = timer.noTime {
+                s.phase = .Ended
+                s.status = .Aborted
+                s.cause = late.cause
+            } else {
+                // It holds the transaction until the time is up, or it ends.
+                s.watch = timer.watch(transaction)
+            }
+        }
+    }
+
+    init(_ isolation: IsolationLevel, committable: Bool, limit: (any ScopeTimer)?) {
         isolationLevel = isolation
         self.committable = committable
+        self.limit = limit
         id = Transaction.nextId.add(1)
         state = Mutex(TransactionState())
     }
@@ -126,6 +176,33 @@ public final class Transaction: Sendable {
         }
     }
 
+    /// Runs the work once the transaction has ended and every resource has
+    /// been told, with how it ended: .NET's `TransactionCompleted` event. A
+    /// message sent or a cache cleared only once the work is committed goes
+    /// here. It runs with no transaction current, shielded from the task's
+    /// cancellation, each work after the one given before it, and before the
+    /// scope or the `commit()` returns or throws. Throws as `enlist` does
+    /// where the transaction has ended or is ending.
+    ///
+    /// ```sable
+    /// let sent = Mutex<String[]>([])
+    /// try! await Transaction.scope {
+    ///     try Transaction.current!.onEnd { status in
+    ///         if status == .Committed {
+    ///             sent.withLock { $0.append("order 1 is placed") }
+    ///         }
+    ///     }
+    ///     assert(sent.withLock { $0.isEmpty })
+    /// }
+    /// assert(sent.withLock { $0 } == ["order 1 is placed"])
+    /// ```
+    public fn onEnd(_ work: @escaping @Sendable async (TransactionStatus) -> Void) throws(TransactionError) {
+        try state.withLock { (s: inout TransactionState) throws(TransactionError) in
+            try s.checkActive()
+            s.endings.append(EndWork(work))
+        }
+    }
+
     /// Rolls the transaction back now, every resource enlisted told so,
     /// unless it has ended or is committing: .NET's `Transaction.Rollback`.
     /// Where another task is telling them already, it returns once they have
@@ -174,27 +251,52 @@ public final class Transaction: Sendable {
             }
         }
 
-        told { _ in }
+        await runEndings()
+        told()
     }
 
-    // The resources told to roll back, which may ask this transaction to.
+    // The work given to 'onEnd', now that it has ended and its resources have
+    // been told.
+    fn runEndings() async {
+        let (endings, status) = state.withLock { (s: inout TransactionState) in
+            let all = s.endings
+            s.endings = []
+            return (all, s.status)
+        }
+
+        if endings.isEmpty {
+            return
+        }
+
+        await asRollingBack {
+            await Transaction.ambient.withValue(none) {
+                for ending in endings {
+                    await withTaskCancellationShield { await ending.work(status) }
+                }
+            }
+        }
+    }
+
+    // What is told that the transaction has ended, which may ask this one to
+    // roll back or to commit.
     fn asRollingBack(_ body: async () -> Void) async {
         var ids = Transaction.rollingBack.value
         ids.append(id)
         await Transaction.rollingBack.withValue(ids, body)
     }
 
-    // They have been told, if they were to be: the state after it, and those
-    // that wait for it let go on.
-    fn told(_ change: (inout TransactionState) -> Void) {
-        let waiting = state.withLock { (s: inout TransactionState) in
-            change(&s)
-            let all = s.waiting
+    // All have been told: those that wait for it go on, and no timer is
+    // needed any more.
+    fn told() {
+        let (waiting, watch) = state.withLock { (s: inout TransactionState) in
+            let all = (s.waiting, s.watch)
             s.telling = false
             s.waiting = []
+            s.watch = none
             return all
         }
 
+        watch?.cancel()
         for gate in waiting {
             gate.succeed(true)
         }
@@ -235,7 +337,8 @@ public final class Transaction: Sendable {
             throw .InvalidOperation("a scope's transaction is committed by its scope")
         }
 
-        try await complete(none)
+        await expire(limit)
+        try await complete(limit)
     }
 
     /// Runs the work with this transaction current, joined as a `Required`
@@ -261,7 +364,7 @@ public final class Transaction: Sendable {
             throw late
         }
 
-        let transaction = Transaction(isolation ?? .ReadCommitted, committable: false)
+        let transaction = Transaction(isolation ?? .ReadCommitted, committable: false, limit: none)
         // Until the last resource has voted, not only while the work runs.
         let watch = timer?.watch(transaction)
         defer {
@@ -289,6 +392,7 @@ public final class Transaction: Sendable {
             }
         }
 
+        await transaction.expire(transaction.limit)
         do {
             try transaction.checkActive()
         } catch {
@@ -309,6 +413,7 @@ public final class Transaction: Sendable {
         let result = try await transaction.within(body)
         watch?.cancel()
         await transaction.expire(timer)
+        await transaction.expire(transaction.limit)
         await transaction.settled()
         return result
     }
@@ -353,13 +458,16 @@ public final class Transaction: Sendable {
         }
 
         let outcome = await finish()
-        told { (s: inout TransactionState) in
+        state.withLock { (s: inout TransactionState) in
             s.phase = .Ended
+            s.telling = true
             s.timer = none
             s.status = outcome.status
             s.cause = outcome.cause
         }
 
+        await runEndings()
+        told()
         try outcome.check()
     }
 
@@ -650,6 +758,16 @@ final class Enlistment: Sendable {
     }
 }
 
+// A work given to 'onEnd', kept to be run on any task.
+@immutable
+final class EndWork: Sendable {
+    let work: @Sendable async (TransactionStatus) -> Void
+
+    init(_ work: @escaping @Sendable async (TransactionStatus) -> Void) {
+        self.work = work
+    }
+}
+
 @derive(Equatable)
 enum TransactionPhase {
     Running
@@ -667,9 +785,17 @@ struct TransactionState {
     // While its volatile resources prepare: it takes more.
     var isOpen: Bool = false
 
-    // While its resources are told of a rollback, and who waits for that.
+    // While its resources are told of a rollback and the work given to 'onEnd'
+    // runs, and who waits for that.
     var telling: Bool = false
     var waiting: Promise<Bool, Never>[] = []
+
+    // The work given to 'onEnd', until it runs.
+    var endings: EndWork[] = []
+
+    // What rolls back one with a time of its own once that is up, until it
+    // has ended.
+    var watch: Task<Void>? = none
 
     // While its resources vote: the scope's time, and the answer waited for.
     var timer: (any ScopeTimer)? = none

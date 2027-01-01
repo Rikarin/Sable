@@ -1172,3 +1172,98 @@ fn anArchiveChangedKeepsItsPermissions() throws {
     expect(try mode(path) == 0o640 && ZipArchive.open(path).entries.count == 2)
     expect(try Directory.list(temp.path) == ["a.zip", "any"])
 }
+
+/// A writer that keeps where the bytes it is given lie, and how many.
+final class PlaceWriter: Writer {
+    var places: (Int, Int)[] = []
+    var bytes: U8[] = []
+
+    fn take(_ given: U8[:]) {
+        places.append((given.withPointer { $0.address }, given.count))
+        bytes.append(contentsOf: given)
+    }
+
+    fn write(_ given: U8[:]) throws(IoError) {
+        self.take(given)
+    }
+
+    fn flush() throws(IoError) { }
+}
+
+final class AsyncPlaceWriter: AsyncWriter {
+    let sink: PlaceWriter = PlaceWriter()
+
+    fn write(_ given: U8[:]) async throws(IoError) {
+        sink.take(given)
+    }
+}
+
+@test
+fn aStoredEntryIsWrittenFromWhereItLies() async throws {
+    var options = ZipOptions()
+    options.method = .Store
+    let given = bytes(100_000)
+    let place = given.withPointer { $0.address }
+    let sink = PlaceWriter()
+    let writer = ZipWriter(sink)
+    try writer.add("a", given, options: options)
+    try writer.begin("b", options: options)
+    try writer.write(given[10...])
+    try writer.end()
+    try writer.finish()
+    expect(sink.places.contains { $0 == (place, 100_000) })
+    expect(sink.places.contains { $0 == (place + 10, 99_990) })
+
+    let later = AsyncPlaceWriter()
+    let asyncWriter = AsyncZipWriter(later)
+    try await asyncWriter.add("a", given, options: options)
+    try await asyncWriter.begin("b", options: options)
+    try await asyncWriter.write(given[10...])
+    try await asyncWriter.end()
+    try await asyncWriter.finish()
+    expect(later.sink.places.contains { $0 == (place, 100_000) })
+    expect(later.sink.places.contains { $0 == (place + 10, 99_990) })
+    for made in [sink.bytes, later.sink.bytes] {
+        let read = try ZipArchive(made)
+        expect((try read.read(read.entry(named: "a")!)) == given)
+        expect((try read.read(read.entry(named: "b")!)) == given[10...].toArray())
+    }
+}
+
+@test
+fn bothWritersMakeTheSameArchive() async throws {
+    var options = ZipOptions()
+    options.modified = UtcDateTime.of(year: 2024, month: 5, day: 6, hour: 7, minute: 8, second: 9)
+    let writer = ZipWriter(MemoryStream())
+    let sink = AsyncPlaceWriter()
+    let other = AsyncZipWriter(sink)
+    for method in [ZipMethod.Store, .Deflate, .Bzip2, .Lzma, .Zstd, .Xz] {
+        options.method = method
+        for count in [0, 10, 5000] {
+            try writer.add("\(method) \(count)", bytes(count), options: options)
+            try await other.add("\(method) \(count)", bytes(count), options: options)
+        }
+
+        try writer.begin("parts \(method)", options: options)
+        try await other.begin("parts \(method)", options: options)
+        for _ in 0..<3 {
+            try writer.write(bytes(3000))
+            try await other.write(bytes(3000))
+        }
+
+        try writer.end()
+        try await other.end()
+    }
+
+    options.comment = "a link"
+    try writer.addDirectory("d", options: options)
+    try await other.addDirectory("d", options: options)
+    try writer.addSymlink("d/link", to: "../Store 10", options: options)
+    try await other.addSymlink("d/link", to: "../Store 10", options: options)
+    try writer.finish(comment: "both")
+    try await other.finish(comment: "both")
+    expect(writer.inner.bytes == sink.sink.bytes)
+    let read = try ZipArchive(sink.sink.bytes)
+    let link = read.entry(named: "d/link")!
+    expect(link.isSymlink && link.comment == "a link" && (try read.read(link)) == "../Store 10".utf8Bytes())
+}

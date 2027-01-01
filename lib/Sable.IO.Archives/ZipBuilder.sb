@@ -8,7 +8,8 @@ import Sable.Text
 import Sable.Time
 
 /// What a zip archive's writers write, made in memory a part at a time: every
-/// method gives the bytes that come next.
+/// method gives the bytes that come next. Those of an entry that is stored as
+/// it is are the caller's own, not copied.
 final class ZipBuilder {
     var records: ZipRecord[]
 
@@ -109,8 +110,9 @@ final class ZipBuilder {
         }
     }
 
-    /// A whole entry.
-    fn whole(_ name: String, _ bytes: U8[:], _ options: ZipOptions, mode: Int) throws(IoError) -> U8[] {
+    /// A whole entry: what comes first, and what comes after it, if anything
+    /// does.
+    fn whole(_ name: String, _ bytes: U8[:], _ options: ZipOptions, mode: Int) throws(IoError) -> (U8[], U8[:]) {
         var made = try self.record(name, options, mode: mode)
         var sum = Crc32()
         sum.update(bytes)
@@ -125,11 +127,11 @@ final class ZipBuilder {
 
         made.compressedSize = isStored ? bytes.count : packed.count
         made.isLarge = made.size >= ZipRecord.wide
+        let body = isStored ? bytes : packed[0...]
         var output = ByteBuffer()
         if let password = options.password {
             // Salt, the password's check, the bytes encrypted, and their code.
             let cipher = self.seal(&made, password, options.encryption)
-            let body = isStored ? bytes : packed[0...]
             made.compressedSize = made.compressedSize + ZipAesCipher.saltCount(made.aesStrength) + 12
             made.isLarge = made.isLarge || made.compressedSize >= ZipRecord.wide
             // Room for all of it, so that what ends it moves nothing.
@@ -146,18 +148,22 @@ final class ZipBuilder {
             }
 
             output.write(bytes: cipher.code())
-        } else {
-            made.writeLocal(&output)
-            if isStored {
-                output.write(bytes: bytes)
-            } else {
-                output.write(bytes: packed)
-            }
+            records.append(made)
+            position += output.count
+            return (output.takeBytes(), [])
         }
 
+        // Few bytes go out with the header, in one write.
+        let isJoined = body.count <= 4096
+        output.reserveCapacity(made.name.count + 64 + (isJoined ? body.count : 0))
+        made.writeLocal(&output)
         records.append(made)
-        position += output.count
-        return output.takeBytes()
+        position += output.count + body.count
+        if isJoined {
+            output.write(bytes: body)
+        }
+
+        return (output.takeBytes(), isJoined ? [] : body)
     }
 
     /// The record made one of WinZip's AES, AE-2, which has no CRC: what
@@ -199,16 +205,22 @@ final class ZipBuilder {
     }
 
     /// More bytes of the entry begun.
-    fn write(_ bytes: U8[:]) throws(IoError) -> U8[] {
+    fn write(_ bytes: U8[:]) throws(IoError) -> U8[:] {
         try self.checkWhole()
         precondition(current != none, "bytes of no entry")
         var made = current!
         crc.update(bytes)
         made.size += bytes.count
+        if case .Stored = packing, sealing == none {
+            try self.added(&made, bytes.count)
+            return bytes
+        }
+
         var output = ByteBuffer()
         packing.compress(bytes, into: &output)
         self.encrypt(&output)
-        return try self.added(&made, &output)
+        try self.added(&made, output.count)
+        return output.takeBytes()[0...]
     }
 
     /// The end of the entry begun.
@@ -223,17 +235,16 @@ final class ZipBuilder {
             output.write(bytes: cipher.code())
         }
 
-        var all = try self.added(&made, &output)
+        try self.added(&made, output.count)
         made.crc = sealing == none ? crc.value : 0
-        var after = ByteBuffer()
-        made.writeDescriptor(&after)
-        position += after.count
-        all.append(contentsOf: after.bytes)
+        let packed = output.count
+        made.writeDescriptor(&output)
+        position += output.count - packed
         records.append(made)
         current = none
         packing = .Stored
         sealing = none
-        return all
+        return output.takeBytes()
     }
 
     /// The end of the entry begun, which has not all it was to have: it is
@@ -254,17 +265,17 @@ final class ZipBuilder {
         }
     }
 
-    fn added(_ made: inout ZipRecord, _ output: inout ByteBuffer) throws(IoError) -> U8[] {
-        made.compressedSize += output.count
+    /// So many bytes more of the entry begun.
+    fn added(_ made: inout ZipRecord, _ count: Int) throws(IoError) {
+        made.compressedSize += count
         if !made.isLarge && (made.size >= ZipRecord.wide || made.compressedSize >= ZipRecord.wide) {
             // What compresses it has bytes that are not written.
             isBroken = true
             throw .InvalidData(what: "a zip entry of 4 GiB or more, which was not said to be large")
         }
 
-        position += output.count
+        position += count
         current = made
-        return output.takeBytes()
     }
 
     /// An entry of another archive, as it is there compressed, with what its

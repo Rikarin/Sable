@@ -3,7 +3,10 @@
 Sable.Crypto's and Sable.Crypto.X509's tests, made by OpenSSL 3 (3.4 or
 later, for PBMAC1):
 
-    python3 -I tools/conformance/pkcs12/make.py <openssl> <directory>
+    python3 -I tools/conformance/pkcs12/make.py <openssl> <directory> [<libcrypto>]
+
+With the path of OpenSSL's libcrypto, a file of no password at all is made
+too, which its command cannot.
 
 Each run makes new keys, so the files differ from those under tests/lib but
 for their kinds. The tests take tests/lib/Sable.Crypto/pkcs8/*,
@@ -12,6 +15,7 @@ tests/lib/Sable.Crypto.X509/timestamp/* and tests/lib/Sable.Crypto.X509/ocsp/*
 from the directory, and read them knowing only the passwords below.
 """
 
+import ctypes
 import os
 import pathlib
 import subprocess
@@ -28,8 +32,44 @@ def run(openssl, directory, *arguments, data=None):
         sys.exit(f"openssl {' '.join(arguments)}:\n{done.stderr.decode(errors='replace')}")
 
 
+def make_without_password(libcrypto, key, certificate, authority, out):
+    """PKCS12_create with NULL for a password, which is not the empty one,
+    of Triple DES and a MAC of SHA-1. All of it is in PEM but what is made."""
+    library = ctypes.CDLL(str(pathlib.Path(libcrypto).resolve()))
+    pointer, number = ctypes.c_void_p, ctypes.c_int
+
+    def call(name, result, *arguments):
+        function = getattr(library, name)
+        function.restype = result
+        function.argtypes = [kind for kind, _ in arguments]
+        made = function(*[value for _, value in arguments])
+        if not made or (result is number and made < 0):
+            sys.exit(f"{name} of libcrypto failed")
+
+        return made
+
+    def read(name, file):
+        pem = pathlib.Path(file).read_bytes()
+        source = call("BIO_new_mem_buf", pointer, (ctypes.c_char_p, pem), (number, len(pem)))
+        return call(name, pointer, (pointer, source), (pointer, None), (pointer, None), (pointer, None))
+
+    def read_certificate(file):
+        return read("PEM_read_bio_X509", file)
+
+    chain = call("OPENSSL_sk_new_null", pointer)
+    call("OPENSSL_sk_push", number, (pointer, chain), (pointer, read_certificate(authority)))
+    triple_des = 146  # NID_pbe_WithSHA1And3_Key_TripleDES_CBC
+    made = call("PKCS12_create", pointer, (ctypes.c_char_p, None), (ctypes.c_char_p, b"Sable EC"), (pointer, read("PEM_read_bio_PrivateKey", key)),
+                (pointer, read_certificate(certificate)), (pointer, chain), (number, triple_des), (number, triple_des), (number, 2048), (number, -1), (number, 0))
+    sha1 = call("EVP_sha1", pointer)
+    call("PKCS12_set_mac", number, (pointer, made), (ctypes.c_char_p, None), (number, -1), (pointer, None), (number, 0), (number, 2048), (pointer, sha1))
+    buffer = pointer(None)
+    length = call("i2d_PKCS12", number, (pointer, made), (ctypes.POINTER(pointer), ctypes.byref(buffer)))
+    pathlib.Path(out).write_bytes(ctypes.string_at(buffer, length))
+
+
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         sys.exit(__doc__)
 
     # OpenSSL runs in the directory, so neither path may be relative to where
@@ -87,6 +127,9 @@ def main():
 
     make("pkey", "-in", "ec.key", "-out", "pkcs12/ec.key")
     make("pkey", "-in", "rsa.key", "-out", "pkcs12/rsa.key")
+    if len(sys.argv) == 4:
+        make_without_password(sys.argv[3], directory / "ec.key", directory / "ec.crt", directory / "root.crt", directory / "pkcs12/ec-null-3des.p12")
+
     # A bundle in PEM, as OpenSSL gives a file's contents: the key encrypted
     # (PBES2), and the certificates, each with notes of its bag before it.
     # (A file read twice gives its second line the second time.)

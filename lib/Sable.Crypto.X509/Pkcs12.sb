@@ -53,7 +53,9 @@ public struct Pkcs12: Sendable {
     /// is not the file's; Unsupported, with the reason, where it is and the
     /// key is one the library does not read; LimitExceeded where the file asks for more
     /// iterations than the limit, those of its MAC, its certificates and its
-    /// key added up. The limit lets each of the three have what
+    /// key added up. "" is also no password at all, which is another one to
+    /// PKCS #12's own derivation: both are tried, and the one the MAC is
+    /// made with is the one of the whole file. The limit lets each of the three have what
     /// `PasswordEncryption` gives by default, whichever the hash.
     ///
     /// ```sable
@@ -366,6 +368,11 @@ struct Pkcs12Reading {
     // The iterations of what was derived so far.
     var iterations = 0
 
+    // What the password may be to PKCS #12's own derivation: no password and
+    // the empty one are not the same to it, and either may be meant by "". One
+    // alone once the MAC, or what was deciphered, has shown which it is.
+    var passwords: String?[]
+
     // Whether the MAC has shown the password to be the file's.
     var isAuthentic = false
     var keys: Pkcs12Item<PrivateKey>[] = []
@@ -376,6 +383,7 @@ struct Pkcs12Reading {
 
     init(password: String, iterationLimit: Int) {
         self.password = password
+        passwords = password.isEmpty ? [password, none] : [password]
         self.iterationLimit = iterationLimit
     }
 
@@ -466,19 +474,13 @@ struct Pkcs12Reading {
             return false
         }
 
-        // No password and the empty one are not the same to PKCS #12, and
-        // either may be meant by "".
-        var tried: String?[] = [password]
-        if password.isEmpty {
-            tried.append(none)
-        }
-
-        for each in tried {
+        for each in passwords {
             if !self.isWithin(iterations) {
                 return false
             }
 
             if Pkcs12Kdf.mac(hash, each, salt, iterations, content).bytes == mac {
+                passwords = [each]
                 return true
             }
         }
@@ -576,6 +578,49 @@ struct Pkcs12Reading {
 
     /// The bytes deciphered, or none and the failure.
     mutating fn decrypt(_ algorithm: U8[:], _ ciphertext: U8[:]) -> U8[]? {
+        // Of two passwords, the right one is that which deciphers to what the
+        // file's parts are: RC4 has no padding, and that of the others may be
+        // right by chance.
+        if passwords.count > 1 && PasswordEncryption.isPkcs12Scheme(algorithm) {
+            for each in passwords {
+                guard var plain = self.decrypt(algorithm, ciphertext, each) else {
+                    if failure != .InvalidPassword {
+                        return none
+                    }
+
+                    failure = none
+                    continue
+                }
+
+                if Pkcs12Reading.isSequence(plain) {
+                    passwords = [each]
+                    return plain
+                }
+
+                secureZero(&plain)
+            }
+
+            failure = .InvalidPassword
+            return none
+        }
+
+        return self.decrypt(algorithm, ciphertext, passwords[0])
+    }
+
+    /// Whether the bytes are one SEQUENCE, as the bags and a private key are.
+    static fn isSequence(_ bytes: U8[:]) -> Bool {
+        var reader = AsnReader(bytes, rules: .Ber)
+        do {
+            _ = try reader.readSequence()
+            try reader.finish()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// What one password deciphers to, or none and the failure.
+    mutating fn decrypt(_ algorithm: U8[:], _ ciphertext: U8[:], _ password: String?) -> U8[]? {
         do {
             return try PasswordEncryption.open(algorithm: algorithm, ciphertext: ciphertext, password: password, iterationLimit: iterationLimit, used: &iterations)
         } catch {

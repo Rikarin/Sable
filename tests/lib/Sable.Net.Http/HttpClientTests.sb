@@ -1991,3 +1991,34 @@ fn aProxyDoesNotGoOverTheProgramsConnection() async throws {
     proxy.close()
     _ = await server.value
 }
+
+// RFC 9110 §15.4 and §10.1.1: what was said of the body goes with it.
+@test(arguments: [(303, "GET"), (302, "GET"), (307, "POST")])
+fn aRedirectToAGetDropsTheFieldsOfTheBody(_ status: Int, _ method: String) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            request.head.target == "/a" ? Reply(HttpStatus(code: status), headers: HttpHeaders([HttpField("Location", "/b")])) : Reply(.ok)
+        }
+    }
+
+    let connections = directHandler { $0.expect100ContinueTimeout = .zero }
+    let ofBody = ["Content-Encoding", "Content-Language", "Content-Location", "Content-Disposition", "Digest", "Content-Digest", "Repr-Digest", "Last-Modified"]
+    var headers = HttpHeaders([HttpField("Expect", "100-continue"), HttpField("X-Trace", "1")])
+    for name in ofBody {
+        headers.add(name, "x")
+    }
+
+    _ = try await HttpClient(connections).post(base(listener) + "/a", body: HttpBody(text: "data"), headers: headers)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    let sent = log.requests[1].head
+    expect(sent.method.name == method && sent.headers["X-Trace"] == "1")
+    for name in [ofBody, ["Expect", "Content-Type"]].joined() {
+        expect(sent.headers.contains(name) == (method == "POST"), name)
+    }
+
+    expect(!sent.headers.contains("Content-Length") || method == "POST")
+}

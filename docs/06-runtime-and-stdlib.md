@@ -5696,7 +5696,7 @@ provider.withScope { scope in
   An async initializer's is `AsyncInjectable`'s. With a lifetime, the type is
   also registered: as itself or `as:` what it conforms to, under `key:`. A
   generic type is registered for every type it is asked for as. Nothing is
-  called through reflection.
+  called through reflection. A class is `final`, or an error at it (S3232).
 - **Parameters.** `T`, `LazyService<T>`, `() -> T`, `Lazy<T>`,
   `@Sendable () -> T`, `T[]` (every registration), `T?`, `@keyed(key)`, and a
   default value for what is not registered: where that names anything, the

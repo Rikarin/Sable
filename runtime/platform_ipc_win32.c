@@ -1093,10 +1093,20 @@ static bool ping_echo(const PlatformAddress *to, int timeout, int hops, bool don
         count = IcmpSendEcho2(service, NULL, NULL, NULL, target, (LPVOID)bytes, (WORD)size, &options, reply, room, (DWORD)timeout);
     }
 
+    DWORD code = count == 0 ? GetLastError() : NO_ERROR;
+    bool sent = true;
     memset(from, 0, sizeof *from);
-    if (count == 0) {
+    if (count == 0 && (code < IP_STATUS_BASE || code > IP_PENDING)) {
+        // No echo's status, but why the system sent none.
+        (void)ipc_fail_with(code);
+        if (code == ERROR_NETWORK_UNREACHABLE || code == ERROR_HOST_UNREACHABLE) {
+            net_last_failure.kind = NET_ERROR_UNREACHABLE;
+        }
+
+        sent = false;
+    } else if (count == 0) {
         // No reply: why is the error, IP_REQ_TIMED_OUT and the like.
-        out[0] = (int64_t)GetLastError();
+        out[0] = (int64_t)code;
         out[1] = 0;
     } else if (six) {
         Icmp6ParseReplies(reply, room);
@@ -1120,7 +1130,7 @@ static bool ping_echo(const PlatformAddress *to, int timeout, int hops, bool don
 
     free(reply);
     IcmpCloseHandle(service);
-    return true;
+    return sent;
 }
 
 // ---- Changes to the interfaces ----------------------------------------------------

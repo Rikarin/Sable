@@ -993,7 +993,9 @@ not. So are two that differ only in whether it may throw: a closure that says
 `throws`, or has a `try` or a `throw` that nothing in it catches, is passed to
 the one that takes a throwing closure, and `q({ 1 })` to the one that does not.
 A `for try` is a `try`, and what a function, a type or a closure inside it
-awaits or throws is not the closure's.
+awaits or throws is not the closure's. A function held in a variable, or named,
+says which it is by its type: `measure(work)` is the async one where `work` is
+`async`, and else the one that is not, whether or not both may throw.
 
 The types a closure's header writes choose as an argument's type does: of
 `each(_ f: (Int) -> Int)` and `each(_ f: (String) -> Int)`,

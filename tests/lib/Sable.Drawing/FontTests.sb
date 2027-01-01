@@ -1339,3 +1339,61 @@ fn hvarAndVvarVaryTheBearingsTheyMap() {
         expect(font.topSideBearing(of: glyph) == 7 && bold.topSideBearing(of: glyph) == 19)
     }
 }
+
+/// A `name` table of Windows' US English names.
+fn nameTable(_ names: (Int, String)[]) -> U8[] {
+    var table: U8[] = []
+    put16(&table, [0, names.count, 6 + 12 * names.count])
+    var text: U8[] = []
+    for (id, name) in names {
+        put16(&table, [3, 1, 0x409, id, 2 * name.count, text.count])
+        put16(&text, name.scalars.map { $0.codePoint })
+    }
+
+    table.append(contentsOf: text)
+    return table
+}
+
+/// A variable font whose fvar has instances of `size` bytes, `count` of them
+/// said to be there, each of a name, wght, wdth and a PostScript name.
+fn namedDesigns(_ instances: (Int, Int, Int, Int)[], count: Int? = none, size: Int = 14) -> Font {
+    let bytes = try! File.readBytes(fontDirectory + "SableTestVar.ttf")
+    var fvar: U8[] = []
+    put16(&fvar, [1, 0, 16, 2, 2, 20, count ?? instances.count, size])
+    put16(&fvar, [0x7767, 0x6874, 100, 0, 400, 0, 900, 0, 0, 300])
+    put16(&fvar, [0x7764, 0x7468, 50, 0, 100, 0, 200, 0, 1, 999])
+    for (name, wght, wdth, postScript) in instances {
+        put16(&fvar, [name, 0, wght, 0, wdth, 0x8000])
+        if size >= 14 {
+            put16(&fvar, [postScript])
+        }
+    }
+
+    return try! Font(withTables(bytes, [(0x6676_6172, fvar), (0x6E61_6D65, nameTable([(1, "Named"), (300, "Weight"), (301, "Bold Wide"), (302, "Named-BoldWide")]))]))
+}
+
+@test
+fn aVariableFontsNamedDesignsAreRead() {
+    let font = namedDesigns([(301, 900, 199, 302), (999, 100, 50, 0xFFFF)])
+    expect(font.axes == [FontAxis(tag: "wght", minimum: 100, defaultValue: 400, maximum: 900, name: "Weight"), FontAxis(tag: "wdth", minimum: 50, defaultValue: 100, maximum: 200, isHidden: true)])
+    let designs = font.instances
+    require(designs.count == 2)
+    expect(designs[0].debugDescription() == "FontInstance(name: \"Bold Wide\", postScriptName: \"Named-BoldWide\", coordinates: [(\"wght\", 900.0), (\"wdth\", 199.5)])", designs[0].debugDescription())
+    expect(designs[1].name == "" && designs[1].postScriptName == none && designs[1] != designs[0])
+    let bold = font.varied(designs[0].coordinates)
+    expect(bold.axisValues.map { $0.1 } == [900, 199.5])
+    expect(bold.advance(of: bold.glyph(for: 'I')!) == font.varied([("wght", 900), ("wdth", 199.5)]).advance(of: font.glyph(for: 'I')!))
+    // Without PostScript names the records are shorter.
+    let short = namedDesigns([(301, 900, 199, 302)], size: 12).instances
+    expect(short.count == 1 && short[0].name == "Bold Wide" && short[0].postScriptName == none)
+}
+
+@test
+fn malformedNamedDesignsAreNone() {
+    expect(testFont().instances.isEmpty)
+    expect(namedDesigns([]).instances.isEmpty)
+    // More than the table holds, or too short for two axes.
+    for font in [namedDesigns([(301, 900, 200, 302)], count: 2), namedDesigns([(301, 900, 200, 302)], count: 65535), namedDesigns([(301, 900, 200, 302)], size: 11), namedDesigns([(301, 900, 200, 302)], size: 0)] {
+        expect(font.instances.isEmpty && font.axes.count == 2)
+    }
+}

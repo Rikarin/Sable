@@ -1,0 +1,173 @@
+module Sable.Math.Geometry
+
+import Sable.Math
+
+// The order a Delaunay mesh's points are inserted in: a biased randomized
+// insertion order (Amenta, Choi and Rote). A point is in the last round with a
+// chance of 7 in 8, in the one before it with 7 in 64, and so on, each round
+// some eight times what came before it, which keeps an order of the caller's
+// from making great holes again and again. Within a round the points go along a
+// Hilbert curve, so that each is found a step or two from the one before it.
+//
+// The rounds are by a hash of the points' indices, so the same points always
+// make the same mesh.
+
+/// The indices of the points, in the order to insert them.
+fn meshOrder(_ points: (F64, F64)[:], _ range: MeshRange) -> U32[] {
+    return insertionOrder(points, dimensions: 2) { (x, y) in (range.placed(x), range.placed(y), 0.0) }
+}
+
+/// The indices of the points in space, in the order to insert them.
+fn meshOrder(_ points: Vector3D[:], _ range: MeshRange) -> U32[] {
+    return insertionOrder(points, dimensions: 3) { (range.placed($0.x), range.placed($0.y), range.placed($0.z)) }
+}
+
+// What is sorted: the round in the highest 4 bits, the place on the curve in
+// the next 28, the index in the rest.
+fn insertionOrder<P>(_ points: P[:], dimensions: Int, _ coordinates: (P) -> (F64, F64, F64)) -> U32[] {
+    precondition(points.count < 1 << 30, "a mesh has less than 2^30 points")
+    var keys = U64[](capacity: points.count)
+    for i in 0..<points.count {
+        var mixer = SplitMix64(seed: U64(i))
+        let back = mixer.next().trailingZeroCount / 3
+        keys.append(U64(15 - (back < 15 ? back : 15)) << 60 | U64(i))
+    }
+
+    alongCurve(&keys[0..<points.count], points, dimensions, coordinates)
+    return keys.map { U32.truncating($0) }
+}
+
+// Puts each key's place on the curve in it and sorts them, and again what is
+// of one cell: points close together beside one far away are a cell of the
+// curve over all.
+fn alongCurve<P>(_ keys: inout U64[:], _ points: P[:], _ dimensions: Int, _ coordinates: (P) -> (F64, F64, F64)) {
+    var least = (F64.infinity, F64.infinity, F64.infinity)
+    var extent = 0.0
+    do {
+        var greatest = (-F64.infinity, -F64.infinity, -F64.infinity)
+        for key in keys {
+            let (x, y, z) = coordinates(points[Int(key & 0xFFFFFFFF)])
+            least = (x < least.0 ? x : least.0, y < least.1 ? y : least.1, z < least.2 ? z : least.2)
+            greatest = (x > greatest.0 ? x : greatest.0, y > greatest.1 ? y : greatest.1, z > greatest.2 ? z : greatest.2)
+        }
+
+        for side in [greatest.0 - least.0, greatest.1 - least.1, greatest.2 - least.2] {
+            extent = side > extent ? side : extent
+        }
+    }
+
+    // All of them the same point.
+    if extent <= 0.0 {
+        return
+    }
+
+    let bits = dimensions == 2 ? 14 : 9
+    let most = (1 << bits) - 1
+    let scale = F64(1 << bits) / extent
+    for i in 0..<keys.count {
+        let key = keys[i]
+        let (x, y, z) = coordinates(points[Int(key & 0xFFFFFFFF)])
+        let cx = min(Int((x - least.0) * scale), most)
+        let cy = min(Int((y - least.1) * scale), most)
+        let place = dimensions == 2 ? hilbertIndex(cx, cy, bits: bits) : hilbertIndex(cx, cy, min(Int((z - least.2) * scale), most), bits: bits)
+        keys[i] = key & 0xF0000000FFFFFFFF | U64(place) << 32
+    }
+
+    keys.sortUnstable()
+    var start = 0
+    while start < keys.count {
+        var end = start + 1
+        while end < keys.count && keys[end] >> 32 == keys[start] >> 32 {
+            end += 1
+        }
+
+        if end - start > 32 {
+            alongCurve(&keys[start..<end], points, dimensions, coordinates)
+        }
+
+        start = end
+    }
+}
+
+/// Where the cell is on the Hilbert curve through a square of 2^bits cells a
+/// side.
+fn hilbertIndex(_ column: Int, _ row: Int, bits: Int) -> Int {
+    var x = column
+    var y = row
+    var index = 0
+    var side = 1 << (bits - 1)
+    while side > 0 {
+        let right = (x & side) != 0
+        let upper = (y & side) != 0
+        index = index << 2 | (upper ? (right ? 2 : 1) : (right ? 3 : 0))
+        if !upper {
+            // The quarter's curve is turned: by its diagonal, or the other one.
+            let turned = right ? side - 1 : 0
+            let kept = x & (side - 1)
+            x = y & (side - 1) ^ turned
+            y = kept ^ turned
+        }
+
+        side >>= 1
+    }
+
+    return index
+}
+
+/// Where the cell is on a Hilbert curve through a cube of 2^bits cells a side
+/// (Skilling, "Programming the Hilbert curve").
+fn hilbertIndex(_ column: Int, _ row: Int, _ layer: Int, bits: Int) -> Int {
+    var x = column
+    var y = row
+    var z = layer
+    var side = 1 << (bits - 1)
+    while side > 1 {
+        let low = side - 1
+        if (x & side) != 0 {
+            x ^= low
+        }
+
+        if (y & side) != 0 {
+            x ^= low
+        } else {
+            let t = (x ^ y) & low
+            x ^= t
+            y ^= t
+        }
+
+        if (z & side) != 0 {
+            x ^= low
+        } else {
+            let t = (x ^ z) & low
+            x ^= t
+            z ^= t
+        }
+
+        side >>= 1
+    }
+
+    // The Gray code, undone.
+    y ^= x
+    z ^= y
+    var flips = 0
+    side = 1 << (bits - 1)
+    while side > 1 {
+        if (z & side) != 0 {
+            flips ^= side - 1
+        }
+
+        side >>= 1
+    }
+
+    x ^= flips
+    y ^= flips
+    z ^= flips
+    var index = 0
+    var bit = bits - 1
+    while bit >= 0 {
+        index = index << 3 | (x >> bit & 1) << 2 | (y >> bit & 1) << 1 | (z >> bit & 1)
+        bit -= 1
+    }
+
+    return index
+}

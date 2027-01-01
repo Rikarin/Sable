@@ -56,6 +56,31 @@ fn expectDelaunay(_ mesh: DelaunayTriangulation, file: String = #file, line: Int
             expect(exactInCircle(points[a], points[b], points[c], points[p]) <= 0, "no point is inside a circumcircle", file: file, line: line)
         }
     }
+
+    // The hull goes round the edges of one triangle alone, and what is next to
+    // a triangle has its edge the other way.
+    expect(mesh.hull.count == hull, "the hull has each of its edges once", file: file, line: line)
+    for i in 0..<mesh.hull.count {
+        let (u, v) = (mesh.hull[i], mesh.hull[(i + 1) % hull])
+        expect(edges.contains(u * n + v) && !edges.contains(v * n + u), "the hull is of edges of one triangle", file: file, line: line)
+        expect(mesh.hull[0] <= u, "the hull starts at the least index", file: file, line: line)
+    }
+
+    for t in 0..<mesh.triangles.count {
+        let (a, b, c) = mesh.triangles[t]
+        let (ofA, ofB, ofC) = mesh.neighbors(of: t)
+        for (u, v, other) in [(b, c, ofA), (c, a, ofB), (a, b, ofC)] {
+            guard let other else {
+                expect(!edges.contains(v * n + u), "only an edge of the hull has no neighbor", file: file, line: line)
+                continue
+            }
+
+            let (p, q, r) = mesh.triangles[other]
+            expect([(p, q), (q, r), (r, p)].contains { $0 == (v, u) }, "a neighbor has the edge the other way", file: file, line: line)
+            let (ofP, ofQ, ofR) = mesh.neighbors(of: other)
+            expect([ofP, ofQ, ofR].contains(t), "neighbors are mutual", file: file, line: line)
+        }
+    }
 }
 
 /// The distinct points, in the order they first come.
@@ -82,7 +107,8 @@ fn distinct(_ points: (F64, F64)[:]) -> Int[] {
 
 @test
 fn fewerThanThreePointsHaveNoTriangles() {
-    expect(DelaunayTriangulation([]).triangles.isEmpty)
+    let nothing: (F64, F64)[] = []
+    expect(DelaunayTriangulation(nothing).triangles.isEmpty)
     expect(DelaunayTriangulation([(1.0, 2.0)]).triangles.isEmpty)
     expect(DelaunayTriangulation([(1.0, 2.0), (3.0, 4.0)]).triangles.isEmpty)
     expect(DelaunayTriangulation([(1.0, 2.0), (1.0, 2.0), (1.0, 2.0), (1.0, 2.0)]).vertices.isEmpty)
@@ -94,6 +120,8 @@ fn collinearPointsHaveNoTriangles() {
     let mesh = DelaunayTriangulation(line)
     expect(mesh.triangles.isEmpty)
     expect(mesh.vertices.isEmpty)
+    expect(mesh.hull.isEmpty)
+    expect(mesh.triangle(containing: (1.0, 1.0)) == none)
     // Shewchuk's points a few ulps off the line are not on it.
     let near = [(12.0, 12.0), (24.0, 24.0), (0.5, 0.5.nextUp)]
     expect(DelaunayTriangulation(near).triangles.count == 1)
@@ -258,4 +286,105 @@ fn pointsOfFarExponentsAreTriangulated() {
     // What is nothing beside the greatest is one point with 0.
     expect(DelaunayTriangulation([(0.0, 0.0), (1e200, 0.0), (0.0, 1e200), (1e-200, 1e-200)]).vertices.count == 3)
     expect(DelaunayTriangulation([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]).triangles.isEmpty)
+}
+
+fn randomPoints(_ count: Int, seed: U64) -> (F64, F64)[] {
+    var stream = Stream(seed: seed)
+    return (0..<count).map { _ in (stream.next(), stream.next()) }
+}
+
+// #4076: the points are inserted in an order of the mesh's own.
+@test
+fn theFirstOfPointsThatRepeatIsKeptInAnyOrder() {
+    // Forty points, each five times over, far apart.
+    let once = randomPoints(40, seed: 9)
+    var points: (F64, F64)[] = []
+    for round in 0..<5 {
+        for i in 0..<40 {
+            points.append(once[(i * 7 + round * 11) % 40])
+        }
+    }
+
+    let mesh = DelaunayTriangulation(points)
+    expect(mesh.vertices == distinct(points))
+    expectDelaunay(mesh)
+}
+
+@test
+fn aClusterBesideAFarPointIsTriangulated() {
+    // All but one of the points are in one cell of a curve over them all, and
+    // those of the least cluster in one of a curve over the cluster.
+    var points = [(1e9, 1e9)]
+    points.append(contentsOf: randomPoints(60, seed: 3))
+    points.append(contentsOf: randomPoints(60, seed: 4).map { (x, y) in (x * 1e-9, y * 1e-9) })
+    let mesh = DelaunayTriangulation(points)
+    expect(mesh.vertices.count == 121)
+    expectDelaunay(mesh)
+}
+
+@test
+fn theHullIsTheOneOfTheDefinition() {
+    for points in [randomPoints(50, seed: 21), (0..<36).map { (F64($0 % 6), F64($0 / 6)) }] {
+        let mesh = DelaunayTriangulation(points)
+        // A point is on the hull where a line to another has none on its right.
+        var hull: Int[] = []
+        for p in 0..<points.count {
+            let ends = (0..<points.count).contains { q in
+                q != p && (0..<points.count).allSatisfy { orient2D(points[p], points[q], points[$0]) >= 0.0 }
+            }
+
+            if ends {
+                hull.append(p)
+            }
+        }
+
+        expect(mesh.hull.sorted() == hull)
+    }
+}
+
+@test
+fn theTriangleOfAPointHoldsIt() {
+    for points in [randomPoints(300, seed: 5), (0..<100).map { (F64($0 % 10) * 1e-200, F64($0 / 10) * 1e-200) }] {
+        let mesh = DelaunayTriangulation(points)
+        let hull = mesh.hull
+        let size = points.map { (x, _) in x }.max()!
+        for (u, v) in randomPoints(400, seed: 6) {
+            let point = ((u * 1.5 - 0.25) * size, (v * 1.5 - 0.25) * size)
+            let inside = (0..<hull.count).allSatisfy { exactOrient2D(points[hull[$0]], points[hull[($0 + 1) % hull.count]], point) >= 0 }
+            guard let t = mesh.triangle(containing: point) else {
+                expect(!inside, "\(point) is outside")
+                continue
+            }
+
+            let (a, b, c) = mesh.triangles[t]
+            expect(exactOrient2D(points[a], points[b], point) >= 0 && exactOrient2D(points[b], points[c], point) >= 0 && exactOrient2D(points[c], points[a], point) >= 0)
+        }
+
+        // Each vertex is in a triangle of its own.
+        for i in 0..<points.count {
+            let (a, b, c) = mesh.triangles[mesh.triangle(containing: points[i])!]
+            expect([a, b, c].contains(i))
+        }
+    }
+}
+
+@test
+fn aPointNoMeshCanHoldIsInNoTriangle() {
+    let mesh = DelaunayTriangulation([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])
+    for point in [(F64.nan, 0.0), (0.0, F64.nan), (F64.infinity, 0.0), (0.0, -F64.infinity), (1e300, 1e300), (-1e-48, 0.0)] {
+        expect(mesh.triangle(containing: point) == none, "\(point)")
+    }
+
+    expect(mesh.triangle(containing: (0.0, 0.0)) == 0)
+    expect(mesh.triangle(containing: (1e-300, 1e-300)) == 0)
+    expectPanic("there is no triangle 1") { _ = mesh.neighbors(of: 1) }
+}
+
+@test
+fn pointsOfVector2AreTakenExactly() {
+    let points = [Vector2(0.1, 0), Vector2(3, 0.2), Vector2(0, 2), Vector2(1, 1)]
+    let mesh = DelaunayTriangulation(points)
+    expect(mesh.points == points.map { (F64($0.x), F64($0.y)) })
+    expect(mesh.triangles == DelaunayTriangulation(mesh.points).triangles)
+    expectDelaunay(mesh)
 }

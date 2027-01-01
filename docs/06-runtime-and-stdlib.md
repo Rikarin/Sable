@@ -4332,6 +4332,13 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   moved by `transformPositions(_:into:)` and its kin. Nothing allocates but
   `corners` and `toArray()`, which are arrays: `corner(_:)` is not. See
   `benchmarks/library/{matrix-multiply,matrix-invert,transform-points,quaternion-blend,frustum-cull,vector-particles}`.
+- **Delaunay meshes.** `DelaunayTriangulation` and `DelaunayTetrahedralization`
+  take the points in any order and insert them in one of their own: in random
+  rounds, each some eight times what came before it, along a Hilbert curve
+  within a round. So 320,000 points in no order take as long as the same points
+  sorted, and a mesh is the same each time it is made. A mesh has each
+  element's neighbors, its hull and the element that holds a point
+  (`benchmarks/library/delaunay`).
 - **Others' conformances.** Serializable is in Sable.Serialize and Arbitrary in
   Sable.Testing, so that a program of vectors has neither module.
 

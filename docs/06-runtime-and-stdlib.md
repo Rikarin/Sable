@@ -4214,8 +4214,10 @@ GMRES, LU); and finds a few eigenpairs of a symmetric operator (Lanczos,
 LOBPCG). The matrices are kept by rows (`SparseMatrix<T>`, of F32, F64 or
 Complex), by columns (`SparseColumnMatrix`) or as one triangle
 (`SymmetricSparseMatrix`), built from triplets (`SparseMatrixBuilder`) or read
-from a Matrix Market file; the solvers are of F64, and every iterative one
-takes a `LinearOperator`, so it also runs matrix-free.
+from a Matrix Market file; the solvers are of F64. The iterative ones take a
+`LinearOperator`, so they also run matrix-free, but for three that read the
+matrix's entries and take a `SparseMatrix<F64>`: `LeastSquaresSolver` (CGLS,
+for its columns' scaling), `AlgebraicMultigrid` and `Relaxation`.
 It began as the port of Vixen's solvers (`Vixen.Geometry.Uv/Solving`), whose
 contract it keeps: `tests/lib/Sable.Math.Sparse` has Vixen's tests, and the
 iterations and bits of its solves of the Poisson and Kershaw systems are the
@@ -4233,9 +4235,17 @@ answer, on every target;
 A solve starts from what the solution vector holds (a warm start), runs at most
 its budget of iterations, stops early where its next step would divide by
 nothing (reported as `stoppedEarly`, not thrown), and reports the true
-residual; asked to, it records the residual of each iteration, and otherwise
-allocates nothing an iteration. Wrong shapes and negative budgets are a
-caller's bug and trap.
+residual; asked to, it records the residual of each iteration. Wrong shapes
+and negative budgets are a caller's bug and trap.
+
+On one thread — at `degree` 1, or with fewer rows than
+`SparseMatrix.parallelThreshold` — a solve that records nothing allocates
+nothing an iteration, and a V-cycle allocates nothing. On several, what each
+loop that is shared out needs is allocated: an object for each run of rows
+handed out (at a `grain` of 0 at most four a thread and four more) and about
+eight besides, all small and given back as the loop ends. A
+conjugate-gradient iteration has one such loop, its product; a color of a
+multicolor sweep also makes its new values apart before it stores them.
 
 The direct factorizations keep the analysis of a pattern apart from the
 arithmetic, so that one pattern is factored many times. `SparseCholesky` is

@@ -9,8 +9,9 @@ import Sable.Text
 // are within its region (points a tuple leaves out moved by interpolating
 // those it names, contour by contour), and its advances by HVAR's and
 // VVAR's item variation stores (and VORG's origins by VVAR's), or, for a
-// font without them, by gvar's deltas of each glyph's phantom points. Every
-// read is checked against its table's end: what is malformed varies nothing. CFF2 outlines are not read (Font refuses them).
+// font without them, by gvar's deltas of each glyph's phantom points. Its
+// side bearings are HVAR's and VVAR's, or else follow the outline's edges.
+// Every read is checked against its table's end: what is malformed varies nothing. CFF2 outlines are not read (Font refuses them).
 
 /// An axis of a variable font's design space, from fvar: its tag ("wght",
 /// "wdth", "slnt", "opsz", "ital" or one of the font's own) and the values
@@ -40,15 +41,15 @@ struct FontCoordinate: Sendable {
 /// every glyph: how far it is within each region of HVAR's, VVAR's and
 /// GDEF's item variation stores. A delta names regions of the thousands a
 /// store may have, each of as many axes as the font has. `phantoms` are the
-/// deltas of the advances across and down found so far from gvar, by glyph,
-/// for a font without HVAR or VVAR: none for one that has both, or no gvar.
+/// deltas of the phantom points found so far from gvar, by glyph: none for a
+/// font without it.
 @immutable
 final class FontInstance {
     let coordinates: FontCoordinate[]
     let hvar: F32[]
     let vvar: F32[]
     let gdef: F32[]
-    let phantoms: Mutex<[Int: (F32, F32)]>?
+    let phantoms: Mutex<[Int: PhantomDeltas]>?
 
     init(_ coordinates: FontCoordinate[], hvar: F32[], vvar: F32[], gdef: F32[], phantoms: Bool) {
         self.coordinates = coordinates
@@ -57,6 +58,25 @@ final class FontInstance {
         self.gdef = gdef
         self.phantoms = phantoms ? Mutex([:]) : none
     }
+}
+
+/// The box of a varied glyph's points, and the edges of the default design's.
+struct VariedBox {
+    var left: F32
+    var right: F32
+    var bottom: F32
+    var top: F32
+    let defaultLeft: Int
+    let defaultTop: Int
+}
+
+/// How far gvar moves a glyph's origin across, its advance, the top its
+/// bearing is from, and its height down.
+struct PhantomDeltas: Sendable {
+    var left: F32 = 0
+    var advance: F32 = 0
+    var top: F32 = 0
+    var height: F32 = 0
 }
 
 /// Where a variable font's tables are, as offsets into its bytes and the
@@ -172,9 +192,10 @@ extension Font {
     /// a later value of a tag over an earlier one; tags the font has no
     /// axis of are ignored, and axes not given are at their defaults, not
     /// where this font has them (`axisValues`). The
-    /// outlines (gvar), advances (HVAR and VVAR, or gvar), and the kerning, marks' places and
-    /// features of GPOS and GSUB are those of that design; other metrics,
-    /// and the kerning of a `kern` table, stay the default's.
+    /// outlines (gvar), advances and side bearings (HVAR and VVAR, or gvar),
+    /// and the kerning, marks' places and features of GPOS and GSUB are those
+    /// of that design; other metrics, and the kerning of a `kern` table, stay
+    /// the default's.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestVar.ttf")
@@ -239,7 +260,7 @@ extension Font {
 
         let hvar = metricScalars(variable.hvar, variable.hvarEnd, coordinates)
         let vvar = metricScalars(vertical?.vvar ?? 0, vertical?.vvarEnd ?? 0, coordinates)
-        return FontInstance(coordinates, hvar: hvar, vvar: vvar, gdef: gdef, phantoms: variable.gvar != 0 && (variable.hvar == 0 || (vertical?.vvar ?? 0) == 0))
+        return FontInstance(coordinates, hvar: hvar, vvar: vvar, gdef: gdef, phantoms: variable.gvar != 0)
     }
 
     /// The regions' scalars of HVAR's or VVAR's store (from `h` to `end`).
@@ -326,7 +347,7 @@ extension Font {
     /// HVAR, 0 where that is malformed, or without it by gvar.
     fn advanceDelta(_ glyph: Int) -> F32 {
         if variable.hvar == 0 {
-            return phantomDeltas(glyph).0
+            return phantomDeltas(glyph).advance
         }
 
         return metricDelta(glyph, variable.hvar, variable.hvarEnd, mappingAt: 8, implicit: true, instance?.hvar ?? [])
@@ -337,16 +358,73 @@ extension Font {
     fn verticalAdvanceDelta(_ glyph: Int) -> F32 {
         let vvar = vertical?.vvar ?? 0
         if vvar == 0 {
-            return phantomDeltas(glyph).1
+            return phantomDeltas(glyph).height
         }
 
         return metricDelta(glyph, vvar, vertical?.vvarEnd ?? 0, mappingAt: 8, implicit: true, instance?.vvar ?? [])
     }
 
-    /// How much gvar varies the glyph's advances across and down, found once
-    /// for the instance: none without gvar.
-    fn phantomDeltas(_ glyph: Int) -> (F32, F32) {
-        guard let found = instance?.phantoms else { return (0, 0) }
+    /// How much further left the glyph's outline starts than the default's,
+    /// in whole units as the bearing is: by HVAR, where it says so, or else
+    /// by the left edge of the outline as gvar moves it.
+    fn leftBearingDelta(_ glyph: Int) -> Int {
+        let h = variable.hvar
+        if h != 0 && h + 20 <= variable.hvarEnd && fontU32(bytes, h + 12) != 0 {
+            return Int(metricDelta(glyph, h, variable.hvarEnd, mappingAt: 12, implicit: false, instance?.hvar ?? []).rounded())
+        }
+
+        guard let box = variedBox(glyph) else { return 0 }
+        return Int(box.left.rounded()) - box.defaultLeft - Int(phantomDeltas(glyph).left.rounded())
+    }
+
+    /// How much further below the vertical origin the glyph's outline starts
+    /// than the default's, as `leftBearingDelta`: by VVAR or its top edge.
+    fn topBearingDelta(_ glyph: Int) -> Int {
+        let v = vertical?.vvar ?? 0
+        let end = vertical?.vvarEnd ?? 0
+        if v != 0 && v + 20 <= end && fontU32(bytes, v + 12) != 0 {
+            return Int(metricDelta(glyph, v, end, mappingAt: 12, implicit: false, instance?.vvar ?? []).rounded())
+        }
+
+        guard let box = variedBox(glyph) else { return 0 }
+        return Int(phantomDeltas(glyph).top.rounded()) - Int(box.top.rounded()) + box.defaultTop
+    }
+
+    /// The box of the points of a varied font's glyph, and the left and top
+    /// edges its header has for the default design: none for a glyph without
+    /// an outline in glyf, or whose data is malformed.
+    fn variedBox(_ glyph: Int) -> VariedBox? {
+        if cff != none || glyph >= glyphCount || glyfLength == 0 {
+            return none
+        }
+
+        var points = GlyphPoints()
+        do {
+            try collect(glyph, 0, &points)
+        } catch {
+            return none
+        }
+
+        if points.count == 0 {
+            return none
+        }
+
+        let header = glyfOffset + (longLoca ? fontU32(bytes, locaOffset + 4 * glyph) : 2 * fontU16(bytes, locaOffset + 2 * glyph))
+        var box = VariedBox(left: points.xs[0], right: points.xs[0], bottom: points.ys[0], top: points.ys[0], defaultLeft: fontI16(bytes, header + 2), defaultTop: fontI16(bytes, header + 8))
+        for i in 1..<points.count {
+            box.left = box.left.minimum(points.xs[i])
+            box.right = box.right.maximum(points.xs[i])
+            box.bottom = box.bottom.minimum(points.ys[i])
+            box.top = box.top.maximum(points.ys[i])
+        }
+
+        return box
+    }
+
+    /// How gvar moves the glyph's phantom points, found once for the
+    /// instance: nothing without gvar.
+    fn phantomDeltas(_ glyph: Int) -> PhantomDeltas {
+        guard let found = instance?.phantoms else { return PhantomDeltas() }
         if let kept = found.withLock({ $0[glyph] }) {
             return kept
         }
@@ -356,13 +434,13 @@ extension Font {
         return deltas
     }
 
-    /// The deltas of the glyph's advances: of the distance between the
-    /// phantom points gvar has after a glyph's own, the first two at its
-    /// origin and its advance, the others at its top and bottom; those of a
-    /// composite's component that gives the composite its metrics. (0, 0)
-    /// where what it reads is malformed, or past what one glyph may take.
-    fn findPhantomDeltas(_ glyph: Int, _ depth: Int) -> (F32, F32) {
-        let nothing: (F32, F32) = (0, 0)
+    /// The deltas of the phantom points gvar has after a glyph's own, the
+    /// first two at its origin and its advance, the others at its top and
+    /// bottom; those of a composite's component that gives the composite its
+    /// metrics. None where what it reads is malformed, or past what one
+    /// glyph may take.
+    fn findPhantomDeltas(_ glyph: Int, _ depth: Int) -> PhantomDeltas {
+        let nothing = PhantomDeltas()
         if glyph >= glyphCount || glyfLength == 0 || depth > 8 {
             return nothing
         }
@@ -404,7 +482,7 @@ extension Font {
             return nothing
         }
 
-        return (dx[count + 1] - dx[count], dy[count + 2] - dy[count + 3])
+        return PhantomDeltas(left: dx[count], advance: dx[count + 1] - dx[count], top: dy[count + 2], height: dy[count + 2] - dy[count + 3])
     }
 
     /// The glyph's VORG origin varied by VVAR: 0 where VVAR maps no

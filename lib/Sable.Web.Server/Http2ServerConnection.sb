@@ -750,6 +750,7 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             first = false
+            try frame.check()
             if blockStream != 0 && (frame.type != .continuation || frame.streamId != blockStream) {
                 throw .Protocol(.protocolError, "a header block is broken off by another frame")
             }
@@ -764,7 +765,7 @@ final class Http2ServerConnection: ServerConnection {
                     try await received(data: frame)
                 }
                 case 1 => {
-                    if frame.streamId == 0 || frame.streamId % 2 == 0 {
+                    if frame.streamId % 2 == 0 {
                         throw .Protocol(.protocolError, "HEADERS on stream \(frame.streamId)")
                     }
 
@@ -798,21 +799,8 @@ final class Http2ServerConnection: ServerConnection {
                     throw .Protocol(.protocolError, "a client may not push")
                 }
                 case 6 => {
-                    if frame.streamId != 0 {
-                        throw .Protocol(.protocolError, "PING on stream \(frame.streamId)")
-                    }
-
-                    if frame.payload.count != 8 {
-                        throw .Protocol(.frameSizeError, "a PING is not 8 bytes")
-                    }
-
                     if !frame.has(Http2Frame.ack) {
                         try await send(Http2Frame(.ping, flags: Http2Frame.ack, payload: frame.payload))
-                    }
-                }
-                case 7 => {
-                    if frame.streamId != 0 {
-                        throw .Protocol(.protocolError, "GOAWAY on stream \(frame.streamId)")
                     }
                 }
                 case 8 => {
@@ -892,10 +880,6 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     fn received(data frame: Http2Frame) async throws(HttpError) {
-        if frame.streamId == 0 {
-            throw .Protocol(.protocolError, "DATA on stream 0")
-        }
-
         let length = frame.payload.count
         let id = frame.streamId
         let data = try frame.unpadded()
@@ -1774,10 +1758,6 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     fn received(priority frame: Http2Frame) async throws(HttpError) {
-        if frame.streamId == 0 {
-            throw .Protocol(.protocolError, "PRIORITY on stream 0")
-        }
-
         if frame.payload.count != 5 {
             try await reset(frame.streamId, .frameSizeError, isClients: true)
             return
@@ -1789,14 +1769,6 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     fn received(rstStream frame: Http2Frame) async throws(HttpError) {
-        if frame.streamId == 0 {
-            throw .Protocol(.protocolError, "RST_STREAM on stream 0")
-        }
-
-        if frame.payload.count != 4 {
-            throw .Protocol(.frameSizeError, "a RST_STREAM is not 4 bytes")
-        }
-
         let id = frame.streamId
         let most = limits.maxRapidResets
         let stream = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> ServerStream? in
@@ -1822,15 +1794,7 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     fn received(settings frame: Http2Frame) async throws(HttpError) {
-        if frame.streamId != 0 {
-            throw .Protocol(.protocolError, "SETTINGS on stream \(frame.streamId)")
-        }
-
         if frame.has(Http2Frame.ack) {
-            if !frame.payload.isEmpty {
-                throw .Protocol(.frameSizeError, "a SETTINGS acknowledgment with a payload")
-            }
-
             // The client has made its streams' windows smaller by as much, to
             // under 0 where it had sent more (§6.9.2).
             let less = 65535 - limits.http2StreamWindow
@@ -1876,10 +1840,6 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     fn received(windowUpdate frame: Http2Frame) async throws(HttpError) {
-        if frame.payload.count != 4 {
-            throw .Protocol(.frameSizeError, "a WINDOW_UPDATE is not 4 bytes")
-        }
-
         let id = frame.streamId
         let increment = Http2ServerConnection.dependency(frame.payload)
         if increment == 0 {

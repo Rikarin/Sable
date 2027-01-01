@@ -825,13 +825,11 @@ fn whatAServerMaySendIsTaken() async throws {
                 Http2Frame(.ping, payload: [1, 2, 3, 4, 5, 6, 7, 8]),
                 Http2Frame(.ping, flags: Http2Frame.ack, payload: [0, 0, 0, 0, 0, 0, 0, 0]),
                 Http2Frame.windowUpdate(0, 1000),
-                Http2Frame.windowUpdate(9, 1000),
                 Http2Frame(.priority, streamId: 1, payload: [0, 0, 0, 0, 16]),
                 Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: head),
                 Http2Frame(.headers, flags: Http2Frame.padded, streamId: 1, payload: first),
                 Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: last[half...].toArray()),
                 Http2Frame(.data, flags: Http2Frame.padded, streamId: 1, payload: [3, 104, 105, 0, 0, 0]),
-                Http2Frame(.data, streamId: 7, payload: [1, 2]),
                 Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: [33]),
                 Http2Frame(Http2FrameType(code: 200), streamId: 1, payload: [9]),
             ])
@@ -2660,4 +2658,101 @@ fn aTableThatRunsRoundKeepsItsNewestEntries() throws {
         var past = decoder
         expect((try? past.decode([U8(0x80 | 62 + kept.count)])) == none)
     }
+}
+
+/// A connection taken from the listener, its preface and first request's
+/// HEADERS read, the frames sent, its SETTINGS first where asked, then an
+/// answer to the request: the GOAWAY of the client's that comes.
+fn goawayAfter(_ sent: Http2Frame[], _ listener: TcpListener, settings: Bool) async -> Http2Frame? {
+    guard let tcp = try? await listener.accept() else {
+        return none
+    }
+
+    defer {
+        tcp.close()
+    }
+
+    let reader = Http2FrameReader(tcp)
+    do {
+        if settings {
+            try await tcp.write(Http2Settings().frame().encoded())
+        }
+
+        _ = try await reader.readPreface()
+        while let frame = try await reader.next() {
+            if frame.type == .headers {
+                // In one piece: what a client has not read as it closes its
+                // connection resets that, and its GOAWAY may be lost.
+                var bytes = frames(sent)
+                bytes.append(contentsOf: answer(1))
+                try await tcp.write(bytes)
+            }
+
+            if frame.type == .goaway {
+                return frame
+            }
+        }
+    } catch { }
+
+    return none
+}
+
+// What RFC 9113 says MUST be a connection error (§3.4, §5.1, §6.1 to §6.9),
+// whose GOAWAY has 0 as its last stream, as the server began none (§6.8).
+@test(arguments: [
+    ("no SETTINGS first", Http2ErrorCode.protocolError),
+    ("an acknowledgment first", .protocolError),
+    ("RST_STREAM of 3 bytes", .frameSizeError),
+    ("RST_STREAM of stream 0", .protocolError),
+    ("RST_STREAM of an idle stream", .protocolError),
+    ("SETTINGS on stream 1", .protocolError),
+    ("SETTINGS ACK with 6 bytes", .frameSizeError),
+    ("GOAWAY of 3 bytes", .frameSizeError),
+    ("GOAWAY on stream 1", .protocolError),
+    ("PING on stream 1", .protocolError),
+    ("PING of 7 bytes", .frameSizeError),
+    ("PRIORITY on stream 0", .protocolError),
+    ("DATA on stream 0", .protocolError),
+    ("DATA on an idle stream", .protocolError),
+    ("DATA on a stream of the server's", .protocolError),
+    ("HEADERS on stream 0", .protocolError),
+    ("HEADERS on an idle stream", .protocolError),
+    ("WINDOW_UPDATE of an idle stream", .protocolError),
+    ("WINDOW_UPDATE of 3 bytes", .frameSizeError),
+], timeout: .seconds(60))
+fn aFrameThatMayNotBeEndsTheConnectionOverHttp2(_ what: String, _ code: Http2ErrorCode) async throws {
+    let listener = listen()
+    let eight = U8[](repeating: 0, count: 8)
+    let ended = Http2Frame.endHeaders | Http2Frame.endStream
+    let sent = match what {
+        case "no SETTINGS first"                => [Http2Frame(.ping, payload: eight)]
+        case "an acknowledgment first"          => [Http2Frame(.settings, flags: Http2Frame.ack)]
+        case "RST_STREAM of 3 bytes"            => [Http2Frame(.rstStream, streamId: 1, payload: [0, 0, 8])]
+        case "RST_STREAM of stream 0"           => [.rstStream(0, .cancel)]
+        case "RST_STREAM of an idle stream"     => [.rstStream(9, .cancel)]
+        case "SETTINGS on stream 1"             => [Http2Frame(.settings, streamId: 1)]
+        case "SETTINGS ACK with 6 bytes"        => [Http2Frame(.settings, flags: Http2Frame.ack, payload: [0, 1, 0, 0, 0, 0])]
+        case "GOAWAY of 3 bytes"                => [Http2Frame(.goaway, payload: [0, 0, 1])]
+        case "GOAWAY on stream 1"               => [Http2Frame(.goaway, streamId: 1, payload: eight)]
+        case "PING on stream 1"                 => [Http2Frame(.ping, streamId: 1, payload: eight)]
+        case "PING of 7 bytes"                  => [Http2Frame(.ping, payload: eight[1...].toArray())]
+        case "PRIORITY on stream 0"             => [Http2Frame(.priority, payload: [0, 0, 0, 0, 16])]
+        case "DATA on stream 0"                 => [Http2Frame(.data, payload: [1])]
+        case "DATA on an idle stream"           => [Http2Frame(.data, streamId: 7, payload: [1])]
+        case "DATA on a stream of the server's" => [Http2Frame(.data, streamId: 2, payload: [1])]
+        case "HEADERS on stream 0"              => [Http2Frame(.headers, flags: ended, payload: block([":status", "200"]))]
+        case "HEADERS on an idle stream"        => [Http2Frame(.headers, flags: ended, streamId: 7, payload: block([":status", "200"]))]
+        case "WINDOW_UPDATE of an idle stream"  => [.windowUpdate(9, 1000)]
+        default                                 => [Http2Frame(.windowUpdate, payload: [0, 0, 1])]
+    }
+
+    let server = Task.spawn { await goawayAfter(sent, listener, settings: !what.hasSuffix(" first")) }
+    let connections = directHandler()
+    let failed = await fails(HttpClient(connections), base(listener) + "/", with: code)
+    expect(failed, what)
+    let goaway = await server.value
+    expect(goaway?.errorCode == code, "\(what): \(goaway:?)")
+    expect(goaway?.payload[0..<4] == [0, 0, 0, 0], "the last stream is the server's, and it began none")
+    connections.closeConnections()
+    listener.close()
 }

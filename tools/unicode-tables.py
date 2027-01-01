@@ -96,6 +96,8 @@ The text tables (Sable.Text):
   64 for East_Asian_Width F, W or H, plus 128 for an Extended_Pictographic
   code point not yet assigned), staged. Each value's number is a constant
   written beside them.
+- emoji, staged: 1 for Emoji, plus 2 for Emoji_Presentation, plus 4 for
+  Emoji_Modifier_Base (emoji-data.txt).
 - lineBreakProperty, staged: Line_Break as LineBreak.txt has it, before
   LB1 (its place in LINE_BREAK_PROPERTY, LineBreakClass's order), plus 64
   times East_Asian_Width (its place in EAST_ASIAN_WIDTH, EastAsianWidth's
@@ -333,6 +335,13 @@ def numeric_table(values, category):
          for c, n, first, exponent, denominator, step in runs],
         13, "Numeric_Value (DerivedNumericValues.txt): runs of (first code point, how many, numerator + 1, "
             "power of ten, denominator, step).")
+
+
+def emoji_table(directory):
+    sets = [property_set(directory, "emoji-data.txt", name)
+            for name in ("Emoji", "Emoji_Presentation", "Emoji_Modifier_Base")]
+    return staged_table("emoji", [sum(1 << i for i, members in enumerate(sets) if c in members) for c in range(0x110000)],
+                        "Emoji, + 2 for Emoji_Presentation, + 4 for Emoji_Modifier_Base (emoji-data.txt).")
 
 
 def case_table(name, mapping, special, what):
@@ -722,6 +731,7 @@ def text_tables(directory):
                      "(emoji-data.txt), + 32 x Indic_Conjunct_Break (DerivedCoreProperties.txt)."),
         named("graphemeBreak", GRAPHEME_BREAK),
         "".join(f"const indicConjunct{n} = {i}\n" for i, n in enumerate(INCB)),
+        emoji_table(directory),
         staged_table("wordBreak", word_values,
                      "Word_Break (WordBreakProperty.txt), + 32 for Extended_Pictographic."),
         named("wordBreak", WORD_BREAK),

@@ -6856,6 +6856,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   Past the deadline each service left is told at once, and its `stop` begun
   as its `run` has ended, with a canceled token, as .NET calls every
   `StopAsync`; the host waits for neither, and names the service as late.
+  The container's disposal and the handlers of `onStopped`, which write out
+  a log's last lines, are such steps too: each has what is left of the
+  timeout, or `cleanupTimeout` where the services left less.
   A service given up on runs on, and a program's end waits for its tasks:
   `runToExit` ends the process all the same, and is how a daemon's main
   ends.

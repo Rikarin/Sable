@@ -24,7 +24,10 @@ import Sable.Time
 /// there, with status 130. While it runs, its configuration is reloaded as
 /// the files it is read from change (`HostOptions.reloadOnChange`).
 ///
-/// Its container is disposed as it stops. A host that is never run is to be
+/// Its container is disposed once they have stopped, and then the handlers of
+/// `ApplicationLifetime.onStopped` are run. Each has what is left of the
+/// shutdown timeout, `HostOptions.cleanupTimeout` at least, and is let go as a
+/// service is once that runs out. A host that is never run is to be
 /// disposed instead (`disposeAsync`): what its container has made may have to
 /// be waited for, which cannot be done as the host goes.
 ///
@@ -197,18 +200,44 @@ public final class Host: AsyncDisposable {
         await enter(Host.stopping, Systemd.stopping)
 
         let late = await stop(started, current, deadline, failure)
-        timer.cancel()
-        _ = await timer.value
         failure.add(late: late)
         if !failure.late.isEmpty {
             log(.Error, "not stopped in time", [field("services", failure.late.joined(separator: ", "))])
         }
 
-        await context.container.disposeAsync()
+        let container = context.container
+        await cleanUp("the container", deadline.token, failure) { await container.disposeAsync() }
         log(.Info, "stopped", [])
-        await lifetime.finish()
+        for finisher in lifetime.finishers {
+            await cleanUp("a handler of onStopped", deadline.token, failure, finisher.run)
+        }
+
+        timer.cancel()
+        _ = await timer.value
         lifetime.stoppedSource.cancel()
         return failure.value
+    }
+
+    // What is done once the services have stopped, waited for until the
+    // deadline, or for as long as the options give it where that is later.
+    fn cleanUp(_ what: String, _ deadline: CancellationToken, _ failure: FirstFailure, _ body: @escaping @Sendable async () -> Void) async {
+        let step = ServiceStep()
+        step.begin(body)
+        let clock = context.clock
+        let least = options.cleanupTimeout
+        let limit = Task.detached {
+            try? await clock.sleep(for: least)
+            if await deadline.cancellationRequested() {
+                step.abandon()
+            }
+        }
+
+        let end = await step.end()
+        limit.cancel()
+        if case .Abandoned = end {
+            failure.add(late: [what])
+            log(.Error, "not stopped in time", [field("services", what)])
+        }
     }
 
     // Whether the service started, its run then begun.

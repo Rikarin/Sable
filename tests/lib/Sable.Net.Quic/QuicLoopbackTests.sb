@@ -1143,3 +1143,30 @@ fn callsThatWaitForOneStreamEachGoOn() async throws {
     await client.close(errorCode: 0)
     await listener.close()
 }
+
+/// A listener and a connection to it, both ends.
+fn connected() async throws -> (QuicListener, QuicConnection, QuicConnection) {
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let accepting = Task.spawn { try! await listener.accept() }
+    let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    return (listener, client, await accepting.value)
+}
+
+@test(timeout: .seconds(60))
+fn whatThisEndClosedIsDisconnected() async throws {
+    // As a TcpStream's, and a stream's the peer aborted.
+    let (listener, client, server) = try await connected()
+    let stream = try await client.openStream(bidirectional: true)
+    try await stream.write([1])
+    stream.finishWriting()
+    await expectThrows(IoError.Disconnected) { try await stream.write([1]) }
+    expect(stream.error?.description() == QuicError.Closed.description(), "\(stream.error:?)")
+    let other = try await server.acceptStream()
+    expect(try await other.readToEnd() == [1])
+    try await other.write([2])
+    expect(try await stream.read(upTo: 10) == [2])
+    await client.close(errorCode: 4)
+    await expectThrows(IoError.Disconnected) { _ = try await stream.read(upTo: 10) }
+    await listener.close()
+}

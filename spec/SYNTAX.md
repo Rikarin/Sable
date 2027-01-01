@@ -1098,7 +1098,8 @@ lines need no separator. Union and enum cases are separated as fields are.
   struct may be Sendable, and what is read from it may be captured by a task
   or passed on as `@Sendable`. A class's `let` may be one too, and a `lazy`
   property or one with observers; not one whose own `get` or `set` says
-  `field`, which may give any closure.
+  `field`, which may give any closure. One that may be left out is
+  `(@Sendable (Int) -> Int)?`.
 
 ```sable whole
 struct Work: Sendable {

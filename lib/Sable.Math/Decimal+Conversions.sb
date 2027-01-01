@@ -87,15 +87,18 @@ extension Decimal {
         return .make(coefficient, 0 - e, negative)
     }
 
-    /// The decimal with the fewest digits that is the F64 again — what the
-    /// F64 writes itself as, so 0.1 is 0.1 — rounded to 28 places. A value
-    /// that is not finite traps, and so does one past `Decimal.max`.
+    /// The decimal with the fewest digits that is the float again in its own
+    /// type — what the float writes itself as, so 0.1 is 0.1, of an F32 too,
+    /// and not the 0.10000000149011612 its F64 is — rounded to 28 places. A
+    /// value that is not finite traps, and so does one past `Decimal.max`.
     ///
     /// ```sable
     /// assert(.converting(0.1) == Decimal(1, scale: 1))
     /// assert(.converting(-2.5e-3) == Decimal(-25, scale: 4))
+    /// let x: F32 = 0.1
+    /// assert(.converting(x) == Decimal(1, scale: 1))
     /// ```
-    public static fn converting(_ value: F64) -> Decimal {
+    public static fn converting<T: BinaryFloatingPoint>(_ value: T) -> Decimal {
         if !value.isFinite {
             preconditionFailure("\(value) is not a decimal")
         }
@@ -103,19 +106,39 @@ extension Decimal {
         return decimalOfText("\(value)")
     }
 
-    /// The decimal with the fewest digits that is the F32 again: 0.1 as an
-    /// F32 is 0.1, not the 0.10000000149011612 its F64 is.
+    /// The Q16.16 number, which is a decimal of 16 places at most.
     ///
     /// ```sable
-    /// let x: F32 = 0.1
-    /// assert(.converting(x) == Decimal(1, scale: 1))
+    /// assert(Decimal(Fixed32(-3) / Fixed32(8)) == Decimal(-375, scale: 3))
     /// ```
-    public static fn converting(_ value: F32) -> Decimal {
-        if !value.isFinite {
-            preconditionFailure("\(value) is not a decimal")
+    public init(_ value: Fixed32) {
+        // At most 31 bits times 5^16.
+        self.storage = decimalOfFixed(I64(value.bits), 16)!.storage
+    }
+
+    /// The Q32.32 number's exact value, or none where it needs more than 28
+    /// places or 96 bits; `converting` rounds it.
+    ///
+    /// ```sable
+    /// assert(Decimal.exactly(Fixed64(-3) / Fixed64(8)) == Decimal(-375, scale: 3))
+    /// assert(Decimal.exactly(Fixed64.ulp) == none)
+    /// ```
+    public static fn exactly(_ value: Fixed64) -> Decimal? => decimalOfFixed(value.bits, 32)
+
+    /// The decimal nearest the Q32.32 number, ties to even: with as many
+    /// places as fit, 28 at most, and no zeros at its end.
+    ///
+    /// ```sable
+    /// assert(.converting(Fixed64.ulp) == Decimal(2328306436538696289, scale: 28))
+    /// ```
+    public static fn converting(_ value: Fixed64) -> Decimal {
+        if let exact = decimalOfFixed(value.bits, 32) {
+            return exact
         }
 
-        return decimalOfText("\(value)")
+        // value × 5^32 / 10^32, in 138 bits. Below 2^31, so it always fits.
+        let (high, low) = U128(value.bits.magnitude).multipliedFullWidth(by: powerOfTen(32) >> 32)
+        return fittingWide(high, low, 32, value.isNegative)!.normalized()
     }
 }
 
@@ -162,24 +185,49 @@ fn wholePart(_ value: Decimal) -> I128 {
     return value.isNegative ? -whole : whole
 }
 
-extension F64 {
-    /// The F64 nearest the decimal, ties to even.
+extension BigInt {
+    /// The integer the decimal is, or none where it has a fraction.
+    ///
+    /// ```sable
+    /// assert(BigInt.exactly(Decimal(-4200, scale: 2)) == BigInt(-42))
+    /// assert(BigInt.exactly(Decimal(-4250, scale: 2)) == none)
+    /// ```
+    public static fn exactly(_ value: Decimal) -> BigInt? => value.isInteger ? .truncating(value) : none
+
+    /// The decimal's integer part, toward zero.
+    ///
+    /// ```sable
+    /// assert(BigInt.truncating(Decimal(-29, scale: 1)) == BigInt(-2))
+    /// ```
+    public static fn truncating(_ value: Decimal) -> BigInt => BigInt(wholePart(value))
+}
+
+extension BinaryFloatingPoint {
+    /// The float nearest the decimal, ties to even, rounded once: past the
+    /// type's greatest, as an F16's may be, an infinity.
     ///
     /// ```sable
     /// assert(F64.converting(Decimal(125, scale: 2)) == 1.25)
     /// assert(F64.converting(Decimal(1, scale: 1)) == 0.1)
+    /// let x: F32 = 0.1
+    /// assert(F32.converting(Decimal(1, scale: 1)) == x)
+    /// assert(F16.converting(Decimal(100000)) == .infinity)
     /// ```
-    public static fn converting(_ value: Decimal) -> F64 {
-        let magnitude = value.magnitude
-        let scale = value.scale
-        // Both exact as F64s, so the one division rounds once, correctly.
-        if magnitude >> 53 == 0 && scale <= 22 {
-            let quotient = F64.converting(magnitude) / F64.converting(powerOfTen(scale))
-            return value.isNegative ? -quotient : quotient
-        }
+    public static fn converting(_ value: Decimal) -> Self => nearestFloat(value)
+}
 
-        return try! F64.parse("\(value)")
-    }
+// The two below are the one above, written again for the types that have a
+// 'converting' of their own, of a Fixed32: where a type has one, '.converting(x)'
+// with the type left out finds no protocol's.
+
+extension F64 {
+    /// The F64 nearest the decimal, ties to even.
+    ///
+    /// ```sable
+    /// let x: F64 = .converting(Decimal(125, scale: 2))
+    /// assert(x == 1.25)
+    /// ```
+    public static fn converting(_ value: Decimal) -> F64 => nearestFloat(value)
 }
 
 extension F32 {
@@ -187,17 +235,53 @@ extension F32 {
     /// decimal's own digits.
     ///
     /// ```sable
-    /// let x: F32 = 0.1
-    /// assert(F32.converting(Decimal(1, scale: 1)) == x)
+    /// let x: F32 = .converting(Decimal(125, scale: 2))
+    /// assert(x == 1.25)
     /// ```
-    public static fn converting(_ value: Decimal) -> F32 {
-        let magnitude = value.magnitude
-        let scale = value.scale
-        if magnitude >> 24 == 0 && scale <= 10 {
-            let quotient = F32.converting(magnitude) / F32.converting(powerOfTen(scale))
-            return value.isNegative ? -quotient : quotient
-        }
+    public static fn converting(_ value: Decimal) -> F32 => nearestFloat(value)
+}
 
-        return try! F32.parse("\(value)")
+/// The float nearest the decimal, ties to even, rounded once.
+fn nearestFloat<T: BinaryFloatingPoint>(_ value: Decimal) -> T {
+    let magnitude = value.magnitude
+    let scale = value.scale
+    let isDouble = T.significandBitCount == F64.significandBitCount
+    // Both exact as F64s, so the one division rounds once, correctly.
+    if isDouble && magnitude >> 53 == 0 && scale <= 22 {
+        let quotient = F64.converting(magnitude) / F64.converting(powerOfTen(scale))
+        return .rounding(wideValue: value.isNegative ? -quotient : quotient)
     }
+
+    if magnitude == 0 {
+        return .zero
+    }
+
+    // The coefficient moved up to its top bit, over 10^scale: 35 bits of
+    // the quotient at least, and where that is not enough, 32 more.
+    let divisor = powerOfTen(scale)
+    var up = magnitude.leadingZeroCount
+    var (quotient, rest) = divRem(magnitude << U128(up), divisor)
+    if quotient >> 56 == 0 {
+        let (more, left) = divRem(rest << 32, divisor)
+        quotient = quotient << 32 | more
+        rest = left
+        up += 32
+    }
+
+    // The bits an F64 has, or for a narrower type those bits with the
+    // last one set where any after it is, which then rounds as the whole
+    // quotient does: to the same side of every number between two of its.
+    let sticky: U128 = rest != 0 ? 1 : 0
+    var wide = 0.0
+    if isDouble {
+        wide = F64.converting(quotient | sticky)
+    } else {
+        let extra = U128(128 - quotient.leadingZeroCount - F64.significandBitCount - 1)
+        let kept = quotient >> extra
+        wide = F64.converting(kept << extra == quotient ? kept | sticky : kept | 1)
+        up -= Int(extra)
+    }
+
+    wide = wide.scaled(byPowerOfTwo: 0 - up)
+    return .rounding(wideValue: value.isNegative ? -wide : wide)
 }

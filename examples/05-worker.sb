@@ -2,6 +2,7 @@ module Examples.Worker
 
 import Sable.Concurrency
 import Sable.Configuration
+import Sable.DependencyInjection
 import Sable.Diagnostics
 import Sable.Hosting
 import Sable.IO
@@ -90,12 +91,26 @@ final class Shipper: HostedService {
     }
 }
 
+/// What a report is made from, anew for each: a service of the run's own
+/// scope, as a connection to a database would be.
+final class Ledger {
+    let count: Int
+
+    init(_ options: Options<IntakeOptions>) {
+        count = options.value.items.count
+    }
+}
+
 @main
 async fn main() {
     let builder = ApplicationBuilder(arguments: Environment.arguments())
     // Bound from the settings files, the environment and the arguments as
     // the host is built: options that do not bind stop it there.
     builder.container.configure(IntakeOptions.self, section: "Intake")
+    builder.container.addScoped(Ledger.self) { scope in
+        Ledger(try scope.resolve(Options<IntakeOptions>.self))
+    }
+
     builder.logging.minimumLevel = .Warning
     builder.options.shutdownTimeout = .seconds(10)
     // With Type=notify in its unit; nothing, where systemd did not start it.
@@ -111,8 +126,12 @@ async fn main() {
     // Every weekday morning, on Prague's clocks, whatever they do in March.
     let prague = (try? TimeZone.find("Europe/Prague")) ?? TimeZone.utc
     do {
-        try builder.services.addRecurring("30 8 * * mon-fri", name: "report", options: RecurringOptions(zone: prague)) { _cancellation in
-            print("good morning")
+        try builder.services.addRecurring("30 8 * * mon-fri", name: "report", options: RecurringOptions(zone: prague)) { context, _cancellation in
+            // Each run has a scope, which ends with it.
+            try await context.container.withAsyncScope { scope async in
+                let ledger = try scope.resolve(Ledger.self)
+                context.logging.logger("report").warning("good morning: \(ledger.count) ordered")
+            }
         }
 
         let host = try await builder.build()

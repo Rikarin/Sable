@@ -6888,7 +6888,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   not by trying times. Missed times are not made up for. A clock set back
   by up to an hour loses a job no run and gives it none twice: it waits for
   the same time again; one set back further starts it anew. A run that falls due during another is
-  skipped, queued or run beside it (`OverlapPolicy`).
+  skipped, queued or run beside it (`OverlapPolicy`). A job's closure is given
+  the `HostContext`, as a worker's is, and a run that needs scoped services
+  has a scope of its own by `context.container.withAsyncScope`.
 - **Service managers.** `Systemd.notify` sends a datagram to NOTIFY_SOCKET
   (`process_notify`; a path, or an abstract name on Linux; not vsock), and
   `useSystemd` sends READY, RELOADING, STOPPING and the watchdog's. A reload

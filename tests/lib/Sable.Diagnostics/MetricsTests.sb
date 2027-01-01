@@ -768,3 +768,68 @@ fn aKeyGivenTwiceIsOneOfASeries() {
     reader.shutdown()
     meter.close()
 }
+
+// An exporter that counts, and ends what it is given amid an export.
+@immutable
+final class Interrupted: MetricExporter {
+    let exports = Atomic<Int>(0)
+    let task: Mutex<Task<Void>?> = Mutex(none)
+    let reader: Mutex<MetricReader?> = Mutex(none)
+
+    init() { }
+
+    fn export(_ metrics: MetricData[]) {
+        exports.add(1)
+        task.withLock { $0 }?.cancel()
+        reader.withLock { $0 }?.shutdown()
+    }
+}
+
+// Shut down, a reader's tasks export once more, no interval waited for, and
+// it collects nothing after (#4903).
+@test
+fn aReaderShutDownExportsOnceMoreAndCollectsNothing() async {
+    let clock = TestClock()
+    let reader = MetricReader()
+    Meter("shut").counter("c").add(1)
+    let (first, second) = (Interrupted(), Interrupted())
+    let tasks = [
+        reader.exportPeriodically(to: first, every: .seconds(60), clock: clock), reader.exportPeriodically(to: second, every: .seconds(90), clock: clock),
+    ]
+    try! await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(60))
+    try! await clock.waitForSleepers(2)
+    expect(first.exports.load() == 1 && second.exports.load() == 0)
+    reader.shutdown()
+    reader.shutdown()
+    for task in tasks {
+        await task.value
+    }
+
+    expect(first.exports.load() == 2 && second.exports.load() == 1 && clock.nextDeadline == none)
+    expect(reader.collect().isEmpty && !Metrics.isCollecting)
+    reader.export(to: first)
+    await reader.exportPeriodically(to: first, every: .seconds(60), clock: clock).value
+    expect(first.exports.load() == 2)
+}
+
+// What ends the task as it exports is followed by an export too: what was
+// recorded since the one under way collected is not lost.
+@test(arguments: [true, false])
+fn aTaskEndedAsItExportsExportsOnceMore(_ canceled: Bool) async {
+    let clock = TestClock()
+    let reader = MetricReader()
+    let exporter = Interrupted()
+    let task = reader.exportPeriodically(to: exporter, every: .seconds(60), clock: clock)
+    if canceled {
+        exporter.task.withLock { $0 = task }
+    } else {
+        exporter.reader.withLock { $0 = reader }
+    }
+
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(60))
+    await task.value
+    assertEqual(exporter.exports.load(), 2)
+    reader.shutdown()
+}

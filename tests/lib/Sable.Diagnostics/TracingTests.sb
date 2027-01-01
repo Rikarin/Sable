@@ -855,3 +855,53 @@ fn aRecordedErrorHasItsTypeAndMessage() {
     ])
     expect(spans[1].status == .Error("Broken()"))
 }
+
+// A span has the 'random' flag of its trace, which another service may have
+// begun, and 'sampled' as it is decided here (W3C Trace Context Level 2,
+// 3.2.2.5). No flag that is not known is passed on.
+@test(arguments: [("03", true, "03"), ("02", true, "03"), ("01", true, "01"), ("00", true, "01"), ("03", false, "02"), ("01", false, "00"), ("ff", true, "03")])
+fn aTracesRandomFlagIsPassedOn(_ given: String, _ sampled: Bool, _ sent: String) {
+    let sampler: any Sampler = sampled ? AlwaysOnSampler() : AlwaysOffSampler()
+    let listening = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter(), sampler: sampler))
+    let handed = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-" + given)!
+    let header = tracer.withSpan("child", parent: .Of(handed)) { span in
+        var headers: [String: String] = [:]
+        TraceContextPropagator().inject(span.context) { name, value in headers[name] = value }
+        return headers["traceparent"]!
+    }
+
+    listening.cancel()
+    expect(header.hasPrefix("00-4bf92f3577b34da6a3ce929d0e0e4736-") && header.hasSuffix("-" + sent), header)
+}
+
+@immutable
+final class SaidToBeRandom: IdGenerator {
+    fn newTraceId() -> TraceId => .random()
+
+    fn newSpanId() -> SpanId => .random()
+
+    var makesRandomTraceIds: Bool => true
+}
+
+@test
+fn aTraceIsRandomWhereItsIdIs() {
+    fn flags() -> Int => recorded { tracer.startSpan("a", parent: .Root).end() }[0].context.flags
+
+    expect(flags() == 3)
+    // A test's ids, which it knows beforehand.
+    Tracing.setIdGenerator(CountingIds())
+    expect(flags() == 1)
+    Tracing.setIdGenerator(SaidToBeRandom())
+    expect(flags() == 3)
+    Tracing.setIdGenerator(RandomIdGenerator())
+    expect(flags() == 3)
+    Tracing.setIdGenerator(none)
+    // B3 says nothing of it, and a decision alone begins a trace here.
+    let b3 = SpanContext(traceId: .random(), spanId: .random(), flags: 1, isRemote: true)
+    let spans = recorded {
+        tracer.startSpan("a", parent: .Of(b3)).end()
+        tracer.startSpan("a", parent: .Of(.decision(sampled: true))).end()
+    }
+
+    expect(spans.map { $0.context.flags } == [1, 3])
+}

@@ -368,6 +368,14 @@ one that overlaps another or is past the text's end is S3234, at the attribute,
 and is left out. Sable.Syntax's `SourceText(mappings:)` reads
 the same `SourceMapping`.
 
+Text that comes from outside goes into what is written with
+`stringLiteral()`, a literal of it with its quotes, and a name with
+`keywordEscaped()`, which puts a keyword in backticks:
+
+```sable
+text.appendLine("    let \(field.name.keywordEscaped())Label = \(label.stringLiteral())")
+```
+
 A message is reported at the attribute that started the run, unless it says
 `at:` a declaration's, field's, case's or parameter's `location`. A package
 generator's message without `at:` is reported at the first declaration's

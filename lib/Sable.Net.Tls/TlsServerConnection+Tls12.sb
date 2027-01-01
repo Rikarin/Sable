@@ -24,12 +24,14 @@ extension TlsServerConnection {
             throw .Failed(.internalError, reason: "a server with no certificate")
         }
 
+        try TlsServerConnection.checkSigns(key!)
         // An ECDSA key's curve must be one of the client's groups, if it
         // names any (RFC 8422 §5.1).
         let publicKey = key!.publicKey
         let curve = match publicKey {
             case .P256(_) => TlsGroup.P256.code
             case .P384(_) => TlsGroup.P384.code
+            case .P521(_) => TlsGroup.P521.code
             default       => 0
         }
 
@@ -123,7 +125,17 @@ extension TlsServerConnection {
         }
 
         appendVector(&body, extensions, 2)
+        // The flight but for a CertificateRequest, which is rare: a growth for
+        // it, not one for each message, and the transcript's with room for the
+        // client's ClientKeyExchange and both Finished.
+        var room = 4 + body.count + 4 + 3 + 4 + 4 + 133 + 4 + TlsServerConnection.signatureRoom(key!) + 4
+        for certificate in chain {
+            room += 3 + certificate.der.count
+        }
+
+        transcript.reserveCapacity(transcript.count + room + 4 + 1 + 133 + 16 + 16)
         var flight: U8[] = []
+        flight.reserveCapacity(room)
         add(&flight, handshakeMessage(2, body))
         add(&flight, tls12CertificateMessage(chain))
         var exchange = handshake.serverKeyExchangeParameters()

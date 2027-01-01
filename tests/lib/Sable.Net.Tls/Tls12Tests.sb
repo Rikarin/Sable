@@ -24,6 +24,7 @@ fn key(_ kind: String) -> PrivateKey {
     return match kind {
         case "rsa"     => .Rsa(Rfc8448.serverRsaKey())
         case "p384"    => EcdsaPrivateKey<P384>.generate().anyKey
+        case "p521"    => EcdsaPrivateKey<P521>.generate().anyKey
         case "ed25519" => .Ed25519(.generate())
         default        => EcdsaPrivateKey<P256>.generate().anyKey
     }
@@ -81,6 +82,7 @@ fn counting(_ count: Int) -> U8[] {
 @test(arguments: [
     (TlsCipherSuite.EcdheEcdsaAes128GcmSha256, "p256"),
     (TlsCipherSuite.EcdheEcdsaAes256GcmSha384, "p384"),
+    (TlsCipherSuite.EcdheEcdsaAes256GcmSha384, "p521"),
     (TlsCipherSuite.EcdheEcdsaChaCha20Poly1305Sha256, "ed25519"),
     (TlsCipherSuite.EcdheRsaAes128GcmSha256, "rsa"),
     (TlsCipherSuite.EcdheRsaAes256GcmSha384, "rsa"),
@@ -107,7 +109,7 @@ fn everySuiteOfTls12CarriesDataBothWays(_ suite: TlsCipherSuite, _ kind: String)
     assertEqual(client.takeReceived(), big[0..<100].toArray())
 }
 
-@test(arguments: [TlsGroup.X25519, TlsGroup.P256, TlsGroup.P384])
+@test(arguments: [TlsGroup.X25519, TlsGroup.P256, TlsGroup.P384, TlsGroup.P521])
 fn everyGroupOfTls12ExchangesKeys(_ group: TlsGroup) throws {
     let pki = TestPki(key: key("p256"))
     var options = pki.serverOptions()
@@ -367,7 +369,7 @@ fn identified(_ pki: TestPki, _ key: PrivateKey) -> TlsClientOptions {
     return options
 }
 
-@test(arguments: ["p256", "p384", "ed25519"])
+@test(arguments: ["p256", "p384", "p521", "ed25519"])
 fn aServerOfTls12VerifiesTheClientsCertificate(_ kind: String) throws {
     let pki = TestPki(key: key("p256"))
     let options = identified(pki, key(kind))
@@ -686,4 +688,26 @@ fn aClientThatFellBackToTheServersNewestVersionIsAnswered() throws {
     client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
     try server.receive(fallenBack(client.takeOutgoing()))
     expect(server.version == .Tls13)
+}
+
+// In TLS 1.2 a scheme of ECDSA's names the hash, and a key of any curve may
+// sign with it (RFC 5246 §7.4.1.4.1).
+@test(arguments: ["p256", "p384", "p521"], [4, 5, 6] as U8[])
+fn aKeyOfAnyCurveSignsWithTheHashTheClientTakes(_ kind: String, _ hash: U8) throws {
+    let pki = TestPki(key: key(kind))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var client = tls12Client(pki)
+    // The hello's other schemes of ECDSA's made ones of SHA-1's.
+    var hello = client.takeOutgoing()
+    for other in [4, 5, 6] as U8[] {
+        if other != hash {
+            hello = replacing(hello, [other, 3], [2, 3], from: hello.count - 80)
+        }
+    }
+
+    try server.receive(hello)
+    // The client takes the ServerKeyExchange, whose signature is of the
+    // randoms and not of the hello, and answers.
+    try client.receive(server.takeOutgoing())
+    expect(!client.takeOutgoing().isEmpty)
 }

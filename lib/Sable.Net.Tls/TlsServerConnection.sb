@@ -637,12 +637,13 @@ public struct TlsServerConnection: Sendable {
             key = named.privateKey
         }
 
-        guard let scheme = TlsServerConnection.signatureScheme(for: key!, offered: hello.signatureSchemes) else {
-            throw .Failed(.handshakeFailure, reason: "the client takes no signature the server's key makes")
-        }
-
         if chain.isEmpty {
             throw .Failed(.internalError, reason: "a server with no certificate")
+        }
+
+        try TlsServerConnection.checkSigns(key!)
+        guard let scheme = TlsServerConnection.signatureScheme(for: key!, offered: hello.signatureSchemes) else {
+            throw .Failed(.handshakeFailure, reason: "the client takes no signature the server's key makes")
         }
 
         if retriedGroup != 0 && suite != retriedSuite {
@@ -943,26 +944,39 @@ public struct TlsServerConnection: Sendable {
     }
 
     /// The scheme the key signs with that the client takes (RFC 8446
-    /// §4.2.3); none if there is none. In TLS 1.2 an ECDSA key may sign
-    /// with the other curve's hash, and an RSA key with PKCS #1 v1.5 where
-    /// the client takes no PSS (RFC 5246 §7.4.1.4.1). A scheme the RSA key
-    /// is too short for is as one the client does not take.
+    /// §4.2.3); none if there is none. A scheme the RSA key is too short
+    /// for is as one the client does not take.
     static fn signatureScheme(for key: PrivateKey, offered: Int[], tls12: Bool = false) -> Int? {
-        let schemes = match key {
-            case .P256(_)    => tls12 ? [0x0403, 0x0503] : [0x0403]
-            case .P384(_)    => tls12 ? [0x0503, 0x0403] : [0x0503]
-            case .Ed25519(_) => [0x0807]
-            case .Rsa(_)     => tls12 ? [0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] : [0x0804, 0x0805, 0x0806]
-            default          => []
-        }
-
-        for scheme in schemes {
+        for scheme in TlsServerConnection.schemes(of: key, tls12: tls12) {
             if offered.contains(scheme) && TlsServerConnection.hasRoom(key, for: scheme) {
                 return scheme
             }
         }
 
         return none
+    }
+
+    /// The schemes a key of the kind signs with, the one preferred first;
+    /// none for a kind TLS has none for. In TLS 1.2 an ECDSA key may sign
+    /// with another curve's hash, and an RSA key with PKCS #1 v1.5 where the
+    /// other end takes no PSS (RFC 5246 §7.4.1.4.1).
+    static fn schemes(of key: PrivateKey, tls12: Bool) -> Int[] {
+        return match key {
+            case .P256(_)    => tls12 ? [0x0403, 0x0503, 0x0603] : [0x0403]
+            case .P384(_)    => tls12 ? [0x0503, 0x0603, 0x0403] : [0x0503]
+            case .P521(_)    => tls12 ? [0x0603, 0x0503, 0x0403] : [0x0603]
+            case .Ed25519(_) => [0x0807]
+            case .Rsa(_)     => tls12 ? [0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] : [0x0804, 0x0805, 0x0806]
+            default          => []
+        }
+    }
+
+    /// Throws for a key of a kind no handshake is signed with, whoever the
+    /// other end is.
+    static fn checkSigns(_ key: PrivateKey) throws(TlsError) {
+        if TlsServerConnection.schemes(of: key, tls12: false).isEmpty {
+            throw .Failed(.internalError, reason: "a \(key.debugDescription()) does not sign TLS, and one of P-256, P-384, P-521, Ed25519 or RSA does")
+        }
     }
 
     /// Whether the key's signatures have room for the scheme's padding: an
@@ -984,11 +998,21 @@ public struct TlsServerConnection: Sendable {
     /// The key's signature of the content by the scheme.
     static fn sign(_ content: U8[:], scheme: Int, key: PrivateKey) -> U8[] {
         return match key {
-            case .P256(let own)    => own.sign(content, hash: scheme == 0x0503 ? .Sha384 : .Sha256).der
-            case .P384(let own)    => own.sign(content, hash: scheme == 0x0403 ? .Sha256 : .Sha384).der
+            case .P256(let own)    => own.sign(content, hash: TlsServerConnection.ecdsaHash(scheme)).der
+            case .P384(let own)    => own.sign(content, hash: TlsServerConnection.ecdsaHash(scheme)).der
+            case .P521(let own)    => own.sign(content, hash: TlsServerConnection.ecdsaHash(scheme)).der
             case .Ed25519(let own) => own.sign(content)
             case .Rsa(let own)     => own.sign(content, padding: TlsServerConnection.rsaPadding(scheme))
             default                => []
+        }
+    }
+
+    /// The hash of a scheme of ECDSA's.
+    static fn ecdsaHash(_ scheme: Int) -> HashAlgorithm {
+        return match scheme {
+            case 0x0503 => .Sha384
+            case 0x0603 => .Sha512
+            default     => .Sha256
         }
     }
 

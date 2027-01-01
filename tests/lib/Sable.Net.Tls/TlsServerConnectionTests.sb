@@ -82,11 +82,12 @@ fn theServerWritesNothingBeforeTheClientsFinished() throws {
     expectThrows(TlsError.self) { try server.write([1]) }
 }
 
-@test(arguments: ["p256", "p384", "ed25519", "rsa"])
+@test(arguments: ["p256", "p384", "p521", "ed25519", "rsa"])
 fn everyKindOfKeySignsTheHandshake(_ kind: String) throws {
     let key = match kind {
         case "p256"    => EcdsaPrivateKey<P256>.generate().anyKey
         case "p384"    => EcdsaPrivateKey<P384>.generate().anyKey
+        case "p521"    => EcdsaPrivateKey<P521>.generate().anyKey
         case "ed25519" => .Ed25519(.generate())
         default        => .Rsa(Rfc8448.serverRsaKey())
     }
@@ -183,12 +184,35 @@ fn noSuiteInCommonIsAHandshakeFailure() {
 }
 
 @test
-fn aKeyTheClientTakesNoSignatureOfIsAHandshakeFailure() {
+fn aKeyTheClientTakesNoSignatureOfIsAHandshakeFailure() throws {
     let pki = TestPki(key: EcdsaPrivateKey<P521>.generate().anyKey)
     var server = TlsServerConnection(options: pki.serverOptions())
     var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
-    let error = expectThrows(TlsError.self) { try server.receive(client.takeOutgoing()) }
+    // ecdsa_secp521r1_sha512 made rsa_pkcs1_sha1, which no key signs with.
+    var hello = client.takeOutgoing()
+    let offered: U8[] = [4, 3, 5, 3, 6, 3, 8, 4]
+    let at = require((0..<hello.count - 8).first { hello[$0..<$0 + 8] == offered })
+    hello[at + 4] = 2
+    hello[at + 5] = 1
+    let error = expectThrows(TlsError.self) { try server.receive(hello) }
     expect(error?.alert == .handshakeFailure)
+}
+
+@test(arguments: [TlsVersion.Tls12, .Tls13])
+fn aKeyOfAKindThatDoesNotSignTlsIsNamed(_ version: TlsVersion) {
+    let key = EcdsaPrivateKey<Secp256k1>.generate().anyKey
+    let pki = TestPki(key: key)
+    var options = pki.serverOptions()
+    options.maximumVersion = version
+    let said = "internal_error: a PrivateKey.Secp256k1 does not sign TLS, and one of P-256, P-384, P-521, Ed25519 or RSA does"
+    expectThrows(saying: said) { try options.validate() }
+    var server = TlsServerConnection(options: options)
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    expectThrows(saying: said) { try server.receive(client.takeOutgoing()) }
+    var asking = pki.clientOptions()
+    asking.certificateChain = [pki.leaf]
+    asking.privateKey = key
+    expectThrows(saying: said) { try asking.validate(host: "localhost") }
 }
 
 @test
@@ -292,7 +316,7 @@ fn x25519Share() -> U8[] {
     (hello(joined(joined([0, 43, 0, 3, 2, 3, 3], schemes()), x25519Share())), 70),
     (hello(joined(versions(), x25519Share())), 109),
     (hello(joined(versions(), schemes())), 109),
-    (hello(joined(joined(versions(), schemes()), [0, 51, 0, 8, 0, 6, 0, 0x19, 0, 2, 4, 1])), 40),
+    (hello(joined(joined(versions(), schemes()), [0, 51, 0, 8, 0, 6, 0, 0x1E, 0, 2, 4, 1])), 40),
     (hello(joined(joined(versions(), schemes()), [0, 51, 0, 8, 0, 6, 0, 0x1D, 0, 2, 4, 1])), 47),
     (hello(joined(joined(versions(), versions()), x25519Share())), 47),
     (hello(joined(joined(versions(), schemes()), x25519Share()), compression: [2, 1, 0]), 47),

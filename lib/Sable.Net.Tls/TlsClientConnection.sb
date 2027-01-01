@@ -482,13 +482,15 @@ public struct TlsClientConnection: Sendable {
     }
 
     /// A message of the server's added to the transcript: where it must
-    /// grow, by room for the messages already come after it and the
-    /// client's Finished as well, so that a flight is one growth, not one
-    /// for each of its messages.
+    /// grow, by room for the messages already come after it and what ends the
+    /// handshake as well, so that a flight is one growth, not one for each of
+    /// its messages: the client's Finished, and in TLS 1.2 its
+    /// ClientKeyExchange, of 70 bytes or fewer but for the largest groups, and
+    /// the server's Finished.
     mutating fn addToTranscript(_ message: U8[:]) {
         let count = transcript.count + message.count
         if transcript.capacity < count {
-            transcript.reserveCapacity(count + records.handshakeBytes.count - records.handshakeAt + 4 + 48)
+            transcript.reserveCapacity(count + records.handshakeBytes.count - records.handshakeAt + (tls12 != none ? 70 + 16 + 16 : 4 + 48))
         }
 
         transcript.append(contentsOf: message)
@@ -981,41 +983,23 @@ public struct TlsClientConnection: Sendable {
     static fn isValid(_ signature: U8[:], scheme: Int, of content: U8[:], key: PublicKey, tls12: Bool = false) -> Bool {
         if tls12 {
             match (scheme, key) {
-                case (0x0401, .Rsa(let own)) => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha256))
-                case (0x0501, .Rsa(let own)) => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha384))
-                case (0x0601, .Rsa(let own)) => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha512))
-                case (0x0503, .P256(let own)) => {
-                    guard let read = try? EcdsaSignature<Sable.Crypto.P256>(der: signature) else {
-                        return false
-                    }
-
-                    return own.isValid(read, for: content, hash: .Sha384)
-                }
-                case (0x0403, .P384(let own)) => {
-                    guard let read = try? EcdsaSignature<Sable.Crypto.P384>(der: signature) else {
-                        return false
-                    }
-
-                    return own.isValid(read, for: content, hash: .Sha256)
-                }
-                default => { }
+                case (0x0401, .Rsa(let own))                 => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha256))
+                case (0x0501, .Rsa(let own))                 => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha384))
+                case (0x0601, .Rsa(let own))                 => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha512))
+                case (0x0403, _) | (0x0503, _) | (0x0603, _) => return isEcdsaValid(signature, for: content, key: key, hash: TlsServerConnection.ecdsaHash(scheme))
+                default                                      => { }
             }
         }
 
         match (scheme, key) {
-            case (0x0403, .P256(let own)) => {
-                guard let read = try? EcdsaSignature<Sable.Crypto.P256>(der: signature) else {
-                    return false
-                }
-
-                return own.isValid(read, for: content, hash: .Sha256)
+            case (0x0403, .P256(_)) => {
+                return isEcdsaValid(signature, for: content, key: key, hash: .Sha256)
             }
-            case (0x0503, .P384(let own)) => {
-                guard let read = try? EcdsaSignature<Sable.Crypto.P384>(der: signature) else {
-                    return false
-                }
-
-                return own.isValid(read, for: content, hash: .Sha384)
+            case (0x0503, .P384(_)) => {
+                return isEcdsaValid(signature, for: content, key: key, hash: .Sha384)
+            }
+            case (0x0603, .P521(_)) => {
+                return isEcdsaValid(signature, for: content, key: key, hash: .Sha512)
             }
             case (0x0804, .Rsa(let own)) => {
                 return own.isValid(signature, for: content, padding: .Pss(.Sha256))
@@ -1032,6 +1016,35 @@ public struct TlsClientConnection: Sendable {
             default => {
                 return false
             }
+        }
+    }
+
+    /// Whether the signature, in DER, is the key's of the content by the
+    /// hash: false for a key that is not ECDSA's of one of NIST's curves.
+    static fn isEcdsaValid(_ signature: U8[:], for content: U8[:], key: PublicKey, hash: HashAlgorithm) -> Bool {
+        match key {
+            case .P256(let own) => {
+                guard let read = try? EcdsaSignature<Sable.Crypto.P256>(der: signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: content, hash: hash)
+            }
+            case .P384(let own) => {
+                guard let read = try? EcdsaSignature<Sable.Crypto.P384>(der: signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: content, hash: hash)
+            }
+            case .P521(let own) => {
+                guard let read = try? EcdsaSignature<Sable.Crypto.P521>(der: signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: content, hash: hash)
+            }
+            default => return false
         }
     }
 
@@ -1138,6 +1151,9 @@ public struct TlsClientConnection: Sendable {
         appendVector(&body, suites, 2)
         body.append(contentsOf: [1, 0])
         var extensions: U8[] = []
+        // What there is beside the key shares and a session comes to less, but
+        // for a long name.
+        extensions.reserveCapacity(160)
         if let asked = TlsClientConnection.serverName(of: host) {
             var name: U8[] = [0]
             appendVector(&name, asked, 2)

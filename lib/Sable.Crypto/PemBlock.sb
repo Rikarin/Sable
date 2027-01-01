@@ -67,10 +67,18 @@ public struct PemBlock: Equatable, Sendable {
     }
 
     /// Every block of the text, in order. A line ends with CR LF, with LF or
-    /// with CR alone, as RFC 7468 §3 has it. What is outside of them is passed
-    /// over, as files of certificates have notes there. A label is only
-    /// what RFC 7468 §3 lets be one, so that text whose line ends are gone is
-    /// an error that says nothing of it: what is there may be a private key.
+    /// with CR alone, as RFC 7468 §3 has it, and may begin with a byte order
+    /// mark, as some editors write one. What is outside of the blocks is
+    /// passed over, as files of certificates have notes there: a block begins
+    /// at the start of a line, or after another on it. White space in one is
+    /// passed over too, as §3 asks of who reads, so that one whose line ends
+    /// have become spaces, or are gone, is read, as an environment's variable
+    /// has it. A label is only what §3 lets be one, and an error says nothing
+    /// of what is there and is none: it may be a private key.
+    ///
+    /// ```sable
+    /// assert(try! PemBlock.parse("-----BEGIN A----- AQ ID -----END A-----") == [PemBlock(label: "A", bytes: [1, 2, 3])])
+    /// ```
     public static fn parse(_ text: String) throws(CryptoError) -> PemBlock[] {
         var blocks: PemBlock[] = []
         try PemBlock.read(text) { (label, bytes) in
@@ -88,75 +96,202 @@ public struct PemBlock: Equatable, Sendable {
     /// good Base64, or has headers, or whose first line has no label, is
     /// passed over; one that does not end is thrown for still.
     package static fn read(_ text: String, leavingOutDamaged: Bool = false, _ take: (String, inout U8[]) -> Void) throws(CryptoError) {
-        var label: String? = none
         var content: U8[] = []
         defer {
             content.zeroSecurely()
         }
 
-        // Each line a part of the text and no string of its own, which nothing
-        // would zero.
-        // Nearly every file has LF alone, which is searched for at once.
-        let lines = text.contains('\r') ? text.asSubstring.split(where: { $0 == '\n' || $0 == '\r' }) : text.asSubstring.split('\n')
-        for raw in lines {
-            let line = raw.trimmed()
-            if let name = label {
-                if line == "-----END \(name)-----" {
-                    var bytes: U8[] = []
-                    defer {
-                        bytes.zeroSecurely()
-                    }
+        let all = text.utf8Slice()
+        var at = 0
+        // Whether nothing but white space, or a block, is before it on its line.
+        var startsLine = true
+        while at < all.count {
+            let byte = all[at]
+            if PemBlock.isSpace(byte) {
+                startsLine = startsLine || PemBlock.endsLine(byte)
+                at += 1
+                continue
+            }
 
-                    label = none
-                    do {
-                        try Base64.append(decoding: content, to: &bytes, padding: .Required)
-                    } catch {
-                        if leavingOutDamaged {
-                            continue
-                        }
+            if startsLine && PemBlock.has(all, at, [0xEF, 0xBB, 0xBF]) {
+                at += 3
+                continue
+            }
 
-                        throw .InvalidEncoding(reason: "PEM whose \(name) is not Base64")
-                    }
+            guard startsLine, let close = PemBlock.beginning(all, at) else {
+                // A note, or what is after a line's blocks.
+                startsLine = false
+                at = PemBlock.endOfLine(all, at)
+                continue
+            }
 
-                    take(name, &bytes)
-                } else if line.hasPrefix("-----") {
-                    throw .InvalidEncoding(reason: "PEM whose \(name) does not end")
-                } else {
-                    // RFC 7468 has no headers; OpenSSL's encrypted keys do. A ':'
-                    // is no Base64, so where they are left out, the end is.
-                    if !leavingOutDamaged && line.contains(':') {
-                        throw .InvalidEncoding(reason: "PEM whose \(name) has headers")
-                    }
+            // What is not a label is not told, nor left: it may be the key.
+            var written = secretArray(capacity: close - at - 11)
+            written.append(utf8: text, from: at + 11, to: close)
+            defer {
+                written.zeroSecurely()
+            }
 
-                    content.append(utf8: line.base, from: line.startIndex.utf8Offset, to: line.endIndex.utf8Offset)
-                }
-            } else if line.hasPrefix("-----BEGIN ") && line.hasSuffix("-----") && line.utf8Count >= 16 {
-                // What is not a label is not told, nor left: it may be the key.
-                var bytes = secretArray(capacity: line.utf8Count)
-                bytes.append(utf8: line.base, from: line.startIndex.utf8Offset, to: line.endIndex.utf8Offset)
-                defer {
-                    bytes.zeroSecurely()
+            if !PemBlock.isLabel(written) {
+                if leavingOutDamaged {
+                    at = PemBlock.endOfLine(all, at)
+                    continue
                 }
 
-                let name = bytes[11..<(bytes.count - 5)]
-                if !PemBlock.isLabel(name) {
-                    if leavingOutDamaged {
-                        continue
-                    }
+                throw .InvalidEncoding(reason: "PEM whose first line has no label RFC 7468 lets be one")
+            }
 
-                    throw .InvalidEncoding(reason: "PEM whose first line has no label RFC 7468 lets be one, as where its line ends are gone")
+            let name = String.fromUtf8Lossy(written)
+            content.zeroSecurely()
+            content.removeAll(keepingCapacity: true)
+            content.reserveCapacity(all.count - close)
+            at = try PemBlock.readContent(text, close + 5, name, leavingOutDamaged, into: &content)
+            var bytes: U8[] = []
+            defer {
+                bytes.zeroSecurely()
+            }
+
+            do {
+                try Base64.append(decoding: content, to: &bytes, padding: .Required)
+            } catch {
+                if leavingOutDamaged {
+                    continue
                 }
 
-                label = .fromUtf8Lossy(name)
-                content.zeroSecurely()
-                content.removeAll(keepingCapacity: true)
-                content.reserveCapacity(text.utf8Count)
+                throw .InvalidEncoding(reason: "PEM whose \(name) is not Base64")
+            }
+
+            take(name, &bytes)
+        }
+    }
+
+    /// Adds what is in a block from the place on, without its white space,
+    /// and gives where its end has ended. The end is before white space or the
+    /// text's end.
+    static fn readContent(_ text: String, _ start: Int, _ name: String, _ leavingOutDamaged: Bool, into content: inout U8[]) throws(CryptoError) -> Int {
+        let all = text.utf8Slice()
+        let ending = "-----END \(name)-----".utf8Bytes()
+        var startsLine = false
+        var run = start
+        var at = start
+        while at < all.count {
+            let plain = PemBlock.skipPlain(all, at)
+            startsLine = startsLine && plain == at
+            at = plain
+            if at == all.count {
+                break
+            }
+
+            let byte = all[at]
+            if PemBlock.isSpace(byte) {
+                content.append(utf8: text, from: run, to: at)
+                startsLine = startsLine || PemBlock.endsLine(byte)
+                at += 1
+                run = at
+                continue
+            }
+
+            if byte == 0x2D && PemBlock.has(all, at, ending) {
+                let end = at + ending.count
+                if end == all.count || PemBlock.isSpace(all[end]) {
+                    content.append(utf8: text, from: run, to: at)
+                    return end
+                }
+            }
+
+            if startsLine && byte == 0x2D && PemBlock.has(all, at, [0x2D, 0x2D, 0x2D, 0x2D, 0x2D]) {
+                break
+            }
+
+            // RFC 7468 has no headers; OpenSSL's encrypted keys do. A ':'
+            // is no Base64, so where they are left out, the end is.
+            if !leavingOutDamaged && byte == 0x3A {
+                throw .InvalidEncoding(reason: "PEM whose \(name) has headers")
+            }
+
+            startsLine = false
+            at += 1
+        }
+
+        throw .InvalidEncoding(reason: "PEM whose \(name) does not end")
+    }
+
+    /// The place of the next byte that is white space, a control, a '-' or a
+    /// ':', or the text's end: most of a line of Base64 has none.
+    static fn skipPlain(_ all: U8[:], _ start: Int) -> Int {
+        var at = start
+        while all.count - at >= 16 {
+            let bytes = SIMD<U8, 16>.load(from: all, at: at)
+            let stops = bytes.lanesLess(than: SIMD(repeating: 0x21)) | bytes.lanesEqual(SIMD(repeating: 0x2D)) | bytes.lanesEqual(SIMD(repeating: 0x3A))
+            if stops.anyTrue {
+                return at + stops.firstTrue
+            }
+
+            at += 16
+        }
+
+        while at < all.count && all[at] > 0x20 && all[at] != 0x2D && all[at] != 0x3A {
+            at += 1
+        }
+
+        return at
+    }
+
+    /// Where the "-----" after a block's label begins, if a block begins
+    /// there, which is on one line.
+    static fn beginning(_ all: U8[:], _ start: Int) -> Int? {
+        if !has(all, start, [0x2D, 0x2D, 0x2D, 0x2D, 0x2D, 0x42, 0x45, 0x47, 0x49, 0x4E, 0x20]) {
+            return none
+        }
+
+        var at = start + 11
+        while at < all.count && !endsLine(all[at]) {
+            if has(all, at, [0x2D, 0x2D, 0x2D, 0x2D, 0x2D]) {
+                // The last of more hyphens: one before them is the label's,
+                // which is none then.
+                while at + 5 < all.count && all[at + 5] == 0x2D {
+                    at += 1
+                }
+
+                return at
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+
+    static fn has(_ all: U8[:], _ at: Int, _ bytes: U8[]) -> Bool {
+        if all.count - at < bytes.count {
+            return false
+        }
+
+        for i in 0..<bytes.count {
+            if all[at + i] != bytes[i] {
+                return false
             }
         }
 
-        if let name = label {
-            throw .InvalidEncoding(reason: "PEM whose \(name) does not end")
+        return true
+    }
+
+    static fn endOfLine(_ all: U8[:], _ start: Int) -> Int {
+        var at = start
+        while at < all.count && !endsLine(all[at]) {
+            at += 1
         }
+
+        return at
+    }
+
+    static fn endsLine(_ byte: U8) -> Bool {
+        return byte == 0x0A || byte == 0x0D
+    }
+
+    /// Whether it is white space: RFC 7468 §3's W.
+    static fn isSpace(_ byte: U8) -> Bool {
+        return byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
     }
 
     /// What 'body' makes of the label and the bytes of the text's first block

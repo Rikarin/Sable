@@ -387,14 +387,22 @@ fn pemIsReadStrictly() {
     expect(PemBlock(label: "X", bytes: [1]) != PemBlock(label: "Y", bytes: [1]))
 }
 
-// A key whose line ends are gone is all one line, which was taken for its
-// label and put into the error (#3518).
-@test(arguments: [" ", ""])
-fn aPrivateKeyWithoutItsLineEndsIsNotInTheError(_ lineEnd: String) {
-    let pem = Ed25519PrivateKey.generate().anyKey.pem()
+// A key whose line ends are spaces, as an environment's variable may have
+// it, or are gone is all one line, which is read; where it is damaged none of
+// it is in the error (#3518).
+@test(arguments: [" ", "", "\t", "  \n ", "\u{B}", "\u{C}"])
+fn aPrivateKeyWithoutItsLineEndsIsReadAndNotInAnError(_ lineEnd: String) throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let pem = key.pem()
     let secret = pem.split(separator: '\n').toArray()[1]
     let text = pem.replacing("\n", with: lineEnd)
-    for error in [expectThrows(CryptoError.self) { _ = try PrivateKey.parse(pem: text) }, expectThrows(CryptoError.self) { _ = try PemBlock.parse("-----BEGIN PRIVATE KEY-----\n" + text) }] {
+    expect(try PrivateKey.parse(pem: text) == key)
+    let damaged = [
+        "-----BEGIN PRIVATE KEY-----\n" + text, text.replacing("-----END PRIVATE KEY-----", with: ""), text.replacing("KEY-----" + lineEnd, with: "KEY--" + lineEnd),
+        text.replacing(secret, with: secret + "!"), text.replacing("-----END PRIVATE", with: "-----END PUBLIC"), pem.replacing("\n", with: "\\n"),
+    ]
+    for text in damaged {
+        let error = expectThrows(CryptoError.self, text) { _ = try PrivateKey.parse(pem: text) }
         let told = "\(error!) \(error!:?) \(error!.description())"
         expect(!told.contains(secret) && !told.contains(secret.slice(from: 40, to: 60)), told)
     }
@@ -403,13 +411,42 @@ fn aPrivateKeyWithoutItsLineEndsIsNotInTheError(_ lineEnd: String) {
 @test(arguments: ["A--B", "A  B", "A- B", " A", "A ", "-A", "A-", "Ä", "A\tB"])
 fn whatIsNoPemLabelIsRefused(_ label: String) {
     let error = expectThrows(CryptoError.self) { _ = try PemBlock.parse("-----BEGIN \(label)-----\nAQID\n-----END \(label)-----") }
-    expect(error == .InvalidEncoding(reason: "PEM whose first line has no label RFC 7468 lets be one, as where its line ends are gone"))
+    expect(error == .InvalidEncoding(reason: "PEM whose first line has no label RFC 7468 lets be one"))
 }
 
 @test
 fn aPemLabelHasLoneSpacesAndHyphens() throws {
     let block = PemBlock(label: "X-509 A~B!", bytes: [1])
     expect(try PemBlock.parse(block.text) == [block])
+}
+
+// RFC 7468 §3's lax form: white space anywhere between the two boundaries and
+// around them, and a byte order mark before a line's.
+@test(arguments: [
+    "\u{FEFF}-----BEGIN A-----\nAQID\n-----END A-----\n-----BEGIN B-----\nBA==\n-----END B-----\n",
+    "-----BEGIN A-----\nAQID\n-----END A-----\n\u{FEFF}-----BEGIN B-----\nBA==\n-----END B-----\n",
+    "-----BEGIN A----- AQID -----END A----- -----BEGIN B----- BA== -----END B----- ",
+    "-----BEGIN A-----AQID-----END A-----\n-----BEGIN B-----BA==-----END B-----",
+    " \t-----BEGIN A-----\n AQ\tI D\n\n -----END A-----\u{C}-----BEGIN B-----\nBA\n=\n=\n-----END B----- \n",
+    "a note -----BEGIN C-----\n-----BEGIN A-----\nAQID\n-----END A----- and -----BEGIN D-----\n-----BEGIN B-----\nBA==\n-----END B-----",
+])
+fn pemIsReadWhateverItsWhiteSpace(_ text: String) throws {
+    expect(try PemBlock.parse(text) == [PemBlock(label: "A", bytes: [1, 2, 3]), PemBlock(label: "B", bytes: [4])])
+}
+
+// What lies just beside it is still none.
+@test(arguments: [
+    "-----BEGIN A-----\nAQID\n-----END A-----B\n", "-----BEGIN A-----\nAQID\n-----END A------\n", "-----BEGIN A-----AQID-----END A----------BEGIN B-----BA==-----END B-----",
+    "-----BEGIN A-----\n\u{FEFF}AQID\n-----END A-----\n", "-----BEGIN A----- AQ-ID -----END A-----", "-----BEGIN A----- AQID -----END  A-----",
+    "-----BEGIN A----- AQID -----END B----- -----END A-----", "-----BEGIN A----- AQID\u{A0}-----END A-----",
+])
+fn pemOfMoreThanWhiteSpaceIsRefused(_ text: String) {
+    expectThrows(CryptoError.self) { _ = try PemBlock.parse(text) }
+}
+
+@test(arguments: ["x-----BEGIN A-----\nAQID\n-----END A-----\n", "-----BEGIN A--\n-----\nAQID\n", "----BEGIN A-----\nAQID\n----END A-----\n", "\u{FEFF}"])
+fn whatBeginsNoBlockIsPassedOver(_ text: String) throws {
+    expect(try PemBlock.parse(text).isEmpty)
 }
 
 // RFC 7468 §3: eol = CRLF / CR / LF.

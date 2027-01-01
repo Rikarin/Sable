@@ -638,9 +638,10 @@ fn xpathIsNodeType(_ name: String) -> Bool {
     return name == "node" || name == "text" || name == "comment" || name == "processing-instruction"
 }
 
-// The steps, each `descendant-or-self::node()/child::x` with no
-// predicates on the second made `descendant::x`, which selects the same
-// nodes without every node of the tree between.
+// The steps, each `descendant-or-self::node()/child::x` made
+// `descendant::x`, which selects the same nodes without every node of the
+// tree between; but where a predicate of the second asks for a position,
+// which is one among its parent's children.
 fn xpathSimplified(_ steps: XPathStep[]) -> XPathStep[] {
     var made: XPathStep[] = []
     var i = 0
@@ -654,8 +655,8 @@ fn xpathSimplified(_ steps: XPathStep[]) -> XPathStep[] {
                 default    => { }
             }
 
-            if isNode && next.axis == xpathChild && next.predicates.isEmpty {
-                made.append(XPathStep(axis: xpathDescendant, test: next.test, predicates: []))
+            if isNode && next.axis == xpathChild && next.predicates.allSatisfy({ xpathIsPlaceless($0) }) {
+                made.append(XPathStep(axis: xpathDescendant, test: next.test, predicates: next.predicates))
                 i += 2
                 continue
             }
@@ -666,6 +667,42 @@ fn xpathSimplified(_ steps: XPathStep[]) -> XPathStep[] {
     }
 
     return made
+}
+
+// Whether a predicate holds of a node wherever it is among the others: it is
+// no number, which is a position, and asks for none.
+fn xpathIsPlaceless(_ predicate: XPathExpression) -> Bool {
+    let isNumber = match predicate {
+        case .Literal(_), .Or(_), .And(_), .Compare(_, _), .Path(_, _, _, _), .Union(_, _) => false
+        case .Function(let index, _, _)                                                    => !xpathGivesNoNumber.contains(xpathFunctions[index])
+        default                                                                            => true
+    }
+
+    return !isNumber && !xpathAsks("position", predicate) && !xpathAsks("last", predicate)
+}
+
+// The functions whose value is a boolean, a text or nodes, of XPath's own.
+let xpathGivesNoNumber: String[] = [
+    "id", "local-name", "namespace-uri", "name", "string", "concat", "starts-with", "contains", "substring-before", "substring-after", "substring",
+    "normalize-space", "translate", "boolean", "not", "true", "false", "lang",
+]
+
+// Whether the expression calls the function, in any part of it.
+fn xpathAsks(_ name: String, _ expression: XPathExpression) -> Bool {
+    let inAny = { (all: XPathExpression[]) in
+        all.contains(where: { xpathAsks(name, $0) })
+    }
+
+    return match expression {
+        case .Literal(_), .Number(_), .Variable(_, _, _) => false
+        case .Function(let index, let arguments, _)      => xpathFunctions[index] == name || inAny(arguments)
+        case .Or(let all), .And(let all)                 => inAny(all)
+        case .Negate(let inner)                          => xpathAsks(name, inner)
+        case .Compare(let first, let rest), .Arithmetic(let first, let rest), .Union(let first, let rest) =>
+            xpathAsks(name, first) || rest.contains(where: { xpathAsks(name, $0.expression) })
+        case .Path(let start, _, let steps, _)       => (start.map { xpathAsks(name, $0) } ?? false) || steps.contains(where: { inAny($0.predicates) })
+        case .Filter(let primary, let predicates, _) => xpathAsks(name, primary) || inAny(predicates)
+    }
 }
 
 // The index of the function the name calls, or -1: of XPath's alone, or of

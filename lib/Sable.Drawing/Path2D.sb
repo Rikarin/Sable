@@ -198,6 +198,7 @@ public struct Path2D: Sendable {
     /// HTML's canvas draws it: joined by a line to the current point when a
     /// contour is open, and the long way round when `counterclockwise` goes
     /// against the order of the angles. A sweep of 2π or more is the circle.
+    /// With an argument that is NaN or infinite it does nothing, as there.
     ///
     /// ```sable
     /// var half = Path2D()
@@ -212,7 +213,7 @@ public struct Path2D: Sendable {
     /// An arc of the ellipse of the two radii, turned by `rotation` about its
     /// center, as HTML's canvas's `ellipse` draws it: from the angle `start` to
     /// `end`, both of the ellipse before it is turned, and else as an arc of
-    /// a circle.
+    /// a circle; nothing where an argument is NaN or infinite.
     ///
     /// ```sable
     /// var path = Path2D()
@@ -221,14 +222,11 @@ public struct Path2D: Sendable {
     /// assert((b.width - 20).abs() < 0.001 && (b.height - 40).abs() < 0.001)
     /// ```
     public mutating fn arc(center: PointF, radiusX: F32, radiusY: F32, rotation: F32, from start: F32, to end: F32, counterclockwise: Bool = false) {
-        let turn = 2 * F32.pi
-        var sweep = end - start
-        if !counterclockwise {
-            sweep = sweep >= turn ? turn : sweep - (sweep / turn).floor() * turn
-        } else {
-            sweep = -sweep >= turn ? -turn : -((-sweep) - ((-sweep) / turn).floor() * turn)
+        if !allFinite(center) || !radiusX.isFinite || !radiusY.isFinite || !rotation.isFinite || !start.isFinite || !end.isFinite {
+            return
         }
 
+        let sweep = counterclockwise ? -turned(from: end, to: start) : turned(from: start, to: end)
         let u = radiusX * F32.cos(start)
         let v = radiusY * F32.sin(start)
         let cr = F32.cos(rotation)
@@ -240,13 +238,16 @@ public struct Path2D: Sendable {
             moveTo(first)
         }
 
-        appendArc(center, radiusX, radiusY, rotation, start, sweep)
+        // An angle of many turns is too coarse to step on from.
+        let begin = start.abs() <= 16 ? start : .atan2(y: .sin(start), x: .cos(start))
+        appendArc(center, radiusX, radiusY, rotation, begin, sweep)
     }
 
     /// The corner of HTML's canvas `arcTo`: a line from the current point
     /// toward `corner`, then the arc of the radius that turns it to leave
     /// toward `end`, touching both lines. Where the three points are in one
-    /// line, or the radius is 0, it is a line to `corner`.
+    /// line, or the radius is 0, it is a line to `corner`. With an argument
+    /// that is NaN or infinite it does nothing, as there.
     ///
     /// ```sable
     /// var path = Path2D()
@@ -255,33 +256,43 @@ public struct Path2D: Sendable {
     /// assert(path.currentPoint == PointF(x: 10, y: 4))
     /// ```
     public mutating fn arcTo(_ corner: PointF, _ end: PointF, radius: F32) {
+        if !allFinite(corner) || !allFinite(end) || !radius.isFinite {
+            return
+        }
+
+        // In F64, where no product of two F32 is past the range or 0.
         let from = currentPoint ?? PointF.zero
-        let a = from.vector - corner.vector
-        let b = end.vector - corner.vector
-        let la = a.length
-        let lb = b.length
-        let cross = a.x * b.y - a.y * b.x
-        if radius <= 0 || la == 0 || lb == 0 || (cross / (la * lb)).abs() < 0.0001 {
+        let cx = F64(corner.x)
+        let cy = F64(corner.y)
+        let ax = F64(from.x) - cx
+        let ay = F64(from.y) - cy
+        let bx = F64(end.x) - cx
+        let by = F64(end.y) - cy
+        let la = (ax * ax + ay * ay).squareRoot()
+        let lb = (bx * bx + by * by).squareRoot()
+        // NaN where two points are one, or the current one is not finite.
+        let sine = ((ax * by - ay * bx) / (la * lb)).abs()
+        if radius <= 0 || !(sine >= 0.0001) {
             lineTo(corner)
             return
         }
 
-        let ua = a / la
-        let ub = b / lb
-        let cosine = (ua.x * ub.x + ua.y * ub.y).clamped(to: -1...1)
-        let half = F32.acos(cosine) / 2
-        let along = radius / F32.tan(half)
-        let t1 = corner.vector + ua * along
-        let t2 = corner.vector + ub * along
-        let bisector = (ua + ub) / (ua + ub).length
-        let center = corner.vector + bisector * (radius / F32.sin(half))
-        let r1 = t1 - center
-        let r2 = t2 - center
-        let begin = F32.atan2(r1.y, r1.x)
-        let sweep = F32.atan2(r1.x * r2.y - r1.y * r2.x, r1.x * r2.x + r1.y * r2.y)
-        lineTo(PointF(t1))
-        appendArc(PointF(center), radius, radius, 0, begin, sweep)
-        points[points.count - 1] = PointF(t2)
+        let ux = ax / la
+        let uy = ay / la
+        let vx = bx / lb
+        let vy = by / lb
+        let half = F64.acos((ux * vx + uy * vy).clamped(to: -1...1)) / 2
+        let along = F64(radius) / F64.tan(half)
+        let (x1, y1) = (cx + ux * along, cy + uy * along)
+        let (x2, y2) = (cx + vx * along, cy + vy * along)
+        let sum = ((ux + vx) * (ux + vx) + (uy + vy) * (uy + vy)).squareRoot()
+        let away = F64(radius) / F64.sin(half) / sum
+        let (mx, my) = (cx + (ux + vx) * away, cy + (uy + vy) * away)
+        let (p, q) = (x1 - mx, y1 - my)
+        let (r, s) = (x2 - mx, y2 - my)
+        lineTo(PointF(x: F32(x1), y: F32(y1)))
+        appendArc(PointF(x: F32(mx), y: F32(my)), radius, radius, 0, F32(F64.atan2(y: q, x: p)), F32(F64.atan2(y: p * s - q * r, x: p * r + q * s)))
+        points[points.count - 1] = PointF(x: F32(x2), y: F32(y2))
     }
 
     /// Cubics along the ellipse of the radii, turned by `rotation`, from the
@@ -658,6 +669,23 @@ struct PathSink: LineSink {
             path.close()
         }
     }
+}
+
+fn allFinite(_ p: PointF) -> Bool => p.x.isFinite && p.y.isFinite
+
+/// How far an arc turns that grows from the one angle to the other, both
+/// finite: from 0 to a whole turn, which is that of any two a turn or more
+/// apart in that order.
+fn turned(from start: F32, to end: F32) -> F32 {
+    let turn = 2 * F32.pi
+    let sweep = end - start
+    if sweep >= 0 {
+        return sweep.minimum(turn)
+    }
+
+    // In F64, as the two may be further apart than F32 goes.
+    let left = F32((F64(end) - F64(start)).truncatingRemainder(dividingBy: F64(turn)))
+    return left < 0 ? left + turn : left
 }
 
 /// The quadratic as lines: n of them at even steps of t are off it by at

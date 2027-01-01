@@ -40,3 +40,64 @@ fn lengthsThatAreNoneAreRefused() {
         expectThrows(CryptoError.self) { _ = try CounterKdf<Sha256>.deriveKey(from: SymmetricKey([1]), label: [1], byteCount: count) }
     }
 }
+
+/// How many objects a key of so many bytes takes, once the thread's memory
+/// for the work is made.
+fn allocations<H: HashFunction>(_ hash: H.Type, _ byteCount: Int) -> Int {
+    let secret = SymmetricKey(message(32))
+    let label = message(10)
+    let context = message(20)
+    _ = try! CounterKdf<H>.deriveKey(from: secret, label: label, context: context, byteCount: byteCount)
+    let before = Runtime.allocationCount()
+    _ = try! CounterKdf<H>.deriveKey(from: secret, label: label, context: context, byteCount: byteCount)
+    return Runtime.allocationCount() - before
+}
+
+@test
+fn aKeyTakesNoMoreObjectsThanHkdfs() {
+    let secret = SymmetricKey(message(32))
+    for byteCount in [32, 3200] {
+        let before = Runtime.allocationCount()
+        _ = try! Hkdf<Sha256>.expand(secret, info: message(20), byteCount: byteCount)
+        let others = Runtime.allocationCount() - before
+        let ours = allocations(Sha256.self, byteCount)
+        expect(ours <= others, "\(byteCount): \(ours), and HKDF \(others)")
+    }
+
+    // The key alone, of a block or less.
+    let one = [allocations(Sha256.self, 32), allocations(Sha384.self, 48), allocations(Sha512.self, 64), allocations(Insecure.Sha1.self, 20)]
+    expect(one == [1, 1, 1, 1])
+}
+
+@test
+fn aKeyOfEachHashAgreesWithItsDefinition() {
+    agrees(Sha3_256.self)
+    agrees(Blake3.self)
+    agrees(Insecure.Md5.self)
+    agrees(Sha512.self)
+}
+
+/// SP 800-108's counter mode by hand, of fixed data that fits in the one
+/// call's room and of more.
+fn agrees<H: HashFunction>(_ hash: H.Type) {
+    let secret = SymmetricKey(message(20))
+    for count in [5, 127, 128, 300] {
+        for byteCount in [1, H.digestByteCount, H.digestByteCount + 1, 200] {
+            var made: U8[] = []
+            var number: U8 = 1
+            while made.count < byteCount {
+                let bits = 8 * byteCount
+                var fixed = [0, 0, 0, number]
+                fixed.append(contentsOf: message(count))
+                fixed.append(0)
+                fixed.append(contentsOf: message(7))
+                fixed.append(contentsOf: [0, 0, U8(bits >> 8), U8(bits & 0xFF)])
+                made.append(contentsOf: Hmac<H>.authenticationCode(for: fixed, using: secret).bytes)
+                number += 1
+            }
+
+            let key = try! CounterKdf<H>.deriveKey(from: secret, label: message(count), context: message(7), byteCount: byteCount)
+            assertEqual(key.bytes(), made[..<byteCount].toArray())
+        }
+    }
+}

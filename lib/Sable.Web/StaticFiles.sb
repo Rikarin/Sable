@@ -872,14 +872,16 @@ public final class StaticAssets: Middleware {
     }
 
     /// The assets of the files under the root, read and fingerprinted now;
-    /// an empty root is the current directory.
+    /// an empty root is the current directory. Links are followed: one that
+    /// leads to nothing is left out, and so is one to a directory it is in.
     public static fn scan(_ files: any FileSystem, root: some PathLike, options: StaticFileOptions = StaticFileOptions()) throws(IoError) -> StaticAssets {
         var found: StaticAsset[] = []
-        var pending = [""]
         let base = rootText(root)
+        // Each with those it is in, and itself the last.
+        var pending = [("", [try files.metadata(base)])]
         let compression = ResponseCompressionOptions()
         while !pending.isEmpty {
-            let directory = pending.removeLast()
+            let (directory, parents) = pending.removeLast()
             let full = directory.isEmpty ? base : pathInside(base, directory)
             for name in try files.list(full) {
                 if !options.serveHiddenFiles && name.hasPrefix(".") {
@@ -888,9 +890,17 @@ public final class StaticAssets: Middleware {
 
                 let relative = directory.isEmpty ? name : directory + "/" + name
                 let path = pathInside(full, name)
-                let metadata = try files.metadata(path)
+                guard let metadata = try StaticAssets.target(files, path) else {
+                    continue
+                }
+
                 if metadata.isDirectory {
-                    pending.append(relative)
+                    if !parents.contains(where: { $0.isSameFile(as: metadata) }) {
+                        var chain = parents
+                        chain.append(metadata)
+                        pending.append((relative, chain))
+                    }
+
                     continue
                 }
 
@@ -919,6 +929,20 @@ public final class StaticAssets: Middleware {
         }
 
         return StaticAssets(options, found)
+    }
+
+    /// What is at the path, or at what a link there leads to; none for a link
+    /// that leads to nothing, and for what has gone since it was listed.
+    static fn target(_ files: any FileSystem, _ path: String) throws(IoError) -> FileMetadata? {
+        do {
+            return try files.metadata(path)
+        } catch {
+            guard let entry = try? files.metadata(path, followLinks: false), !entry.isSymlink else {
+                return none
+            }
+
+            throw error
+        }
     }
 
     /// The media type a file of the name is served with; none where it is not.

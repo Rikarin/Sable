@@ -5758,6 +5758,15 @@ hides none. So an error found on SIL is looked for again with the program
 lowered as it is and nothing known: what is said is what a check of the whole
 says.
 
+`sable check` checks the members of a workspace that do not depend on each other
+at once (`MemberRuns`, #6669), each on one thread, where one that is checked
+alone has those of `-j`: up to four, and no more together than the files of the
+heaviest member and its dependencies take, or 4 MB, so that the peak of a check
+stays about that of its largest member. Each starts after the members it depends
+on have ended, with what they found. The generators run on one thread. What is
+said is in the members' order for any `-j`; with `-v` or `--message-format json`,
+whose steps are told as they are taken, the members are checked one by one.
+
 A build only checks a member that is a library, with its files and its
 dependencies' alone. `sable check` writes the answer of that beside its own
 (`PackageBuilder.libraryAnswer`), as it checked the same files, together with

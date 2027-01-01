@@ -1,0 +1,324 @@
+module Main
+
+// The members of a workspace checked for 'sable check' (PackageBuilder.check):
+// each after those it depends on, and those that do not depend on each other
+// at once, each on a thread of its own (#6669). What they say is said in the
+// order they are in, whichever ends first.
+//
+// The thread that runs the command runs the generators, which write files
+// that several members have, and keeps what is known of the packages
+// (MemberChecks): a check is given a copy of that, and what it learned is
+// taken in once it has ended.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+
+/// What the check of a member has to say.
+struct MemberSaid {
+    let member: LocalPackage
+
+    /// What its generators said, which is written as it is.
+    var generatedErrors: String[] = []
+    var generatedWarnings: String[] = []
+    var errors: String[] = []
+    var warnings: String[] = []
+    var hasNoSources: Bool = false
+
+    /// What kept it from being checked, which ends the command.
+    var problem: PackageError? = none
+}
+
+/// A member to check: what its generators made, and what its check goes by,
+/// which is its own.
+final class MemberRun {
+    let member: LocalPackage
+    let generated: GeneratedSources
+    let tests: TestsMade?
+    let graph: PackageGraph
+    let checks: MemberChecks
+    let timings: BuildTimings?
+    var said: MemberSaid
+
+    init(_ member: LocalPackage, _ generated: GeneratedSources, _ tests: TestsMade?, _ graph: PackageGraph, _ checks: MemberChecks, _ timings: BuildTimings?) {
+        self.member = member
+        self.generated = generated
+        self.tests = tests
+        self.graph = graph
+        self.checks = checks
+        self.timings = timings
+        self.said = MemberSaid(member: member)
+    }
+}
+
+final class MemberRuns {
+    let workspace: Workspace
+    let graph: PackageGraph
+    let checks: MemberChecks
+    let request: BuildRequest
+    let denied: (member: String, errors: String[])[]
+    let deniesReflection: Bool
+    let timings: BuildTimings?
+
+    init(_ workspace: Workspace, _ graph: PackageGraph, _ checks: MemberChecks, _ request: BuildRequest, denied: (member: String, errors: String[])[], deniesReflection: Bool, _ timings: BuildTimings?) {
+        self.workspace = workspace
+        self.graph = graph
+        self.checks = checks
+        self.request = request
+        self.denied = denied
+        self.deniesReflection = deniesReflection
+        self.timings = timings
+    }
+
+    /// How many members are checked at once: as many as '-j' says, or there
+    /// are cores, up to four; and one where each step of the check is said
+    /// as it is taken ('-v', JSON messages), which is of the member at hand.
+    static var most: Int {
+        get {
+            let steps = BuildSteps.current
+            if steps.isShown && (steps.writesLines || steps.writesMessages) {
+                return 1
+            }
+
+            return (GlobalOptions.current.jobs ?? Thread.availableParallelism).min(other: 4)
+        }
+    }
+
+    /// What the files of the members being checked may weigh together, in
+    /// bytes: no more than the heaviest member does, whose check by itself
+    /// takes as much memory as it does however the others are run, and at
+    /// least this.
+    static var leastBudget: Int => 4_000_000
+
+    /// What a check weighs whatever its member: the standard library's part
+    /// of it, as files' bytes.
+    static var ofEach: Int => 1_000_000
+
+    /// Checks the members, 'selected' in an order that has each after those
+    /// it depends on, and hands 'say' what each has to say, in that order.
+    fn run(_ selected: LocalPackage[], _ say: (MemberSaid) throws(PackageError) -> ()) throws(PackageError) {
+        let most = selected.count < 2 ? 1 : MemberRuns.most
+        if most < 2 {
+            for member in selected {
+                status(member)
+                let plan = BuildSteps.current.program()
+                defer {
+                    plan.close()
+                }
+
+                graph.reads = checks.reads
+                let run = begin(member, graph, checks, timings)
+                MemberRuns.check(run, workspace, request, deniesReflection: deniesReflection)
+                checks.checked(member.name)
+                try say(run.said)
+            }
+
+            return
+        }
+
+        try runTogether(selected, most, say)
+    }
+
+    private fn status(_ member: LocalPackage) {
+        BuildSteps.current.of(member.name)
+        GlobalOptions.status("    Checking \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
+    }
+
+    /// Runs the generators for a member, and its tests', which its check
+    /// then goes by with 'graph' and 'checks'.
+    private fn begin(_ member: LocalPackage, _ graph: PackageGraph, _ checks: MemberChecks, _ timings: BuildTimings?) -> MemberRun {
+        let generated = PackageGenerators.run(self.graph, member.name, optimize: false, timings: self.timings, checkingOwn: true)
+        let isWrong = !generated.errors.isEmpty
+        let tests = isWrong || request.bin != none ? none : PackageBuilder.testsMade(self.graph, member, generated, self.timings)
+        let run = MemberRun(member, generated, tests, graph, checks, timings)
+        run.said.generatedErrors = generated.errors
+        run.said.generatedWarnings = generated.warnings
+        run.said.errors = isWrong ? [] : denied.first(where: { $0.member == member.name })?.errors ?? []
+        return run
+    }
+
+    /// Checks a member whose generators found nothing wrong.
+    private static fn check(_ run: MemberRun, _ workspace: Workspace, _ request: BuildRequest, deniesReflection: Bool) {
+        if !run.said.generatedErrors.isEmpty {
+            return
+        }
+
+        do {
+            try MemberRuns.checked(run, workspace, request, deniesReflection: deniesReflection)
+        } catch {
+            run.said.problem = error
+        }
+    }
+
+    private static fn checked(_ run: MemberRun, _ workspace: Workspace, _ request: BuildRequest, deniesReflection: Bool) throws(PackageError) {
+        let (graph, member, generated) = (run.graph, run.member, run.generated)
+        let bins = member.bins.filter { request.bin == none || $0.name == request.bin }
+        run.said.errors.append(contentsOf: try PackageBuilder.tiersBroken(graph, member, generated))
+        var found: String[] = []
+        if request.bin == none {
+            let check = try PackageBuilder.checkMember(workspace, graph, member, generated, run.timings, made: run.tests, checks: run.checks)
+            run.said.hasNoSources = check.hasNoSources
+            (found, run.said.warnings) = check.said
+        } else {
+            (found, run.said.warnings) = try PackageBuilder.checkBinaries(graph, member, bins, generated, run.timings)
+        }
+
+        run.said.errors.append(contentsOf: found)
+        if !found.isEmpty {
+            return
+        }
+
+        for bin in bins {
+            if let problem = Pipeline.startless(try PackageBuilder.program(graph, member.name, bin, generated, deferred: true), bin.name) {
+                run.said.errors.append(problem)
+            }
+        }
+
+        if deniesReflection {
+            run.said.errors.append(contentsOf: try PackageBuilder.reflectionDenied(graph, member, bins, generated, withLibrary: request.bin == none))
+        }
+    }
+
+    // =========================================================================
+    // Several at once
+    // =========================================================================
+
+    /// What a member's check may hold at once, by the bytes of its files and
+    /// of those of the packages it depends on, whose sizes 'sizes' keeps.
+    private fn weight(_ member: LocalPackage, _ sizes: inout Dictionary<String, Int>) -> Int {
+        var bytes = MemberRuns.ofEach
+        for pkg in graph.closure(member.name, dev: true) {
+            if pkg.name == member.name {
+                bytes += size(pkg, member)
+            } else if let known = sizes[pkg.name] {
+                bytes += known
+            } else {
+                let found = size(pkg, member)
+                sizes[pkg.name] = found
+                bytes += found
+            }
+        }
+
+        return bytes
+    }
+
+    private fn size(_ pkg: ResolvedPackage, _ member: LocalPackage) -> Int {
+        return PackageGenerators.paths(graph, pkg, member.name, true).reduce(0) { bytes, path in
+            bytes + ((try? File.metadata(path))?.size ?? 0)
+        }
+    }
+
+    private fn runTogether(_ selected: LocalPackage[], _ most: Int, _ say: (MemberSaid) throws(PackageError) -> ()) throws(PackageError) {
+        var sizes: Dictionary<String, Int> = [:]
+        var weights: Int[] = []
+        for member in selected {
+            weights.append(weight(member, &sizes))
+        }
+
+        let budget = weights.reduce(MemberRuns.leastBudget, { $0.max(other: $1) })
+
+        // The selected members each waits for.
+        let names = Set(selected.map { $0.name })
+        let after = selected.map { member in
+            Set(graph.closure(member.name, dev: true).map({ $0.name }).filter({ $0 != member.name && names.contains($0) }))
+        }
+
+        let width = TypeLayout.pointerBytes
+        let ends = Mutex<Int[]>([])
+        let signal = Condition()
+        var running: Dictionary<Int, (run: Mutex<MemberRun?>, thread: JoinHandle<Void, Never>, plan: ProgramPlan)> = [:]
+        var waiting = (0..<selected.count).toArray()
+        var done = Set<String>()
+        var said: Dictionary<Int, MemberSaid> = [:]
+        var next = 0
+        var problem: PackageError? = none
+        if !selected.isEmpty {
+            status(selected[0])
+        }
+
+        while next < selected.count && problem == none || !running.isEmpty {
+            // As many as may go on beside those that do.
+            while problem == none && running.count < most,
+                let at = waiting.firstIndex(where: { i in
+                    after[i].isSubset(of: done) && (running.isEmpty || running.keys.reduce(weights[i], { $0 + weights[$1] }) <= budget)
+                }) {
+                let i = waiting.remove(at: at)
+                let plan = BuildSteps.current.program()
+                graph.reads = checks.reads
+                let own = checks.copy(graph.copy())
+                let run = begin(selected[i], own.graph, own, timings == none ? none : BuildTimings())
+                own.reads.take(checks.reads)
+
+                // Beside others it has one thread: a second for its lints, or
+                // for its modules, would declare the program once more.
+                let isAlone = running.isEmpty && !waiting.contains(where: { after[$0].isSubset(of: done) && weights[$0] + weights[i] <= budget })
+                let share = isAlone ? 0 : 1
+                let (workspace, request, denies) = (self.workspace, self.request, deniesReflection)
+
+                // All that it changes is its own; the rest is only read.
+                let input = Mutex<(run: MemberRun, workspace: Workspace, request: BuildRequest)?>(unsafe { (run: run, workspace: workspace, request: request) })
+                let output = Mutex<MemberRun?>(none)
+                let thread = Thread.spawn(name: "sable-member", stackSize: Compilation.stackSize) {
+                    TypeLayout.pointerBytes = width
+                    GlobalOptions.share.value = share
+                    let given = input.withLock({ held in
+                        let taken = held
+                        held = none
+                        return taken
+                    })!
+
+                    MemberRuns.check(given.run, given.workspace, given.request, deniesReflection: denies)
+                    let ended = given.run
+                    unsafe {
+                        output.withLock { $0 = ended }
+                    }
+
+                    ends.withLock { $0.append(i) }
+                    signal.notifyAll()
+                }
+
+                running[i] = (run: output, thread: thread, plan: plan)
+            }
+
+            let ended = ends.withLock(when: signal, { !$0.isEmpty }) { held in
+                let all = held
+                held = []
+                return all
+            }
+
+            for i in ended {
+                let (output, thread, plan) = running.remove(i)!
+                thread.join()
+                plan.close()
+                let run = unsafe {
+                    output.withLock({ $0! })
+                }
+
+                checks.take(run.checks)
+                checks.checked(run.member.name)
+                timings?.add(run.timings)
+                done.insert(run.member.name)
+                said[i] = run.said
+            }
+
+            while problem == none, let ready = said.remove(next) {
+                do {
+                    try say(ready)
+                } catch {
+                    problem = error
+                }
+
+                next += 1
+                if problem == none && next < selected.count {
+                    status(selected[next])
+                }
+            }
+        }
+
+        if let found = problem {
+            throw found
+        }
+    }
+}

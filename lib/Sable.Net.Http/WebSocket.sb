@@ -857,33 +857,86 @@ public final class WebSocket {
         }
     }
 
+    /// What a server answers a request over HTTP/1.1 whose handshake `accept`
+    /// refuses; none for one it takes (RFC 6455 §4.2.1, §4.2.2): 426 with the
+    /// version there is, `Sec-WebSocket-Version: 13`, for one of another
+    /// version, 426 for one that is not for a WebSocket, and 400 for one
+    /// without a `Sec-WebSocket-Key`, or whose key is not 16 bytes in base64.
+    /// Asked before the connection is taken over, the answer is one like any
+    /// other, which middleware sees.
+    ///
+    /// ```sable
+    /// var headers = HttpHeaders([HttpField("Upgrade", "websocket"), HttpField("Connection", "Upgrade")])
+    /// headers["Sec-WebSocket-Key"] = "dGhlIHNhbXBsZSBub25jZQ=="
+    /// headers["Sec-WebSocket-Version"] = "8"
+    /// let answer = WebSocket.refusal(.get, headers)!
+    /// assert(answer.status == .upgradeRequired && answer.headers["Sec-WebSocket-Version"] == "13")
+    /// headers["Sec-WebSocket-Version"] = "13"
+    /// assert(WebSocket.refusal(.get, headers) == none)
+    /// ```
+    public static fn refusal(_ method: HttpMethod, _ headers: HttpHeaders) -> HttpResponse? {
+        guard let (status, _) = WebSocket.fault(method, headers) else {
+            return none
+        }
+
+        var fields = HttpHeaders([HttpField("Content-Length", "0")])
+        if status == .upgradeRequired {
+            // A 426 says to what (RFC 9110 §15.5.22).
+            fields.add("Upgrade", "websocket")
+            fields.add("Sec-WebSocket-Version", "13")
+        }
+
+        return HttpResponse(status, headers: fields)
+    }
+
+    /// Why a handshake over HTTP/1.1 is refused, and with which status; none
+    /// if it is not.
+    static fn fault(_ method: HttpMethod, _ headers: HttpHeaders) -> (HttpStatus, String)? {
+        if method != .get || !headers.hasToken("websocket", in: "Upgrade") || !headers.hasToken("upgrade", in: "Connection") {
+            return (.upgradeRequired, "the request is not for a WebSocket")
+        }
+
+        // First of these: a client of another version may have no key either.
+        let version = headers["Sec-WebSocket-Version"]
+        if version != none && version != "13" {
+            return (.upgradeRequired, "the request's Sec-WebSocket-Version is not 13")
+        }
+
+        guard let key = headers["Sec-WebSocket-Key"] else {
+            return (.badRequest, "the request has no Sec-WebSocket-Key")
+        }
+
+        if version == none {
+            return (.upgradeRequired, "the request's Sec-WebSocket-Version is not 13")
+        }
+
+        if key.utf8Count != 24 || (try? Base64.decode(key))?.count != 16 {
+            return (.badRequest, "the request's Sec-WebSocket-Key is not 16 bytes in base64")
+        }
+
+        return none
+    }
+
     /// The server's end of a WebSocket a client asked for: the request's
     /// head was read off the reader, and its 101 is written to the writer.
     /// What is agreed is as `agree` says. `InvalidRequest` if the request is
-    /// not a WebSocket's: the server answers it with a 400 of its own.
+    /// one `refusal` has an answer for, which the server is to send: nothing
+    /// was written.
     ///
     /// 'ending' is called once the WebSocket is done with the connection.
     public static fn accept(
         _ head: Http1RequestHead, reader: Http1Reader, writer: any AsyncWriter, subprotocols: String[:] = [], compression: Bool = false,
         maxMessageSize: Int = 16 << 20, headers extra: HttpHeaders = HttpHeaders(), ending: @escaping @Sendable () -> () = { }
     ) async throws(HttpError) -> WebSocket {
-        guard let key = head.headers["Sec-WebSocket-Key"] else {
-            throw .InvalidRequest("the request has no Sec-WebSocket-Key")
-        }
-
-        if head.method != .get || !head.headers.hasToken("websocket", in: "Upgrade") || !head.headers.hasToken("upgrade", in: "Connection") {
-            throw .InvalidRequest("the request is not for a WebSocket")
-        }
-
-        if head.headers["Sec-WebSocket-Version"] != "13" {
-            throw .InvalidRequest("the request's Sec-WebSocket-Version is not 13")
+        if let (_, why) = WebSocket.fault(head.method, head.headers) {
+            throw .InvalidRequest(why)
         }
 
         let agreed = WebSocket.agree(head.headers, subprotocols: subprotocols, compression: compression)
         var headers = HttpHeaders()
         headers.add("Upgrade", "websocket")
         headers.add("Connection", "Upgrade")
-        headers.add("Sec-WebSocket-Accept", WebSocket.acceptKey(key))
+        headers.add("Sec-WebSocket-Accept", WebSocket.acceptKey(head.headers["Sec-WebSocket-Key"]!))
         headers.append(contentsOf: agreed.headers)
         headers.append(contentsOf: extra)
         let bytes = try Http1.responseHead(Http1ResponseHead(.switchingProtocols, headers: headers))

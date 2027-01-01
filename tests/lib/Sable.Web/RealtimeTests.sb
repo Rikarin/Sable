@@ -971,3 +971,41 @@ fn aQuietStreamEndsWithItsClient() async throws {
     expect(await over.receive() == true)
     await served.stop()
 }
+
+/// RFC 6455 §4.2.2, over HTTP/1.1 and HTTP/2: what is refused is an answer as
+/// any other, which the middleware is told.
+@test(timeout: .seconds(60))
+fn aHandshakeThatIsNotRightIsAnsweredBeforeTheUpgrade() async throws {
+    let app = WebApplication()
+    let told: Mutex<Int[]> = Mutex([])
+    app.use { context, next in
+        let response = try await next.run(context)
+        told.withLock { $0.append(response.status.code) }
+        return response
+    }
+
+    app.webSocket("/chat") { _, _ in }
+    let served = await serve(app)
+    for (fields, status) in [
+        ("Sec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", 426), ("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: x", 400),
+    ] {
+        let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: served.port))
+        try await stream.write("GET /chat HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\(fields)\r\n\r\n".utf8Bytes())
+        let head = try await Http1Reader(stream).readResponseHead()
+        expect(head.status.code == status && head.headers["Sec-WebSocket-Version"] == (status == 426 ? "13" : none))
+        expect(head.headers["Upgrade"] == (status == 426 ? "websocket" : none))
+        stream.close()
+    }
+
+    let http2 = try await RawH2.connect(served.port)
+    let fields = HttpHeaders([
+        HttpField(":method", "CONNECT"), HttpField(":protocol", "websocket"), HttpField(":scheme", "http"), HttpField(":path", "/chat"),
+        HttpField(":authority", "a"), HttpField("sec-websocket-version", "8"),
+    ])
+    try await http2.send(Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: http2.encoder.encode(fields)))
+    let (_, answer) = try require(try await http2.next(1))
+    expect(answer[":status"] == "400" && answer["sec-websocket-version"] == "13")
+    http2.stream.close()
+    await served.stop()
+    expect(told.withLock { $0 } == [426, 400, 400])
+}

@@ -13,7 +13,9 @@
 of it: the metrics and names, the glyph of each character the cmap maps, the
 advance and outline of every glyph, and every pair of the `kern` table; each
 must be what the reader below reads. A font Sable refuses must be one the
-reader refuses too, or one it says is unsupported (CFF2 outlines).
+reader refuses too, or one it says is unsupported (CFF2 outlines). A font
+whose glyphs are color bitmaps alone (CBDT and CBLC, or sbix) has no
+outlines, and the rest of it is compared as any other's.
 
 `subsets` asks Sable for subsets of each font (every glyph, and every 7th
 with its ids retained and numbered anew, with a cmap, of CFF as OpenType),
@@ -97,7 +99,9 @@ class Font:
                 raise Bad(f"no {need}")
         if self.cff and "CFF " not in self.tables:
             raise Bad("no CFF table (CFF2 is not read)")
-        if not self.cff:
+        # Glyphs that are bitmaps alone need no outlines.
+        self.bitmaps = not self.cff and "glyf" not in self.tables and ("CBLC" in self.tables or "sbix" in self.tables)
+        if not self.cff and not self.bitmaps:
             for need in ("loca", "glyf"):
                 if need not in self.tables:
                     raise Bad(f"no {need}")
@@ -123,7 +127,7 @@ class Font:
         self.charstrings = None
         if self.cff:
             self.charstrings = cfflib.Cff(self.table("CFF "), self.glyph_count)
-        else:
+        elif not self.bitmaps:
             self.read_loca()
         self.cmap = self.read_cmap()
         self.kern = self.read_kern()
@@ -435,6 +439,8 @@ class Font:
         if self.charstrings:
             return self.charstrings.outline(glyph)
         path = []
+        if self.bitmaps:
+            return path
         for contour in self.points(glyph):
             path.extend(elements(contour))
         return path
@@ -569,6 +575,8 @@ def describe(font):
 # Subsetting: the glyphs the text needs, numbered anew.
 
 def subset(font, text, family=None):
+    if font.bitmaps:
+        raise Bad("no outlines to make a subset of")
     keep = [0]
     for ch in text:
         g = font.cmap.get(ord(ch))

@@ -4819,6 +4819,9 @@ prebuilt and never written (`tools/release/package.sh`), so a first build
 on a fresh machine compiles only the program, and the modules it reaches
 that Sable.Core does not, each once for all that come after: with Sable.IO
 five modules, 16 seconds in a dev build and 12 in a release one at `-j 2`.
+What is wrong in the program is said before any module is compiled for it.
+Each module is kept as soon as it is made, so a build that is stopped leaves
+the next one less to do.
 (All of the modules are 1.2 GB for the two profiles, 0.4 compressed; those
 five 60 and 21 MB, Sable.Core 19 and 6.) The release
 profile's is `-O3` with ThinLTO, which is what a package's release build is

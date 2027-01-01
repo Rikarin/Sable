@@ -347,3 +347,29 @@ fn aHandlerKeepsTheChallengesOfTheOriginsAskedLast() async throws {
     _ = try await client.get("https://h1.test/")
     expect(log.withLock { $0 } == ["h0.test h0.test 00000003", "h1.test - -", "h1.test h1.test 00000001"])
 }
+
+/// RFC 7616 §3.4.2: a server that keeps the session's key, made of the first
+/// request's client nonce, takes the later ones too.
+@test(arguments: [("SHA-256-sess", "qop=\"auth\", "), ("MD5-sess", "qop=\"auth\", "), ("SHA-256-sess", ""), ("SHA-256", "qop=\"auth\", ")])
+fn aSessionKeepsItsClientNonce(_ algorithm: String, _ qop: String) async throws {
+    let log: Mutex<String[]> = Mutex([])
+    let fake = hostsOfTheirOwnNonces("\(qop)algorithm=\(algorithm)", log)
+    let client = HttpClient(DigestAuthHandler(fake, user: "u", password: "p"))
+    for _ in 0..<3 {
+        _ = try await client.get("https://a.test/x")
+    }
+
+    let hash = { (text: String) in algorithm.hasPrefix("MD5") ? "\(Insecure.Md5.hash(utf8: text))" : "\(Sha256.hash(utf8: text))" }
+    let sent = fake.requests.dropFirst(1).map { $0.headers.authorization! }.toArray()
+    let first = try require(sent[0].parameter("cnonce"))
+    let isSession = algorithm.hasSuffix("-sess")
+    let key = isSession ? hash(hash("u:r:p") + ":a.test:" + first) : hash("u:r:p")
+    expect(sent.count == 3)
+    for (i, each) in sent.enumerated() {
+        let cnonce = try require(each.parameter("cnonce"))
+        expect((cnonce == first) == (isSession || i == 0))
+        let middle = qop.isEmpty ? ":a.test:" : ":a.test:0000000\(i + 1):\(cnonce):auth:"
+        expect(each.parameter("response") == hash(key + middle + hash("GET:/x")))
+        expect((each.parameter("nc") == none) == qop.isEmpty)
+    }
+}

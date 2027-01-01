@@ -167,7 +167,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         get {
             var statistics = CacheStatistics()
             statistics.count = at(wordCount)
-            statistics.size = at(wordSize)
+            statistics.size = at(wordCarried) > 0 ? .max : at(wordSize)
             statistics.evictions = at(wordEvictions)
             return statistics
         }
@@ -542,6 +542,26 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
+    // The sizes of a list's entries so much more, or less: no more than an Int
+    // holds, as no more than the capacity. Where there is none no list's are
+    // asked for, and all together may come to more: `wordSize` is what is over
+    // `wordCarried` times as much as one holds, and one more.
+    @inline(always)
+    fn occupy(_ list: Int, _ change: Int) {
+        if whole != .max {
+            setRing(list, ringUsed, used(list) + change)
+            add(wordSize, change)
+            return
+        }
+
+        let sum = at(wordSize) &+ change
+        if sum < 0 {
+            add(wordCarried, change > 0 ? 1 : -1)
+        }
+
+        put(wordSize, sum & .max)
+    }
+
     // Into a list, for the hand to come to last: where it let one go last,
     // right behind it, else at the end of the ring, which grows, or loses its
     // holes first where they are most of it. Another hole, of one that was
@@ -579,8 +599,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         let size = CacheStore.word(node, nodeSize)
-        setRing(list, ringUsed, used(list) + size)
-        add(wordSize, size)
+        occupy(list, size)
         if isLarge(size) {
             add(wordLarge, size)
         }
@@ -600,8 +619,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         let size = CacheStore.word(node, nodeSize)
-        setRing(list, ringUsed, used(list) - size)
-        add(wordSize, -size)
+        occupy(list, -size)
         if isLarge(size) {
             add(wordLarge, -size)
         }
@@ -787,7 +805,15 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let deadline = options.expiresAfter.map { now.saturatingAdd($0) } ?? Duration.max
         let sliding = options.sliding ?? Duration.max
         let made = makeNode(key, value, hash, size, deadline.totalNanoseconds, sliding.totalNanoseconds, now.totalNanoseconds)
-        let (i, old, _) = probe(key, hash)
+        var (i, old, _) = probe(key, hash)
+        let difference = old == 0 ? 0 : size - CacheStore.word(old, nodeSize)
+        if difference > 0 && whole != .max && difference > Int.max - at(wordSize) {
+            // More than an Int holds, with what it is to let go of after: it
+            // comes as one new to the cache does, which makes room first.
+            drop(old, CacheStore.isExpired(old, now) ? .Expired : .Replaced)
+            old = 0
+        }
+
         if old != 0 {
             let hasExpired = CacheStore.isExpired(old, now)
             if hasExpired {
@@ -804,17 +830,18 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
             // In the old one's place, and as lately used as a read makes it.
             let list = CacheStore.word(old, nodeList)
-            let before = CacheStore.word(old, nodeSize)
-            let difference = size - before
-            add(wordLarge, (isLarge(size) ? size : 0) - (isLarge(before) ? before : 0))
             CacheStore.setWord(made, nodeAccessed, 1)
             setNode(list, CacheStore.word(old, nodePlace), made)
             if list == 1 {
                 due(made)
             }
 
-            setRing(list, ringUsed, used(list) + difference)
-            add(wordSize, difference)
+            if difference != 0 {
+                let before = size - difference
+                add(wordLarge, (isLarge(size) ? size : 0) - (isLarge(before) ? before : 0))
+                occupy(list, difference)
+            }
+
             publish(i, made)
             retire(old)
         } else {
@@ -824,11 +851,17 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             if eviction == .Lru {
                 makeRoom(size, &chances, now)
             } else {
-                while used(0) > 0 && used(0) + size > windowCapacity() {
+                while used(0) > 0 && size > windowCapacity() - used(0) {
                     let candidate = atHand(0)
                     passed(0)
                     unplace(candidate)
                     admit(candidate, size, &chances, now)
+                }
+
+                // `enforce` makes the rest, where an Int holds the sizes of
+                // those to go too.
+                if size > Int.max - at(wordSize) && whole != .max {
+                    makeMainRoom(size, &chances, now)
                 }
             }
 
@@ -974,7 +1007,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // Under an LRU cache's capacity, with room for so much more.
     fn makeRoom(_ room: Int, _ chances: inout Int, _ now: Duration) {
-        while used(1) > 0 && used(1) + room > capacity() {
+        while used(1) > 0 && room > capacity() - used(1) {
             let victim = atHand(1)
             if !expired(victim, now) && !weightless(victim) && !spared(victim, &chances) {
                 passed(1)
@@ -1259,7 +1292,15 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         // An entry of the main list set again larger makes room in it.
-        while used(1) > 0 && used(0) + used(1) > capacity() {
+        if used(0) + used(1) > capacity() {
+            makeMainRoom(0, &chances, now)
+        }
+    }
+
+    // Under a W-TinyLFU cache's capacity, with room for so much more, its main
+    // list's entries let go of whatever is asked for.
+    fn makeMainRoom(_ room: Int, _ chances: inout Int, _ now: Duration) {
+        while used(1) > 0 && room > capacity() - used(0) - used(1) {
             let victim = atHand(1)
             if !expired(victim, now) && !weightless(victim) && !spared(victim, &chances) {
                 passed(1)
@@ -1291,7 +1332,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         let wanted = sketch!.frequency(CacheStore.word(candidate, nodeHash))
-        while used(1) > 0 && used(1) + size > room {
+        while used(1) > 0 && size > room - used(1) {
             let victim = atHand(1)
             if expired(victim, now) || weightless(victim) || spared(victim, &chances) {
                 continue
@@ -1313,7 +1354,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     // What it is owed: its share, and the entries larger than that.
     fn owed() -> Int {
-        return share + at(wordLarge)
+        return share.saturatingAdd(at(wordLarge))
     }
 
     // Whether an entry of the size fits in the cache, and is to have room of
@@ -1562,7 +1603,8 @@ const quietTries = 4
 // written without the lock, where the main list was last looked over for
 // what has expired, how much its entries may come to and what the large
 // ones do, when the first of them may expire, and the first of
-// those looked over so far, and the window's ring.
+// those looked over so far, how often the sizes of a cache without a capacity
+// came to more than an Int holds (`occupy`), and the window's ring.
 const wordTable = 0
 const wordTombstones = 1
 const wordCount = 2
@@ -1580,6 +1622,7 @@ const wordRoom = 19
 const wordLarge = 20
 const wordDue = 21
 const wordDueNext = 22
+const wordCarried = 23
 const wordWindowRing = 24
 const wordWrites = 31
 

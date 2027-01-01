@@ -1,7 +1,9 @@
 module Sable.Concurrency
 
-// A lock that guards a value owns it, in raw memory of its own, and hands
-// it out only while held: there is no way to the value without the lock.
+// A lock that guards a value owns it, in raw memory, and hands it out only
+// while held: there is no way to the value without the lock. A value small
+// enough is in the room before the lock (Runtime.lockRoom), on the cache line
+// whoever takes the lock has already; a larger one has memory of its own.
 // The value is made shareable as it goes in (Runtime.share), its objects
 // counted atomically, since every thread holding the lock reaches them.
 // A thread that waits blocks, as .NET's Monitor and Rust's Mutex do; a
@@ -27,10 +29,13 @@ public final class Mutex<Value> {
         lock = Runtime.lockNew()
         Runtime.share(value)
         unsafe {
-            cell = .allocate(count: 1)
+            cell = Mutex.isInRoom ? RawPtr(address: lock - Runtime.lockRoom) : .allocate(count: 1)
             cell.initialize(to: value)
         }
     }
+
+    // Whether the value is in the room before the lock.
+    static var isInRoom: Bool => MemoryLayout<Value>.size <= Runtime.lockRoom && MemoryLayout<Value>.alignment <= MemoryLayout<Int>.alignment
 
     deinit {
         // Held still, a panic in what had it was caught (Task.catchingPanic),
@@ -42,7 +47,9 @@ public final class Mutex<Value> {
         Runtime.lockRelease(lock)
         unsafe {
             cell.deinitialize()
-            cell.deallocate()
+            if !Mutex.isInRoom {
+                cell.deallocate()
+            }
         }
 
         Runtime.lockFree(lock)

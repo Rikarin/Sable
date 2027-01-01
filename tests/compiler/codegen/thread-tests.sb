@@ -499,3 +499,58 @@ fn main() {
         print(everywhere.withValue(8) { TaskLocals.capture() }.run { everywhere.value })
     }
 }
+//=== a-lock-takes-a-small-block-of-its-own-and-a-small-value-is-in-it
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: stdout
+//@ stderr: none
+// (#1851) What a lock takes besides its object, counted: one block of raw
+// memory, of 128 bytes for a mutex with a small value, however many there are,
+// and no two locks on one run of 128 bytes.
+module Main
+
+import Sable.Concurrency
+
+@extern("c", "sable_memory_statistic")
+unsafe fn statistic(_ which: Int) -> Int
+
+// Blocks and bytes of raw memory so far.
+fn native() -> (Int, Int) {
+    unsafe {
+        return (statistic(8), statistic(9))
+    }
+}
+
+struct Wide {
+    var a = 0
+    var b = 0
+    var c = 0
+    var d = 0
+}
+
+fn main() {
+    let (blocks, bytes) = native()
+    let small = (0..<100).map { Mutex($0) }
+    let (blocks2, bytes2) = native()
+    print("a small value: \((blocks2 - blocks) / 100) block, \((bytes2 - bytes) / 100) bytes")
+    let text = (0..<100).map { Mutex("\($0)") }
+    let (blocks3, bytes3) = native()
+    print("a string: \((blocks3 - blocks2) / 100) block, \((bytes3 - bytes2) / 100) bytes")
+    let wide = (0..<100).map { _ in Mutex(Wide()) }
+    print("a large value: \((native().0 - blocks3) / 100) blocks")
+
+    var lines: [Int: Int] = [:]
+    for _ in 0..<1000 {
+        let lock = Runtime.lockNew()
+        let start = lock - Runtime.lockRoom
+        lines[start / 128, default: 0] += start % 128 == 0 ? 1 : 2
+        // Every other one let go of, and its block given to another.
+        if lines.count % 2 == 0 {
+            Runtime.lockFree(lock)
+            lines[start / 128] = 0
+        }
+    }
+
+    print("most on a line: \(lines.values.max()!)")
+    print("\(small.map { $0.withLock { $0 } }.sum()) \(text[7].withLock { $0 }) \(wide[3].withLock { $0.d })")
+}

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Sable.Serialize.Json's JSON Schema against the JSON Schema Test Suite, draft 2020-12.
 
-    python3 -I tools/conformance/jsonschema/run.py <JSON-Schema-Test-Suite> [--optional]
+    python3 -I tools/conformance/jsonschema/run.py <JSON-Schema-Test-Suite> [--optional] [--meta data/openapi]
 
 Each test's data must be valid or not as the suite says, with the suite's
 remotes/ served as http://localhost:1234/. The tests of optional/ — formats
 asserted, ECMA-262's own regular expressions, big numbers — run only with
---optional. The draft's directory is the suite's tests/draft2020-12, or a
+--optional, those of its format/ with formats checked. The draft's directory is the suite's tests/draft2020-12, or a
 draft2020-12 elsewhere in it, and what is in a directory of its own there is
-optional. A test that refers to the draft's meta-schema, which the suite does
-not have, is skipped."""
+optional. The suite does not have the draft's meta-schema, which some tests
+refer to: openapi/fetch.py downloads it, and --meta names the directory it was
+put in. Without that they are skipped."""
 
 import argparse
 import json
@@ -36,6 +37,17 @@ def refers_to_meta(schema):
     return False
 
 
+def meta_of(data):
+    """The draft's meta-schema and its vocabularies, by their '$id's, from what openapi/fetch.py made."""
+    found = {}
+    for path in sorted(data.glob("json-schema*.json")):
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        found[schema["$id"]] = schema
+    if META + "schema" not in found:
+        sys.exit(f"{data} has not the meta-schema: run openapi/fetch.py first")
+    return found
+
+
 def tests_of(data, optional):
     """The files of the draft's tests, each with its name there."""
     # Beside the tests, a directory of that name is of the remotes, or of what a validator prints.
@@ -60,18 +72,21 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=pathlib.Path)
     parser.add_argument("--optional", action="store_true")
+    parser.add_argument("--meta", type=pathlib.Path, help="the directory openapi/fetch.py made")
     arguments = parser.parse_args()
     remotes = remotes_of(arguments.data)
+    if arguments.meta:
+        remotes.update(meta_of(arguments.meta))
     tally = Tally()
     cases = []
     for part, path in tests_of(arguments.data, arguments.optional):
         for group in json.loads(path.read_text(encoding="utf-8")):
             for test in group["tests"]:
-                if refers_to_meta(group["schema"]):
+                if not arguments.meta and refers_to_meta(group["schema"]):
                     tally.skip(part, "need the draft's meta-schema")
                     continue
                 cases.append((part, group, test))
-    requests = [json.dumps(remotes, ensure_ascii=True)] + [json.dumps({"schema": group["schema"], "data": test["data"]}, ensure_ascii=True) for _, group, test in cases]
+    requests = [json.dumps(remotes, ensure_ascii=True)] + [json.dumps({"schema": group["schema"], "data": test["data"], "formats": "format/" in part}, ensure_ascii=True) for part, group, test in cases]
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), requests)[1:]
     for (part, group, test), answer in zip(cases, answers):
         wanted = "valid" if test["valid"] else "invalid"

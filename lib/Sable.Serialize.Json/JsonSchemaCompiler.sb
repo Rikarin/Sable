@@ -66,7 +66,7 @@ struct SchemaRegistry {
                 }
             } else if isSubschemaMapKeyword(m.key) {
                 for entry in withoutRepeated(m.value.members ?? []) {
-                    scan(SchemaTarget { schema: entry.value, base: base, place: at + "/" + escapePointerToken(entry.key) })
+                    scan(SchemaTarget { schema: entry.value, base: base, place: pointerStep(at, entry.key) })
                 }
             }
         }
@@ -99,7 +99,7 @@ struct SchemaRegistry {
                 inner = withoutFragment(resolveUri(inner, id))
             }
 
-            at = SchemaTarget { schema: next, base: inner, place: at.place + "/" + escapePointerToken(token) }
+            at = SchemaTarget { schema: next, base: inner, place: pointerStep(at.place, token) }
         }
 
         return at
@@ -144,6 +144,10 @@ struct SchemaCompiler {
     // schema names has a '$vocabulary' without it.
     var validates = true
 
+    // Whether 'format' is checked: where it was asked for, or that
+    // '$vocabulary' has the vocabulary that says so.
+    var checksFormats: Bool
+
     // The node of the schema at each place, and those whose rules are still
     // to be made.
     var nodes: [String: Int] = [:]
@@ -158,6 +162,10 @@ struct SchemaCompiler {
 
     // The name of the anchor each of 'program.dynamicTargets' is for.
     var dynamicNames: String[] = []
+
+    init(checksFormats: Bool) {
+        self.checksFormats = checksFormats
+    }
 
     mutating fn compile(_ schema: JsonValue, _ documents: [String: JsonValue]) throws(JsonSchemaError) {
         let root = SchemaTarget { schema: schema, base: schemaRootUri, place: "" }
@@ -245,6 +253,8 @@ struct SchemaCompiler {
             let name = m.key.trimmingPrefix("https://").trimmingPrefix(schemaDialect + "vocab/").toString()
             if name == "validation" {
                 validates = true
+            } else if name == "format-assertion" {
+                checksFormats = true
             } else if m.value.bool == true && !["core", "applicator", "unevaluated", "meta-data", "format-annotation", "content"].contains(name) {
                 throw JsonSchemaError(location: "/$schema", reason: "the vocabulary '\(m.key)', which it requires, is not known")
             }
@@ -300,7 +310,7 @@ struct SchemaCompiler {
         var items: SchemaRule? = none
         var properties: SchemaRule? = none
         for m in withoutRepeated(target.schema.members ?? []) {
-            let place = SchemaKeywordPlace { key: m.key, value: m.value, schema: target.schema, base: base, at: target.place + "/" + escapePointerToken(m.key), of: target.place }
+            let place = SchemaKeywordPlace { key: m.key, value: m.value, schema: target.schema, base: base, at: pointerStep(target.place, m.key), of: target.place }
             guard let check = try check(place) else {
                 continue
             }
@@ -341,9 +351,12 @@ struct SchemaCompiler {
                 try checkDialect(k, try k.string())
                 return none
             }
-            case "$id", "$comment", "title", "description", "format", "contentEncoding", "contentMediaType" => {
+            case "$id", "$comment", "title", "description", "contentEncoding", "contentMediaType" => {
                 _ = try k.string()
                 return none
+            }
+            case "format" => {
+                return checksFormats ? SchemaFormat.named(try k.string()).map { .Format(format: $0) } : none
             }
             case "$anchor", "$dynamicAnchor" => {
                 let name = try k.string()
@@ -512,7 +525,7 @@ struct SchemaCompiler {
             case "dependentRequired" => {
                 var all: SchemaDependency[] = []
                 for m in try k.entries() {
-                    all.append(SchemaDependency { name: m.key, needed: try k.strings(m.value, k.at + "/" + escapePointerToken(m.key)) })
+                    all.append(SchemaDependency { name: m.key, needed: try k.strings(m.value, pointerStep(k.at, m.key)) })
                 }
 
                 return .DependentRequired(of: all)
@@ -598,7 +611,7 @@ struct SchemaCompiler {
         var all: Int[] = []
         for m in try k.entries() {
             names.append(m.key)
-            all.append(try node(SchemaTarget { schema: m.value, base: k.base, place: k.at + "/" + escapePointerToken(m.key) }))
+            all.append(try node(SchemaTarget { schema: m.value, base: k.base, place: pointerStep(k.at, m.key) }))
         }
 
         return SchemaMembers(names, all)
@@ -607,7 +620,7 @@ struct SchemaCompiler {
     mutating fn patterns(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> SchemaPattern[] {
         var all: SchemaPattern[] = []
         for m in try k.entries() {
-            let place = k.at + "/" + escapePointerToken(m.key)
+            let place = pointerStep(k.at, m.key)
             all.append(SchemaPattern { pattern: m.key, regex: try regex(m.key, place), node: try node(SchemaTarget { schema: m.value, base: k.base, place: place }) })
         }
 

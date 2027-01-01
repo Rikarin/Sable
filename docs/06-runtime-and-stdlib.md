@@ -8917,8 +8917,9 @@ actor or the task that started them may start or run any.
   shared as a task's is. `Thread.current` (`id`, `name`: the main thread's is
   `main`, a worker's `sable-worker-N`), `sleep`, `yield`, `park` and `unpark`
   (one token a thread), `availableParallelism`: the processors the process is
-  bound to and, on Linux, its control groups' quota rounded up, which is also
-  how many workers the pool has. A stack is at least 256 KiB; a priority is a
+  bound to and the time it may have of them rounded up, by its control groups'
+  quota on Linux and the cap of its job object's CPU rate on Windows, which is
+  also how many workers the pool has. A stack is at least 256 KiB; a priority is a
   hint (a quality-of-service class on Apple's systems, a nice value on Linux),
   which `Thread.setPriority` gives the calling thread too (below).
 - **Topology and placement** (runtime/topology.c). `ProcessorTopology.current`

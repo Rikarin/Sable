@@ -1199,15 +1199,41 @@ static bool topology_read(Topology *topology) {
     return topology->count > 0;
 }
 
-// Those the process is bound to, where it is of one group of processors.
+// How many processors' time the job object the process is in may have, rounded
+// up: its CPU rate's hard cap or its most, in hundredths of a percent of all
+// there are; 0 where it has neither, as where its share is a weight. Of jobs in
+// one another it is the innermost's, the only one a process is told of.
+static DWORD job_limit(DWORD all) {
+    // JOBOBJECT_CPU_RATE_CONTROL_INFORMATION and its flags, which headers for
+    // an older Windows lack: a union of a rate and two halves, the most above.
+    enum { RATE_ENABLE = 0x1, RATE_HARD_CAP = 0x4, RATE_MIN_MAX = 0x10, WHOLE = 10000 };
+    struct {
+        DWORD flags;
+        DWORD rate;
+    } control = { 0, 0 };
+    if (!QueryInformationJobObject(NULL, (JOBOBJECTINFOCLASS)15, &control, sizeof control, NULL) || !(control.flags & RATE_ENABLE)) {
+        return 0;
+    }
+
+    DWORD rate = control.flags & RATE_HARD_CAP ? control.rate : control.flags & RATE_MIN_MAX ? control.rate >> 16 : 0;
+    return rate == 0 || rate >= WHOLE ? 0 : (DWORD)(((uint64_t)rate * all + WHOLE - 1) / WHOLE);
+}
+
+// Those the process is bound to, where it is of one group of processors, and no
+// more than its job object has the time of.
 static int processor_count(void) {
     DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    DWORD limit = job_limit(count);
     DWORD_PTR mine = 0, all = 0;
     if (count <= 64 && GetProcessAffinityMask(GetCurrentProcess(), &mine, &all) && mine != 0) {
         count = 0;
         for (; mine != 0; mine &= mine - 1) {
             count++;
         }
+    }
+
+    if (limit > 0 && limit < count) {
+        count = limit;
     }
 
     return count > 0 ? (int)count : 1;

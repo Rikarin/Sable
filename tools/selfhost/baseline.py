@@ -340,7 +340,7 @@ def main():
             if new:
                 history.write(HEADER)
             for measure, ms, peak in measures.results:
-                history.write(f"{date}\t{commit(measures.tree)}\t{name}\t{where}\t{measure}\t{ms:.0f}\t{peak:.0f}\t{lines.get(measure, "-")}\n")
+                history.write(f"{date}\t{commit(measures.tree)}\t{name}\t{where}\t{measure}\t{ms:.0f}\t{peak:.0f}\t{lines.get(measure, '-')}\n")
 
 
 if __name__ == "__main__":

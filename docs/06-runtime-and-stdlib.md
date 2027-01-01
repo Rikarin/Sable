@@ -2514,8 +2514,9 @@ Sable.Web           WebApplication and its builder (a host and a server),
                     (`TypedResults.serverSentEvents`, `lastEventId`),
                     RequestContext (route values, query, cookies, services
                     of a scope per request, items), handlers bound by their
-                    parameters' types (FromRequest: RouteValue, Query,
-                    JsonBody, FormData, Body, Service, …), WebResult and
+                    parameters' types (FromRequest: RouteValue, one for each
+                    of the route's values in order, or the router refuses it,
+                    Query, JsonBody, FormData, Body, Service, …), WebResult and
                     TypedResults, Results, ProblemDetails (Sable.Validation's)
                     and content negotiation, MultipartReader (streamed parts,
                     limits); the standard middleware (below, "Middleware");

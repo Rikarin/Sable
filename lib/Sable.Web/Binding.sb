@@ -32,9 +32,39 @@ public protocol FromRequest {
     /// What it reads of a request, said of the operation of an OpenAPI
     /// document: a body, a parameter. Nothing, unless it says more.
     static fn describeRequest(_ operation: inout OpenApiOperation)
+
+    /// How many of the route's values it takes, each the next that no
+    /// parameter before it took: 0, unless it says more. A type whose
+    /// `extract` reads a `RouteValue` says 1, so that a route of another
+    /// number of values is refused as it is declared.
+    ///
+    /// ```sable
+    /// struct Order: FromRequest {
+    ///     let id: Int
+    ///
+    ///     static var routeValueCount: Int => RouteValue<Int>.routeValueCount
+    ///
+    ///     static fn extract(from context: RequestContext) async throws -> Order {
+    ///         return Order(id: try await RouteValue<Int>.extract(from: context).value)
+    ///     }
+    /// }
+    ///
+    /// let app = WebApplication()
+    /// app.get("/orders/{order}/items/{item}") { (order: Order, item: RouteValue<Int>) in "\(order.id) \(item.value)" }
+    /// assert(try! await (await app.handle(HttpServerRequest(.get, "/orders/7/items/2"))).body.text() == "7 2")
+    /// ```
+    static var routeValueCount: Int { get }
+}
+
+extension FromRequest {
+    /// None of them.
+    public static var routeValueCount: Int => 0
 }
 
 extension Optional: FromRequest where Wrapped: FromRequest {
+    /// Those the value takes.
+    public static var routeValueCount: Int => Wrapped.routeValueCount
+
     /// The value, or none where the request has none (`Missing`), or the
     /// application no such service (`NoService`): a parameter that may be
     /// left out. A value there and not valid still fails, as does a service
@@ -195,8 +225,19 @@ extension HttpHeaders: FromRequest {
     }
 }
 
-/// The value of the route's first parameter, as the type: `RouteValue<Int>` of
-/// "/orders/{id:int}".
+/// The value of a parameter of the route, as the type: `RouteValue<Int>` of
+/// "/orders/{id:int}". The first a handler takes is the route's first, and
+/// each after it the next, whatever the handler calls them; a handler takes
+/// all of the route's or none, and may read one alone by its name
+/// (`RequestContext.route(_:as:)`).
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.get("/{year:int}/{month:int}") { (year: RouteValue<Int>, month: RouteValue<Int>) in "\(month.value)/\(year.value)" }
+/// assert(try! await (await app.handle(HttpServerRequest(.get, "/2026/11"))).body.text() == "11/2026")
+/// app.get("/{tenant}/orders/{id:int}") { (id: RouteValue<Int>) in "\(id.value)" }
+/// assert((try? app.routes()) == none)
+/// ```
 ///
 /// ```sable
 /// let context = RequestContext(HttpServerRequest(.get, "/orders/7"))
@@ -210,38 +251,27 @@ public struct RouteValue<T: Parsable>: FromRequest {
         self.value = value
     }
 
+    /// One.
+    public static var routeValueCount: Int => 1
+
     public static fn extract(from context: RequestContext) async throws -> RouteValue<T> {
-        let names = context.endpoint?.template.parameterNames ?? RouteValue<T>.names(context)
-        guard let first = names.first else {
-            throw BindingError.Missing("route value")
-        }
-
-        return RouteValue(try context.route(first, as: T.self))
-    }
-
-    static fn names(_ context: RequestContext) -> String[] {
-        var names: String[] = []
-        for (name, _) in context.routeValues {
-            names.append(name)
-        }
-
-        names.sort()
-        return names
+        let (names, first) = try context.takeRouteNames(1)
+        return RouteValue(try context.route(names[first], as: T.self))
     }
 }
 
-/// The values of the route's first two parameters, as the types.
+/// The values of two of the route's parameters, one after the other, as the
+/// types: taken as two `RouteValue`s are.
 public struct RouteValues<A: Parsable, B: Parsable>: FromRequest {
     public let first: A
     public let second: B
 
-    public static fn extract(from context: RequestContext) async throws -> RouteValues<A, B> {
-        let names = context.endpoint?.template.parameterNames ?? RouteValue<Int>.names(context)
-        if names.count < 2 {
-            throw BindingError.Missing("second route value")
-        }
+    /// Two.
+    public static var routeValueCount: Int => 2
 
-        return RouteValues(first: try context.route(names[0], as: A.self), second: try context.route(names[1], as: B.self))
+    public static fn extract(from context: RequestContext) async throws -> RouteValues<A, B> {
+        let (names, first) = try context.takeRouteNames(2)
+        return RouteValues(first: try context.route(names[first], as: A.self), second: try context.route(names[first + 1], as: B.self))
     }
 }
 

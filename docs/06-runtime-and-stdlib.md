@@ -6601,7 +6601,8 @@ What `Sable.Net` has besides (#226):
   is read. The wait is `Task.limited`: `.TimedOut` is a reply, not a throw.
 - *RawSocket* is SOCK_RAW (or the ICMP datagram socket): what an IPv4 one
   receives begins with the IP header, an IPv6 one's never; IP_HDRINCL sends
-  one's own, its length and offset turned to the host's order on macOS.
+  one's own, its length and offset turned to the host's order on macOS, and
+  a received one's turned back from it.
   IcmpMessage, Ipv4Header, Ipv6Header and InternetChecksum (RFC 1071, and
   ICMPv6's pseudo-header) build and read what goes over it.
 - *NetworkChange* is told that something changed by a routing socket (macOS),

@@ -26,9 +26,22 @@ public struct CoseKey: Sendable {
     /// 'kid' (2).
     public var keyId: U8[]?
 
-    /// 'alg' (3): the one algorithm it is for, if it says, by either of its
+    /// 'alg' (3): the number of the one algorithm it is for, if it says. It
+    /// may be one the library does not have, as -25, which a security key's
+    /// key of CTAP2's agreement says: the key is then read and written with
+    /// it, and is for no algorithm here (`UnsuitableKey`).
+    public var algorithmIdentifier: Int?
+
+    /// The algorithm of that number, if the library has it, by either of its
     /// numbers (`CoseAlgorithm`).
-    public var algorithm: CoseAlgorithm?
+    public var algorithm: CoseAlgorithm? {
+        get {
+            return algorithmIdentifier.flatMap { CoseAlgorithm.numbered($0) }
+        }
+        set {
+            algorithmIdentifier = newValue?.identifier
+        }
+    }
 
     /// 'key_ops' (4): the operations it may do, if it says; of a secret key
     /// that makes and checks codes, `MacCreate` and `MacVerify`.
@@ -41,7 +54,7 @@ public struct CoseKey: Sendable {
     public init(_ material: JwkMaterial, keyId: U8[]? = none, algorithm: CoseAlgorithm? = none, operations: KeyOperation[]? = none, baseIv: U8[]? = none) {
         self.material = material
         self.keyId = keyId
-        self.algorithm = algorithm
+        algorithmIdentifier = algorithm?.identifier
         self.operations = operations
         self.baseIv = baseIv
     }
@@ -130,15 +143,15 @@ public struct CoseKey: Sendable {
 
         if kind == CoseKey.algorithmPair {
             // 'alg' is the key's parameter set, which it has.
-            algorithm = none
+            algorithmIdentifier = none
         } else if let named = map[3] {
-            guard let number = named.int, let known = CoseAlgorithm.numbered(number) else {
+            guard let number = named.int else {
                 throw .Unsupported(reason: "a COSE_Key for an algorithm the library does not have: \(named.diagnostic())")
             }
 
-            algorithm = known
+            algorithmIdentifier = number
         } else {
-            algorithm = none
+            algorithmIdentifier = none
         }
 
         if let list = map[4] {
@@ -401,10 +414,18 @@ public struct CoseKey: Sendable {
     /// The key's public COSE_Key, with its id and algorithm; none of a
     /// secret key. Its operations are those of `JsonWebKey.publicJwk`:
     /// verifying for signing, none for deriving.
-    public var publicKey: CoseKey? => match material {
-        case .Private(let key) => CoseKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, operations: KeyOperation.ofPublicKey(operations), baseIv: baseIv)
-        case .Public(_)        => self
-        case .Symmetric(_)     => none
+    public var publicKey: CoseKey? {
+        get {
+            match material {
+                case .Private(let key) => {
+                    var made = CoseKey(.Public(key.publicKey), keyId: keyId, operations: KeyOperation.ofPublicKey(operations), baseIv: baseIv)
+                    made.algorithmIdentifier = algorithmIdentifier
+                    return made
+                }
+                case .Public(_)    => return self
+                case .Symmetric(_) => return none
+            }
+        }
     }
 
     /// The key as CBOR: 'kty', then 'kid', 'alg', 'key_ops' and 'Base IV' if
@@ -443,7 +464,7 @@ public struct CoseKey: Sendable {
         var map = CoseHeader()
         map[1] = .integer(kind)
         map[2] = keyId.map({ CborValue.Bytes(value: $0) })
-        map[3] = algorithm.map({ CborValue.integer($0.identifier) })
+        map[3] = algorithmIdentifier.map({ CborValue.integer($0) })
         if let name = known["alg"]?.string {
             let number = CoseKey.parameterSets.first(where: { $0.0 == name })?.1
             map[3] = number.map({ CborValue.integer($0) }) ?? .Text(value: name)

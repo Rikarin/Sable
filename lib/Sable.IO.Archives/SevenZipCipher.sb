@@ -1,0 +1,214 @@
+module Sable.IO.Archives
+
+import Sable.Crypto
+import Sable.IO
+import Sable.Text
+
+/// What a 7z archive's password is, and the key last made of it: each folder
+/// says how, most of them the same, and making one is slow on purpose.
+final class SevenZipPassword {
+    let text: String
+    var last: SevenZipKeySource?
+    var key: SymmetricKey?
+
+    /// Whether anything deciphered with it has had the checksum it should.
+    /// Nothing says that a password is right but what comes of it, so until
+    /// then what is wrong is taken to be the password.
+    var isRight: Bool
+
+    init(_ text: String) {
+        self.text = text
+        last = none
+        key = none
+        isRight = false
+    }
+
+    /// The cipher of a folder, by its coder's properties, and the first
+    /// block's initialization vector.
+    fn cipher(_ p: U8[]) throws(IoError) -> (Hazmat.AesCbc, U8[]) {
+        if p.isEmpty {
+            throw SevenZipParser.corrupt("AES's properties are none")
+        }
+
+        // The rounds, whether there are a salt and a vector, and how long.
+        let cycles = Int(p[0] & 0x3F)
+        var saltCount = Int(p[0] >> 7)
+        var ivCount = Int(p[0] >> 6 & 1)
+        var start = 1
+        if saltCount + ivCount > 0 && p.count > 1 {
+            saltCount += Int(p[1] >> 4)
+            ivCount += Int(p[1] & 15)
+            start = 2
+        }
+
+        if p.count != start + (start == 2 ? saltCount + ivCount : 0) || start == 1 && saltCount + ivCount > 0 {
+            throw SevenZipParser.corrupt("AES's properties are of another length than they say")
+        }
+
+        // As many as 7-Zip itself takes: seconds of work.
+        if cycles > 24 && cycles != 0x3F {
+            throw .Unsupported(what: "a 7z archive whose key takes 2^\(cycles) rounds to make")
+        }
+
+        let source = SevenZipKeySource(cycles: cycles, salt: p[start..<(start + saltCount)].toArray())
+        if key == none || last != source {
+            key = SevenZipPassword.key(text, source)
+            last = source
+        }
+
+        var iv = p[(start + saltCount)...].toArray()
+        iv.append(repeating: 0, count: 16 - iv.count)
+        return (try! Hazmat.AesCbc(key: key!), iv)
+    }
+
+    /// The key a password makes: the SHA-256 of 2^cycles times the salt, the
+    /// password in UTF-16 and a count, one after another; or, for 63 cycles,
+    /// the salt and the password as they are.
+    static fn key(_ text: String, _ source: SevenZipKeySource) -> SymmetricKey {
+        let salt = source.salt
+        var units = 0
+        for _ in text.utf16 {
+            units += 1
+        }
+
+        let size = salt.count + 2 * units + 8
+        // So many of them in one array, in which only the counts change.
+        let times = source.cycles < 6 || source.cycles == 0x3F ? 1 : 64
+        var bytes = secretArray(capacity: (size * times).max(other: 32))
+        for _ in 0..<times {
+            bytes.append(contentsOf: salt)
+            for unit in text.utf16 {
+                bytes.append(U8(unit & 0xFF))
+                bytes.append(U8(unit >> 8))
+            }
+
+            bytes.append(repeating: 0, count: 8)
+        }
+
+        if source.cycles == 0x3F {
+            // The eight zeros are of the key too, which is filled with zeros.
+            bytes.append(repeating: 0, count: (32 - bytes.count).max(other: 0))
+            return zeroing(move bytes) { SymmetricKey($0[..<32]) }
+        }
+
+        var hash = Sha256()
+        var count = 0
+        while count < 1 << source.cycles {
+            var i = 0
+            while i < times {
+                bytes.writeU64(U64(count), at: size * (i + 1) - 8, endian: .Little)
+                count += 1
+                i += 1
+            }
+
+            hash.update(bytes)
+        }
+
+        zeroing(move bytes) { _ in }
+        return SymmetricKey(hash.finalize().bytes)
+    }
+
+    /// What went wrong in reading what it deciphers: that the password is
+    /// another, where nothing has shown it right and the bytes are wrong.
+    fn blamed(_ error: IoError, _ name: String) -> IoError {
+        if isRight {
+            return error
+        }
+
+        return match error {
+            case .InvalidData(_) | .UnexpectedEof => .PermissionDenied(path: name)
+            case _                                => error
+        }
+    }
+}
+
+/// What a 7z archive's key is made by, beside the password.
+@derive(Equatable)
+struct SevenZipKeySource {
+    let cycles: Int
+    let salt: U8[]
+}
+
+/// A folder's stream deciphered: AES-256, each block made a part of the next.
+final class SevenZipDecipher: Reader {
+    let input: ArchiveInput
+    let cipher: Hazmat.AesCbc
+    var iv: U8[]
+
+    // The bytes read are buffer[0..<filled]: those before 'ready' deciphered,
+    // and of them those from 'at' not given out yet. Those after it, fewer
+    // than a block, wait for the rest of theirs.
+    var buffer: U8[]
+    var at: Int
+    var ready: Int
+    var filled: Int
+
+    init(_ input: ArchiveInput, _ cipher: Hazmat.AesCbc, iv: U8[]) {
+        self.input = input
+        self.cipher = cipher
+        self.iv = iv
+        buffer = []
+        at = 0
+        ready = 0
+        filled = 0
+    }
+
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        if at == ready && !(try self.fill()) {
+            return 0
+        }
+
+        let n = ready - at < bytes.count ? ready - at : bytes.count
+        bytes[0..<n] = buffer[at..<(at + n)]
+        at += n
+        return n
+    }
+
+    /// More blocks deciphered: false where there are none.
+    fn fill() throws(IoError) -> Bool {
+        if buffer.isEmpty {
+            buffer = U8[](repeating: 0, count: 65536)
+        }
+
+        // What waits moved to the start, and read after.
+        filled -= ready
+        var i = 0
+        while i < filled {
+            buffer[i] = buffer[ready + i]
+            i += 1
+        }
+
+        ready = 0
+        at = 0
+        while filled < 16 {
+            let got = try input.read(into: &buffer[filled...])
+            if got == 0 {
+                if filled > 0 {
+                    throw SevenZipParser.corrupt("its encrypted bytes are no whole blocks")
+                }
+
+                return false
+            }
+
+            filled += got
+        }
+
+        ready = filled & ~15
+        let next = buffer[(ready - 16)..<ready].toArray()
+        try! cipher.decrypt(inPlace: &buffer[0..<ready], iv: iv)
+        iv = next
+        return true
+    }
+}
+
+// The key, and the text it is made of, are the password's.
+
+extension SevenZipPassword: Debug {
+    fn debugDescription() -> String {
+        return "SevenZipPassword(***)"
+    }
+}

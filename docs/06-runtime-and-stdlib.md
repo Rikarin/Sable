@@ -4119,9 +4119,11 @@ Quality 11 takes as long as the reference's, 10 two thirds.
   its decompressor ends before too; AE-1's CRC is checked, AE-2's is none.
 - **7z** is read: LZMA, LZMA2, PPMd, deflate, Deflate64, bzip2 and stored, after the
   branch filters (x86's BCJ and BCJ2, ARM's, ARM Thumb's, ARM64's, IA-64's,
-  PowerPC's, RISC-V's,
-  SPARC's) and delta, headers so too. An archive encrypted with a password is
-  refused (`IoError.Unsupported`), and 7z is not written.
+  PowerPC's, RISC-V's, SPARC's) and delta, headers so too. One encrypted with a
+  password (AES-256, the key made by 2^24 rounds of SHA-256 at most) is opened
+  with it, as its names may be encrypted too. Nothing but a checksum says that
+  it is right: what cannot be read is `.PermissionDenied` until something has
+  been, and then damaged. 7z is not written.
 - Not there: archives in parts, zip's PPMd and older methods, and zlib-wrapped or
   brotli tars known by their bytes.
 

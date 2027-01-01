@@ -103,7 +103,7 @@ public struct Collator {
         self.tables = collationTables(place, numeric: isNumeric, places: !ignored)
     }
 
-    var tailored: [Int: CollationString[]] => tables.tailored
+    var strings: CollationStrings => tables.strings
     var moves: CollationMove[] => tables.moves
     var common: CollationCommon => tables.common
 
@@ -128,9 +128,27 @@ public struct Collator {
             return .Equal
         }
 
-        let left = elements(a)
-        let right = elements(b)
-        var order = compareLevel(left, right, { $0 >> 20 }, false)
+        // The elements are read as far as the first primary that differs, and
+        // are all there where none does.
+        var i = ElementReader()
+        var j = ElementReader()
+        var left: Int[] = []
+        var right: Int[] = []
+        left.reserveCapacity(16)
+        right.reserveCapacity(16)
+        var codes: Int[] = []
+        codes.reserveCapacity(8)
+        var order = Ordering.Equal
+        while order == .Equal {
+            let x = nextPrimary(a, &i, &codes, &left)
+            let y = nextPrimary(b, &j, &codes, &right)
+            if x == 0 && y == 0 {
+                break
+            }
+
+            order = x < y ? .Less : x > y ? .Greater : .Equal
+        }
+
         if order == .Equal && strength != .Primary {
             order = compareLevel(left, right, { $0 >> 10 & 1023 }, backwards)
             if order == .Equal && strength != .Secondary {
@@ -414,74 +432,192 @@ public struct Collator {
         }
     }
 
+    /// The next primary of the text that is not zero, or 0 at its end, its
+    /// elements added as they are read.
+    fn nextPrimary(_ text: String, _ reader: inout ElementReader, _ codes: inout Int[], _ elements: inout Int[]) -> Int {
+        while true {
+            while reader.taken < elements.count {
+                let primary = elements[reader.taken] >> 20
+                reader.taken += 1
+                if primary != 0 {
+                    return primary
+                }
+            }
+
+            let first = elements.count
+            if !addUnit(text, &reader, &codes, into: &elements) {
+                return 0
+            }
+
+            if ignorePunctuation {
+                adjust(&elements, from: first, &reader.afterVariable)
+            }
+        }
+    }
+
     /// The text's collation elements, in order (UTS #10, S2).
     fn elements(_ text: String) -> Int[] {
         var all: Int[] = []
         all.reserveCapacity(text.utf8Count)
         addElements(text, into: &all)
-        return ignorePunctuation ? adjusted(all) : all
+        if ignorePunctuation {
+            var afterVariable = false
+            adjust(&all, from: 0, &afterVariable)
+        }
+
+        return all
     }
 
     /// Adds the text's collation elements; where punctuation is passed over,
-    /// they are the root's as they are, to go through 'adjusted'.
+    /// they are the root's as they are, to go through 'adjust'.
     fn addElements(_ text: String, into all: inout Int[]) {
-        // The characters since the last place nothing can join across, and
-        // their entry where there is one and it stands alone.
-        var unit = 0
-        var unitEntry = -1
-        var begins = false
-        var at = 0
-        for c in text {
-            let code = c.codePoint
-            let entry = common.entry(code)
-            if entry >= 0 && !(begins && (entry & collationGoesOn) != 0) {
-                addUnit(text, unit, at, unitEntry, into: &all)
-                unit = at
-                unitEntry = entry
-            } else {
-                unitEntry = -1
-            }
-
-            begins = entry < 0 || (entry & collationBegins) != 0
-            at += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
-        }
-
-        addUnit(text, unit, at, unitEntry, into: &all)
+        var reader = ElementReader()
+        var codes: Int[] = []
+        while addUnit(text, &reader, &codes, into: &all) { }
     }
 
-    /// The elements of the text's characters from one offset to another.
-    fn addUnit(_ text: String, _ start: Int, _ end: Int, _ entry: Int, into all: inout Int[]) {
+    /// Adds the elements of the text's next unit: the characters up to the next
+    /// place that nothing can join across. False at the text's end. Its code
+    /// points, where it is gone through by them, are gathered in the array.
+    fn addUnit(_ text: String, _ reader: inout ElementReader, _ codes: inout Int[], into all: inout Int[]) -> Bool {
+        let start = reader.at
+        let end = text.utf8Count
         if start == end {
-            return
+            return false
         }
 
-        if entry >= 0 {
-            common.add(entry, into: &all)
-            return
+        let bytes = text.utf8Window(start)
+        let (first, width) = scalarOfWindow(bytes)
+        let entry = common.entry(first)
+        var begins = entry < 0 ? goesFrom(first) : (entry & collationBegins) != 0
+        var at = start + width
+        while at < end {
+            let (code, next) = scalarOfWindow(text.utf8Window(at))
+            let following = common.entry(code)
+            if following >= 0 ? !(begins && (following & collationGoesOn) != 0) : startsUnit(code, after: begins) {
+                break
+            }
+
+            begins = following < 0 ? goesFrom(code) : (following & collationBegins) != 0
+            at += next
         }
 
-        let first = all.count
-        var codes: Int[] = []
-        for c in text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)].toString().normalized(.NFD) {
-            codes.append(c.codePoint)
+        reader.at = at
+        if at == start + width {
+            if entry >= 0 {
+                common.add(entry, into: &all)
+                return true
+            }
+
+            if addAlone(first, into: &all) {
+                return true
+            }
         }
 
-        var i = 0
-        var state = JoinState()
+        let before = all.count
+        codes.removeAll(keepingCapacity: true)
+        var i = start
+        while i < at {
+            let (code, next) = scalarOfWindow(text.utf8Window(i))
+            decompose(code, compatibility: false, into: &codes)
+            i += next
+        }
+
+        putInCanonicalOrder(&codes)
+        reader.state.marks = none
+        i = 0
         while i < codes.count {
             if numeric && isNumber(codes[i]) {
                 i = addNumber(codes, i, into: &all)
             } else {
-                i = addLongest(&codes, i, tailored, &state, into: &all)
+                i = addLongest(&codes, i, strings, &reader.state, into: &all)
             }
         }
 
-        if !ignorePunctuation && !moves.isEmpty {
-            i = first
-            while i < all.count {
-                all[i] = placed(all[i], moves)
-                i += 1
+        place(&all, from: before)
+        return true
+    }
+
+    /// Whether the character, one not of the common, may be joined by the next:
+    /// by a string the tables know that goes on from it, or as marks are put in
+    /// order. One that is decomposed is not looked into.
+    fn goesFrom(_ code: Int) -> Bool {
+        if code >= hangulSyllables && code <= hangulSyllablesEnd {
+            return (strings.role(lastJamo(code)) & collationGoesFrom) != 0
+        }
+
+        if code < collationCommonLimit || (strings.role(code) & collationGoesFrom) != 0 {
+            return true
+        }
+
+        if code >= 0x3400 && code <= 0x9FFF {
+            return false
+        }
+
+        let character = Char.fromCodePoint(code)!
+        return character.canonicalCombiningClass != 0 || character.hasCanonicalDecomposition
+    }
+
+    /// Whether nothing before the character, one not of the common, joins it:
+    /// neither a string that may go on from there, if one may, nor marks, nor a
+    /// number's digits.
+    fn startsUnit(_ code: Int, after begins: Bool) -> Bool {
+        if code >= hangulSyllables && code <= hangulSyllablesEnd {
+            return !begins || (strings.role(hangulLeading + (code - hangulSyllables) / 588) & collationGoesInto) == 0
+        }
+
+        if code < collationCommonLimit || begins && (strings.role(code) & collationGoesInto) != 0 {
+            return false
+        }
+
+        if code >= 0x3400 && code <= 0x9FFF {
+            return true
+        }
+
+        let character = Char.fromCodePoint(code)!
+        return character.canonicalCombiningClass == 0 && !character.hasCanonicalDecomposition && !(numeric && isNumber(code))
+    }
+
+    /// Adds the elements of a character that is a unit, and not one of the
+    /// common, if no string starts with it: false, and nothing, where one does,
+    /// and for one that must be decomposed or read as a number.
+    fn addAlone(_ code: Int, into all: inout Int[]) -> Bool {
+        let first = all.count
+        if code >= hangulSyllables && code <= hangulSyllablesEnd {
+            let syllable = code - hangulSyllables
+            let leading = hangulLeading + syllable / 588
+            let vowel = hangulVowel + syllable % 588 / 28
+            let last = lastJamo(code)
+            if ((strings.role(leading) | strings.role(vowel) | strings.role(last)) & collationStarts) != 0 {
+                return false
             }
+
+            addRootElements(leading, into: &all)
+            addRootElements(vowel, into: &all)
+            if last != vowel {
+                addRootElements(last, into: &all)
+            }
+        } else {
+            if code < collationCommonLimit || (strings.role(code) & collationStarts) != 0 || numeric && isNumber(code) || Char.fromCodePoint(code)!.hasCanonicalDecomposition {
+                return false
+            }
+
+            addRootElements(code, into: &all)
+        }
+
+        place(&all, from: first)
+        return true
+    }
+
+    /// Puts the elements from one on where the locale's order of scripts has
+    /// them; not where punctuation is passed over, which 'adjust' does.
+    fn place(_ all: inout Int[], from first: Int) {
+        if ignorePunctuation || moves.isEmpty {
+            return
+        }
+
+        for i in first..<all.count {
+            all[i] = placed(all[i], moves)
         }
     }
 
@@ -515,12 +651,13 @@ public struct Collator {
         return i
     }
 
-    /// The elements with punctuation left out, and the scripts in the
-    /// locale's order.
-    fn adjusted(_ elements: Int[]) -> Int[] {
-        var all: Int[] = []
-        var afterVariable = false
-        for e in elements {
+    /// Leaves punctuation out of the elements from one on, and puts the scripts
+    /// in the locale's order; and whether the last before them, and then of
+    /// them, was punctuation, which what has no primary after it goes with.
+    fn adjust(_ elements: inout Int[], from first: Int, _ afterVariable: inout Bool) {
+        var kept = first
+        for i in first..<elements.count {
+            let e = elements[i]
             if isVariable(e) {
                 afterVariable = true
                 continue
@@ -531,11 +668,61 @@ public struct Collator {
             }
 
             afterVariable = false
-            all.append(placed(e, moves))
+            elements[kept] = placed(e, moves)
+            kept += 1
         }
 
-        return all
+        elements.removeLast(elements.count - kept)
     }
+}
+
+// Hangul syllables are decomposed by arithmetic: 21 vowels and 28 finals, one
+// of them none, to each leading consonant.
+const hangulSyllables = 0xAC00
+const hangulSyllablesEnd = 0xD7A3
+const hangulLeading = 0x1100
+const hangulVowel = 0x1161
+const hangulTrailing = 0x11A7
+
+/// The last of the two or three jamo a syllable is decomposed into.
+fn lastJamo(_ code: Int) -> Int {
+    let syllable = code - hangulSyllables
+    return syllable % 28 == 0 ? hangulVowel + syllable % 588 / 28 : hangulTrailing + syllable % 28
+}
+
+/// The character the bytes begin with, and how many of them it takes.
+@inline(always)
+fn scalarOfWindow(_ bytes: U64) -> (Int, Int) {
+    let lead = Int(bytes & 0xFF)
+    if lead < 0x80 {
+        return (lead, 1)
+    }
+
+    let second = Int(bytes >> 8 & 0x3F)
+    if lead < 0xE0 {
+        return ((lead & 0x1F) << 6 | second, 2)
+    }
+
+    let third = Int(bytes >> 16 & 0x3F)
+    if lead < 0xF0 {
+        return ((lead & 0xF) << 12 | second << 6 | third, 3)
+    }
+
+    return ((lead & 7) << 18 | second << 12 | third << 6 | Int(bytes >> 24 & 0x3F), 4)
+}
+
+/// How far a text's elements are read, and what is kept from one unit to the
+/// next.
+struct ElementReader {
+    /// Where the next unit starts.
+    var at: Int = 0
+
+    /// How many of the elements 'nextPrimary' has looked at, and whether the
+    /// last was of punctuation passed over.
+    var taken: Int = 0
+    var afterVariable: Bool = false
+
+    var state: JoinState = JoinState()
 }
 
 /// Whether the element is of white space or punctuation. A number's own digits,
@@ -601,45 +788,141 @@ struct MarkRun {
 }
 
 /// What is kept from one string of a text to the next: the run of marks
-/// last looked at, and the strings of the last code point that had any, which
-/// a run of one mark asks for again and again.
+/// last looked at, and where the strings of the last code point that had any
+/// are, which a run of one mark asks for again and again.
 struct JoinState {
     var marks: MarkRun? = none
     var code: Int = -1
-    var strings: CollationString[] = []
+
+    /// The collation's own strings, which come before the root's.
+    var own: CollationString[] = []
+
+    /// The first of the root's contractions, and the one after the last.
+    var low: Int = 0
+    var high: Int = 0
+
+    /// Looks for the strings that begin with the code point.
+    mutating fn find(_ first: Int, _ strings: CollationStrings) {
+        if code == first {
+            return
+        }
+
+        code = first
+        own = strings.tailored[first] ?? []
+        (low, high) = strings.contractions(first)
+    }
+
+    /// How many strings there are.
+    var count: Int => own.count + high - low
+
+    /// How many code points a string has.
+    fn length(_ string: Int, _ strings: CollationStrings) -> Int {
+        return string < own.count ? own[string].codes.count : (strings.root[low + string - own.count] & 0x1FFFFF) != 0 ? 3 : 2
+    }
+
+    /// A code point of a string.
+    fn code(_ string: Int, _ place: Int, _ strings: CollationStrings) -> Int {
+        return string < own.count ? own[string].codes[place] : strings.root[low + string - own.count] >> (42 - 21 * place) & 0x1FFFFF
+    }
+
+    /// Adds a string's elements.
+    fn addElements(_ string: Int, into all: inout Int[]) {
+        if string < own.count {
+            for e in own[string].elements {
+                all.append(e)
+            }
+
+            return
+        }
+
+        let at = collationRecord(low + string - own.count, 18)
+        addPooled(collationNumber(collationContractions, at + 12, 4), collationNumber(collationContractions, at + 16, 2), into: &all)
+    }
+
+    /// Where a string ends, if its code points come next from the place on,
+    /// but for marks that were taken; else -1.
+    fn end(_ string: Int, _ codes: Int[], _ start: Int, _ strings: CollationStrings) -> Int {
+        var at = start
+        for place in 0..<length(string, strings) {
+            while at < codes.count && codes[at] < 0 {
+                at += 1
+            }
+
+            if at == codes.count || codes[at] != code(string, place, strings) {
+                return -1
+            }
+
+            at += 1
+        }
+
+        return at
+    }
+
+    /// The string that goes on from the one matched, or from its first code
+    /// point alone where that is -1, with one more code point; or -1.
+    fn longer(_ matched: Int, _ last: Int, _ strings: CollationStrings) -> Int {
+        if last < 0 || (strings.role(last) & collationGoesInto) == 0 {
+            return -1
+        }
+
+        let length = matched < 0 ? 1 : self.length(matched, strings)
+        for string in 0..<count {
+            if self.length(string, strings) == length + 1 && code(string, length, strings) == last && begins(string, matched, length, strings) {
+                return string
+            }
+        }
+
+        return -1
+    }
+
+    /// Whether a string's first code points are another's.
+    fn begins(_ string: Int, _ other: Int, _ length: Int, _ strings: CollationStrings) -> Bool {
+        // The first of all of them is the same.
+        for place in 1..<length {
+            if code(string, place, strings) != code(other, place, strings) {
+                return false
+            }
+        }
+
+        return true
+    }
 }
 
 /// The elements of the longest string from the place on; where the next
 /// begins. Marks a longer string takes from further on become -1, which has
 /// no elements of its own.
-fn addLongest(_ codes: inout Int[], _ start: Int, _ tailored: [Int: CollationString[]], _ state: inout JoinState, into all: inout Int[]) -> Int {
-    if codes[start] < 0 {
+fn addLongest(_ codes: inout Int[], _ start: Int, _ strings: CollationStrings, _ state: inout JoinState, into all: inout Int[]) -> Int {
+    let code = codes[start]
+    if code < 0 {
         return start + 1
     }
 
-    // The strings that begin with the code point, the collation's own before
-    // the root's.
-    if state.code != codes[start] {
-        state.code = codes[start]
-        state.strings = tailored[codes[start]] ?? []
-        for s in rootContractions(codes[start]) {
-            state.strings.append(s)
-        }
-    }
-
-    let strings = state.strings
-    if strings.isEmpty {
-        addRootElements(codes[start], into: &all)
+    if (strings.role(code) & collationStarts) == 0 {
+        addRootElements(code, into: &all)
         return start + 1
     }
+
+    state.find(code, strings)
 
     // The string matched so far, if any but the code point alone.
-    var best: CollationString? = none
+    var best = -1
     var end = start + 1
-    for s in strings {
-        if best == none || s.codes.count > best!.codes.count {
-            if let after = endOfString(codes, start, s.codes) {
-                best = s
+    var following = end
+    while following < codes.count && codes[following] < 0 {
+        following += 1
+    }
+
+    // Most of them go on with another than the next code point.
+    let next = following < codes.count ? codes[following] : 0
+    for string in 0..<state.count {
+        if string >= state.own.count && state.code(string, 1, strings) != next {
+            continue
+        }
+
+        if best < 0 || state.length(string, strings) > state.length(best, strings) {
+            let after = state.end(string, codes, start, strings)
+            if after >= 0 {
+                best = string
                 end = after
             }
         }
@@ -652,7 +935,8 @@ fn addLongest(_ codes: inout Int[], _ start: Int, _ tailored: [Int: CollationStr
         for g in 0..<run.count {
             var at = run.heads[g] < end ? end : run.heads[g]
             while at < run.ends[g] {
-                guard let found = longer(best, codes[at], strings) else {
+                let found = state.longer(best, codes[at], strings)
+                if found < 0 {
                     break
                 }
 
@@ -666,47 +950,13 @@ fn addLongest(_ codes: inout Int[], _ start: Int, _ tailored: [Int: CollationStr
         state.marks = run
     }
 
-    if let found = best {
-        for e in found.elements {
-            all.append(e)
-        }
+    if best >= 0 {
+        state.addElements(best, into: &all)
     } else {
-        addRootElements(codes[start], into: &all)
+        addRootElements(code, into: &all)
     }
 
     return end
-}
-
-/// The string that goes on from the one matched, or from its first code
-/// point alone, with one more code point.
-fn longer(_ matched: CollationString?, _ last: Int, _ strings: CollationString[]) -> CollationString? {
-    let count = matched == none ? 1 : matched!.codes.count
-    for s in strings {
-        if s.codes.count == count + 1 && s.codes[count] == last && (matched == none || endOfString(s.codes, 0, matched!.codes) != none) {
-            return s
-        }
-    }
-
-    return none
-}
-
-/// Where the code points wanted end, if they come next from the place on,
-/// but for marks that were taken.
-fn endOfString(_ codes: Int[], _ start: Int, _ wanted: Int[]) -> Int? {
-    var at = start
-    for code in wanted {
-        while at < codes.count && codes[at] < 0 {
-            at += 1
-        }
-
-        if at == codes.count || codes[at] != code {
-            return none
-        }
-
-        at += 1
-    }
-
-    return at
 }
 
 /// A weight in bytes that order as the weights do, none of them a zero that

@@ -2715,11 +2715,14 @@ after an export of the program that left tasks to run;
 `program.exports` are the module's exports, whose functions are called
 through the loader: what ends the program in one is thrown to its caller,
 and the functions of a program that is over throw an error that says so;
-and `program.bytes(address,
+`program.idle` is a promise of the status a process would end with, once
+`main` has finished and none of the tasks it left waits for the page or a
+sleep; and `program.bytes(address,
 count)`, `floats`, `ints` and `string` read what the program gives by
 address, a view made afresh each time, as the memory's buffer is replaced
 when it grows. What WASI asks it answers so: the standard output and error
-to the console a line at a time (or to `options.stdout` and `stderr`),
+to the console a line at a time (or to `options.stdout` and `stderr`, as
+text, or with `options.bytes` as the bytes written),
 standard input as one that is empty, whose first read is its end, the
 clocks from `Date` and `performance`, random bytes from `crypto`, the
 arguments and variables the page gives, a sleep the executor cannot go
@@ -2748,8 +2751,11 @@ its memory, gives the page where they are, and asks for the next frame.
 *Running it here.* `sable run` and `sable test --target wasm32-browser`
 run the module under Node (`NODE`, or on the path), which stands in for
 the page: `run.mjs`, carried beside the loader, loads it with the loader,
-gives it the arguments and `--env` variables, and exits with what `main`
-returns, once it has finished (`program.ended`): an async `main` waiting for
+gives it the arguments and `--env` variables, writes its output byte for
+byte, and exits with what `main`
+returns, once it has finished and none of its tasks is left
+(`program.idle`), or as soon as the program exits, also where the page has a
+timer or a connection open, or would call an export later: an async `main` waiting for
 the page is run on as the page settles its calls, and one waiting for a
 call the page never settles leaves Node nothing to run, which ends saying
 so, with 1. Standard input is empty here too: what is piped to `sable run` or

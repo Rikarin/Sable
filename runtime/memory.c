@@ -1366,7 +1366,9 @@ void *sable_alloc_reusing(void *token, const SableMetadata *type, int64_t size) 
 // counted apart from objects (count_native, while counting), and freed only
 // when the program says so.
 
-void *sable_raw_alloc(int64_t size, int64_t alignment) {
+// 'zeroed' has the room hold zeros, which a large block has from the system:
+// calloc writes none of its pages, and none is resident until it is used.
+static void *raw_room(int64_t size, int64_t alignment, bool zeroed) {
     if (size < 0) {
         sable_trap("cannot allocate a negative number of bytes");
     }
@@ -1393,6 +1395,9 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
 
     void *place = (char *)start + alignment;
     ((void **)place)[-1] = start;
+    if (zeroed) {
+        memset(place, 0, memory_size(size));
+    }
     if (__builtin_expect(sable_counting, 0)) {
         count_native(alignment + size);
     }
@@ -1401,7 +1406,8 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
 
     char *block;
     do {
-        block = malloc(memory_size(size + alignment + (int64_t)sizeof(void *)));
+        size_t whole = memory_size(size + alignment + (int64_t)sizeof(void *));
+        block = zeroed ? calloc(1, whole) : malloc(whole);
     } while (block == NULL && spare_let_go());
     if (block == NULL) {
         sable_trap("out of memory");
@@ -1413,6 +1419,16 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
     uintptr_t room = ((uintptr_t)block + sizeof(void *) + (uintptr_t)alignment - 1) & ~((uintptr_t)alignment - 1);
     ((void **)room)[-1] = block;
     return (void *)room;
+}
+
+void *sable_raw_alloc(int64_t size, int64_t alignment) {
+    return raw_room(size, alignment, false);
+}
+
+// The room's address as a number, as every '@builtin' function of Ints gives
+// one: a compiler that knows nothing else of it calls it so.
+int64_t sable_raw_alloc_zeroed(int64_t size, int64_t alignment) {
+    return (int64_t)(uintptr_t)raw_room(size, alignment, true);
 }
 
 void sable_raw_free(void *room) {

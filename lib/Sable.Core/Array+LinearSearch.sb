@@ -1,0 +1,174 @@
+module Sable.Core
+
+// The searches for a run of elements in linear time, whatever the elements
+// are. A search for a run tests many starts at once on the run's ends and
+// compares whole only where they match, which is fastest where that is rare;
+// in input that repeats itself, as someone who wants to keep a program busy
+// gives it, it is everywhere, and each start costs as much as the run is
+// long. So each search counts what its failed comparisons cost, and once
+// that is many times the elements it has passed it goes on with one of
+// these (Array+VectorSearch.sb, Array+Search.sb, String+Runs.sb).
+
+/// Whether the comparisons that failed, this many elements in all, have cost
+/// more than a linear search would of the elements passed. As long as a
+/// vector of them is compared at a time.
+@inline(always)
+fn isCostly(_ compared: Int, passed: Int) -> Bool => compared > 4096 &+ 16 &* passed
+
+/// The same where an element is compared at a time.
+@inline(always)
+fn isCostlyOneByOne(_ compared: Int, passed: Int) -> Bool => compared > 256 &+ 8 &* passed
+
+/// Where the run first occurs, or last from the end, or -1: the two-way
+/// search (Crochemore and Perrin), which compares at most twice as many
+/// elements as there are and keeps nothing beside a few numbers. The run has
+/// at least one element. From the end it is the same search of the two read
+/// backwards.
+@inline(never)
+fn twoWaySearch<T: SIMDScalar>(_ xs: T[:], _ run: T[:], fromEnd: Bool) -> Int {
+    let size = run.count
+    let end = xs.count - size
+    if end < 0 {
+        return -1
+    }
+
+    // The k-th element of each is at 'origin + step * k'.
+    let step = fromEnd ? -1 : 1
+    let xsOrigin = fromEnd ? xs.count - 1 : 0
+    let origin = fromEnd ? size - 1 : 0
+
+    // A NaN is equal to nothing, and has no place in the order the run is cut
+    // by.
+    for element in run {
+        if element != element {
+            return -1
+        }
+    }
+
+    // Where to cut the run so that no shift shorter than its period lets both
+    // sides match again: before the later of its greatest suffixes by the two
+    // orders.
+    let (less, lessPeriod) = greatestSuffix(run, origin, step, descending: false)
+    let (greater, greaterPeriod) = greatestSuffix(run, origin, step, descending: true)
+    let cut = less > greater ? less : greater
+    var period = less > greater ? lessPeriod : greaterPeriod
+
+    // Whether the part before the cut repeats with that period, so that it is
+    // the whole run's.
+    var isPeriodic = cut + period <= size
+    var k = 0
+    while isPeriodic && k < cut {
+        isPeriodic = run[origin + step * k] == run[origin + step * (k + period)]
+        k += 1
+    }
+
+    if !isPeriodic {
+        period = (cut > size - cut ? cut : size - cut) + 1
+    }
+
+    // How many of the run's first elements are known to match at 'start', from
+    // the one before: only where it is periodic.
+    var known = 0
+    var start = 0
+    while start <= end {
+        var i = cut > known ? cut : known
+        while i < size && run[origin + step * i] == xs[xsOrigin + step * (start + i)] {
+            i += 1
+        }
+
+        if i < size {
+            start += i - cut + 1
+            known = 0
+            continue
+        }
+
+        i = cut
+        while i > known && run[origin + step * (i - 1)] == xs[xsOrigin + step * (start + i - 1)] {
+            i -= 1
+        }
+
+        if i <= known {
+            return fromEnd ? end - start : start
+        }
+
+        start += period
+        known = isPeriodic ? size - period : 0
+    }
+
+    return -1
+}
+
+// Where the greatest suffix of the run starts, in the order of its elements or
+// the one the other way round, and its period.
+fn greatestSuffix<T: SIMDScalar>(_ run: T[:], _ origin: Int, _ step: Int, descending: Bool) -> (Int, Int) {
+    var suffix = 0
+    var candidate = 1
+    var matched = 0
+    var period = 1
+    while candidate + matched < run.count {
+        let a = run[origin + step * (candidate + matched)]
+        let b = run[origin + step * (suffix + matched)]
+        if a == b {
+            matched += 1
+            if matched == period {
+                candidate += period
+                matched = 0
+            }
+        } else if (a < b) != descending {
+            candidate += matched + 1
+            matched = 0
+            period = candidate - suffix
+        } else {
+            suffix = candidate
+            candidate += 1
+            matched = 0
+            period = 1
+        }
+    }
+
+    return (suffix, period)
+}
+
+/// The same of elements that can only be compared for equality: the search
+/// of Knuth, Morris and Pratt, which keeps a number for each of the run's
+/// elements.
+@inline(never)
+fn prefixSearch<T: Equatable>(_ xs: T[:], _ run: T[:], fromEnd: Bool) -> Int {
+    let size = run.count
+    let step = fromEnd ? -1 : 1
+    let xsOrigin = fromEnd ? xs.count - 1 : 0
+    let origin = fromEnd ? size - 1 : 0
+
+    // For each element, how long the longest beginning of the run is that ends
+    // with it, and is not all there is up to it.
+    var borders = Int[](repeating: 0, count: size)
+    var matched = 0
+    for i in 1..<size {
+        while matched > 0 && !(run[origin + step * matched] == run[origin + step * i]) {
+            matched = borders[matched - 1]
+        }
+
+        if run[origin + step * matched] == run[origin + step * i] {
+            matched += 1
+        }
+
+        borders[i] = matched
+    }
+
+    matched = 0
+    for i in 0..<xs.count {
+        while matched > 0 && !(run[origin + step * matched] == xs[xsOrigin + step * i]) {
+            matched = borders[matched - 1]
+        }
+
+        if run[origin + step * matched] == xs[xsOrigin + step * i] {
+            matched += 1
+        }
+
+        if matched == size {
+            return fromEnd ? xs.count - 1 - i : i + 1 - size
+        }
+    }
+
+    return -1
+}

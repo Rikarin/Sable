@@ -1,0 +1,156 @@
+module ArrayLinearSearchTests
+
+// The searches for a run in input that repeats itself, where comparing the
+// run at each place would cost the product of the two lengths
+// (Array+LinearSearch.sb, Sable.Core): what they find is what a plain search
+// does.
+
+import Sable.Testing
+
+// Every place the run is at, compared an element at a time.
+fn places<T: Equatable>(_ xs: T[], _ run: T[]) -> Int[] {
+    var found: Int[] = []
+    var start = 0
+    while start + run.count <= xs.count {
+        var i = 0
+        while i < run.count && xs[start + i] == run[i] {
+            i += 1
+        }
+
+        if i == run.count {
+            found.append(start)
+        }
+
+        start += 1
+    }
+
+    return found
+}
+
+// The run found from either end, and between separators, at the places
+// given: without them where there are none.
+fn finds<T: Equatable>(_ xs: T[], _ run: T[], _ found: Int[], _ name: String) {
+    let first = xs.firstRange(of: run)
+    let last = xs.lastRange(of: run)
+    expect(first == (found.isEmpty ? none : found[0]..<found[0] + run.count), "\(name) first")
+    expect(last == (found.isEmpty ? none : found[^1]..<found[^1] + run.count), "\(name) last")
+    expect(xs.contains(run) == !found.isEmpty, "\(name) contains")
+}
+
+fn findsLanes<T: SIMDScalar>(_ xs: T[], _ run: T[], _ found: Int[], _ name: String) {
+    let first = xs.firstRange(of: run)
+    let last = xs.lastRange(of: run)
+    expect(first == (found.isEmpty ? none : found[0]..<found[0] + run.count), "\(name) first")
+    expect(last == (found.isEmpty ? none : found[^1]..<found[^1] + run.count), "\(name) last")
+
+    // Split where the plain search finds it, each after the one before.
+    var pieces = 1
+    var after = 0
+    for place in found {
+        if place >= after {
+            pieces += 1
+            after = place + run.count
+        }
+    }
+
+    expect(xs.split(run).count == pieces, "\(name) split")
+}
+
+// A text that repeats 'period' letters of a few, with some of them changed,
+// and a run of it, sometimes with a letter changed too.
+fn repetitive(_ generator: inout SeededRandomNumberGenerator, _ count: Int) -> (U8[], U8[]) {
+    let period = Int.random(in: 1...7, using: &generator)
+    let letters = Int.random(in: 1...3, using: &generator)
+    let unit = (0..<period).map { _ in U8.truncating(generator.next(upperBound: letters)) }
+    var text: U8[] = []
+    for i in 0..<count {
+        text.append(unit[i % period])
+    }
+
+    for _ in 0..<Int.random(in: 0...3, using: &generator) {
+        text[generator.next(upperBound: count)] = 3
+    }
+
+    let size = Int.random(in: 20...(count / 3), using: &generator)
+    let start = generator.next(upperBound: count - size)
+    var run = text[start..<start + size].toArray()
+    if generator.next(upperBound: 3) > 0 {
+        run[generator.next(upperBound: size)] = .truncating(generator.next(upperBound: 4))
+    }
+
+    return (text, run)
+}
+
+@test
+fn aRunInRepetitiveInputIsFoundWhereAPlainSearchFindsIt() {
+    var generator = SeededRandomNumberGenerator(seed: 4493)
+    for round in 0..<60 {
+        let (text, run) = repetitive(&generator, 1500)
+        let found = places(text, run)
+        let name = "round \(round): \(run.count)"
+        findsLanes(text, run, found, name)
+        findsLanes(text.map { I32.truncating($0) }, run.map { I32.truncating($0) }, found, name)
+        findsLanes(text.map { F64.converting($0) }, run.map { F64.converting($0) }, found, name)
+
+        let letters = ['a', 'b', 'c', 'd']
+        let characters = text.map { letters[Int($0)] }
+        let wanted = run.map { letters[Int($0)] }
+        finds(characters, wanted, found, name)
+
+        let string = String(characters)
+        let part = String(wanted)
+        expect(string.firstIndex(of: part).map { $0.utf8Offset } == found.first, "\(name) text first")
+        expect(string.lastIndex(of: part).map { $0.utf8Offset } == found.last, "\(name) text last")
+    }
+}
+
+// An array of zeros, and a run of half as many with a one in it: compared at
+// every place it would take a million times a hundred thousand steps.
+@test
+fn aRunThatNearlyMatchesEverywhereIsNotComparedEverywhere() {
+    let zeros = U8[](repeating: 0, count: 1_000_000)
+    var run = U8[](repeating: 0, count: 500_000)
+    run[250_000] = 1
+    expect(zeros.firstRange(of: run) == none && zeros.lastRange(of: run) == none)
+    expect(zeros.split(run).count == 1)
+    expect(!"a".repeated(1_000_000).contains("a".repeated(250_000) + "b" + "a".repeated(250_000)))
+    expect("a".repeated(1_000_000).lastIndex(of: "a".repeated(250_000) + "b" + "a".repeated(250_000)) == none)
+
+    var ends = zeros
+    ends[999_999] = 1
+    ends[0] = 1
+    let first = [[1], run[0..<1000].toArray()].joined()
+    expect(ends.lastRange(of: first) == 0..<1001)
+}
+
+@test
+fn aRunThatHoldsANaNIsNotFoundInRepetitiveInput() {
+    var xs = F64[](repeating: 0, count: 5000)
+    var run = F64[](repeating: 0, count: 1000)
+    run[500] = .nan
+    expect(xs.firstRange(of: run) == none && xs.lastRange(of: run) == none)
+    xs[3000] = .nan
+    run[500] = -0.0
+    expect(xs.firstRange(of: run) == 0..<1000 && xs.lastRange(of: run) == 4000..<5000)
+    run[500] = 1
+    xs[100] = 1
+    xs[4400] = 1
+    expect(xs.firstRange(of: run) == 3900..<4900)
+}
+
+// More candidates than a vector is compared with at once.
+@test(arguments: [6, 7, 10, 11, 12, 30])
+fn manyCandidatesAreFoundWhereAPlainLoopFindsThem(_ count: Int) {
+    for length in [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 33, 64, 65, 300, 5000] {
+        let candidates = (0..<count).map { U16.truncating(1000 + $0) }
+        var xs = U16[](repeating: 1, count: length)
+        expect(xs.firstIndex(ofAny: candidates) == none)
+        for at in [length - 1, length / 2, 0] {
+            if at >= 0 && at < length {
+                xs[at] = candidates[(at * 7 + 5) % count]
+                expect(xs.firstIndex(ofAny: candidates) == at, "\(count) candidates, \(length) elements, at \(at)")
+                expect(xs.map { Int($0) }.firstIndex(ofAny: candidates.map { Int($0) }) == at)
+            }
+        }
+    }
+}

@@ -49,15 +49,16 @@ extension<Element: SIMDScalar> Element[:] {
     }
 
     /// Where the first element equal to any of the candidates is, or none
-    /// (.NET's IndexOfAny): up to five of them are compared with a vector
-    /// of elements at a time.
+    /// (.NET's IndexOfAny): they are compared with a vector of elements at a
+    /// time, five of them at once, so that the time grows with every five. Of
+    /// hundreds of candidates, a Set is the better question.
     ///
     /// ```sable
     /// let xs: U16[] = [4, 7, 2, 9]
     /// assert(xs.firstIndex(ofAny: [9, 2]) == 2)
     /// ```
     public fn firstIndex(ofAny candidates: Element[:]) -> Int? {
-        let at = firstEqualToAny(self, candidates)
+        let at = candidates.count > 5 && self.count >= Element.preferredVectorWidth ? firstEqualToMany(self, candidates) : firstEqualToAny(self, candidates)
         return at < 0 ? none : at
     }
 
@@ -324,11 +325,40 @@ fn countEqual<T: SIMDScalar, C: SIMDScalar & FixedWidthInteger, N: Int>(_ xs: T[
     return total
 }
 
-// Where the first element equal to any of the candidates is, or -1.
+// Where the first element equal to any of more than five candidates is, or
+// -1: each five looked for in a block of the elements, and then in the next,
+// larger one, so that one near the start is found soon.
+fn firstEqualToMany<T: SIMDScalar>(_ xs: T[:], _ candidates: T[:]) -> Int {
+    var size = 4 * T.preferredVectorWidth
+    var from = 0
+    while from < xs.count {
+        // Not less than a block at the end.
+        let end = xs.count - from < 2 * size ? xs.count : from + size
+        var found = -1
+        var first = 0
+        while first < candidates.count && found != 0 {
+            let block = xs.slice(from: from, to: found < 0 ? end : from + found)
+            let at = firstEqualToAny(block, candidates.slice(from: first, to: candidates.count.min(other: first + 5)))
+            found = at < 0 ? found : at
+            first += 5
+        }
+
+        if found >= 0 {
+            return from + found
+        }
+
+        from = end
+        size = size < 4096 ? 2 * size : size
+    }
+
+    return -1
+}
+
+// Where the first element equal to any of five candidates at most is, or -1.
 @vectorized
 fn firstEqualToAny<T: SIMDScalar>(_ xs: T[:], _ candidates: T[:]) -> Int {
     let width = T.preferredVectorWidth
-    if candidates.isEmpty || candidates.count > 5 || xs.count < width {
+    if candidates.isEmpty || xs.count < width {
         var i = 0
         while i < xs.count {
             for candidate in candidates {
@@ -439,12 +469,15 @@ fn firstOccurrence<T: SIMDScalar>(_ xs: T[:], _ needle: T[:]) -> Int {
 // element is, and its last as far from it as the needle is long, which
 // rarely both hold by chance; only those are compared whole (Muła's
 // "generic SIMD" search, as the runtime's string search is). The starts a
-// whole vector does not reach are tried one at a time.
+// whole vector does not reach are tried one at a time. Where so many pass
+// that comparing them costs too much, what is left is searched in linear time
+// (Array+LinearSearch.sb).
 @inline(always)
 fn firstOccurrence<T: SIMDScalar, N: Int>(_ xs: T[:], _ needle: T[:], _ first: SIMD<T, N>, _ last: SIMD<T, N>) -> Int {
     let size = needle.count
     let end = xs.count - size
     var i = 0
+    var compared = 0
     while i + N - 1 <= end {
         // The steps that find no candidate, in a loop of their own: the
         // candidates' comparison, a call where the needle is long, is
@@ -462,8 +495,15 @@ fn firstOccurrence<T: SIMDScalar, N: Int>(_ xs: T[:], _ needle: T[:], _ first: S
 
         while bits != 0 {
             let at = i + bits.trailingZeroCount
-            if xs.slice(from: at + 1, to: at + size - 1).commonPrefixLength(with: needle.slice(from: 1, to: size - 1)) == size - 2 {
+            let shared = xs.slice(from: at + 1, to: at + size - 1).commonPrefixLength(with: needle.slice(from: 1, to: size - 1))
+            if shared == size - 2 {
                 return at
+            }
+
+            compared += shared
+            if isCostly(compared, passed: at) {
+                let left = twoWaySearch(xs.slice(from: at + 1, to: xs.count), needle, fromEnd: false)
+                return left < 0 ? -1 : at + 1 + left
             }
 
             bits = bits & (bits &- 1)
@@ -512,11 +552,14 @@ fn lastOccurrence<T: SIMDScalar>(_ xs: T[:], _ needle: T[:]) -> Int {
 
 // As 'firstOccurrence' finds the first, from the end: a vector of the
 // candidate starts below 'end' at a time, the highest lane first; the
-// starts below a whole vector are tried one at a time.
+// starts below a whole vector are tried one at a time. It goes on in linear
+// time where that does.
 @inline(always)
 fn lastOccurrence<T: SIMDScalar, N: Int>(_ xs: T[:], _ needle: T[:], _ first: SIMD<T, N>, _ last: SIMD<T, N>) -> Int {
     let size = needle.count
     var end = xs.count - size + 1
+    let starts = end
+    var compared = 0
     while end >= N {
         var bits: U64 = 0
         while end >= N {
@@ -531,8 +574,14 @@ fn lastOccurrence<T: SIMDScalar, N: Int>(_ xs: T[:], _ needle: T[:], _ first: SI
         while bits != 0 {
             let lane = 63 - bits.leadingZeroCount
             let at = end - N + lane
-            if xs.slice(from: at + 1, to: at + size - 1).commonPrefixLength(with: needle.slice(from: 1, to: size - 1)) == size - 2 {
+            let shared = xs.slice(from: at + 1, to: at + size - 1).commonPrefixLength(with: needle.slice(from: 1, to: size - 1))
+            if shared == size - 2 {
                 return at
+            }
+
+            compared += shared
+            if isCostly(compared, passed: starts - at) {
+                return twoWaySearch(xs.slice(from: 0, to: at + size - 1), needle, fromEnd: true)
             }
 
             bits = bits ^ (U64(1) << U64(lane))

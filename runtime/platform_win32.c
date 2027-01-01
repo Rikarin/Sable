@@ -1081,7 +1081,7 @@ static int thread_priority(void) {
 
 // A processor's number is its group's times 64 and its own in the group. A
 // thread is bound within one group: a set across several is refused.
-static bool thread_set_affinity(const int32_t *processors, int32_t count) {
+static bool bind_thread(HANDLE thread, const int32_t *processors, int32_t count) {
     if (count <= 0) {
         return false;
     }
@@ -1097,7 +1097,30 @@ static bool thread_set_affinity(const int32_t *processors, int32_t count) {
         affinity.Mask |= (KAFFINITY)1 << (processors[i] % 64);
     }
 
-    return SetThreadGroupAffinity(GetCurrentThread(), &affinity, NULL) != 0;
+    return SetThreadGroupAffinity(thread, &affinity, NULL) != 0;
+}
+
+static bool thread_set_affinity(const int32_t *processors, int32_t count) {
+    return bind_thread(GetCurrentThread(), processors, count);
+}
+
+static DWORD WINAPI thread_of_nothing(void *argument) {
+    (void)argument;
+    return 0;
+}
+
+// Asked of a thread made for it: the calling one, bound and then put back,
+// would be left in one group where the system lets it run in all.
+static bool thread_affinity_possible(const int32_t *processors, int32_t count) {
+    HANDLE thread = CreateThread(NULL, 65536, thread_of_nothing, NULL, CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread == NULL) {
+        return false;
+    }
+
+    bool bound = bind_thread(thread, processors, count);
+    ResumeThread(thread);
+    CloseHandle(thread);
+    return bound;
 }
 
 static int32_t thread_affinity(int32_t **processors) {

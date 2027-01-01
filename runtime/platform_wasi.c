@@ -403,6 +403,12 @@ static bool thread_set_affinity(const int32_t *processors, int32_t count) {
     return false;
 }
 
+static bool thread_affinity_possible(const int32_t *processors, int32_t count) {
+    (void)processors;
+    (void)count;
+    return false;
+}
+
 static int32_t thread_affinity(int32_t **processors) {
     *processors = NULL;
     return 0;

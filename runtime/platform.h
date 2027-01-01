@@ -343,6 +343,9 @@ static int thread_priority(void);
 // topology (below): whether the system did. Not on macOS, which has no such
 // binding, nor on WASI.
 static bool thread_set_affinity(const int32_t *processors, int32_t count);
+// Whether the system would bind a thread to the processors, no thread being
+// bound: on macOS, which binds none, whether it has each of them.
+static bool thread_affinity_possible(const int32_t *processors, int32_t count);
 // The processors the calling thread may run on, in memory the caller frees,
 // and how many: 0, and NULL, where the system does not say.
 static int32_t thread_affinity(int32_t **processors);

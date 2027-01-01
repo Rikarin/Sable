@@ -1550,6 +1550,17 @@ static bool thread_set_affinity(const int32_t *processors, int32_t count) {
     return false;
 }
 
+static bool thread_affinity_possible(const int32_t *processors, int32_t count) {
+    long there = sysconf(_SC_NPROCESSORS_CONF);
+    for (int32_t i = 0; i < count; i++) {
+        if (processors[i] >= there) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static int32_t thread_affinity(int32_t **processors) {
     *processors = NULL;
     return 0;
@@ -1758,6 +1769,26 @@ static struct {
     int count;
     int policy, nice;
 } process_placement;
+
+// The calling thread bound to them, and put back as it was: the system takes
+// a set that has any processor the thread may be given.
+static bool thread_affinity_possible(const int32_t *processors, int32_t count) {
+    size_t size = 0;
+    cpu_set_t *set = cpu_set_of(processors, count, &size);
+    cpu_set_t *before = process_placement.size > 0 ? malloc(process_placement.size) : NULL;
+    bool possible = false;
+    if (set != NULL && before != NULL && sched_getaffinity(0, process_placement.size, before) == 0 && sched_setaffinity(0, size, set) == 0) {
+        possible = true;
+        sched_setaffinity(0, process_placement.size, before);
+    }
+
+    free(before);
+    if (set != NULL) {
+        CPU_FREE(set);
+    }
+
+    return possible;
+}
 
 static void placement_note(void) {
     process_placement.policy = sched_getscheduler(0);

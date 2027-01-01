@@ -392,7 +392,8 @@ int64_t sable_thread_workers(void) {
 // takes as it starts — whether it will, as it has not started yet, nor does
 // SABLE_WORKERS set its size, or had as many already — and the priority and
 // processors each worker is to have, which it takes as it next looks for
-// work (placement_follow).
+// work (placement_follow). Nothing changes, and it is false, where the system
+// would bind no thread to the processors.
 bool sable_thread_pool_place(int64_t reserved, int64_t priority, const SableArray *processors) {
     int32_t *ids, count;
     if (reserved < 0 || reserved > 1 << 20 || priority < -2 || priority > 2 || !processor_ids(processors, &ids, &count)) {
@@ -402,6 +403,9 @@ bool sable_thread_pool_place(int64_t reserved, int64_t priority, const SableArra
     if (count == 0) {
         free(ids);
         ids = NULL;
+    } else if (!thread_affinity_possible(ids, count)) {
+        free(ids);
+        return false;
     }
 
     bool fixed = !PLATFORM_THREADS || workers_set() >= 0;

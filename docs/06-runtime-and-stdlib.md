@@ -2960,9 +2960,13 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   Hypothesis does), so `Arbitrary` is one function, no `shrink` beside it, and
   what `map`, `flatMap` and `filter` make shrinks too. `@derive(Arbitrary)`
   makes a struct of its fields, an enum's case and a union's of its payload,
-  coming to an end when it holds its own kind. The built-in types, optionals,
-  arrays, dictionaries, sets, ranges and `Outcome` are Arbitrary; `Gen` is for
-  anything else (`Gen.number(in: 0...9).array(count: 1...5)`). `Gen.number(in:)`
+  coming to an end when it holds its own kind. The built-in types, `Substring`
+  (a piece of a longer string), optionals, arrays, dictionaries, sets, ranges,
+  closed ones too, `Outcome`, `Deque`, `SmallVec`, `SortedSet`,
+  `SortedDictionary`, `FrozenSet`, `FrozenDictionary`, `Duration` and `Instant`
+  are Arbitrary; `Gen` is for anything else
+  (`Gen.number(in: 0...9).array(count: 1...5)`, or `.set(count:)` and
+  `.dictionary(to:count:)`, of that many different ones). `Gen.number(in:)`
   and `Gen.float(in:)` draw much as the types themselves do: both ends of the
   range now and then, 0 where it is in it, and a small distance from the
   simplest, the number nearest 0, as often as a large one, most of them small in

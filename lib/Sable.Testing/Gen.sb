@@ -1,5 +1,7 @@
 module Sable.Testing
 
+import Sable.Collections
+
 /// A way of making arbitrary values, for when a type's own is not what a
 /// property wants: the numbers of a range, one of a few words, an array of
 /// so many. Rust's proptest calls it a strategy, Haskell a `Gen`. Put
@@ -344,10 +346,89 @@ fn arbitraryOffset(_ choices: Choices, upTo length: F64) -> F64? {
     return whole + (left < 1.0 ? left : 1.0) * F64(choices.draw(upTo: 255)) / 256.0
 }
 
-extension Gen where T == F64 {
-    /// Any number that is one: no infinity, no NaN.
-    public static fn finite() -> Gen<F64> {
-        return Gen.arbitrary(F64.self).map { $0.isFinite ? $0 : 0.0 }
+extension Gen where T: FloatingPoint & Arbitrary & Sendable {
+    /// The type's own numbers but those that are none: no infinity, no NaN.
+    ///
+    /// ```sable
+    /// forAll(Gen<F32>.finite()) { x in expect(x - x == 0.0) }
+    /// ```
+    public static fn finite() -> Gen<T> {
+        return finites(T.self)
+    }
+}
+
+fn finites<T: FloatingPoint & Arbitrary & Sendable>(_ type: T.Type) -> Gen<T> {
+    return Gen.arbitrary(type).filter { $0.isFinite }
+}
+
+extension Gen where T: Hashable {
+    /// A set of as many different values as the range says. A case for which
+    /// so few are not found is given up on, as `filter`'s is.
+    ///
+    /// ```sable
+    /// forAll(Gen.number(in: 1...6).set(count: 2...4)) { sides in
+    ///     expect(sides.count >= 2 && sides.count <= 4)
+    /// }
+    /// ```
+    public fn set(count: ClosedRange<Int> = 0...Int.max) -> Gen<Set<T>> {
+        precondition(count.lowerBound >= 0, "a count must not be negative")
+        return Gen({ choices in
+            var all = Set<T>()
+            addDifferent(choices, count) { all.insert(make(choices)) }
+            return all
+        })
+    }
+
+    /// A dictionary of as many keys as the range says, each of these and with
+    /// one of the values. A case for which so few keys are not found is given
+    /// up on, as `filter`'s is.
+    ///
+    /// ```sable
+    /// let stock = Gen.ascii(count: 1...8).dictionary(to: Gen.number(in: 0...99), count: 1...20)
+    /// forAll(stock) { amounts in expect(amounts.values.allSatisfy { $0 < 100 }) }
+    /// ```
+    public fn dictionary<V>(to values: Gen<V>, count: ClosedRange<Int> = 0...Int.max) -> Gen<[T: V]> {
+        precondition(count.lowerBound >= 0, "a count must not be negative")
+        return Gen({ choices in
+            var all: [T: V] = [:]
+            addDifferent(choices, count) {
+                let key = make(choices)
+                if all.contains(key) {
+                    return false
+                }
+
+                all[key] = values.make(choices)
+                return true
+            }
+
+            return all
+        })
+    }
+}
+
+// Has the body add as many as the range says: it says whether it added one,
+// or made one there is already, and then makes another. After a hundred in a
+// row that there are already, there are no more: the case is given up on where
+// that is too few.
+fn addDifferent(_ choices: Choices, _ count: ClosedRange<Int>, _ add: () -> Bool) {
+    var added = 0
+    var isOver = false
+    choices.times(count.lowerBound, count.upperBound) {
+        var tried = 0
+        while !isOver {
+            if choices.span(add) {
+                added += 1
+                return
+            }
+
+            tried += 1
+            isOver = tried == 100
+            choices.refuse()
+        }
+    }
+
+    if added < count.lowerBound {
+        choices.isRejected = true
     }
 }
 

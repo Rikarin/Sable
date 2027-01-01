@@ -2024,7 +2024,9 @@ surprise later:
   manifest, because a manifest that branched on the machine evaluating it
   would give a different lock file on each one. Platform-specific choices are
   data that the build applies per target: `when: .os(.MacOS)`,
-  `when: .arch(.Wasm32)`. A choice by feature is an optional dependency that
+  `when: .arch(.Wasm32)`, and of such `.any(.os(.Linux), .os(.MacOS))`,
+  `.all(.os(.MacOS), .arch(.Arm64))` and `.not(.os(.Wasi))`: one dependency
+  is written once, with one condition. A choice by feature is an optional dependency that
   the feature turns on (`dep:`, §5.2.2).
 - **Bounded.** 20,000,000 steps, and 64 MB for what its strings, arrays and
   objects hold together; a manifest past either is an error of the manifest.
@@ -2089,9 +2091,12 @@ error of the file as a whole has no line:
    the package and version the entry claims. What a package depends on is
    in the registry's index entry (its dependencies and features), so the
    resolver and any third-party tool learn it without running Sable.
-4. A dependency's `when:` is kept as data (`when = "os(macos)"`): the resolver
-   and the lock file keep it on every machine, and only the build leaves out
-   what does not apply to the target.
+4. A dependency's `when:` is kept as data (`when = "os(macos)"`,
+   `when = "any(os(linux), os(macos))"`), at most 16 conditions deep: the
+   resolver and the lock file keep the dependency on every machine, as if it
+   had none, and only the build, which reads the condition from the manifest,
+   leaves out what does not apply to the target. A registry's index entry
+   names the dependency without its condition.
 5. The language server compiles each manifest in a module of its own, so the
    editor has completion, hover and type errors in `package.sb`. It reads the
    packages through the toolchain, evaluating their manifests, and compiles
@@ -2194,7 +2199,8 @@ being TOML and to the same values.
 - Workspace inheritance in `package.sb` and `workspace.sb`: `shared` (but
   its `lints:`) and `.workspace` (§5.2.3); the canonical TOML's reader has
   what they will evaluate to.
-- `when:` covers `os()` and `arch()` only. `sable build --target <triple>`
+- `when:` covers `os()` and `arch()`, and `any()`, `all()` and `not()` of
+  them, only. `sable build --target <triple>`
   builds for another machine, into `target/<triple>/<profile>/`, and `when:` is
   tested against that target.
   The per-target settings are built: `reflection = false` builds for that

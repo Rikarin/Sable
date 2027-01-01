@@ -130,6 +130,15 @@ struct Http2State {
     /// Whether the server's first SETTINGS has come.
     var hasPeerSettings: Bool = false
 
+    /// Throws what ends the connection where a frame came on a stream that is
+    /// idle, one this end has not opened: an even one is the server's, which
+    /// it may not open (RFC 9113 §5.1, §5.1.1).
+    fn checkOpened(_ id: Int, _ type: Http2FrameType) throws(HttpError) {
+        if id != 0 && (id % 2 == 0 || id >= nextStreamId) {
+            throw .Protocol(.protocolError, "\(type) on idle stream \(id)")
+        }
+    }
+
     /// Whether it starts no stream any more.
     var isEnding: Bool => failure != none || goawayLastStream != none || retired
 
@@ -1240,12 +1249,21 @@ final class Http2ClientConnection {
         var blockStream = 0
         var block: U8[] = []
         var blockEnds = false
+        var isFirst = true
         do {
             while true {
                 guard let frame = try await frames.next() else {
                     fail(.Io(.UnexpectedEof))
                     return
                 }
+
+                // RFC 9113 §3.4.
+                if isFirst && (frame.type != .settings || frame.has(Http2Frame.ack)) {
+                    throw HttpError.Protocol(.protocolError, "the server's first frame is not SETTINGS")
+                }
+
+                isFirst = false
+                try frame.check()
 
                 if blockStream != 0 && (frame.type != .continuation || frame.streamId != blockStream) {
                     throw HttpError.Protocol(.protocolError, "a header block is broken off by another frame")
@@ -1279,8 +1297,12 @@ final class Http2ClientConnection {
                     }
                     case 3 => {
                         let code = frame.errorCode
-                        let stream = state.withLock { all in
+                        let stream = try state.withLock { (all: inout Http2State) throws(HttpError) in
                             let found = all.streams[frame.streamId]
+                            if found == none {
+                                try all.checkOpened(frame.streamId, frame.type)
+                            }
+
                             all.forget(frame.streamId, now)
                             return found
                         }
@@ -1298,10 +1320,6 @@ final class Http2ClientConnection {
                         throw HttpError.Protocol(.protocolError, "the server pushed, which it was told not to")
                     }
                     case 6 => {
-                        if frame.payload.count != 8 {
-                            throw HttpError.Protocol(.frameSizeError, "a PING is not 8 bytes")
-                        }
-
                         if !frame.has(Http2Frame.ack) {
                             try await write(Http2Frame(.ping, flags: Http2Frame.ack, payload: frame.payload).encoded())
                         }
@@ -1324,8 +1342,9 @@ final class Http2ClientConnection {
             }
         } catch {
             if case .Protocol(let code, let why) = error {
-                let last = state.withLock { $0.nextStreamId - 2 }
-                try? await write(Http2Frame.goaway(lastStreamId: last > 0 ? last : 0, code, debug: why).encoded())
+                // The last stream the server began (RFC 9113 §6.8): none, as
+                // it may not push.
+                try? await write(Http2Frame.goaway(lastStreamId: 0, code, debug: why).encoded())
             }
 
             fail(error)
@@ -1345,6 +1364,7 @@ final class Http2ClientConnection {
             }
 
             guard var found = all.streams[frame.streamId], !found.isAnswered else {
+                try all.checkOpened(frame.streamId, .data)
                 return (none, false, 0, false)
             }
 
@@ -1434,8 +1454,9 @@ final class Http2ClientConnection {
         let fields = try decoder.decode(block)
         let status = (try? Int.parse(fields[":status"] ?? "")) ?? 0
         var fault: String? = none
-        let stream: StreamState? = state.withLock { all in
+        let stream = try state.withLock { (all: inout Http2State) throws(HttpError) -> StreamState? in
             guard var found = all.streams[streamId], !found.isAnswered else {
+                try all.checkOpened(streamId, .headers)
                 return none
             }
 
@@ -1523,10 +1544,6 @@ final class Http2ClientConnection {
     static var ownMaxFrameSize: Int => 16384
 
     fn received(goaway frame: Http2Frame) async {
-        if frame.payload.count < 8 {
-            return
-        }
-
         let last = Http2Frame.uint32(frame.payload, 0) & 0x7FFFFFFF
         let refused = state.withLock { all in
             all.goawayLastStream = last
@@ -1553,10 +1570,6 @@ final class Http2ClientConnection {
     }
 
     fn received(windowUpdate frame: Http2Frame) async throws(HttpError) {
-        if frame.payload.count != 4 {
-            throw .Protocol(.frameSizeError, "a WINDOW_UPDATE is not 4 bytes")
-        }
-
         let increment = Http2Frame.uint32(frame.payload, 0) & 0x7FFFFFFF
         if increment == 0 {
             throw .Protocol(.protocolError, "a WINDOW_UPDATE of 0")
@@ -1575,6 +1588,8 @@ final class Http2ClientConnection {
                 }
 
                 all.streams[frame.streamId] = stream
+            } else {
+                try all.checkOpened(frame.streamId, .windowUpdate)
             }
 
             all.wake()

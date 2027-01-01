@@ -78,7 +78,7 @@ public final class QuicListener {
 
     /// The ECN codepoint its socket marks what it sends with, as its
     /// connections set it (`QuicConnection.ecnMark`).
-    let ecnMark: Mutex<Int>
+    let ecnMark: Mutex<QuicEcnMark>
 
     /// The keys stateless reset tokens and address tokens are made under.
     let keys: QuicTokenKeys
@@ -90,7 +90,7 @@ public final class QuicListener {
     /// The socket of the preferred address its clients are given, if the
     /// options have one, and the ECN mark it is set to.
     let preferredSocket: UdpSocket?
-    let preferredEcnMark: Mutex<Int>
+    let preferredEcnMark: Mutex<QuicEcnMark>
 
     /// The preferred address its clients move to, if the options have one
     /// (`QuicListenerOptions.preferredAddress`): with port 0 asked for, the
@@ -100,8 +100,8 @@ public final class QuicListener {
     init(_ socket: UdpSocket, _ preferred: UdpSocket?, _ options: QuicListenerOptions) {
         self.socket = socket
         preferredSocket = preferred
-        ecnMark = Mutex(QuicConnection.socketReady(socket))
-        preferredEcnMark = Mutex(preferred != none ? QuicConnection.socketReady(preferred!) : -2)
+        ecnMark = Mutex(QuicEcnMark(QuicConnection.socketReady(socket)))
+        preferredEcnMark = Mutex(QuicEcnMark(preferred != none ? QuicConnection.socketReady(preferred!) : -2))
         localAddress = socket.localAddress
         preferredAddress = preferred?.localAddress
         var given = options
@@ -390,40 +390,54 @@ public final class QuicListener {
             }
 
             errors.count = 0
-            let isHanded = handOver(buffer[0..<got.count], got, &id, preferred: preferred)
+            let rest = handOver(buffer[0..<got.count], got, &id, preferred: preferred)
             reading.unlock()
-            if !isHanded {
-                await routeEach(buffer[0..<got.count], got, via: socket, preferred: preferred)
+            for bytes in rest {
+                await route(bytes, from: got.source, ecn: got.ecn, via: socket, preferred: preferred)
             }
         }
     }
 
-    /// The bytes received handed to their connection as they came, if it is
-    /// one connection's all of them: 'id' is room for its id.
-    fn handOver(_ bytes: U8[:], _ got: ReceivedDatagram, _ id: inout U8[], preferred: Bool) -> Bool {
-        if got.count <= QuicEngine.idLength {
-            return false
-        }
-
-        id.copy(from: bytes[1..<1 + QuicEngine.idLength])
-        let found = routes.withLock { $0.connections[id] }
-        guard let connection = QuicListener.sameConnection(bytes, got.segmentSize ?? got.count, found) else {
-            return false
-        }
-
-        _ = connection.deliver(QuicConnection.handed(bytes), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize, preferred: preferred)
-        return true
-    }
-
-    /// The datagrams that came together in the bytes routed, each by itself.
-    fn routeEach(_ bytes: U8[:], _ got: ReceivedDatagram, via socket: UdpSocket, preferred: Bool) async {
+    /// The bytes received handed to their connections: as they came, if they
+    /// are one connection's all of them, and else each datagram by itself.
+    /// Those of no connection there is are given back, to be routed. 'id' is
+    /// room for an id. Called with `reading` held, so that what was read for
+    /// any connection is in its inbox once that is let go of.
+    fn handOver(_ bytes: U8[:], _ got: ReceivedDatagram, _ id: inout U8[], preferred: Bool) -> U8[][] {
         let size = got.segmentSize ?? got.count
+        if got.count > QuicEngine.idLength {
+            id.copy(from: bytes[1..<1 + QuicEngine.idLength])
+            let found = routes.withLock { $0.connections[id] }
+            if let connection = QuicListener.sameConnection(bytes, size, found) {
+                _ = connection.deliver(QuicConnection.handed(bytes), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize, preferred: preferred)
+                return []
+            }
+        }
+
+        var rest: U8[][] = []
         var at = 0
         while at < got.count {
             let end = got.count - at < size ? got.count : at + size
-            await route(bytes[at..<end].toArray(), from: got.source, ecn: got.ecn, via: socket, preferred: preferred)
+            let datagram = bytes[at..<end].toArray()
+            if !handOver(datagram, from: got.source, ecn: got.ecn, preferred: preferred) {
+                rest.append(datagram)
+            }
+
             at = end
         }
+
+        return rest
+    }
+
+    /// A datagram handed to the connection its first packet names: false if
+    /// there is none.
+    fn handOver(_ datagram: U8[], from source: SocketAddress, ecn: EcnCodepoint, preferred: Bool) -> Bool {
+        guard let header = QuicPacketHeader.parse(datagram, at: 0, idLength: QuicEngine.idLength), let connection = routes.withLock({ $0.connections[header.destination.toArray()] }) else {
+            return false
+        }
+
+        _ = connection.deliver(datagram, count: datagram.count, from: source, ecn: ecn, preferred: preferred)
+        return true
     }
 
     /// What waits unread in the listener's sockets, up to so many datagrams,
@@ -452,10 +466,10 @@ public final class QuicListener {
                     break
                 }
 
-                let isHanded = handOver(buffer[0..<got.count], got, &id, preferred: other)
+                let rest = handOver(buffer[0..<got.count], got, &id, preferred: other)
                 reading.unlock()
-                if !isHanded {
-                    await routeEach(buffer[0..<got.count], got, via: from, preferred: other)
+                for bytes in rest {
+                    await route(bytes, from: got.source, ecn: got.ecn, via: from, preferred: other)
                 }
 
                 left -= 1

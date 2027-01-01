@@ -234,7 +234,9 @@ fn assetsAreServedFingerprintedAndCompressed() async throws {
     let files = InMemoryFileSystem([
         "www/css/site.css": text, "www/img/logo.png": "png", "www/LICENSE": "free", "www/.hidden/x.css": "x", "www/tiny.css.gz": "old", "www/tiny.css": "a{}",
     ])
-    let assets = try StaticAssets.scan(files, root: "www", requestPath: "/assets")
+    var options = StaticFileOptions()
+    options.requestPath = "/assets"
+    let assets = try StaticAssets.scan(files, root: "www", options: options)
     expect(assets.count == 3)
     let url = assets.url("css/site.css")!
     expect(url.hasPrefix("/assets/css/site.") && url.hasSuffix(".css"))
@@ -634,4 +636,108 @@ async fn aFileIsNotServedAtItsPathWithASlashAfterIt() throws {
 
     expect((await get(assets, scanned.url("site.css")! + "/")).status == .notFound)
     expect((await get(files(), "/")).status == .ok)
+}
+
+/// The site's assets of the options, served.
+fn servedAssets(_ files: InMemoryFileSystem, _ change: (inout StaticFileOptions) -> Void = { _ in }) throws -> WebApplication {
+    var options = StaticFileOptions()
+    change(&options)
+    let app = WebApplication()
+    app.use(try StaticAssets.scan(files, root: "www", options: options))
+    return app
+}
+
+/// The same of the files, by `StaticFileMiddleware`.
+fn servedFiles(_ files: InMemoryFileSystem, _ change: (inout StaticFileOptions) -> Void = { _ in }) -> WebApplication {
+    var options = StaticFileOptions()
+    change(&options)
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: "www", options: options))
+    return app
+}
+
+// Each option does to the assets what it does to the files.
+@test(arguments: [false, true])
+fn assetsAreServedAtTheirDirectoriesAsFilesAre(_ isBrowsed: Bool) async throws {
+    let files = InMemoryFileSystem(["www/index.html": "home", "www/docs/start.htm": "docs", "www/docs/b.txt": "b", "www/css/a b.css": "a{}", "www/css/deep/c.css": "c{}"])
+    let change = { (options: inout StaticFileOptions) in
+        options.defaultFiles = ["index.html", "start.htm"]
+        options.requestPath = "/static"
+        options.directoryBrowsing = isBrowsed
+    }
+
+    let assets = try servedAssets(files, change)
+    let plain = servedFiles(files, change)
+    for target in ["/static", "/static?a=1", "/static/", "/static/docs", "/static/docs/", "/static/css", "/static/css/", "/static/index.html/", "/static/none/", "/static/none", "/", "/docs/"] {
+        for method in [HttpMethod.get, .head, .post] {
+            let (one, other) = (await get(assets, target, method: method), await get(plain, target, method: method))
+            expect(one.status == other.status && one.contentType == other.contentType && one.headers["Location"] == other.headers["Location"], "\(method) \(target)")
+            expect(try await one.body.text() == try await other.body.text(), "\(method) \(target)")
+        }
+    }
+
+    let home = await get(assets, "/static/")
+    expect(home.headers["Cache-Control"] == "no-cache" && try await home.body.text() == "home")
+    expect((await get(assets, "/static/css")).status == (isBrowsed ? .movedPermanently : .notFound))
+}
+
+@test
+fn assetsHaveTheCacheControlOfTheOptionsAtTheirOwnPaths() async throws {
+    let files = InMemoryFileSystem(["www/index.html": "home"])
+    var options = StaticFileOptions()
+    options.cacheControl = CacheControl()
+    options.cacheControl!.maxAge = .seconds(60)
+    let assets = try StaticAssets.scan(files, root: "www", options: options)
+    let app = WebApplication()
+    app.use(assets)
+    for (target, expected) in [("/index.html", "max-age=60"), ("/", "max-age=60"), (assets.url("index.html")!, "max-age=31536000, immutable")] {
+        expect((await get(app, target)).headers["Cache-Control"] == expected, target)
+    }
+}
+
+@test
+fn assetsAreCompressedOnlyWhereTheOptionsSay() async throws {
+    let files = InMemoryFileSystem(["www/a.css": "body { margin: 0 } ".repeated(40), "www/a.css.gz": "old"])
+    for isCompressed in [true, false] {
+        let app = try servedAssets(files) { $0.precompressed = isCompressed }
+        let sent = await get(app, "/a.css", [HttpField("Accept-Encoding", "gzip")])
+        expect(sent.headers["Content-Encoding"] == (isCompressed ? "gzip" : none) && (sent.headers["Vary"] != none) == isCompressed)
+        // The copy beside it is then a file as any other.
+        expect((await get(app, "/a.css.gz")).status == (isCompressed ? .notFound : .ok))
+    }
+}
+
+/// Whether a link could be made: Windows lets not every user.
+fn linked(_ path: FilePath, _ target: FilePath) -> Bool {
+    return (try? File.createSymlink(at: path, to: target)) != none
+}
+
+@test
+fn aLinkToNothingIsNoAsset() throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("a.css"), "a{}")
+    try skip(if: !linked(temp.path.appending("broken"), temp.path.appending("gone")), "symbolic links may not be made here")
+    // One that leads to itself leads to nothing either.
+    try skip(if: !linked(temp.path.appending("self.css"), FilePath("self.css")), "symbolic links may not be made here")
+    let assets = try StaticAssets.scan(root: temp.path)
+    expect(assets.count == 1 && assets.asset("a.css") != none)
+}
+
+@test
+fn aDirectoryThatIsItsOwnParentIsEnteredOnce() throws {
+    let temp = try Temp.directory()
+    let root = temp.path.appending("links")
+    try Directory.create(root.appending("real/deep"), recursive: true)
+    try Directory.create(temp.path.appending("shared"))
+    try File.write(root.appending("a.css"), "a{}")
+    try File.write(root.appending("real/b.css"), "b{}")
+    try File.write(temp.path.appending("shared/c.css"), "c{}")
+    for (link, target) in [("real/loop", root), ("real/deep/up", root.appending("real")), ("one", temp.path.appending("shared")), ("two", temp.path.appending("shared"))] {
+        try skip(if: !linked(root.appending(link), target), "symbolic links may not be made here")
+    }
+
+    let assets = try StaticAssets.scan(root: root)
+    expect(assets.count == 4 && assets.asset("real/b.css") != none)
+    // One linked to twice, and in neither, is served at both.
+    expect(assets.asset("one/c.css") != none && assets.asset("two/c.css") != none)
 }

@@ -37,12 +37,42 @@ public final class TestServer: HttpHandler {
         self.baseAddress = try! Url.parse(baseAddress)
     }
 
-    /// The application's response to the request.
+    /// The application's response to the request, as the server sends it:
+    /// with the `Content-Length` of a body whose length is known, and no
+    /// body for a HEAD request and a status that has none (RFC 9110 §9.3.2,
+    /// §6.4.1).
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.get("/") { () in "hello" }
+    /// let head = try! await TestServer(app).client().send(HttpRequest(.head, Url.parse("http://localhost/")))
+    /// assert(head.headers["Content-Length"] == "5" && try! await head.body.text() == "")
+    /// ```
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         let served = TestServer.serverRequest(request)
-        var response = await app.handle(served)
+        var response = TestServer.sent(await app.handle(served), to: request.method)
         response.url = request.url
         return response
+    }
+
+    /// The application's response as the server sends it to a request of
+    /// the method: the fields that frame it are the server's to say.
+    static fn sent(_ response: HttpResponse, to method: HttpMethod) -> HttpResponse {
+        var sent = response
+        let code = response.status.code
+        if let length = HttpServer.promisedLength(response) {
+            sent.headers.set("Content-Length", "\(length)")
+        } else {
+            sent.headers.remove("Content-Length")
+        }
+
+        sent.headers.remove("Transfer-Encoding")
+        if method == .head || code < 200 || code == 204 || code == 304 {
+            sent.body.close()
+            sent.body = .empty
+        }
+
+        return sent
     }
 
     /// The request as the server would read it: its target, fields (Host
@@ -245,7 +275,7 @@ public final class TestApplication {
     /// application did not start, two routes alike or a port in use.
     public fn listen() async throws -> String {
         guard let host = app.host else {
-            throw HttpError.InvalidRequest("the application has no host to run")
+            throw WebApplicationError.NoHost
         }
 
         // Whichever comes first: that it has started, or its end.

@@ -36,12 +36,23 @@ struct Http1Flags {
     var watching: Task<()>? = none
 }
 
-/// What is known of a request's body as it is read.
+/// What is known of a request's body as it is read: by the handler's task
+/// while the response is written by another, where the handler streams that,
+/// so all that changes is reached with the connection's flags locked.
 final class BodyEnd {
     /// The connection it is read from; none for no body.
     let connection: Http1ServerConnection?
     var finished: Bool
+
+    /// Whether a read found it longer than its limit or no body at all:
+    /// nothing after it is a request.
+    var broken: Bool = false
+
+    /// Whether `100 Continue` is sent, or being written still, and what
+    /// waits for that.
     var continueSent: Bool = false
+    var continuing: Bool = false
+    var continued: Oneshot<Bool>? = none
 
     /// Whether the response has begun: no `100 Continue` comes in it.
     var answered: Bool = false
@@ -51,10 +62,64 @@ final class BodyEnd {
         self.finished = finished
     }
 
+    /// What the closure reads or changes of these, with no other at it.
+    fn guarded<R>(_ body: () -> R) -> R {
+        guard let from = connection else {
+            return body()
+        }
+
+        return from.flags.withLock { _ in body() }
+    }
+
+    /// Whether it was read to its end.
+    var isFinished: Bool => guarded { finished }
+
+    /// Whether the response may keep the connection, as far as its body
+    /// goes, and the response begun: 'asked' where the client waits for `100
+    /// Continue`.
+    fn beginAnswer(asked: Bool) async -> Bool {
+        let (may, waiter) = guarded {
+            answered = true
+            if continuing {
+                continued = Oneshot()
+            }
+
+            return (finished || !(broken || asked && !continueSent), continued)
+        }
+
+        if let written = waiter {
+            _ = await written.receive()
+        }
+
+        return may
+    }
+
+    /// Whether `100 Continue` is to be written now: not in the response.
+    fn beginContinue() -> Bool {
+        return guarded {
+            if answered {
+                return false
+            }
+
+            continueSent = true
+            continuing = true
+            return true
+        }
+    }
+
+    fn endContinue() {
+        let waiter = guarded {
+            continuing = false
+            return continued
+        }
+
+        waiter?.send(true)
+    }
+
     /// The reader taken for a read of the body, from the task that watches
     /// the client, if one does.
     fn beginRead() async {
-        if !finished, let from = connection, from.isWatchedStill() {
+        if !isFinished, let from = connection, from.isWatchedStill() {
             await from.unwatch()
         }
     }
@@ -62,8 +127,10 @@ final class BodyEnd {
     /// The read over: the client may be watched until the next. One of a
     /// request that was answered before has no reader to give back.
     fn endRead() {
-        if !finished {
-            connection?.flags.withLock { $0.isUnread = $0.answering }
+        connection?.flags.withLock { all in
+            if !finished {
+                all.isUnread = all.answering
+            }
         }
     }
 }
@@ -84,6 +151,10 @@ final class Http1ServerConnection: ServerConnection {
 
     /// The Alt-Svc its responses offer HTTP/3 by, if its endpoint has it.
     var altSvc: String? = none
+
+    /// Whether the first request's head has begun to come, and its time
+    /// with it, before this had the connection.
+    var hasBegun: Bool = false
 
     /// Whether the client may still be sending as the connection ends, by
     /// this end's will, and is waited for (`ServerTransport.linger`).
@@ -197,7 +268,10 @@ final class Http1ServerConnection: ServerConnection {
                     break
                 }
 
-                timer.expire(after: limits.keepAliveTimeout)
+                if !hasBegun {
+                    timer.expire(after: limits.keepAliveTimeout)
+                }
+
                 var more = false
                 do {
                     more = try await reader.awaitBytes()
@@ -215,14 +289,18 @@ final class Http1ServerConnection: ServerConnection {
                 return all.draining
             }
 
-            timer.expire(after: limits.requestHeadersTimeout)
+            if !hasBegun {
+                timer.expire(after: limits.requestHeadersTimeout)
+            }
+
+            hasBegun = false
             var read: Http1RequestHead? = none
             do {
                 read = try await reader.readRequestHead(limit: limits.maxRequestHeadSize)
             } catch {
                 if reader.bufferedCount >= limits.maxRequestHeadSize {
                     await refuse(.requestHeaderFieldsTooLarge)
-                } else if case .InvalidRequest(let why) = error {
+                } else if case .MalformedRequest(let why) = error {
                     await refuse(why.hasSuffix("is not a version of HTTP/1") ? .httpVersionNotSupported : .badRequest)
                 }
 
@@ -381,9 +459,11 @@ final class Http1ServerConnection: ServerConnection {
 
         let end = BodyEnd(self)
         let inner = reader.body(framing, contentType: head.headers["Content-Type"], onEnd: { finished in
-            end.finished = finished
-            if finished {
-                end.connection?.flags.withLock { $0.isUnread = true }
+            end.connection?.flags.withLock { all in
+                end.finished = finished
+                if finished {
+                    all.isUnread = true
+                }
             }
         })
 
@@ -393,11 +473,14 @@ final class Http1ServerConnection: ServerConnection {
         if expects {
             let transport = self.transport
             body.beforeFirst = {
-                if end.answered {
+                if !end.beginContinue() {
                     return
                 }
 
-                end.continueSent = true
+                defer {
+                    end.endContinue()
+                }
+
                 try await transport.write("HTTP/1.1 100 Continue\r\n\r\n".utf8Bytes())
             }
         }
@@ -436,13 +519,10 @@ final class Http1ServerConnection: ServerConnection {
         // to send it, or it ran past its limit.
         let asked = Http1.keepsAlive(head.version, head.headers)
         var keep = asked && !closing && !server.isStopping
-        let unread = !end.finished
-        if unread && (state.tooLarge || state.malformed || state.isDeclaredTooLarge || (expects && !end.continueSent)) {
+        let mayKeep = await end.beginAnswer(asked: expects)
+        let unread = !end.isFinished
+        if !mayKeep || (unread && state.isDeclaredTooLarge) {
             keep = false
-        }
-
-        if expects {
-            end.answered = true
         }
 
         do {
@@ -458,7 +538,14 @@ final class Http1ServerConnection: ServerConnection {
         }
 
         flags.withLock { $0.answering = false }
-        if keep && unread && !end.finished {
+        if keep && unread && !end.isFinished {
+            // A handler that read on while its response was written may have
+            // found it broken by now: what is after it is no request.
+            if end.guarded({ end.broken }) {
+                lingers = true
+                return false
+            }
+
             do {
                 try await outer.discard()
             } catch {
@@ -474,7 +561,7 @@ final class Http1ServerConnection: ServerConnection {
                 await unwatch()
             }
 
-            lingers = asked || !end.finished || reader.bufferedCount > 0
+            lingers = asked || !end.isFinished || reader.bufferedCount > 0
         }
 
         return keep

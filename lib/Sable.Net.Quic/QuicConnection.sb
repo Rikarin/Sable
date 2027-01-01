@@ -152,10 +152,9 @@ public final class QuicConnection {
     let listener: QuicListener?
     let options: QuicConnectionOptions
 
-    /// The ECN codepoint its socket marks what it sends with, -2 if the
-    /// system cannot. The listener's, shared by its connections, for
-    /// theirs.
-    let ecnMark: Mutex<Int>
+    /// The ECN codepoint its socket marks what it sends with. The
+    /// listener's, shared by its connections, for theirs.
+    let ecnMark: Mutex<QuicEcnMark>
 
     /// This end's address.
     public var localAddress: SocketAddress => socket.localAddress
@@ -166,7 +165,7 @@ public final class QuicConnection {
     /// listener's, for a server's.
     let reading: AsyncMutex
 
-    init(_ engine: QuicEngine, socket: UdpSocket, ownsSocket: Bool, listener: QuicListener?, options: QuicConnectionOptions, ecnMark: Mutex<Int>) {
+    init(_ engine: QuicEngine, socket: UdpSocket, ownsSocket: Bool, listener: QuicListener?, options: QuicConnectionOptions, ecnMark: Mutex<QuicEcnMark>) {
         shared = Mutex(QuicShared(engine))
         sockets = Mutex(socket)
         self.ownsSocket = ownsSocket
@@ -337,7 +336,7 @@ public final class QuicConnection {
         // Datagrams are not broken up on the way, so that a probe of the
         // path's MTU too large is lost, as it must be.
         _ = try? socket!.setDontFragment(true)
-        let connection = QuicConnection(engine, socket: socket!, ownsSocket: true, listener: none, options: options.connection, ecnMark: Mutex(QuicConnection.socketReady(socket!)))
+        let connection = QuicConnection(engine, socket: socket!, ownsSocket: true, listener: none, options: options.connection, ecnMark: Mutex(QuicEcnMark(QuicConnection.socketReady(socket!))))
         connection.start(receiving: true)
         do {
             _ = try await connection.waitUntil(.Handshake(orEarlyData: true)) { engine in engine.isEstablished || engine.canSendEarlyData ? true : none }
@@ -627,7 +626,7 @@ public final class QuicConnection {
     /// The socket sent from, its ECN mark set again.
     fn use(_ socket: UdpSocket) {
         sockets.withLock { $0 = socket }
-        ecnMark.withLock { $0 = QuicConnection.socketReady(socket) }
+        ecnMark.withLock { $0.current = QuicConnection.socketReady(socket) }
     }
 
     /// A socket made ready before it receives anything: asked to tell the
@@ -716,9 +715,13 @@ public final class QuicConnection {
         }
     }
 
-    /// One use of the connection over (`beginUse`).
+    /// One use of the connection over (`beginUse`), which must be under way:
+    /// the program stops where none is.
     public fn endUse() {
-        shared.withLock { $0.engine.useCount -= 1 }
+        shared.withLock { (state: inout QuicShared) in
+            precondition(state.engine.useCount > 0, "QuicConnection.endUse() without a beginUse() of its own")
+            state.engine.useCount -= 1
+        }
     }
 
     /// The connection's task woken: something changed that it may have to
@@ -886,11 +889,16 @@ public final class QuicConnection {
     var drainsSocket: Bool => !ownsSocket && !(listener?.isStopped ?? true)
 
     /// What the engine has for a path that is not the one in use, seldom
-    /// any, sent; as if lost, where it cannot be.
+    /// any, sent; as if lost, where it cannot be. They are not marked, as
+    /// `ecnCodepoint` says.
     fn sendPathDatagrams(_ now: Instant) async {
         while let datagram = shared.withLock({ $0.engine.pollPath(now: now) }) {
-            let from = datagram.fromPreferredAddress ? listener?.preferredSocket ?? socket : socket
+            let isPreferred = datagram.fromPreferredAddress && listener?.preferredSocket != none
+            let from = isPreferred ? listener!.preferredSocket! : socket
+            let mark = isPreferred ? listener!.preferredEcnMark : ecnMark
+            _ = await QuicEcnMark.begin(.NotEct, from, mark)
             _ = try? await from.send(datagram.bytes, to: datagram.address)
+            QuicEcnMark.end(from, mark)
         }
     }
 
@@ -952,17 +960,9 @@ public final class QuicConnection {
                 // A server's datagrams go from its preferred address once
                 // the client's come there.
                 if preferred, let listener = listener, let other = listener.preferredSocket {
-                    if !mark(ecn, other, listener.preferredEcnMark) {
-                        shared.withLock { $0.engine.ecnUnavailable() }
-                    }
-
-                    await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address, via: other)
+                    await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address, via: other, ecn, listener.preferredEcnMark)
                 } else {
-                    if !mark(ecn, socket, ecnMark) {
-                        shared.withLock { $0.engine.ecnUnavailable() }
-                    }
-
-                    await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address, via: socket)
+                    await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address, via: socket, ecn, ecnMark)
                 }
             }
 
@@ -1068,8 +1068,18 @@ public final class QuicConnection {
     /// size: each run of those of one size (the last of a run may be
     /// shorter) as one buffer the system breaks up, where it can, and those
     /// between such runs together, in one call where the system can
-    /// (Linux's sendmmsg). A datagram that cannot go is as one lost.
-    fn send(_ bytes: U8[:], _ sizes: Int[:], to address: SocketAddress, via socket: UdpSocket) async {
+    /// (Linux's sendmmsg). A datagram that cannot go is as one lost. They
+    /// go marked with the ECN codepoint, which no other connection changes
+    /// while they do.
+    fn send(_ bytes: U8[:], _ sizes: Int[:], to address: SocketAddress, via socket: UdpSocket, _ ecn: EcnCodepoint, _ mark: Mutex<QuicEcnMark>) async {
+        if !(await QuicEcnMark.begin(ecn, socket, mark)) {
+            shared.withLock { $0.engine.ecnUnavailable() }
+        }
+
+        defer {
+            QuicEcnMark.end(socket, mark)
+        }
+
         var i = 0
         var at = 0
         // The datagrams since the last run, not yet sent.
@@ -1111,29 +1121,6 @@ public final class QuicConnection {
                 try await socket.send(bytes, sizes: sizes, to: address)
             }
         } catch { }
-    }
-
-    /// The socket set to mark what it sends with the codepoint, if it is
-    /// not already: false if the system cannot.
-    fn mark(_ codepoint: EcnCodepoint, _ socket: UdpSocket, _ marks: Mutex<Int>) -> Bool {
-        return marks.withLock { current in
-            if current == -2 {
-                return codepoint == .NotEct
-            }
-
-            if current == codepoint.bits {
-                return true
-            }
-
-            do {
-                try socket.setEcn(codepoint)
-                current = codepoint.bits
-                return true
-            } catch {
-                current = -2
-                return false
-            }
-        }
     }
 
     /// Has 'told' called with the number of each stream the peer resets or

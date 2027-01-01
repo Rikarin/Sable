@@ -1,0 +1,192 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+// Who listens for something many threads tell of — spans (`Tracing`), events
+// (`Events`) — read by each of them with no lock.
+//
+// The listeners are an array in a cell of raw memory, whose address is
+// loaded with the thread pinned (Runtime.epochPin). Each change, under the
+// entries' lock, publishes a cell of its own, and once the lock is released
+// retires the one before, which is let go of, and the listeners it holds with
+// it, once no thread pinned as it was replaced is pinned still.
+@immutable
+final class ListenerList<Listener: Sendable> {
+    // How many listen: what each thread asks first. In a cell its owner has
+    // (flagCell), so that it is one atomic load of a global's.
+    let listening: Int
+
+    // The cell published, 0 for none; and how many retired are not let go of
+    // yet.
+    let published: Int = flagCell()
+    let waiting: Int = flagCell()
+
+    // Counted up after each change is published: what was asked of the
+    // listeners at one count need not be asked again while it is that.
+    let changes: Atomic<Int> = Atomic(1)
+
+    let entries: Mutex<(id: Int, listener: Listener)[]> = Mutex([])
+    let nextId: Atomic<Int> = Atomic(1)
+
+    // The cells replaced, each with the epoch it was retired in: let go of
+    // once the epoch is two more, as AtomicReference lets go of its boxes.
+    let retired: Mutex<(cell: Int, epoch: Int)[]> = Mutex([])
+
+    init(_ listening: Int) {
+        self.listening = listening
+    }
+
+    // As the program ends: every cell, with the one published.
+    deinit {
+        ListenerList.free(.atomicExchange(published, 0, 4))
+        for (cell, _) in retired.withLock({ $0 }) {
+            ListenerList.free(cell)
+        }
+    }
+
+    // The listeners, to be told outside the pin: whatever they do, no cell
+    // waits for it.
+    fn snapshot() -> Listener[] {
+        Runtime.epochPin()
+        let at = Int.atomicLoad(published, 1)
+        if at == 0 {
+            Runtime.epochUnpin()
+            return []
+        }
+
+        unsafe {
+            let listeners = RawPtr<Listener[]>(address: at).load()
+            Runtime.epochUnpin()
+            // This thread, pinned, may be what a cell retired waited for.
+            if unlikely(.atomicLoad(waiting, 0) != 0) {
+                settle()
+            }
+
+            return listeners
+        }
+    }
+
+    // One more, until the registration is canceled.
+    fn add(_ listener: Listener) -> ListenerRegistration {
+        let id = nextId.add(1)
+        let replaced = entries.withLock { entries in
+            entries.append((id, listener))
+            let replaced = publish(entries)
+            _ = Int.atomicAdd(listening, 1, 4)
+            return replaced
+        }
+
+        retire(replaced)
+        // A listener may hold registrations of its own, which would keep the
+        // list that holds it.
+        return ListenerRegistration([weak self] { self?.remove(id) })
+    }
+
+    fn remove(_ id: Int) {
+        // What is taken out is let go of once the lock is released: a
+        // listener's 'deinit' may add a listener or cancel one.
+        let (_, replaced) = entries.withLock { entries in
+            let before = entries
+            entries = before.filter { $0.id != id }
+            if entries.count == before.count {
+                return (before, 0)
+            }
+
+            _ = Int.atomicSub(listening, 1, 4)
+            return (before, publish(entries))
+        }
+
+        retire(replaced)
+    }
+
+    // The listeners published, under the entries' lock: the cell they
+    // replace, retired once the lock is released.
+    fn publish(_ entries: (id: Int, listener: Listener)[]) -> Int {
+        let listeners = entries.map { $0.listener }.toArray()
+        Runtime.share(listeners)
+        unsafe {
+            let cell = RawPtr<Listener[]>.allocate(count: 1)
+            cell.initialize(to: listeners)
+            let replaced = Int.atomicExchange(published, cell.address, 4)
+            changes.add(1)
+            return replaced
+        }
+    }
+
+    // The cell replaced, let go of once no thread can be reading it. A
+    // thread is pinned for a few instructions, so that is nearly always
+    // here. It is not waited for without end, as a thread may be stopped
+    // amid them, or the caller be pinned itself: a thread that was reading
+    // lets go of it then (snapshot). The entries' lock is not held.
+    fn retire(_ cell: Int) {
+        if cell == 0 {
+            return
+        }
+
+        let epoch = Runtime.epochAdvance()
+        _ = Int.atomicAdd(waiting, 1, 4)
+        retired.withLock { $0.append((cell: cell, epoch: epoch)) }
+        for turn in 0..<1000 {
+            if collect() >= epoch + 2 {
+                return
+            }
+
+            // The epoch moves on one step a turn where no thread is pinned.
+            if turn > 1 {
+                Runtime.threadYield()
+            }
+        }
+    }
+
+    // What waits let go of, if no thread is pinned: an epoch a turn.
+    @inline(never)
+    fn settle() {
+        for _ in 0..<3 {
+            _ = collect()
+        }
+    }
+
+    // The epoch moved on if it can be, and the cells retired long enough
+    // before it let go of: the epoch.
+    fn collect() -> Int {
+        let epoch = Runtime.epochAdvance()
+        let old = retired.withLock { retired in
+            let old = retired.filter { $0.epoch + 2 <= epoch }.toArray()
+            retired = retired.filter { $0.epoch + 2 > epoch }
+            return old
+        }
+
+        if !old.isEmpty {
+            _ = Int.atomicSub(waiting, old.count, 4)
+        }
+
+        for (cell, _) in old {
+            ListenerList.free(cell)
+        }
+
+        return epoch
+    }
+
+    // A cell no thread reads, let go of with its listeners.
+    static fn free(_ cell: Int) {
+        if cell == 0 {
+            return
+        }
+
+        unsafe {
+            let at = RawPtr<Listener[]>(address: cell)
+            at.deinitialize()
+            at.deallocate()
+        }
+    }
+}
+
+// A cell of raw memory for a count many threads read, kept for as long as
+// the program runs: its address.
+fn flagCell() -> Int {
+    unsafe {
+        let cell = RawPtr<Int>.allocate(count: 1)
+        cell.initialize(to: 0)
+        return cell.address
+    }
+}

@@ -2699,17 +2699,23 @@ browser's program apart; `#if arch(wasm32)` holds for WASI's too.
 *The page's side* is `runtime/browser/sable.mjs`, an ES module the build
 writes beside the module and the compiler carries: no package, and nothing
 of npm's. `load(source, options)` fetches and instantiates the module with
-the page's imports (`options.imports`, or a function given the program, for
+the page's imports (or throws the address and status of a response that is
+an error; `options.imports`, or a function given the program, for
 imports that read its memory), answers its WASI imports as a page can, and
 calls `_initialize`; `program.main()` runs `main` and gives its status, or
 `undefined` when an async `main` waits for the page, and `program.ended`
 is a promise of the status once `main` has finished (or the program
-exited); `program.settle(handle, value)`, `resolve` and `reject` settle a
+exited, in `main` or in any other call of it; a trap rejects it); `program.settle(handle, value)`, `resolve` and `reject` settle a
 call the program waits for, with a value's text (a promise's once it
-resolves) or an error's message, and `program.run()`, which they ask for
+resolves) or an error's message — a value that cannot be written as text,
+as an object that refers to itself cannot, rejects it with the error that
+says why — and `program.run()`, which they ask for
 as the page's microtasks run, runs the program on — a page calls it itself
 after an export of the program that left tasks to run;
-`program.exports` are the module's exports, and `program.bytes(address,
+`program.exports` are the module's exports, whose functions are called
+through the loader: what ends the program in one is thrown to its caller,
+and the functions of a program that is over throw an error that says so;
+and `program.bytes(address,
 count)`, `floats`, `ints` and `string` read what the program gives by
 address, a view made afresh each time, as the memory's buffer is replaced
 when it grows. What WASI asks it answers so: the standard output and error
@@ -2758,7 +2764,8 @@ program that returns one), a later module's function standing over an
 earlier one's. `--imports` without `--target wasm32-browser` is a usage
 error. A JavaScript function none gives stops the program when it is
 called, naming it. In CI the selfhost-browser job installs Node and runs
-`tests/compiler/cli/browser-tests.sb` — the example built, and called back
+`tests/compiler/cli/browser-tests.sb` — the loader alone over a stand-in for
+the module (which any machine with Node runs), the example built, and called back
 a frame at a time from a stand-in for `requestAnimationFrame`, the pixels
 read where the program says they are — and the WASI job Sable.Math's
 fixed-point tests under Node.
@@ -3916,7 +3923,7 @@ and 2,400 functions takes 5.8 s rather than 9.8 s from nothing with `-j 24`,
 waiting 0.9 s for LLVM and not 5.1 s, and 8.2 s rather than 10.1 s with
 `-j 1`, as the IR of one is let go of before the next is written (a peak of
 476 MB, not 829). An optimized unit is
-whole the first time however large, as its groups cost more in all (below).
+in the same parts the first time as from then on (below).
 
 Each part of a unit is compiled as soon as it is written (#4326), whether of a
 library, a program or a test harness: the parts are written one after another
@@ -3929,7 +3936,7 @@ than it lowered lets go of what it compiled and writes them again.
 **Optimized units in parts** (#1227). An optimized build linked with
 ThinLTO (`lto = "thin"`, the release profile's default; not a library's
 archive, a plugin, a hot program or printed IR, nor one with debug
-information, which is compiled whole) splits a unit compiled again after
+information, which is compiled whole) splits a unit after
 its SIL passes (`UnitParts.groups`): runs of its files' parts, the shared
 one in the first, each of about 60,000 SIL instructions, at most 8, so
 that LLVM optimizes and generates them side by side, as `-j` lets it; the
@@ -3942,11 +3949,8 @@ What the link of compiler/ takes, on Windows with 24 hardware threads
 peak of 9.5 GB, of which the build holds 1.6 GB before the link starts; with
 four threads the peak is 4.0 GB, and the link three times as long (361 s for
 120 s). So each thread more adds about 0.3 GB. Of the modules' time 20 % is
-the import of functions, 46 % the optimizer and 34 % code generation. A
-second build after a one-line change takes 13 of the 110 modules anew, the
-others from the cache: 28 s, 216 s of CPU time and 6.2 GB. The first change
-after a build from nothing takes them all, as it is the one that splits the
-units.
+the import of functions, 46 % the optimizer and 34 % code generation. What a
+build after a change takes is below.
 Whether the SIL passes inline across a unit's files: they do — the inliner
 copies in what the unit has the body of, its own functions from any file
 and the instances of generic ones it uses — and LLVM inlines what is left
@@ -3959,12 +3963,28 @@ passes have run on the unit whole (#1406): what they inlined from another
 file is in it by then, so a rebuild writes and compiles the parts the
 change and what it is inlined into reach, and the others' objects are
 linked as they were; lld's ThinLTO cache (`cache/thinlto`, below) keeps the
-backends that did not change. As in a dev build, a unit is compiled whole the first time, and
-in parts from its next compile on, so a release build from nothing is as
-it was (the parts cost more in all: compiler/ from nothing in parts was
-307 s rather than 256 s). `SABLE_OPTIMIZED_PART_SIZE` sets the size, a
-test's, to split a small program
-(`an-optimized-unit-compiled-again-is-optimized-in-parts` of
+backends that did not change. Unlike a dev build's, a unit is in these parts
+the first time too (#6795). ThinLTO's key of a module has the hashes of it
+and of each module it imports from, so that of a unit whole in one build and
+split in the next it finds nothing, nor of any module that imports from it.
+The link of compiler/, on Windows with 24 hardware threads:
+
+| | Modules made | CPU time | Peak |
+| --- | --- | --- | --- |
+| From nothing | 187 of 187 | 1,255 s | 9.7 GB |
+| An empty line added to a file of a unit | none | 7 s | 3.3 GB |
+| A condition added to a function of it, the first change | 12 | 173 s | 4.7 GB |
+| A constant of it changed, the second | 12 | 169 s | 4.6 GB |
+| Another condition, the third | 12 | 170 s | 4.7 GB |
+
+A build from nothing pays for it: with each unit whole it made 115 modules in
+1,025 s, and LLVM took 326 s of thread time before the link rather than 431 s,
+as each part writes its own copies of what it uses; but the peak was 12.4 GB.
+Parts of twice the size cost half as much more from nothing, and a change
+makes larger modules anew. `SABLE_OPTIMIZED_PART_SIZE` sets the
+size, a test's, to split a small program
+(`an-optimized-unit-is-optimized-in-parts` and
+`the-first-change-after-a-release-build-finds-what-thinlto-kept` of
 `unit-parts-tests.sb`).
 
 An optimized unit compiled again keeps the bodies no change reached too
@@ -3978,7 +3998,9 @@ build's and checks and lowers those; every other function is read back, with
 the witness tables and what else the kept bodies had registered, and the
 libraries' code copied in, the passes run and the parts written as for a
 unit lowered whole, its functions, types and tables in the order of their
-names, so that the parts' keys do not hang on what was kept. What the front
+names, so that the parts' keys do not hang on what was kept. The text says what
+the passes ask of a class besides, its `let` fields and those an actor alone
+may read (`SilPrinter.print`, `exact`). What the front
 record finds reached by what lowering said (#996) is found before the
 passes. `SABLE_CHECK_FRONT=1` compares the module, before the passes, with
 the unit lowered whole: each function's SIL, as text and by its numbers
@@ -4811,14 +4833,13 @@ folder, with the same `$SABLE_HOME`, is the same too; in another folder it
 differs, since its debug information names its source files by where they are.
 This is of one compiler, one target and one system's libraries and SDK.
 
-What `target/` held can make a difference, to the order of the code and to
-what is inlined: a unit compiled again is made of what the build before kept,
-and a large one (from about 120,000 SIL instructions) is
-split in parts from its second compile on ("Optimized units in parts",
-above), as a dev build's is whatever its size. An optimized unit that is not split is written in the order of its
-functions' names the first time as after an edit, so a small package's
-release build is the same after an edit too (#4297). `sable build --from-scratch`, in any
-profile, uses nothing that is kept of the package, nor changes it: it makes
+What `target/` held can make a difference to a dev build, to the order of the
+code: a unit compiled again is split in parts ("Parts", above), which it was
+not the first time. An optimized unit is written in the order of its
+functions' names, and a large one (from about 120,000 SIL instructions) in the
+same parts ("Optimized units in parts", above), the first time as after an
+edit, so a release build is the same after an edit too (#4297, #6795).
+`sable build --from-scratch`, in any profile, uses nothing that is kept of the package, nor changes it: it makes
 the program that a build with no `target/` makes, and takes as long. It is
 the one to publish from a folder that was built in before. The libraries
 kept in `$SABLE_HOME` are used: each is made from nothing once, for its key.

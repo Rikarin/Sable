@@ -1,5 +1,6 @@
 module Sable.Web
 
+import Sable.Net
 import Sable.Net.Http
 import Sable.Text
 import Sable.Validation
@@ -9,7 +10,8 @@ import Sable.Web.Server
 /// `HostFilteringOptions`. A host is a name ("example.com", compared
 /// without case), a name under a domain ("*.example.com", not the domain
 /// itself), or "*" (any, which turns the filter off: never in production
-/// behind a proxy that passes `Host` on unchecked).
+/// behind a proxy that passes `Host` on unchecked). One written in Unicode
+/// is its ASCII form (`Idna.toAscii`), which is what a client sends.
 ///
 /// Secure defaults: no host is allowed until some are named, a request
 /// with no `Host` is refused, and the refusal says nothing of what is
@@ -21,11 +23,26 @@ import Sable.Web.Server
 /// assert(options.allows("Example.COM:8443") && options.allows("api.example.org"))
 /// assert(!options.allows("example.org") && !options.allows("evil.example.com.attacker"))
 /// assert(!options.allows("") && !options.allows("attacker.test/.example.org"))
+/// assert(HostFilteringOptions(allowedHosts: ["bücher.example"]).allows("xn--bcher-kva.example"))
 /// ```
-@derive(Equatable, Debug)
+@derive(Equatable)
 public struct HostFilteringOptions: Sendable {
     /// The hosts allowed; none allows nothing.
-    public var allowedHosts: String[]
+    public var allowedHosts: String[] {
+        get {
+            return named
+        }
+        set {
+            named = newValue
+            patterns = HostFilteringOptions.patterns(of: newValue)
+        }
+    }
+
+    /// The hosts as they were given.
+    var named: String[]
+
+    /// The hosts as they are compared: in lowercase ASCII.
+    var patterns: String[]
 
     /// Whether a request with no `Host` (HTTP/1.0) is answered.
     public var allowEmptyHosts: Bool = false
@@ -35,7 +52,22 @@ public struct HostFilteringOptions: Sendable {
     public var includeFailureMessage: Bool = false
 
     public init(allowedHosts: String[] = []) {
-        self.allowedHosts = allowedHosts
+        named = allowedHosts
+        patterns = HostFilteringOptions.patterns(of: allowedHosts)
+    }
+
+    /// The hosts as a request's is compared with them. One that is not a
+    /// domain name stays as it is, to match nothing a request may have.
+    static fn patterns(of hosts: String[]) -> String[] {
+        return hosts.map { host in
+            if host.isAscii {
+                return host.asciiLowercased()
+            }
+
+            let isWildcard = host.hasPrefix("*.")
+            let domain = isWildcard ? .fromUtf8Lossy(host.utf8Bytes()[2...]) : host
+            return (isWildcard ? "*." : "") + (Idna.toAscii(domain) ?? domain)
+        }
     }
 
     /// Whether a request whose `Host` (or `:authority`) is the text is
@@ -49,8 +81,7 @@ public struct HostFilteringOptions: Sendable {
             return allowEmptyHosts
         }
 
-        for allowed in allowedHosts {
-            let pattern = allowed.asciiLowercased()
+        for pattern in patterns {
             if pattern == "*" || pattern == host {
                 return true
             }
@@ -75,6 +106,13 @@ public struct HostFilteringOptions: Sendable {
         }
 
         return authority.slice(from: 0, to: length).asciiLowercased()
+    }
+}
+
+extension HostFilteringOptions: Debug {
+    /// The options as they were given.
+    public fn debugDescription() -> String {
+        return "HostFilteringOptions(allowedHosts: \(named:?), allowEmptyHosts: \(allowEmptyHosts), includeFailureMessage: \(includeFailureMessage))"
     }
 }
 

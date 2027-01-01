@@ -351,6 +351,11 @@ static bool is_same_or_derived(const SableTypeMetadata *type, const SableTypeMet
         return true;
     }
 
+    // Every metatype's value is a 'Type'.
+    if (type->kind == SABLE_KIND_METATYPE && of->kind == SABLE_KIND_METATYPE && of->argument_count == 0) {
+        return true;
+    }
+
     // Every object is an 'AnyObject', whose values are Objects (#938).
     if (type->kind == SABLE_KIND_CLASS && of->kind != SABLE_KIND_CLASS && holds_object(of)) {
         return true;
@@ -425,6 +430,18 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
     }
 
     return false;
+}
+
+// Whether a type is a value of a metatype: of 'Int.Type', Int alone; of 'any
+// Named.Type', a type that conforms; of 'Type', any.
+static bool is_metatype_value(const SableTypeMetadata *type, const SableTypeMetadata *metatype) {
+    if (metatype->argument_count == 0) {
+        return true;
+    }
+
+    const SableTypeMetadata *of = type_argument(metatype, 0);
+    bool any = type_name_of(metatype) != NULL && strncmp(type_name_of(metatype), "any ", 4) == 0;
+    return any ? sable_metadata_is_subtype(type, of) : sable_metadata_equal(type, of);
 }
 
 // ---- Unspecialized code ------------------------------------------------------
@@ -1449,6 +1466,17 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
         }
 
         sable_enum_inject(into, some, optional);
+        return true;
+    }
+
+    // To a metatype: the type the box holds, whichever it was given as (#6794).
+    if (to->kind == SABLE_KIND_METATYPE) {
+        const SableTypeMetadata *type = held->kind == SABLE_KIND_METATYPE ? *(const SableTypeMetadata *const *)((const char *)box + box_offset(held)) : NULL;
+        if (type == NULL || !is_metatype_value(type, to)) {
+            return false;
+        }
+
+        memcpy(into, &type, sizeof type);
         return true;
     }
 

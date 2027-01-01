@@ -9,8 +9,8 @@ module Compiler.Symbols
 //     }
 //
 // or, of more values than a 'log' overload takes, '.log(log, values: [id, …])',
-// with '.redacting("name")' for each placeholder whose value is
-// '@sensitive'. A 'LogMessage' made of a literal by hand is checked in
+// with '.redacting("name", as: kinds)' for each placeholder whose value is
+// '@sensitive', of the kinds of data its attribute says ('as:'). A 'LogMessage' made of a literal by hand is checked in
 // BinderBuiltins.sb (checkLogTemplate).
 
 import Compiler.Syntax
@@ -21,17 +21,64 @@ extension Compilation {
     /// '@sensitive': a property or a parameter whose value a log redacts.
     static var sensitiveAttribute: String => "sensitive"
 
-    /// Whether a parameter is said to be sensitive, on itself or on its type.
-    static fn isSensitive(_ symbol: Symbol) -> Bool {
-        if symbol.hasAttribute(Compilation.sensitiveAttribute) {
-            return true
+    /// Whether a property or a parameter is said to be sensitive, on itself or
+    /// on its type, and the attribute that says so, where its source is read.
+    static fn sensitivity(_ symbol: Symbol) -> (isSensitive: Bool, attribute: AttributeSyntax?) {
+        var written: AttributeSyntax[] = []
+        if symbol.declaringSyntax.count == 1 {
+            written = Compilation.attributesOf(symbol.declaringSyntax[0])
+            if let parameter = ParameterSyntax.cast(symbol.declaringSyntax[0]), let type = AttributedTypeSyntax.cast(parameter.type.node) {
+                written.append(contentsOf: type.attributes)
+            }
         }
 
-        guard symbol.declaringSyntax.count == 1, let parameter = ParameterSyntax.cast(symbol.declaringSyntax[0]), let type = AttributedTypeSyntax.cast(parameter.type.node) else {
-            return false
+        if let attribute = written.first(where: { Compilation.attributeName($0) == Compilation.sensitiveAttribute }) {
+            return (true, attribute)
         }
 
-        return type.attributes.contains(where: { Compilation.attributeName($0) == Compilation.sensitiveAttribute })
+        return (symbol.hasAttribute(Compilation.sensitiveAttribute), none)
+    }
+
+    /// The kinds of data a '@sensitive(as: [DataClassification("Payments",
+    /// "Card")])' says its value is, bound where they are written, with what
+    /// is wrong with them; none where it says none.
+    fn classifications(_ attribute: AttributeSyntax) -> (value: BoundExpression, diagnostics: SableDiagnostic[])? {
+        guard let list = attribute.argumentList, list.arguments.count == 1, let scope = fileScopeOf(attribute.node),
+            let classification = getModule("Sable.Diagnostics")?.type(named: "DataClassification") else {
+            return none
+        }
+
+        let binder = Binder(self, scope, attributeContext(attribute) ?? scope.moduleSymbol)
+        let value = binder.bindInitializer(list.arguments[0].expression, ArrayTypeSymbol(classification, .Grow))
+        return (value, binder.diagnostics)
+    }
+
+    /// '@sensitive' takes nothing, or the kinds of data its value is, which
+    /// are bound once every type is declared.
+    fn checkSensitive(_ attribute: AttributeSyntax) {
+        guard let list = attribute.argumentList else {
+            return
+        }
+
+        if list.arguments.count != 1 || list.arguments[0].nameToken?.name != "as" {
+            reportDeclaration(.ERR_MalformedAttribute, attribute.node.span, "'@sensitive' takes nothing, or the kinds of data its value is: '@sensitive(as: [DataClassification(\"Payments\", \"Card\")])'")
+            return
+        }
+
+        guard let tree = treeOf(attribute.node) else {
+            return
+        }
+
+        typeBinder.deferLate(about: none, [unowned self] {
+            guard let (_, diagnostics) = self.classifications(attribute) else {
+                self.declarationDiagnostics.append((.error(.ERR_MalformedAttribute, attribute.node.span, "the kinds of data '@sensitive' is given are Sable.Diagnostics' 'DataClassification's: import Sable.Diagnostics"), tree))
+                return
+            }
+
+            for diagnostic in diagnostics {
+                self.declarationDiagnostics.append((diagnostic, tree))
+            }
+        })
     }
 }
 
@@ -86,7 +133,7 @@ extension Binder {
         let logger = function.parameters[0]
         var failed = false
         var values: BoundExpression[] = []
-        var redacted: String[] = []
+        var redacted: (name: String, kinds: AttributeSyntax?)[] = []
         var named: ParameterSymbol[] = []
         for placeholder in template.placeholders {
             // '{order.email}': a parameter, and the properties read from it.
@@ -111,7 +158,7 @@ extension Binder {
             }
 
             var value: BoundExpression = BoundParameterAccess(templateSyntax.node, rootParameter)
-            var sensitive = Compilation.isSensitive(rootParameter)
+            var (sensitive, kinds) = Compilation.sensitivity(rootParameter)
             for k in 1..<path.count {
                 let name = path[k].trimmed()
                 var found: FieldSymbol? = none
@@ -132,12 +179,18 @@ extension Binder {
                 }
 
                 value = BoundFieldAccess(templateSyntax.node, value, field, type: through.substitution.apply(field.type))
-                sensitive = sensitive || Compilation.isSensitive(field)
+
+                // The kinds of the property written, where it says any.
+                let (fieldIsSensitive, written) = Compilation.sensitivity(field)
+                sensitive = sensitive || fieldIsSensitive
+                if written?.argumentList != none || kinds == none {
+                    kinds = written
+                }
             }
 
             values.append(value)
-            if sensitive && !redacted.contains(placeholder.name) {
-                redacted.append(placeholder.name)
+            if sensitive && !redacted.contains(where: { $0.name == placeholder.name }) {
+                redacted.append((placeholder.name, kinds))
             }
         }
 
@@ -197,8 +250,17 @@ extension Binder {
             [],
             type
         )
-        for name in redacted {
-            message = callLogMember(attribute, message, "redacting", [BoundLiteral(templateSyntax.node, compilation.core.string, .Token(.Text(name)))])
+        for (name, kinds) in redacted {
+            var arguments: BoundExpression[] = [BoundLiteral(templateSyntax.node, compilation.core.string, .Token(.Text(name)))]
+            var labels: String?[] = [none]
+
+            // What is wrong with them was said where they are written.
+            if let (value, _) = kinds.flatMap({ compilation.classifications($0) }) {
+                arguments.append(value)
+                labels.append("as")
+            }
+
+            message = callLogMember(attribute, message, "redacting", arguments, labels)
         }
 
         var logArguments: BoundExpression[] = [BoundParameterAccess(at, logger)]

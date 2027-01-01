@@ -237,4 +237,36 @@ fn aProgramRemovedAsItRunsHasThePathItHad(files: TemporaryFiles) async throws {
     }
 }
 
+/// How many times this process has read from a file, as Linux counts.
+fn readings() throws -> Int {
+    for line in try File.readLines("/proc/self/io") {
+        if line.hasPrefix("syscr: ") {
+            return try Int.parse(line.trimmingPrefix("syscr: "))
+        }
+    }
+
+    fail("no count of reads")
+}
+
+// It read all of /proc once for each of the tree, and now once for a
+// generation of it (#6346): each process there is, a few times, however many
+// of them are the tree's. All of them have the pipe, so it ends only once none
+// is left.
+@test(timeout: .minutes(1), skip(if: interpreted() || Platform.os != "linux" || !File.exists("/proc/self/io"), "Linux alone counts a process's reads, and not every kernel"))
+fn aWideTreeIsListedNoOftenerThanANarrowOne() async throws {
+    let child = try Command("sh")
+        .arguments(["-c", "i=0; while [ $i -lt 300 ]; do sleep 120 & i=$((i+1)); done; echo go; wait"])
+        .stdout(.Piped)
+        .spawn()
+    expect(try await child.stdout!.read(upTo: 3) == "go\n".utf8.toArray())
+    let processes = try Directory.entries("/proc").filter { $0.name.utf8.allSatisfy { $0 >= 48 && $0 <= 57 } }.count
+    let before = try readings()
+    expect(child.kill(tree: true))
+    let taken = try readings() - before
+    expect(processes > 300)
+    expect(taken < processes * 40, "\(taken) reads with \(processes) processes")
+    expect(try await child.wait() == ExitStatus(signal: .Kill))
+    expect(try await child.stdout!.read(upTo: 1).isEmpty)
+}
+
 #endif

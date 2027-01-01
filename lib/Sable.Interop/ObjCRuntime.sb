@@ -4,19 +4,28 @@ module Sable.Interop
 /// pointer, so a method's implementation takes one first (`self`), and
 /// `objc_msgSend` declared with one is sent to it. It is not counted: what
 /// holds it retains and releases it, through `ObjCRuntime.retain` and
-/// `release`, or `[obj retain]` sent.
+/// `release`, or `[obj retain]` sent. One made of an address is vouched for,
+/// as is a release: no copy of it may be used once the object is gone, as
+/// what reads the object here (`classOf`) goes through its address.
 @derive(Equatable, Debug)
 public struct ObjCObject: Sendable {
     /// Where the object is.
     public let raw: RawPtr<Opaque>
 
-    /// The object at the address.
-    public init(raw: RawPtr<Opaque>) {
+    /// The object at the address, which the caller vouches is an object's, or
+    /// null, for as long as this or a copy of it is used.
+    public unsafe init(raw: RawPtr<Opaque>) {
         self.raw = raw
     }
 
     /// `nil`.
-    public static var null: ObjCObject => ObjCObject(raw: RawPtr<Opaque>.null)
+    public static var null: ObjCObject {
+        get {
+            unsafe {
+                return ObjCObject(raw: RawPtr<Opaque>.null)
+            }
+        }
+    }
 
     /// Whether this is `nil`.
     public var isNull: Bool => raw.isNull
@@ -28,13 +37,19 @@ public struct ObjCClass: Sendable {
     /// Where the class is.
     public let raw: RawPtr<Opaque>
 
-    /// The class at the address.
-    public init(raw: RawPtr<Opaque>) {
+    /// The class at the address, which the caller vouches is a class's.
+    public unsafe init(raw: RawPtr<Opaque>) {
         self.raw = raw
     }
 
     /// The class as an object: what a class method is sent to.
-    public var object: ObjCObject => ObjCObject(raw: raw)
+    public var object: ObjCObject {
+        get {
+            unsafe {
+                return ObjCObject(raw: raw)
+            }
+        }
+    }
 }
 
 /// An Objective-C selector, `SEL`: a method's name, registered. A method's
@@ -44,8 +59,9 @@ public struct ObjCSelector: Sendable {
     /// Where the runtime keeps the name.
     public let raw: RawPtr<Opaque>
 
-    /// The selector at the address.
-    public init(raw: RawPtr<Opaque>) {
+    /// The selector at the address, which the caller vouches is one the
+    /// runtime registered.
+    public unsafe init(raw: RawPtr<Opaque>) {
         self.raw = raw
     }
 }
@@ -56,8 +72,8 @@ public struct ObjCProtocol: Sendable {
     /// Where the protocol is.
     public let raw: RawPtr<Opaque>
 
-    /// The protocol at the address.
-    public init(raw: RawPtr<Opaque>) {
+    /// The protocol at the address, which the caller vouches is a protocol's.
+    public unsafe init(raw: RawPtr<Opaque>) {
         self.raw = raw
     }
 }
@@ -135,7 +151,10 @@ public struct ObjCRuntime: Sendable {
     /// The selector of the name, registered: `@selector(add:to:)` is
     /// `selector("add:to:")`.
     public fn selector(_ name: String) -> ObjCSelector {
-        return ObjCSelector(raw: name.withCString { text in functions.registerSelector.call(text.pointer) })
+        let registered = name.withCString { text in functions.registerSelector.call(text.pointer) }
+        unsafe {
+            return ObjCSelector(raw: registered)
+        }
     }
 
     /// The selector's name.
@@ -149,7 +168,9 @@ public struct ObjCRuntime: Sendable {
     /// others are those of the frameworks the program has loaded.
     public fn classNamed(_ name: String) -> ObjCClass? {
         let found = name.withCString { text in functions.lookUpClass.call(text.pointer) }
-        return found.isNull ? none : ObjCClass(raw: found)
+        unsafe {
+            return found.isNull ? none : ObjCClass(raw: found)
+        }
     }
 
     /// The class's name.
@@ -161,20 +182,26 @@ public struct ObjCRuntime: Sendable {
 
     /// The class the object is an instance of.
     public fn classOf(_ object: ObjCObject) -> ObjCClass {
-        return ObjCClass(raw: functions.objectClass.call(object.raw))
+        unsafe {
+            return ObjCClass(raw: functions.objectClass.call(object.raw))
+        }
     }
 
     /// The class's superclass; none for a root class.
     public fn superclass(of objcClass: ObjCClass) -> ObjCClass? {
         let found = functions.superclass.call(objcClass.raw)
-        return found.isNull ? none : ObjCClass(raw: found)
+        unsafe {
+            return found.isNull ? none : ObjCClass(raw: found)
+        }
     }
 
     /// The protocol of the name, if a loaded image declares it: Foundation's
     /// `NSCopying` once Foundation is loaded.
     public fn protocolNamed(_ name: String) -> ObjCProtocol? {
         let found = name.withCString { text in functions.lookUpProtocol.call(text.pointer) }
-        return found.isNull ? none : ObjCProtocol(raw: found)
+        unsafe {
+            return found.isNull ? none : ObjCProtocol(raw: found)
+        }
     }
 
     /// The protocol's name.
@@ -186,7 +213,17 @@ public struct ObjCRuntime: Sendable {
 
     /// Whether the class, or a superclass, conforms to the protocol.
     public fn conforms(_ objcClass: ObjCClass, to objcProtocol: ObjCProtocol) -> Bool {
-        return functions.conformsToProtocol.call(objcClass.raw, objcProtocol.raw) != 0
+        // libobjc looks at the class's own protocols, and those they adopt.
+        var at: ObjCClass? = objcClass
+        while let each = at {
+            if functions.conformsToProtocol.call(each.raw, objcProtocol.raw) != 0 {
+                return true
+            }
+
+            at = superclass(of: each)
+        }
+
+        return false
     }
 
     /// A class to define: a subclass of `superclass` of the name, which no
@@ -234,12 +271,15 @@ public struct ObjCRuntime: Sendable {
 
     /// The object, retained: `[object retain]`.
     public fn retain(_ object: ObjCObject) -> ObjCObject {
-        return ObjCObject(raw: functions.retain.call(object.raw))
+        unsafe {
+            return ObjCObject(raw: functions.retain.call(object.raw))
+        }
     }
 
     /// The object, released: `[object release]`, which deallocates it once
-    /// nothing else holds it.
-    public fn release(_ object: ObjCObject) {
+    /// nothing else holds it. The caller vouches that the release is its own
+    /// to make, and that it uses the object no more but for what it still holds.
+    public unsafe fn release(_ object: ObjCObject) {
         functions.release.call(object.raw)
     }
 
@@ -256,9 +296,15 @@ public struct ObjCRuntime: Sendable {
 
     /// The Sable value held by an object of a class Sable defined, in place
     /// of the one held before. It is released when the object is
-    /// deallocated, or another is attached. Attach it before giving the
-    /// object to what may call its methods on another thread.
-    public fn attach<T>(_ value: T, to object: ObjCObject) {
+    /// deallocated, or another is attached, on the thread that does it.
+    /// Attach it before giving the object to what may call its methods on
+    /// another thread.
+    ///
+    /// The object may be sent messages on any thread, and `attached` gives
+    /// whoever asks the same value. The caller vouches that it bears it: it is
+    /// Sendable, or the object and what is attached to it are used on one
+    /// thread alone, as a view of AppKit's is on the main one.
+    public unsafe fn attach<T>(_ value: T, to object: ObjCObject) {
         let place = sableValuePlace(functions, object)
         unsafe {
             let previous = place.load()
@@ -270,8 +316,9 @@ public struct ObjCRuntime: Sendable {
     }
 
     /// The Sable value attached to the object, if it is a `T`; none if
-    /// there is none, or it is of another type.
-    public fn attached<T>(to object: ObjCObject, as type: T.Type) -> T? {
+    /// there is none, or it is of another type. The caller vouches that it
+    /// may use the value where it asks for it, as `attach` says.
+    public unsafe fn attached<T>(to object: ObjCObject, as type: T.Type) -> T? {
         let place = sableValuePlace(functions, object)
         unsafe {
             let held = place.load()
@@ -293,7 +340,7 @@ public union ObjCError: Error {
     /// The class has a method of the selector already, of its own.
     MethodNotAdded(selector: String)
 
-    /// The class has an instance variable of the name already, or was registered.
+    /// The class has an instance variable of the name already.
     IvarNotAdded(name: String)
 
     /// The class conforms to the protocol already.
@@ -304,7 +351,7 @@ public union ObjCError: Error {
         return match self {
             case .ClassNotDefined(let name)    => "the class '\(name)' was not defined: one of the name is loaded already"
             case .MethodNotAdded(let selector) => "the method '\(selector)' was not added: the class has one of its own"
-            case .IvarNotAdded(let name)       => "the instance variable '\(name)' was not added: the class has one, or is registered"
+            case .IvarNotAdded(let name)       => "the instance variable '\(name)' was not added: the class has one"
             case .ProtocolNotAdded(let name)   => "the protocol '\(name)' was not added: the class conforms to it already"
         }
     }

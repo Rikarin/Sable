@@ -52,6 +52,9 @@ public final class BatchSpanProcessor: SpanListener {
     let exporting: Mutex<Int> = Mutex(0)
     let isOpen: Atomic<Bool> = Atomic(true)
 
+    // The tasks that export every so often: what 'shutdown' wakes.
+    let periodic: PeriodicTasks = PeriodicTasks()
+
     public init(
         _ exporter: any SpanExporter, sampler: any Sampler = ParentBasedSampler(), limits: SpanLimits = SpanLimits(),
         maxQueueSize: Int = 2048, maxExportBatchSize: Int = 512
@@ -116,28 +119,35 @@ public final class BatchSpanProcessor: SpanListener {
 
     /// What is queued exported every so often, on a task of its own, until
     /// the task is canceled, the processor shut down or the program ends,
-    /// which it does not keep it from; and once more then. An interval under a millisecond is taken as one.
+    /// which it does not keep it from; and once more then, at once. An interval
+    /// under a millisecond is taken as one.
     public fn exportPeriodically(every interval: Duration) -> Task<Void> {
         return exportPeriodically(every: interval, clock: MonotonicClock())
     }
 
     /// The same, the interval passing on the clock.
     public fn exportPeriodically<C: Clock>(every interval: Duration, clock: C) -> Task<Void> {
-        let pause = exportPause(interval)
-        return Task.detached {
-            while self.isOpen.load() && !Task.isCanceled {
-                try? await ProgramEnd.waiting { () throws(CancellationError) in try await clock.sleep(for: pause) }
+        return periodic.start(every: interval, clock: clock) { isLast in
+            if isLast {
+                self.flush()
+            } else {
                 self.exportQueued()
             }
-
-            self.flush()
         }
     }
 
-    /// No more spans taken, and those queued exported. Shutting it down
-    /// again does nothing.
+    /// No more spans taken, those queued exported, and the tasks that export
+    /// every so often ended. Shutting it down again does nothing.
+    ///
+    /// ```sable
+    /// let processor = BatchSpanProcessor(InMemorySpanExporter())
+    /// let task = processor.exportPeriodically(every: .seconds(60))
+    /// processor.shutdown()
+    /// await task.value
+    /// ```
     public fn shutdown() {
         if isOpen.exchange(false) {
+            periodic.end()
             flush()
         }
     }

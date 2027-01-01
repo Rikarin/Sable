@@ -148,12 +148,12 @@ fn aWholePipeline(from path: String) async {
     let errors = InMemoryEventSink()
     settings.sink("Errors") { _ in errors }
     let log = try! LoggerConfiguration.from(configuration.section("Serilog"), settings: settings).create()
-    log.verbose("hidden")
+    log.trace("hidden")
     log.debug("{@Name}", "abcdefgh")
     log.info("{RequestPath} polled", "/health")
     log.forContext("Noisy").warning("hidden too")
     log.forContext("Noisy.Loud").debug("shown")
-    log.fatal("both")
+    log.critical("both")
     await log.flush()
     await log.close()
     _ = try? File.remove(path)
@@ -163,8 +163,8 @@ fn aWholePipeline(from path: String) async {
     expect(event.property("Application") == .Text("orders") && event.property("ProcessId") == .Int(Runtime.processId()))
     expect(event.property("MachineName") != none && event.property("ThreadId") != none)
     expect(log.deliveries.count == 2)
-    expect(log.deliveries[0].batching.size == 10 && log.deliveries[0].batching.period == Duration.milliseconds(500))
-    expect(log.deliveries[0].batching.queueLimit == 100 && log.deliveries[0].batching.retries == 1)
+    expect(log.deliveries[0].batching.maxBatchSize == 10 && log.deliveries[0].batching.interval == Duration.milliseconds(500))
+    expect(log.deliveries[0].batching.maxQueueSize == 100 && log.deliveries[0].batching.retries == 1)
     expect(log.deliveries[1].minimumLevel?.minimumLevel == .Critical)
 }
 
@@ -190,7 +190,7 @@ fn aPipelineFromPlainValues() async {
     var builder = ConfigurationBuilder()
     builder.addValues(["Logging:WriteTo:0": "Memory", "Logging:Enrich:0:Name": "WithProcessId", "Logging:MinimumLevel:Default": "Verbose"])
     let log = try! LoggerConfiguration.from((try! await builder.build()).section("Logging"), settings: settings).create()
-    log.verbose("v")
+    log.trace("v")
     log.flushNow()
     expect(sink.events[0].property("ProcessId") != none)
 }
@@ -220,7 +220,7 @@ fn everyBuiltInSinkIsMadeFromItsArguments() async {
     let log = made.create()
     let sinks = log.deliveries.map { $0.sink }
     expect(sinks.count == 11)
-    expect((sinks[2] as? FileEventSink)?.rolling == .Hour && (sinks[2] as? FileEventSink)?.sizeLimit == none && (sinks[2] as? FileEventSink)?.retain == 3)
+    expect((sinks[2] as? FileEventSink)?.rolling == .Hour && (sinks[2] as? FileEventSink)?.maxBytes == none && (sinks[2] as? FileEventSink)?.maxFiles == 3)
     expect((sinks[3] as? SeqSink)?.serverUrl == "http://seq:5341")
     expect((sinks[4] as? ElasticsearchSink)?.index == "logs-x-default")
     expect((sinks[5] as? LokiSink)?.labels?["app"] == "x")
@@ -309,7 +309,7 @@ fn aDurationIsAnyOfItsSpellings(_ text: String, _ duration: Duration) async {
     var builder = ConfigurationBuilder()
     builder.addValues(["Serilog:WriteTo:0:Name": "Console", "Serilog:WriteTo:0:Args:period": text])
     let log = try! LoggerConfiguration.from((try! await builder.build()).section("Serilog")).create()
-    expect(log.deliveries[0].batching.period == duration, text)
+    expect(log.deliveries[0].batching.interval == duration, text)
     await log.close()
 }
 
@@ -397,4 +397,24 @@ fn aFacilityIsItsNameOrItsNumber(_ text: String, _ facility: SyslogFacility) asy
     let log = try! LoggerConfiguration.from((try! await builder.build()).section("Serilog")).create()
     expect((log.deliveries[0].sink as? SyslogSink)?.facility == facility, text)
     await log.close()
+}
+
+// The times of a console's or a file's lines, by the zone's name (#5840).
+@test(arguments: [("Console", "UTC", "UTC"), ("File", "local", TimeZone.system().id), ("Console", "nowhere/at all", "")])
+fn aSinksTimeZoneIsSaidInItsSettings(_ sink: String, _ name: String, _ id: String) async {
+    var builder = ConfigurationBuilder()
+    builder.addValues(["Serilog:WriteTo:0:Name": sink, "Serilog:WriteTo:0:Args:timeZone": name])
+    if sink == "File" {
+        builder.addValues(["Serilog:WriteTo:0:Args:path": "target/sable-logging-tests/zone.log"])
+    }
+
+    do {
+        let log = try LoggerConfiguration.from((try! await builder.build()).section("Serilog")).create()
+        let made = log.deliveries[0].sink
+        let formatter = (made as? ConsoleEventSink)?.formatter ?? (made as? FileEventSink)?.formatter
+        expect((formatter as? OutputTemplateFormatter)?.zone.id == id)
+        await log.close()
+    } catch {
+        expect(id.isEmpty && error.description().contains("a time zone's name"), error.description())
+    }
 }

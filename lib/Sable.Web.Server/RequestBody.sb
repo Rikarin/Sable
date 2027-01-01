@@ -17,7 +17,19 @@ final class RequestTrace {
 
 /// How much of a request's body may be read, and how much has been.
 final class BodyState {
-    var limit: Int?
+    /// The most that may be read: kept as the least number there is for
+    /// none, so that it is set and read as one word, as a handler that
+    /// streams its response may set it while the server looks at it.
+    var limit: Int? {
+        get {
+            return mostBytes == .min ? none : mostBytes
+        }
+        set {
+            mostBytes = newValue ?? .min
+        }
+    }
+
+    var mostBytes: Int
     var read: Int = 0
     var started: Bool = false
     var tooLarge: Bool = false
@@ -49,7 +61,7 @@ final class BodyState {
 
     /// Whether the length declared is past the limit: no read goes to its
     /// end.
-    var isDeclaredTooLarge: Bool => limit != none && declaredCount > limit!
+    var isDeclaredTooLarge: Bool => if let most = limit { declaredCount > most } else { false }
 
     /// The fewest bytes a second the body must come at, while waited for:
     /// kept as the least number there is for none, in the size of one.
@@ -71,7 +83,7 @@ final class BodyState {
     var responseRate: Int?
 
     init(limit: Int?, rate: Int? = none, responseRate: Int? = none) {
-        self.limit = limit
+        mostBytes = limit ?? .min
         leastRate = rate ?? .min
         self.responseRate = responseRate
     }
@@ -125,7 +137,7 @@ final class RequestBodyReader: AsyncReader {
         state.started = true
         if let most = state.limit, let length = state.declared {
             if length > most {
-                state.tooLarge = true
+                foundTooLarge()
                 throw .InvalidData(what: "the request's body of \(length) bytes is longer than \(most)")
             }
         }
@@ -181,11 +193,20 @@ final class RequestBodyReader: AsyncReader {
     /// Why a read failed, kept for the answer.
     fn broke(_ error: IoError) {
         state.broken = true
-        if case .InvalidData(_) = error {
-            state.malformed = true
-        } else if case .UnexpectedEof = error {
-            state.malformed = true
+        let isMalformed = match error {
+            case .InvalidData(_), .UnexpectedEof => true
+            default                              => false
         }
+
+        if isMalformed {
+            state.malformed = true
+            end?.guarded { end!.broken = true }
+        }
+    }
+
+    fn foundTooLarge() {
+        state.tooLarge = true
+        end?.guarded { end!.broken = true }
     }
 
     fn took(_ count: Int) throws(IoError) {
@@ -199,7 +220,7 @@ final class RequestBodyReader: AsyncReader {
 
         if let most = state.limit {
             if state.read > most {
-                state.tooLarge = true
+                foundTooLarge()
                 throw .InvalidData(what: "the request's body is longer than \(most) bytes")
             }
         }

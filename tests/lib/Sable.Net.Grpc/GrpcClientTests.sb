@@ -401,7 +401,8 @@ fn aBrokenStreamIsAStatus() async {
     expect(await failure([1, 0, 0, 0, 1, 7])!.message == "a message is compressed, and the stream named no encoding")
     expect(await failure([1, 0, 0, 0, 1, 7], encoding: "deflate")!.code == .unimplemented)
     expect(await failure([1, 0, 0, 0, 1, 7], encoding: "gzip")!.code == .internalError)
-    expect(await failure(GrpcFrame.encode(U8[](repeating: 0, count: 2000), compressed: true), encoding: "gzip")!.code == .internalError)
+    expect(await failure(GrpcFrame.encode(U8[](repeating: 0, count: 2000), compressed: true), encoding: "gzip") == GrpcStatus(.resourceExhausted, "a compressed message is longer than the 1000 bytes taken"))
+    expect(await failure(GrpcFrame.encode(U8[](repeating: 0, count: 1000), compressed: true), encoding: "gzip") == none)
     expect(await failure(GrpcFrame.encode([1]), failing: true)!.code == .canceled)
 }
 
@@ -1628,4 +1629,80 @@ fn aKeyOfBytesHasNoCase(_ key: String) {
 fn aKeyOfBytesEndsInBin() {
     var metadata = HttpHeaders()
     metadata.addBinary("trace", [1])
+}
+
+@test
+fn onlyASuccessGivesRetryTokensBack() async {
+    // Four tokens, two of them used up by the first call, which is tried
+    // twice. The last is too only where the two between gave some back.
+    for between in [3, 0] {
+        let fake = FakeHttpHandler()
+        for code in [14, 14, between, between, 14, 14] {
+            if code == 0 {
+                serving(fake)
+            } else {
+                fake.respond(.ok, headers: grpcFields(code))
+            }
+        }
+
+        let channel = retrying(fake, attempts: 2, throttling: "\"retryThrottling\": {\"maxTokens\": 4, \"tokenRatio\": 1}, ")
+        for _ in 0..<4 {
+            _ = try? await Health.unary(channel, method, GrpcHealthCheckRequest())
+        }
+
+        expect(fake.requests.count == (between == 0 ? 6 : 5), "\(between): \(fake.requests.count)")
+    }
+}
+
+@test(arguments: ["unavailable", "Unavailable", "UNAVAILABLE"])
+fn aServiceConfigNamesItsCodesInAnyCase(_ name: String) throws {
+    let text = "{\"methodConfig\": [{\"name\": [{}], \"retryPolicy\": {\"maxAttempts\": 2, \"initialBackoff\": \"1s\", \"maxBackoff\": \"1s\", \"backoffMultiplier\": 1, \"retryableStatusCodes\": [\"\(name)\", \"deadline_Exceeded\"]}}]}"
+    let policy = require(try GrpcServiceConfig.parse(text).method("/a.B/C")?.retryPolicy)
+    expect(policy.retryableStatusCodes == [.unavailable, .deadlineExceeded])
+}
+
+@test(arguments: [
+    ("http://127.0.0.1:1", "http://127.0.0.1:1/a.B/C"),
+    ("http://127.0.0.1:1/", "http://127.0.0.1:1/a.B/C"),
+    ("http://127.0.0.1:1/api/grpc", "http://127.0.0.1:1/api/grpc/a.B/C"),
+    ("http://127.0.0.1:1/api/grpc/", "http://127.0.0.1:1/api/grpc/a.B/C"),
+])
+fn aMethodsPathComesAfterItsChannelsAddress(_ address: String, _ sent: String) async throws {
+    let fake = FakeHttpHandler()
+    serving(fake)
+    _ = try await Health.unary(try GrpcChannel(address, over: fake), "/a.B/C", GrpcHealthCheckRequest())
+    expect("\(fake.requests[0].url)" == sent, "\(fake.requests[0].url)")
+}
+
+@test(arguments: [
+    "//other.test/a.B/C", "http://other.test/a.B/C", "/\\other.test/C", "a.B/C", "/a.B", "/a.B/", "//C", "/a.B/C/D", "/../C", "/a.B/..", "/a.B/%2e%2e",
+    "/a.B/C?x", "/a.B/C#x", "/a.B/\tC", "", "/",
+])
+fn whatIsNoMethodGoesNowhere(_ path: String) async throws {
+    let fake = FakeHttpHandler()
+    serving(fake)
+    let channel = try GrpcChannel("http://127.0.0.1:1/api", over: fake)
+    await expectThrows(GrpcStatus(.invalidArgument, "'\(path)' is not a method's path: \"/service/method\"")) {
+        _ = try await Health.unary(channel, path, GrpcHealthCheckRequest())
+    }
+
+    expect(fake.requests.isEmpty)
+}
+
+@test(arguments: ["http://127.0.0.1:1/?a=b", "http://127.0.0.1:1/api#c"])
+fn aChannelsAddressHasNoQueryAndNoFragment(_ address: String) {
+    expect(expectThrows(GrpcStatus.self) { _ = try GrpcChannel(address) }?.code == .invalidArgument)
+}
+
+@test(arguments: [("Application/gRPC; charset=utf-8", true), ("application/grpc+proto", true), ("application/grpcx", false), ("application/grpc-website", false)])
+fn aResponsesContentTypeIsGrpcsInAnyCase(_ type: String, _ isTaken: Bool) async throws {
+    let fake = FakeHttpHandler()
+    fake.respond({ _ in
+        let body = HttpBody(bytes: framed([GrpcHealthCheckResponse(status: .Serving)]))
+        body.trailers = grpcFields(0)
+        return HttpResponse(.ok, headers: HttpHeaders([HttpField("content-type", type)]), body: body)
+    })
+
+    let failed = await unaryFailure(fake)
+    expect(isTaken ? failed == none : failed == GrpcStatus(.unknown, "the response is '\(type)', not gRPC"), "\(failed:?)")
 }

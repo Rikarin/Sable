@@ -376,3 +376,126 @@ fn aLayoutOfTheDefaults() {
     assertEqual(layout.spacing(between: root.firstToken!, and: root.lastToken!), .Space)
     expect(SyntaxSpacing.Tight != SyntaxSpacing.Line)
 }
+
+@test
+fn theTriviaInADirectiveComeWhereItIs() {
+    // '1', a directive of 'D' and '2' in which is another of 'E' and '4', '3'.
+    let inner = GreenNode.trivia(43, structure: .node(40, [.token(41, "E", leading: [space("4")])]))
+    let doc = GreenNode.trivia(43, structure: .node(40, [.token(41, "D", leading: [inner], trailing: [space("2")])]))
+    let x = GreenNode.token(1, "x", leading: [space("1"), doc, space("3")], trailing: [doc, space("5")])
+    let root = SyntaxNode(.node(20, [x, GreenNode.token(1, "y", leading: [space("6")])]))
+    assertEqual(root.fullText, "14ED23x4ED256y")
+    let all = root.descendantTrivia(intoTrivia: true).map({ "\($0.position):\($0.text)" })
+    assertEqual(all, ["0:1", "1:4ED2", "1:4E", "1:4", "4:2", "5:3", "7:4ED2", "7:4E", "7:4", "10:2", "11:5", "12:6"])
+    // Of a span, and into the nodes that are to be gone into.
+    let within = root.descendantTrivia(within: TextSpan(start: 4, length: 0), intoTrivia: true).map({ "\($0.position):\($0.text)" })
+    assertEqual(within, ["1:4ED2", "4:2"])
+    assertEqual(root.descendantTrivia(descendInto: { $0.kind != 40 }, intoTrivia: true).map({ $0.text }), root.descendantTrivia().map({ $0.text }))
+}
+
+@test
+fn aCommentAfterALineCommentHasALineOfItsOwn() {
+    // 7 a block comment, 8 a line comment, 9 white space.
+    struct Spaced: SyntaxLayout {
+        var spaceKind: U16 => 9
+        var lineBreakKind: U16 => 9
+        fn isWhitespace(_ kind: U16) -> Bool => kind == 9
+        fn endsLine(_ kind: U16) -> Bool => kind == 8
+        fn spacing(between previous: SyntaxToken, and next: SyntaxToken) -> SyntaxSpacing => .Space
+        fn depth(of token: SyntaxToken) -> Int => token.text == "b" ? 1 : 0
+    }
+
+    let line = GreenNode.trivia(9, "\n")
+    let x = GreenNode.token(1, "a", trailing: [.trivia(8, "// c"), line, .trivia(7, "/* d */"), .trivia(8, "// e"), line, .trivia(8, "// f"), line])
+    let root = SyntaxNode(.node(20, [x, GreenNode.missing(3), GreenNode.token(1, "b")]))
+    let once = root.normalizingWhitespace(Spaced())
+    assertEqual(once.fullText, "a // c\n    /* d */ // e\n    // f\n    b")
+    assertEqual(once.normalizingWhitespace(Spaced()).fullText, once.fullText)
+    // After the last token there is none to be indented as.
+    let last = SyntaxNode(.node(20, [.token(1, "a", trailing: [.trivia(8, "// c"), line, .trivia(7, "/* d */")])]))
+    assertEqual(last.normalizingWhitespace(Spaced()).fullText, "a // c\n/* d */")
+    // An elastic line break taken out is put back, and one written stays.
+    let elastic = GreenNode.trivia(9, "\n", elastic: true)
+    let made = SyntaxNode(.node(20, [.token(1, "a", trailing: [.trivia(8, "// c"), elastic, .trivia(8, "// d"), line, .trivia(7, "/* e */"), line])]))
+    assertEqual(made.normalizingWhitespace(Spaced(), elasticOnly: true).fullText, "a// c\n// d\n/* e */\n")
+}
+
+@test
+fn aLayoutPutsABlankLineBetweenTwoDeclarations() {
+    // An empty line after each ';', and a level more for a print.
+    struct Blank: SyntaxLayout {
+        var spaceKind: U16 => CalcKind.Space.raw
+        var lineBreakKind: U16 => CalcKind.Space.raw
+        fn isWhitespace(_ kind: U16) -> Bool => kind == CalcKind.Space.raw
+        fn endsLine(_ kind: U16) -> Bool => kind == CalcKind.Comment.raw
+        fn depth(of token: SyntaxToken) -> Int => CalcLayout().depth(of: token)
+
+        fn spacing(between previous: SyntaxToken, and next: SyntaxToken) -> SyntaxSpacing {
+            let spacing = CalcLayout().spacing(between: previous, and: next)
+            return spacing == .Line ? .BlankLine : spacing
+        }
+    }
+
+    let root = CalcParser.parse("x=1;# one\n# two\nprint y;\n\n\n\nz=2;").root
+    let once = root.normalizingWhitespace(Blank())
+    assertEqual(once.fullText, "x = 1;\n\n    # one\n    # two\n    print y;\n\nz = 2;")
+    assertEqual(once.normalizingWhitespace(Blank()).fullText, once.fullText)
+    // Parsed again, as comments after a token are the next one's there.
+    assertEqual(CalcParser.parse(once.fullText).root.normalizingWhitespace(Blank()).fullText, once.fullText)
+    // After a comment at the end of the line before, and around a node, where
+    // what is there is not its own and counts.
+    let trailed = trailing(CalcParser.parse("x=1; # one\nprint y;").root)
+    assertEqual(trailed.normalizingWhitespace(Blank()).fullText, "x = 1; # one\n\n    print y;")
+    let inner = SyntaxNode(trailing(CalcParser.parse("x=1;\nprint y;z=2;").root).green)
+    let print = require(require(inner.childNode(0)).childNode(1))
+    assertEqual(print.normalizingWhitespace(Blank()).root.fullText, "x=1;\n\n    print y;\n\nz=2;")
+}
+
+@test
+fn piecesOfTriviaAndElementsAreCompared() {
+    let x = GreenNode.token(1, "x", leading: [space("\n"), space("\n")], trailing: [space()])
+    let root = SyntaxNode(.node(20, [x, GreenNode.node(21, [x])]))
+    let all = root.descendantTrivia().toArray()
+    assertEqual(all.count, 6)
+    assertEqual(all, root.descendantTrivia().toArray())
+    var seen: [SyntaxTrivia: Int] = [:]
+    for piece in root.descendantTrivia() {
+        seen[piece, default: 0] += 1
+    }
+
+    // The same green piece in two places is two.
+    assertEqual(seen.count, 6)
+    expect(all[2].green === all[5].green && all[2] != all[5])
+    assertEqual("\(all[0]:?) \(all[2]:?)", "SyntaxTrivia(\(all[0].kind), \"\\n\", 0..<1) SyntaxTrivia(\(all[2].kind), \" \", 3..<4)")
+    let children = root.children
+    assertEqual(children, root.children)
+    expect(children[0] != children[1] && children[0] == .Token(root.firstToken!) && children[1] == .Node(root.childNode(1)!))
+    var kinds: [SyntaxElement: U16] = [:]
+    for element in root.descendants() {
+        kinds[element] = element.kind
+    }
+
+    assertEqual(kinds.count, 3)
+    assertEqual(kinds[children[1]], 21)
+    assertEqual("\(children:?)", "[SyntaxToken(1, \"x\", 2..<3), SyntaxNode(21, 4..<8)]")
+}
+
+@test
+fn whatIsLaidOutOfAnEditKeepsALineCommentOnItsLine() {
+    // The line break after the comment is an edit's, the indentation after it
+    // a person's.
+    let comment = GreenNode.trivia(CalcKind.Comment.raw, "// c")
+    let line = GreenNode.trivia(CalcKind.Space.raw, "\n", elastic: true)
+    let indent = GreenNode.trivia(CalcKind.Space.raw, "  ")
+    let a = GreenNode.token(1, "a", trailing: [indent, comment, line])
+    let b = GreenNode.token(1, "b", leading: [indent])
+    let c = GreenNode.token(1, "c", leading: [indent, comment, line, comment, line, indent])
+    let root = SyntaxNode(.node(20, [GreenNode.node(21, [a]), b, c]))
+    let laidOut = "a  // c\n  b  // c\n// c\n  c"
+    assertEqual(root.fullText, laidOut)
+    assertEqual(root.normalizingWhitespace(CalcLayout(), elasticOnly: true).fullText, laidOut)
+    assertEqual(root.childNode(0)!.normalizingWhitespace(CalcLayout(), elasticOnly: true).root.fullText, laidOut)
+    // No line break is put where a person left none.
+    let open = SyntaxNode(.node(20, [.token(1, "a", trailing: [comment]), .token(1, "")]))
+    assertEqual(open.normalizingWhitespace(CalcLayout(), elasticOnly: true).fullText, "a// c")
+}

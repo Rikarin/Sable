@@ -322,7 +322,8 @@ fn theConsoleExporterWritesALineASpan() {
     }
 
     let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
-    tracer.withSpan("work", kind: .Client, attributes: [KeyValue("n", 1)]) { span in
+    let cause = SpanContext(traceId: TraceId(high: 1, low: 2), spanId: SpanId(value: 3), flags: 1, traceState: "v=1")
+    tracer.withSpan("work", kind: .Client, attributes: [KeyValue("n", 1)], links: [SpanLink(cause, attributes: [KeyValue("part", 2)])]) { span in
         span.addEvent("half", [KeyValue("at", 0.5)])
         span.setStatus(.Error("bad"))
     }
@@ -330,11 +331,12 @@ fn theConsoleExporterWritesALineASpan() {
     listening.cancel()
     exporter.flush()
     let written = lines.withLock { $0 }
-    expect(written.count == 2)
+    expect(written.count == 3)
     expect(written[0].hasPrefix("span work trace="), written[0])
-    expect(written[0].contains(" parent=- kind=client duration="), written[0])
-    expect(written[0].hasSuffix("status=error: bad n=1"), written[0])
-    expect(written[1] == "  event half at=0.5", written[1])
+    expect(written[0].contains(" parent=- kind=client start="), written[0])
+    expect(written[0].hasSuffix("status=error: bad tracer=tests version=1.0 n=1"), written[0])
+    expect(written[1].hasPrefix("  event half time=") && written[1].hasSuffix(" at=0.5"), written[1])
+    expect(written[2] == "  link trace=00000000000000010000000000000002 span=0000000000000003 sampled=true state=v=1 part=2", written[2])
 }
 
 // ---- Span contexts and W3C Trace Context -----------------------------------------
@@ -904,4 +906,46 @@ fn aTraceIsRandomWhereItsIdIs() {
     }
 
     expect(spans.map { $0.context.flags } == [1, 3])
+}
+
+// Everything a record holds is in its lines, what there is none of left out
+// (#4898).
+@test
+fn theConsoleExporterWritesAllASpanHolds() {
+    let context = SpanContext(traceId: TraceId(high: 1, low: 2), spanId: SpanId(value: 3), flags: 0)
+    let span = SpanRecord {
+        name: "work", context: context, parentSpanId: SpanId(value: 4), kind: .Consumer, tracer: "queue", tracerVersion: "1.2",
+        startTime: 1_500_000_000, endTime: 2_750_000_000, attributes: [], events: [SpanEvent(name: "e", time: 2_000_000_000, droppedAttributes: 1)],
+        status: .Ok, links: [SpanLink(context, droppedAttributes: 2)], duration: 1_250_000_000, droppedAttributes: 3, droppedEvents: 4, droppedLinks: 5,
+    }
+    let ids = "trace=00000000000000010000000000000002 span=0000000000000003 sampled=false"
+    expect(ConsoleExporter.lines(span) == [
+        "span work \(ids) parent=0000000000000004 kind=consumer start=1970-01-01T00:00:01.5Z end=1970-01-01T00:00:02.75Z duration=1250.000ms"
+        + " status=ok tracer=queue version=1.2 dropped_attributes=3 dropped_events=4 dropped_links=5",
+        "  event e time=1970-01-01T00:00:02Z dropped_attributes=1",
+        "  link \(ids) dropped_attributes=2",
+    ], "\(ConsoleExporter.lines(span))")
+}
+
+// An id is its digits in a text (#4912).
+@test
+fn anIdIsWrittenAsItsDigits() {
+    let trace = TraceId(high: 0xAB, low: 0xF00D)
+    expect("\(trace)" == "00000000000000ab000000000000f00d" && trace.description() == trace.hex)
+    expect("\(SpanId(value: 0xB7))" == "00000000000000b7" && "\(SpanId(value: 0xB7):>18)" == "  00000000000000b7")
+    expect("\(TraceId(high: .max, low: 0x0123_4567_89AB_CDEF))" == "ffffffffffffffff0123456789abcdef")
+}
+
+@test
+fn spansAreGroupedByTheirKindAndContext() {
+    let first = SpanContext(traceId: TraceId(high: 1, low: 2), spanId: SpanId(value: 3), traceState: "a=1")
+    let second = SpanContext(traceId: TraceId(high: 1, low: 2), spanId: SpanId(value: 4))
+    let contexts = [first: "first", second: "second"]
+    expect(contexts[SpanContext(traceId: TraceId(high: 1, low: 2), spanId: SpanId(value: 3), traceState: "a=1")] == "first" && contexts[second] == "second")
+    let kinds: [SpanKind: Int] = [.Server: 1, .Client: 2]
+    expect(kinds[.Client] == 2 && kinds[.Internal] == none)
+    let instruments: [InstrumentKind: Int] = [.Gauge: 1]
+    expect(instruments[.Gauge] == 1 && instruments[.Counter] == none)
+    let decisions: [SamplingDecision: Int] = [.Drop: 1]
+    expect(decisions[.Drop] == 1 && decisions[.RecordOnly] == none)
 }

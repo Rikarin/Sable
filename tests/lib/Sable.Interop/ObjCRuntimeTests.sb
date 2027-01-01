@@ -61,7 +61,9 @@ fn foundation() {
 }
 
 fn value(of object: ObjCObject) -> I64 {
-    return runtime().attached(to: object, as: Item.self)!.value
+    unsafe {
+        return runtime().attached(to: object, as: Item.self)!.value
+    }
 }
 
 // - (NSComparisonResult)compare:(id)other, which NSArray's sort calls.
@@ -78,9 +80,9 @@ fn copyWithZone(_ me: ObjCObject, _ command: ObjCSelector, _ zone: RawPtr<Opaque
 // - (id)plus:(id)other: a new object of the sum, autoreleased as a method's result is.
 fn plus(_ me: ObjCObject, _ command: ObjCSelector, _ other: ObjCObject) -> ObjCObject {
     let objc = runtime()
-    let item = objc.attached(to: me, as: Item.self)!
-    let sum = make(objc, objc.classOf(me), item.value + value(of: other), item.released)
     unsafe {
+        let item = objc.attached(to: me, as: Item.self)!
+        let sum = make(objc, objc.classOf(me), item.value + value(of: other), item.released)
         let autorelease: (ObjCObject, ObjCSelector) -> ObjCObject = objc.messageSender()
         return autorelease(sum, objc.selector("autorelease"))
     }
@@ -203,7 +205,9 @@ fn foundationCallsTheMethodsOfAClassDefinedInSable() throws {
         }
 
         for made in numbers {
-            objc.release(made)
+            unsafe {
+                objc.release(made)
+            }
         }
     }
 
@@ -228,9 +232,9 @@ fn aStructCrossesByValueEachWay() throws {
         expect([size.width, size.height] == [1.5, 2.5])
         let answerOf: (ObjCObject, ObjCSelector) -> I64 = objc.messageSender()
         expect(answerOf(number.object, objc.selector("answer")) == 42)
+        objc.release(made)
     }
 
-    objc.release(made)
     expect(released.load() == 1)
 }
 
@@ -246,11 +250,17 @@ fn aSubclassOfOneDefinedInSableKeepsItsSableValue() throws {
     let made = make(objc, derived, 7, released)
     expect(value(of: made) == 7)
     // Attached again: the first let go of at once.
-    objc.attach(Item(8, released), to: made)
+    unsafe {
+        objc.attach(Item(8, released), to: made)
+    }
+
     expect(released.load() == 1)
     expect(value(of: made) == 8)
-    expect(objc.attached(to: made, as: String.self) == none)
-    objc.release(made)
+    unsafe {
+        expect(objc.attached(to: made, as: String.self) == none)
+        objc.release(made)
+    }
+
     expect(released.load() == 2)
 }
 
@@ -281,7 +291,10 @@ fn aDeallocBelowTheOneOfADefinedClassIsSentOnce() throws {
     }
 
     let released = Atomic(0)
-    objc.release(make(objc, definition.register(), 7, released))
+    unsafe {
+        objc.release(make(objc, definition.register(), 7, released))
+    }
+
     expect(deallocatedItsOwn.load() == 1)
     expect(released.load() == 1)
 }
@@ -333,4 +346,44 @@ fn aDefinitionLetGoOfUnregisteredIsDisposedOf() throws {
     expect(objc.classNamed("SableTestsAbandoned") == none)
     let again = try! objc.defineClass("SableTestsAbandoned", superclass: objc.classNamed("NSObject")!)
     expect(objc.name(of: again.register()) == "SableTestsAbandoned")
+}
+
+@test
+fn aClassConformsToWhatASuperclassOfItDoes() throws {
+    try skip(if: !isMacOS(), notMacOS)
+    let objc = runtime()
+    let number = defineNumber(objc, "SableTestsConforms")
+    let derived = try! objc.defineClass("SableTestsConformsBelow", superclass: number).register()
+    let furtherDown = try! objc.defineClass("SableTestsConformsFurther", superclass: derived).register()
+    let copying = objc.protocolNamed("NSCopying")!
+    expect(objc.conforms(derived, to: copying))
+    expect(objc.conforms(furtherDown, to: copying))
+
+    let other = try! objc.defineClass("SableTestsConformsNot", superclass: objc.classNamed("NSObject")!).register()
+    expect(!objc.conforms(other, to: copying))
+}
+
+@test
+fn nothingIsAddedToARegisteredClass() throws {
+    try skip(if: !isMacOS(), notMacOS)
+    let objc = runtime()
+    foundation()
+    let definition = try! objc.defineClass("SableTestsRegistered", superclass: objc.classNamed("NSObject")!)
+    _ = definition.register()
+    let types = ObjCType.method(returning: .I64)
+    unsafe {
+        expectPanic("a method added to the class 'SableTestsRegistered' once it is registered") {
+            try definition.addMethod(objc.selector("answer"), cFunction(answer), types: types)
+        }
+        expectPanic("a method added to the class 'SableTestsRegistered' once it is registered") {
+            try definition.addClassMethod(objc.selector("answer"), cFunction(answer), types: types)
+        }
+    }
+
+    expectPanic("a protocol added to the class 'SableTestsRegistered' once it is registered") {
+        try definition.addProtocol(objc.protocolNamed("NSCopying")!)
+    }
+    expectPanic("an instance variable added to the class 'SableTestsRegistered' once it is registered") {
+        try definition.addIvar("count", size: 4, alignment: 4, types: ObjCType.I32.encoding)
+    }
 }

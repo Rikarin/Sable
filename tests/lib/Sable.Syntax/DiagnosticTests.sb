@@ -3,6 +3,7 @@ module DiagnosticTests
 // The diagnostics model: descriptors, diagnostics where they are, a bag of
 // them, how they are written, and a tree's own as diagnostics.
 
+import Sable.Collections
 import Sable.Diagnostics
 import Sable.Syntax
 import Sable.Testing
@@ -162,4 +163,88 @@ fn theDiagnosticsOfATokensTriviaAreTheTrees() {
     // Asked of the directive alone, they are where they were.
     let inside = require(tree.root.trivia(at: 3)?.structure)
     assertEqual(inside.diagnostics.map({ $0.span }), [TextSpan(start: 6, length: 1)])
+}
+
+// The line of carets under the last place of the text in a line.
+fn caretsUnder(_ found: String, in line: String) -> String {
+    let start = line.utf8Count - found.utf8Count
+    let place = SourceLocation("a.t", TextSpan(start: start, length: found.utf8Count), SourceText(line))
+    let lines = DiagnosticFormatter.format(Diagnostic(note, place)).split("\n", omittingEmpty: false)
+    return lines[3].toString()
+}
+
+@test
+fn theCaretsAreUnderTheColumnsOfATerminal() {
+    // Wide characters before the span and in it.
+    assertEqual(caretsUnder("bad", in: "let s = \"日本語\" + bad"), "    |                    ^^^")
+    assertEqual(caretsUnder("日本", in: "let 日本"), "    |     ^^^^")
+    // A combining mark takes no column.
+    assertEqual(caretsUnder("bad", in: "let e\u{301}e\u{301} = bad"), "    |          ^^^")
+    assertEqual(caretsUnder("e\u{301}x", in: "let e\u{301}x"), "    |     ^^")
+    // An emoji of several scalars is one character of two columns.
+    assertEqual(caretsUnder("x", in: "👩‍👩‍👧 x"), "    |    ^")
+    assertEqual(caretsUnder("👩‍👩‍👧", in: "a 👩‍👩‍👧"), "    |   ^^")
+    // A tab is a tab, before it and in it.
+    assertEqual(caretsUnder("a\tb", in: "\tx a\tb"), "    | \t  ^\t^")
+    assertEqual(caretsUnder("\t", in: "x\t"), "    |  \t^")
+    // The place counts UTF-16 units.
+    let place = SourceLocation("a.t", TextSpan(start: 7, length: 1), SourceText("日本 x"))
+    expect(DiagnosticFormatter.format(Diagnostic(note, place), .plain).hasPrefix("a.t(1,4): "))
+}
+
+@test
+fn theFormatterWritesTheOtherPlaces() {
+    let twice = DiagnosticDescriptor("T2020", "Duplicate", "'{0}' is declared twice", "Binding", .Error)
+    let text = SourceText("val a = 1\nval a = 2\n")
+    let first = SourceLocation("A.t", TextSpan(start: 4, length: 1), text)
+    let other = SourceLocation("B.t", TextSpan(start: 0, length: 0), none)
+    let diagnostic = Diagnostic(twice, SourceLocation("A.t", TextSpan(start: 14, length: 1), text), ["a"], additionalLocations: [first, .nowhere, other])
+    let alone = "A.t(2,5): error T2020: 'a' is declared twice\n\n  2 | val a = 2\n    |     ^\n"
+    assertEqual(DiagnosticFormatter.format(diagnostic), alone + "\n  A.t(1,5): see also\n\n  1 | val a = 1\n    |     ^\n\n  B.t(1,1): see also\n")
+    assertEqual(DiagnosticFormatter.format(diagnostic, DiagnosticFormatterOptions(showAdditionalLocations: false)), alone)
+    assertEqual(DiagnosticFormatter.format(diagnostic, .plain), "A.t(2,5): error T2020: 'a' is declared twice\n")
+}
+
+@test
+fn diagnosticsAndTheirPlacesAreCompared() {
+    let text = SourceText("ab cd")
+    let at = SourceLocation("a.t", TextSpan(start: 0, length: 2), text)
+    assertEqual(at, SourceLocation("a.t", TextSpan(start: 0, length: 2), text))
+    assertEqual(at, SourceLocation("a.t", TextSpan(start: 0, length: 2), SourceText("ab cd")))
+    expect(at != SourceLocation("b.t", at.span, text) && at != SourceLocation("a.t", TextSpan(start: 0, length: 1), text))
+    expect(at != SourceLocation("a.t", at.span, SourceText("ab ce")) && at != SourceLocation("a.t", at.span, none))
+    assertEqual(SourceLocation.nowhere, SourceLocation("", TextSpan(start: 0, length: 0), none))
+    let one = Diagnostic(unused, at, ["ab"], additionalLocations: [at])
+    assertEqual(one, one)
+    assertEqual(one, Diagnostic(unused, at, ["ab"], additionalLocations: [at]))
+    expect(one != Diagnostic(unused, at, ["cd"], additionalLocations: [at]) && one != Diagnostic(unused, at, ["ab"]))
+    expect(one != one.withSeverity(.Error) && one != Diagnostic(note, at, ["ab"], additionalLocations: [at]))
+    expect(one != Diagnostic(unused, .nowhere, ["ab"], additionalLocations: [at]))
+    // Each once in a set, and a count of each kind.
+    let all = [one, Diagnostic(unused, at, ["ab"], additionalLocations: [at]), one.withSeverity(.Error), Diagnostic(note, at)]
+    assertEqual(Set(all).count, 3)
+    var counts: [DiagnosticDescriptor: Int] = [:]
+    for diagnostic in all {
+        counts[diagnostic.descriptor, default: 0] += 1
+    }
+
+    assertEqual(counts[unused], 3)
+    assertEqual(counts[note], 1)
+}
+
+@test
+fn aBagIsGoneThrough() {
+    let bag = DiagnosticBag()
+    bag.add(unused, .nowhere, ["a"])
+    bag.add(note, .nowhere)
+    var codes: String[] = []
+    for diagnostic in bag {
+        codes.append(diagnostic.code)
+        // What is added on the way is not in this loop.
+        bag.add(diagnostic)
+    }
+
+    assertEqual(codes, ["T3001", "T0001"])
+    assertEqual(bag.count, 4)
+    expect(bag.contains(where: { $0.code == "T0001" }))
 }

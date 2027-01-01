@@ -1,0 +1,158 @@
+module Sable.Diagnostics
+
+import Sable.Text
+
+/// A call of a `Backtrace`: where it goes back to, and what is known of that
+/// place. .NET's `StackFrame`.
+///
+/// The function is known wherever the program has its symbols; the file and
+/// the line in a debug build (-g), whose line table the runtime reads, and
+/// the column there but on Windows, whose PDB has the line alone. Each is
+/// looked up as it is asked for, in the program as it is then: of a plugin
+/// unloaded since, nothing is known.
+public struct BacktraceFrame: Sendable, Formattable {
+    /// The return address: just past the call. 0 for a frame that is a line
+    /// of text alone (`PanicInfo.init`).
+    public let address: Int
+
+    // The line of text it was given as, where a trap named it as it happened.
+    let text: String?
+
+    init(address: Int, text: String? = none) {
+        self.address = address
+        self.text = text
+    }
+
+    /// The function the call is in: 'sable.Module.function'.
+    public var function: String? => part(1)
+
+    /// The source file the call is in, by its whole path where the debug
+    /// information has it.
+    public var file: String? => part(2)
+
+    /// The call's line in the file, from 1.
+    public var line: Int? => number(column: false)
+
+    /// Its column, from 1.
+    public var column: Int? => number(column: true)
+
+    /// The frame as a trap's report writes it:
+    /// 'sable.Module.function at main.sb:12:15' where the line is known, a
+    /// file of an absolute path by its name; 'sable.Module.function + 52',
+    /// the offset into it, where only the function is; and by the file of the
+    /// program or library and the offset there, or by its address, where not
+    /// even that is.
+    public fn description() -> String {
+        return text ?? part(0) ?? ""
+    }
+
+    /// The description, padded to the spec's width.
+    public fn format(_ spec: FormatSpec) -> String => spec.padded(description())
+
+    // What the runtime says of it: its line of text (0), its function (1) or
+    // its file (2).
+    fn part(_ which: Int) -> String? {
+        if address == 0 {
+            return none
+        }
+
+        // Read on the stack: the text is all that is allocated.
+        var room = NameText()
+        return Memory.withPointer(to: &room) { place in
+            unsafe {
+                let start = place.cast(to: U8.self)
+                let length = frameText(address, which, start, MemoryLayout<NameText>.size)
+                return length == 0 ? none : BacktraceFrame.string(start, length)
+            }
+        }
+    }
+
+    unsafe static fn string(_ start: RawPtr<U8>, _ count: Int) -> String {
+        let text = StringBuffer.allocate(capacity: count)
+        for i in 0..<count {
+            text.store(byte: start.load(at: i), at: i)
+        }
+
+        if let valid = text.finishIfValid(count: count) {
+            return valid
+        }
+
+        // A file's name may be anything on Linux.
+        var bytes: U8[] = []
+        bytes.reserveCapacity(count)
+        for i in 0..<count {
+            bytes.append(start.load(at: i))
+        }
+
+        return .fromUtf8Lossy(bytes)
+    }
+
+    fn number(column: Bool) -> Int? {
+        if address == 0 {
+            return none
+        }
+
+        let found = frameLine(address, column)
+        return found == 0 ? none : found
+    }
+
+    // The addresses of the frames the runtime keeps of the thread, which are
+    // those it has just captured, or of the trap it has just told of.
+    static fn addresses(_ count: Int) -> Int[] {
+        if count == 0 {
+            return []
+        }
+
+        var all = Int[](repeating: 0, count: count)
+        all.withMutablePointer { start in
+            unsafe {
+                keptFrames(start, count)
+            }
+        }
+
+        return all
+    }
+}
+
+// Room on the stack for 1,024 bytes, as much as the runtime has for a file's
+// path: reached through its address.
+struct NameText {
+    // sable:allow unused_internal
+    var a: NamePart = NamePart()
+
+    // sable:allow unused_internal
+    var b: NamePart = NamePart()
+
+    // sable:allow unused_internal
+    var c: NamePart = NamePart()
+
+    // sable:allow unused_internal
+    var d: NamePart = NamePart()
+}
+
+struct NamePart {
+    // sable:allow unused_internal
+    var a: SIMD<U64, 8> = .zero
+
+    // sable:allow unused_internal
+    var b: SIMD<U64, 8> = .zero
+
+    // sable:allow unused_internal
+    var c: SIMD<U64, 8> = .zero
+
+    // sable:allow unused_internal
+    var d: SIMD<U64, 8> = .zero
+}
+
+// The runtime's (runtime/io.c).
+@extern("c", "sable_backtrace_take")
+fn takeFrames() -> Int
+
+@extern("c", "sable_frames_kept")
+unsafe fn keptFrames(_ addresses: RawPtr<Int>, _ count: Int)
+
+@extern("c", "sable_frame_text")
+unsafe fn frameText(_ address: Int, _ part: Int, _ text: RawPtr<U8>, _ capacity: Int) -> Int
+
+@extern("c", "sable_frame_line")
+fn frameLine(_ address: Int, _ column: Bool) -> Int

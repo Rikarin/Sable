@@ -824,6 +824,9 @@ final class Http3Sizes {
     let all: Mutex<(Int[], Int[])> = Mutex((Int[](), Int[]()))
     let sections: Mutex<U8[][]> = Mutex(U8[][]())
 
+    /// The code the client closed the connection with, once it has.
+    let endedWith: Atomic<Int> = Atomic(-1)
+
     init() { }
 }
 
@@ -1055,6 +1058,10 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
     }
 
     await taker.value
+    if case .Application(let code, reason: _, byPeer: true)? = connection.error {
+        script.sizes.endedWith.store(code)
+    }
+
     _ = control.id
     _ = others.count
     return answered
@@ -1893,10 +1900,6 @@ fn aStatusOrALengthThatIsNoneIsRefusedOverHttp3(_ status: String, _ length: Stri
 @test
 fn brokenResponsesThrow() async {
     var script = Http3Script()
-
-    // DATA before the head.
-    script.raw = frames([Http3Frame(Http3Frame.data, payload: [1])])
-    expect(await failure(script) != none)
 
     // No :status.
     script.raw = frames([Http3Frame(Http3Frame.headers, payload: statusSection(""))])
@@ -3549,4 +3552,357 @@ fn qpacksTableRunsRound() throws {
             try encoder.receive(instructions: decoder.takeInstructions())
         }
     }
+}
+
+/// What ends a client's connection besides (RFC 9114 §4.1, §5.2, §6.2.1, §7.1,
+/// §7.2, RFC 9204 §4.2), each with its code.
+@test(timeout: .seconds(60), arguments: [
+    ("HTTP/2's PING", Http3ErrorCode.frameUnexpected),
+    ("a MAX_PUSH_ID", .frameUnexpected),
+    ("a GOAWAY that goes up", .idError),
+    ("a GOAWAY of a stream of no request", .idError),
+    ("a GOAWAY of more than an ID", .frameError),
+    ("a second control stream", .streamCreationError),
+    ("a second encoder stream", .streamCreationError),
+    ("a second decoder stream", .streamCreationError),
+])
+fn whatRfc9114EndsTheConnectionForDoes(_ what: String, _ expected: Http3ErrorCode) async {
+    var script = Http3Script()
+    script.hold = true
+    let settings = Http3Settings().frame()
+    script.control = frames([settings])
+    match what {
+        case "HTTP/2's PING"                      => script.control = frames([settings, Http3Frame(0x06, payload: [1])])
+        case "a MAX_PUSH_ID"                      => script.control = frames([settings, .pushIdFrame(Http3Frame.maxPushId, 1)])
+        case "a GOAWAY that goes up"              => script.control = frames([settings, .goaway(id: 400), .goaway(id: 800)])
+        case "a GOAWAY of a stream of no request" => script.control = frames([settings, .goaway(id: 401)])
+        case "a GOAWAY of more than an ID"        => script.control = frames([settings, Http3Frame(Http3Frame.goaway, payload: [4, 4])])
+        case "a second control stream"            => script.streams = [Http3Frame.controlStream]
+        case "a second encoder stream"            => script.streams = [Http3Frame.qpackEncoderStream, Http3Frame.qpackEncoderStream]
+        default                                   => script.streams = [Http3Frame.qpackDecoderStream, Http3Frame.qpackDecoderStream]
+    }
+
+    let error = await failure(script, method: .post)
+    expect(code(error) == expected, "\(what): \(error:?)")
+}
+
+/// Nothing but the frames of extensions may come after a response's trailers,
+/// and the control stream's frames not in its body (RFC 9114 §4.1, §7.2).
+@test(arguments: [(Http3Frame.data, false), (Http3Frame.headers, false), (Http3Frame.settings, false), (0x21, true)], [false, true], timeout: .seconds(60))
+fn aFrameAfterTheTrailersEndsTheConnection(_ after: (Int, Bool), hasTrailers: Bool) async {
+    let (type, isAllowed) = after
+    if !hasTrailers && type != Http3Frame.settings {
+        return
+    }
+
+    var script = Http3Script()
+    var all = [Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: [1])]
+    if hasTrailers {
+        all.append(Http3Frame(Http3Frame.headers, payload: statusSection("", ["x-sum", "1"])))
+    }
+
+    all.append(Http3Frame(type, payload: statusSection("", ["x-more", "1"])))
+    script.raw = frames(all)
+    let error = await failure(script)
+    expect(isAllowed ? error == none : (error?.description() ?? "").contains("H3_FRAME_UNEXPECTED"), "\(type): \(error:?)")
+}
+
+/// What on a request's stream ends the connection and not the request alone,
+/// each with its code: DATA before the response's header section (RFC 9114
+/// §4.1), and a section QPACK cannot decode, the response's or its trailers
+/// (RFC 9204 §2.2).
+@test(arguments: [
+    ("DATA first", Http3ErrorCode.frameUnexpected),
+    ("a broken head", .qpackDecompressionFailed),
+    ("broken trailers", .qpackDecompressionFailed),
+], timeout: .seconds(60))
+fn aFaultOfAResponsesStreamEndsTheConnection(_ what: String, _ expected: Http3ErrorCode) async {
+    var script = Http3Script()
+    let head = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
+    let broken = Http3Frame(Http3Frame.headers, payload: [0x00, 0x00, 0x80])
+    script.raw = match what {
+        case "DATA first"    => frames([Http3Frame(Http3Frame.data, payload: [1]), head])
+        case "a broken head" => frames([broken])
+        default              => frames([head, broken])
+    }
+
+    let error = await failure(script)
+    expect((error?.description() ?? "").contains("\(expected)"), "\(error:?)")
+    expect(script.sizes.endedWith.load() == expected.code, "closed with \(script.sizes.endedWith.load())")
+}
+
+/// In the tunnel of an extended CONNECT only DATA and the frames of extensions
+/// may come (RFC 9114 §4.4), and no DATA before its answer.
+@test(arguments: ["a section", "DATA first"], timeout: .seconds(60))
+fn aFrameThatMayNotBeInATunnelEndsTheConnection(_ what: String) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let server = Task.spawn { () -> QuicError? in
+        guard let connection = try? await listener.accept(), let control = try? await connection.openStream(bidirectional: false) else {
+            return none
+        }
+
+        var settings = Http3Settings()
+        settings.enableConnectProtocol = true
+        var first: U8[] = [0x00]
+        first.append(contentsOf: settings.frame().encoded())
+        try? await control.write(first)
+        guard let (stream, others) = await nextRequest(connection) else {
+            return none
+        }
+
+        let unknown = Http3Frame(0x21, payload: [1])
+        let answer = Http3Frame(Http3Frame.headers, payload: statusSection("200", ["sec-websocket-version", "13"]))
+        // A text message of "a", the server's: not masked.
+        let text = Http3Frame(Http3Frame.data, payload: [0x81, 1, 0x61])
+        let more = Http3Frame(Http3Frame.headers, payload: statusSection("", ["x-more", "1"]))
+        try? await stream.write(frames(what == "DATA first" ? [unknown, text, answer] : [answer, unknown, text, more]))
+        while (try? await connection.acceptStream()) != none { }
+        _ = (control.id, others.count)
+        return connection.error
+    }
+
+    var thrown: HttpError? = none
+    do {
+        let socket = try await WebSocket.connect("wss://localhost:\(listener.localAddress.port)/", options: http3WebSocket(pki))
+        expect(try await socket.receive() == .Text("a"))
+        _ = try await socket.receive()
+    } catch {
+        thrown = error
+    }
+
+    expect((thrown?.description() ?? "").contains("H3_FRAME_UNEXPECTED"), "\(thrown:?)")
+    let ended = await server.value
+    expect(ended?.code == Http3ErrorCode.frameUnexpected.code, "\(ended:?)")
+    await listener.close()
+}
+
+/// A handler that trusts the PKI and takes so many pushes, their streams all
+/// open at once.
+fn pushHandler(_ pki: TestPki, _ most: Int) -> HttpClientHandler {
+    var quic = QuicConnectionOptions()
+    quic.maxInboundUnidirectionalStreams = most + 3
+    return directHandler { options in
+        options.tls = pki.clientOptions()
+        options.maxPushes = most
+        options.quic = quic
+    }
+}
+
+// RFC 9114 §7.2.7: a MAX_PUSH_ID lower than one before is a connection error.
+// Each of the pushes is taken by a task of its own, all at once.
+@test(timeout: .seconds(60))
+fn theMostPushIdsAllowedOnlyRise() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let count = 48
+    let read = Oneshot<Bool>()
+    let server = Task.spawn { () -> Int[] in
+        guard let connection = try? await listener.accept(), let control = try? await opensControl(connection), let (stream, others) = await nextRequest(connection) else {
+            read.send(true)
+            return []
+        }
+
+        let head = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
+        var pushes: QuicStream[] = []
+        for id in 0..<count {
+            try? await stream.write(promise(id, "GET", "/\(id)", authority: "localhost:\(listener.localAddress.port)").encoded())
+            if let push = try? await connection.openStream(bidirectional: false) {
+                var bytes = [U8(Http3Frame.pushStream)]
+                QuicVarint.append(id, to: &bytes)
+                bytes.append(contentsOf: head.encoded())
+                try? await push.write(bytes)
+                push.finishWriting()
+                pushes.append(push)
+            }
+        }
+
+        try? await stream.write(head.encoded())
+        stream.finishWriting()
+
+        // The client's control stream, until as many more are allowed as were
+        // taken. The request may have come before some of its own three.
+        var ids: Int[] = []
+        var own = others
+        while own.count < 3, let other = try? await connection.acceptStream() {
+            own.append(other)
+        }
+
+        for other in own {
+            let reader = Http3FrameReader(other)
+            if (try? await reader.varint(atStart: true)) != Http3Frame.controlStream {
+                continue
+            }
+
+            while (ids.max() ?? 0) < 2 * count - 1, let frame = try? await reader.next() {
+                var at = 0
+                if frame.type == Http3Frame.maxPushId, let id = QuicVarint.read(frame.payload, at: &at) {
+                    ids.append(id)
+                }
+            }
+        }
+
+        read.send(true)
+        while (try? await connection.acceptStream()) != none { }
+        _ = (control.id, pushes.count)
+        return ids
+    }
+
+    let connections = pushHandler(pki, count)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    expect(try await connections.send(http3Request(.get, url)).status == .ok)
+    var asking: Task<Bool>[] = []
+    for id in 0..<count {
+        asking.append(Task.spawn { (try? await connections.send(http3Request(.get, url + "\(id)")))?.status == .ok })
+    }
+
+    for one in asking {
+        expect(await one.value)
+    }
+
+    // What the client says of pushes may still be on its way when it has every
+    // answer, and a connection that is closed drops it.
+    _ = await read.receive()
+    connections.closeConnections()
+    let ids = await server.value
+    expect(ids == ids.sorted() && ids.last == 2 * count - 1, "\(ids)")
+    await listener.close()
+}
+
+// A server may give a push up at any time (RFC 9114 §7.2.3). Nothing of the
+// request it was to answer was sent, which goes on a stream of its own: where
+// the push's stream is reset before its head, and where it is reset before it
+// said which push it is of.
+@test(arguments: ["before its head", "before its ID"], timeout: .seconds(60))
+fn aRequestWhosePushIsResetIsSentItself(_ what: String) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let server = Task.spawn {
+        guard let connection = try? await listener.accept(), let control = try? await opensControl(connection) else {
+            return 0
+        }
+
+        let answer = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
+        var answered = 0
+        var kept: QuicStream[] = []
+        var pushing: Task<()>? = none
+        while let stream = try? await connection.acceptStream() {
+            kept.append(stream)
+            if !stream.isBidirectional {
+                continue
+            }
+
+            if answered == 0 {
+                try? await stream.write(promise(0, authority: "localhost:\(listener.localAddress.port)").encoded())
+                if let push = try? await connection.openStream(bidirectional: false) {
+                    pushing = Task.spawn {
+                        if what == "before its head" {
+                            // Reset once the client has read its ID, as it has
+                            // once more than its window has come.
+                            try? await push.write([U8(Http3Frame.pushStream), 0])
+                            await abortOnceRead(push, Http3Frame.controlStream)
+                        } else {
+                            push.abortWrite(errorCode: Http3ErrorCode.requestCanceled.code)
+                        }
+                    }
+                }
+            }
+
+            answered += 1
+            try? await stream.write(frames([answer, Http3Frame(Http3Frame.data, payload: "\(answered)".utf8Bytes())]))
+            stream.finishWriting()
+        }
+
+        await pushing?.value
+        _ = (control.id, kept.count)
+        return answered
+    }
+
+    let connections = pushHandler(pki, 2)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)"
+    expect(try await client.send(http3Request(.get, url + "/")).body.text() == "1")
+    expect(try await client.send(http3Request(.get, url + "/pushed")).body.text() == "2")
+    expect(try await client.send(http3Request(.get, url + "/pushed")).body.text() == "3")
+    connections.closeConnections()
+    expect(await server.value == 3)
+    await listener.close()
+}
+
+// RFC 9114 §9: a frame of an extension is passed over, whatever its length,
+// before a response's head and on the control stream as in a body; the limit
+// is that of the frames that are read.
+@test(timeout: .seconds(60))
+fn aLongFrameOfAnExtensionIsPassedOver() async throws {
+    let long = Http3Frame(0x21, payload: U8[](repeating: 0, count: 100_000))
+    var script = Http3Script()
+    script.control = frames([Http3Settings().frame(), long, .goaway(id: 400)])
+    script.raw = frames([long, Http3Frame(Http3Frame.headers, payload: statusSection("200")), long])
+    expect(await failure(script) == none)
+
+    // What follows it on the control stream is read.
+    script = Http3Script()
+    script.hold = true
+    script.control = frames([Http3Settings().frame(), long, .goaway(id: 401)])
+    expect(code(await failure(script, method: .post)) == .idError)
+
+    let reader = Http3FrameReader(HttpBody(bytes: frames([long, .goaway(id: 4), Http3Frame(0x06, payload: [1, 2]), long])))
+    reader.maxFrameSize = 16
+    let first = require(try await reader.next())
+    expect(first.type == 0x21 && first.payload.isEmpty && reader.remaining == 100_000)
+    expect((try await reader.next())?.payload == [4])
+    expect((try await reader.next())?.payload == [1, 2], "one of HTTP/2's is not an extension's")
+    expect((try await reader.next())?.type == 0x21)
+    expect(try await reader.next() == none)
+}
+
+// What ends the connection as the client opens its own streams is the
+// request's error: the server's code, as of one that refuses the client's
+// certificate once its handshake is over, and a cancellation. The server
+// allows no stream, so that the client waits for one.
+@test(arguments: ["closed", "canceled"], timeout: .seconds(60))
+fn whatEndsAConnectionAsItsStreamsOpenIsSaid(_ what: String) async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 0
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let accepted = Channel<Bool>(capacity: 1)
+    let gate = Channel<Bool>(capacity: 1)
+    let server = Task.spawn {
+        if let connection = try? await listener.accept() {
+            await accepted.send(true)
+            _ = await gate.receive()
+            await connection.close(errorCode: 0x1234, reason: "no certificate of ours")
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let asking = Task.spawn { () -> HttpError? in
+        do {
+            _ = try await connections.send(http3Request(.get, url))
+            return none
+        } catch {
+            return error
+        }
+    }
+
+    require(await accepted.receive() == true)
+    if what == "closed" {
+        await gate.send(true)
+    } else {
+        asking.cancel()
+    }
+
+    let thrown = await asking.value
+    if what == "closed" {
+        expect(code(thrown)?.code == 0x1234 && thrown!.description().contains("no certificate of ours"), "\(thrown:?)")
+    } else {
+        expect(thrown?.description() == HttpError.Canceled.description(), "\(thrown:?)")
+        await gate.send(true)
+    }
+
+    await server.value
+    connections.closeConnections()
+    await listener.close()
 }

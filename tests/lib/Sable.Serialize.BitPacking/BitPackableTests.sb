@@ -480,9 +480,10 @@ fn optionalsAndArraysComeBack() throws {
 }
 
 @test
-fn anArrayAgainstOneAsLongIsEachElementAgainstItsOwn() throws {
+fn anArrayAgainstOneAsLongIsABitOrEachElementAgainstItsOwn() throws {
     let values = [1, 2, 3, 4]
-    expect(try roundTrip(values, against: values).1 == 1 + 4)
+    expect(try roundTrip(values, against: values).1 == 1 + 1)
+    expect(try roundTrip([1, 2, 3, 9], against: [1, 2, 3, 4]).1 == 1 + 1 + 3 + (1 + 8))
     let three = [1, 2, 3]
     expect(try roundTrip(three, against: values).0 == three)
     expect(try roundTrip(none as Int?, against: 5) == (none, 1))
@@ -796,14 +797,15 @@ fn aDerivedStructAgainstABaselineSendsWhatChanged() throws {
     expect((full.x - 3.25).abs() <= 1024.0 / 65535 / 2)
     expect(full.turn.sameRotation(as: player.turn, tolerance: 0.01))
 
-    // Every field but one the same: a bit each, and the one that changed.
+    // Every field but one the same: a bit each, two for the array, and the one
+    // that changed.
     var moved = full
     moved.x = 4.5
     let (back, bits) = try roundTrip(moved, against: full)
     expect((back.x - 4.5).abs() <= 1024.0 / 65535 / 2)
     moved.x = back.x
     expect(back == moved)
-    expect(bits == 3 + 1 + 16 + 1 + 1 + 1 + (1 + 2) + 2)
+    expect(bits == 3 + 1 + 16 + 1 + 1 + 1 + (1 + 1) + 2)
 }
 
 @test
@@ -1159,4 +1161,87 @@ fn thePositionIsSet() throws {
 fn aPositionPastTheEndIsNone() {
     var reader = BitReader([1, 2])
     reader.position = 17
+}
+
+/// A unit of two floats and the units it carries.
+@derive(BitPackable, Equatable)
+struct Carrier {
+    var x: F32
+    var y: F32
+    var cargo: U16[]
+}
+
+/// What an array takes against a baseline: 1,000 equal ones 63 bits and the
+/// count's, and those that are new their own and the count (#3678).
+@test
+fn anArrayAgainstItsBaselineTakesWhatChanged() throws {
+    let units = (0..<1000).map({ Carrier(x: F32($0), y: 1, cargo: [U16($0), 3]) })
+    let full = unpacked(units[0]).1
+    expect(try roundTrip(units, against: units) == (units, 1 + 63))
+
+    var more = units
+    more.append(units[5])
+    expect(try roundTrip(more, against: units) == (more, 1 + 16 + 63 + full))
+    expect(try roundTrip(units, against: more) == (units, 1 + 16 + 63))
+
+    // One that changed: its block is written element by element.
+    var moved = units
+    moved[20].y = 2
+    let (back, bits) = try roundTrip(moved, against: units)
+    expect(back == moved && bits > 64 && bits < 64 + 16 * 4 + 40)
+
+    let blob = U8[](repeating: 7, count: 1000)
+    expect(try roundTrip(blob, against: blob) == (blob, 64))
+}
+
+/// The value's own bits in full.
+fn unpacked<T: BitPackable>(_ value: T) -> (U8[], Int) {
+    var writer = BitWriter()
+    value.pack(into: &writer)
+    let count = writer.bitCount
+    return (writer.takeBytes(), count)
+}
+
+@test(arguments: [0, 1, 15, 16, 17, 40], [0, 1, 15, 16, 17, 40])
+fn anArrayOfAnyLengthIsReadBackAgainstAnother(_ count: Int, _ before: Int) throws {
+    let baseline = (0..<before).map({ U32($0 * $0) })
+    for changed in [-1, 0, 15, 16, 39] {
+        let value = (0..<count).map({ $0 == changed ? U32(70000) : U32($0 * $0) })
+        expect(try roundTrip(value, against: baseline).0 == value)
+        // Within others, whose elements are arrays.
+        expect(try roundTrip([value, [], value], against: [baseline, value]).0 == [value, [], value])
+    }
+}
+
+@test
+fn anArrayAgainstABaselineIsHeldToTheMaximum() throws {
+    var writer = BitWriter()
+    U8[](repeating: 1, count: 31).pack(into: &writer, against: [1, 2])
+    let bytes = writer.takeBytes()
+    var reader = BitReader(bytes, maximumCount: 31)
+    expect(try U8[].unpack(from: &reader, against: [1, 2]).count == 31)
+    reader = BitReader(bytes, maximumCount: 30)
+    expectThrows(BitReadError.self) { _ = try U8[].unpack(from: &reader, against: [1, 2]) }
+    expect(reader.position == 0)
+}
+
+/// Arrays in arrays are packed a few times, and not twice as often at each
+/// level.
+@derive(BitPackable, Equatable)
+struct Branch {
+    var leaf: U8
+    var inner: Branch[]
+}
+
+@test
+fn aDeepTreeAgainstItsBaselineIsReadBack() throws {
+    var before = Branch(leaf: 1, inner: [])
+    var after = Branch(leaf: 2, inner: [])
+    for i in 0..<60 {
+        before = Branch(leaf: U8(i), inner: [before])
+        after = Branch(leaf: U8(i), inner: [after])
+    }
+
+    expect(try roundTrip(after, against: before).0 == after)
+    expect(try roundTrip(after, against: after).1 < 20)
 }

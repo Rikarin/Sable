@@ -230,3 +230,55 @@ fn listeningThrowsWhyTheApplicationDidNotStart() async throws {
     await expectThrows(HttpError.self) { _ = try await stopped.listen() }
     first.stop()
 }
+
+@test
+fn anApplicationOfNoHostSaysSoWhenItIsRun() async {
+    let app = WebApplication()
+    app.get("/") { () in "hi" }
+    let error = await expectThrows(WebApplicationError.self) { try await app.run() }
+    expect(error == .NoHost && WebApplicationError.NoHost.description().contains("WebApplication.builder()"))
+    await expectThrows(WebApplicationError.NoHost) { _ = try await TestApplication(app).listen() }
+}
+
+/// What a client sees of a response that the application has a say in.
+fn seen(_ client: HttpClient, _ method: HttpMethod, _ url: String) async throws -> String {
+    let response = try await client.send(HttpRequest(method, try Url.parse(url)))
+    let fields = ["Content-Length", "Content-Type", "Transfer-Encoding", "X-Own"].map { "\(response.headers[$0] ?? "-")" }
+    return "\(response.status.code) \(fields.joined(separator: " ")) '\(try await response.body.text())'"
+}
+
+@test
+fn theTestServerAnswersAsTheServerDoesOverASocket() async throws {
+    let test = try await TestApplication.build(routes: { app in
+        app.get("/text") { () in "hello" }
+        app.get("/empty") { () in HttpStatus.ok }
+        app.get("/none") { () in HttpStatus.noContent }
+        app.get("/wrong") {
+            var response = HttpResponse(.ok, body: HttpBody(text: "hello"))
+            response.headers.add("Content-Length", "99")
+            response.headers.add("X-Own", "1")
+            return response
+        }
+
+        app.get("/unchanged") {
+            var response = HttpResponse(.notModified)
+            response.headers.add("X-Own", "1")
+            return response
+        }
+    })
+
+    let base = try await test.listen()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options)
+    for path in ["text", "empty", "none", "wrong", "unchanged", "nowhere"] {
+        for method in [HttpMethod.get, .head] {
+            let real = try await seen(HttpClient(connections), method, base + "/" + path)
+            expect(try await seen(TestServer(test.app).client(), method, "http://localhost/" + path) == real)
+        }
+    }
+
+    expect(try await seen(TestServer(test.app).client(), .head, "http://localhost/text") == "200 5 text/plain; charset=utf-8 - - ''")
+    connections.closeConnections()
+    test.stop()
+}

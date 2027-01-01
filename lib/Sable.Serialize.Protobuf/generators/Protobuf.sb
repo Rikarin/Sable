@@ -10,8 +10,8 @@ import Sable.Text
 // for each service a client (`client: false` leaves it out) and, with
 // `server: true`, a protocol to implement, served by Sable.Web.Grpc. A
 // file's imports are read from the package's inputs, as the importing file's
-// directory or the inputs' root names them ('[generators] inputs =
-// ["protos"]' in the manifest); their types are generated with the file's.
+// directory or the inputs' root names them ('generatorInputs:
+// ["protos"]' in package.sb); their types are generated with the file's.
 // A file's name, in the descriptors reflection serves, is its path from
 // `root:` ("protos", as protoc's --proto_path), or from the package.
 //
@@ -112,31 +112,34 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
     }
 }
 
-/// Says which extensions have the name in the generated code that one of an
-/// enum before this one has, of the same message: two enums of one module
-/// that use a third, and neither the other, each name theirs alone.
+/// Says which extensions have the number, or the name in the generated code,
+/// that one of another enum has, of the same message. Of one number, each
+/// reads the other's bytes as its own: it is said of the later enum, or of the
+/// one that uses the other, whatever their modules. Of one name, it is two
+/// enums of one module that use a third, and neither the other: each names
+/// its own alone.
 fn checkOthersExtensions(_ declaration: Declaration, _ pkg: Package, _ files: ProtoFileSyntax[], _ problems: inout String[]) {
-    if declaration.trigger.argument(named: "using") == none || extensionNames(files).isEmpty {
+    if extensionNames(files).isEmpty {
         return
     }
 
     let own = key(declaration)
+    var isBefore = true
     for other in pkg.declarations {
         if key(other) == own {
-            return
+            isBefore = false
+            continue
         }
 
-        if other.packageName != declaration.packageName || other.moduleName != declaration.moduleName || other.trigger.argument(named: "using") == none {
+        // What an enum that uses this one extends is said of that one.
+        let isUsed = uses(declaration, other, pkg, [])
+        if !isUsed && (!isBefore || other.trigger.argument(named: "using") == none || uses(other, declaration, pkg, [])) {
             continue
         }
 
         // What cannot be read its own run says.
         var said = Output()
         var wrong: String[] = []
-        if uses(declaration, other, pkg, []) || uses(other, declaration, pkg, []) {
-            continue
-        }
-
         guard let loaded = load(other, pkg, [], &said) else {
             continue
         }
@@ -151,20 +154,27 @@ fn checkOthersExtensions(_ declaration: Declaration, _ pkg: Package, _ files: Pr
         }
 
         let taken = extensionNames(theirs)
+        let isNamedApart = isUsed || other.packageName != declaration.packageName || other.moduleName != declaration.moduleName
         for file in files where file.owner.isEmpty {
-            for ext in file.extensions where taken.contains("\(ext.extendeeSable).\(ext.property)") {
-                problems.append("\(file.path):\(ext.field.line): '\(ext.field.name)' extends '\(ext.extendeeFull)' by the name '\(ext.property)', as an extension of '\(other.name)' does: use '\(other.name)' too, or name it otherwise")
+            for ext in file.extensions where !ext.extendeeSable.isEmpty {
+                if let named = taken["\(ext.extendeeOwn)#\(ext.field.number)"] {
+                    problems.append("\(file.path):\(ext.field.line): '\(ext.field.name)' extends '\(ext.extendeeFull)' by the number \(ext.field.number), as '\(named)' of '\(other.name)' does: give it another number")
+                } else if !isNamedApart && taken.contains("\(ext.extendeeSable).\(ext.property)") {
+                    problems.append("\(file.path):\(ext.field.line): '\(ext.field.name)' extends '\(ext.extendeeFull)' by the name '\(ext.property)', as an extension of '\(other.name)' does: use '\(other.name)' too, or name it otherwise")
+                }
             }
         }
     }
 }
 
-/// The properties, `Common.Party.discount`, that the enum's own extensions are.
-fn extensionNames(_ files: ProtoFileSyntax[]) -> [String: Bool] {
-    var names: [String: Bool] = [:]
+/// The properties, `Common.Party.discount`, that the enum's own extensions are,
+/// and their numbers, `App.Common.Party#100`: of each the extension's name.
+fn extensionNames(_ files: ProtoFileSyntax[]) -> [String: String] {
+    var names: [String: String] = [:]
     for file in files where file.owner.isEmpty {
         for ext in file.extensions where !ext.extendeeSable.isEmpty {
-            names["\(ext.extendeeSable).\(ext.property)"] = true
+            names["\(ext.extendeeSable).\(ext.property)"] = ext.field.name
+            names["\(ext.extendeeOwn)#\(ext.field.number)"] = ext.field.name
         }
     }
 
@@ -216,7 +226,7 @@ fn load(_ declaration: Declaration, _ pkg: Package, _ around: String[], _ output
         }
     } else if let path = declaration.trigger.string(named: "file") {
         guard let input = pkg.input(path, in: declaration.packageName) else {
-            output.error("there is no input '\(path)': list its directory in the manifest's '[generators] inputs'", at: declaration.location)
+            output.error("there is no input '\(path)': the file is not there, or 'generatorInputs:' of package.sb lists neither it nor its directory", at: declaration.location)
             return none
         }
 
@@ -742,6 +752,9 @@ struct ProtoType {
     /// A message as a declaration beside its enum names it, for an extension.
     var path: String = ""
 
+    /// The path with its module's name before it, whatever module asks.
+    var own: String = ""
+
     /// Its Sable type; empty for a message of google/protobuf/descriptor.proto,
     /// which is not generated.
     var sable: String
@@ -1162,7 +1175,8 @@ struct ProtoTypes {
 
     mutating fn collect(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) {
         let path = (file.owner.isEmpty ? namespace : file.ownerPath) + "." + message.sablePath
-        add(ProtoType(fullName: message.fullName, path: path, sable: written(message.fullName, message.sablePath, file), isEnum: false, extensionRanges: message.extensionRanges))
+        let own = file.owner.isEmpty ? moduleName + "." + namespace : file.ownerModule + "." + file.owner
+        add(ProtoType(fullName: message.fullName, path: path, own: own + "." + message.sablePath, sable: written(message.fullName, message.sablePath, file), isEnum: false, extensionRanges: message.extensionRanges))
         for inner in message.messages {
             collect(inner, file)
         }
@@ -1259,6 +1273,7 @@ struct ProtoTypes {
             }
 
             file.extensions[i].extendeeSable = extendee.path
+            file.extensions[i].extendeeOwn = extendee.own
         }
 
         for enumeration in file.enums {

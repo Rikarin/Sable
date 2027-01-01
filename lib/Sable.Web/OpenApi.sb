@@ -332,6 +332,9 @@ public struct OpenApiOperation {
     /// The schemas of its types: definitions of the document's components.
     let schemas: OpenApiSchemas
 
+    /// The version of the API the document is of, if it is of one.
+    var apiVersion: ApiVersion? = none
+
     /// An operation of nothing said yet, its types' schemas made in a set
     /// of its own.
     public init(_ method: HttpMethod, path: String) {
@@ -563,6 +566,26 @@ public struct OpenApiOptions: Sendable {
     public var version: String = "1.0.0"
     public var description: String? = none
 
+    /// The version of the API (`ApiVersioning`) the document is of: what
+    /// controllers' actions of that version, and of none, answer. Without it
+    /// an operation says what the actions of every version do.
+    ///
+    /// ```sable
+    /// var one = ControllerAction(controller: "orders", name: "one", methods: [.get], base: "orders", template: "") { _ in HttpResponse(.ok) }
+    /// one.versions = [ApiVersion(1)]
+    /// var two = ControllerAction(controller: "orders", name: "two", methods: [.get], base: "orders", template: "") { _ in HttpResponse(.ok) }
+    /// two.versions = [ApiVersion(2)]
+    /// two.withOpenApi { operation in operation.add("limit", location: .Query, of: Int.self) }
+    /// let app = WebApplication()
+    /// try! app.mapActions([one, two])
+    /// var options = OpenApiOptions(title: "Orders", version: "2.0")
+    /// options.apiVersion = ApiVersion(2)
+    /// let operation = (try! app.openApiDocument(options))["paths"]!["/orders"]!["get"]!
+    /// assert(operation["operationId"]!.string == "orders_two")
+    /// assert(operation["parameters"]!.text() == #"[{"name":"limit","in":"query","schema":{"type":"integer"}},{"name":"api-version","in":"query","required":true,"schema":{"type":"string","enum":["2.0"]}}]"#)
+    /// ```
+    public var apiVersion: ApiVersion? = none
+
     /// The URLs it is served at; none, the document's own origin.
     public var servers: String[] = []
 
@@ -583,7 +606,9 @@ public struct OpenApiOptions: Sendable {
 
     /// The security scheme under the name, which operations name; with
     /// `isRequired`, one every operation needs met, with the others added
-    /// so and with what it needs of its own.
+    /// so and with what it needs of its own. It is in the place of one
+    /// there is of the name, and whether it is required is this call's to
+    /// say.
     ///
     /// ```sable
     /// let app = WebApplication()
@@ -603,8 +628,15 @@ public struct OpenApiOptions: Sendable {
     /// assert(health["security"]!.text() == "[{}]")
     /// ```
     public mutating fn addSecurityScheme(_ name: String, _ scheme: OpenApiSecurityScheme, isRequired: Bool = false) {
-        schemes.append((name, scheme))
-        if isRequired {
+        if let at = schemes.firstIndex(where: { $0.0 == name }) {
+            schemes[at] = (name, scheme)
+        } else {
+            schemes.append((name, scheme))
+        }
+
+        if !isRequired {
+            required.removeAll(where: { $0 == name })
+        } else if !required.contains(name) {
             required.append(name)
         }
     }
@@ -640,10 +672,13 @@ public struct OpenApiOptions: Sendable {
 /// it refers to.
 ///
 /// A path and method can be in a document once, and a path in it has no
-/// constraints: of two endpoints that only they tell apart
-/// (`/items/{id:int}` and `/items/{id:alpha}`) neither is dropped nor are
+/// constraints, nor is it another's that names its parameters otherwise
+/// (OpenAPI 3.1.1 §4.8.8): of two endpoints that only they tell apart
+/// (`/items/{id:int}` and `/items/{name:alpha}`) neither is dropped nor are
 /// they made one, but `RouteError.SameOperation` is thrown, naming both.
 /// Leave one out, and say of the other what both answer (`withOpenApi`).
+/// Where they answer other methods, both are under the path of the first,
+/// with its names of the parameters.
 ///
 /// A type's schema is under its name, without that of what it is in. Where
 /// types of one name differ (`V1.Order` and `V2.Order`) each has a schema of
@@ -675,10 +710,13 @@ public struct OpenApiOptions: Sendable {
 /// ```sable
 /// let app = WebApplication()
 /// app.get("/items/{id:int}") { () in "by number" }
-/// let word = app.get("/items/{id:alpha}") { () in "by word" }
+/// let word = app.get("/items/{name:alpha}") { () in "by word" }
+/// app.delete("/items/{key:int}") { () in "deleted" }
 /// assert((try? app.openApiDocument()) == none)
 /// word.excludeFromDescription()
-/// assert((try! app.openApiDocument())["paths"]!.keys == ["/items/{id}"])
+/// let paths = (try! app.openApiDocument())["paths"]!
+/// assert(paths.keys == ["/items/{id}"] && paths["/items/{id}"]!.keys == ["get", "delete"])
+/// assert(paths["/items/{id}"]!["delete"]!["parameters"]!.text() == #"[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}]"#)
 /// ```
 ///
 /// ```sable
@@ -701,13 +739,17 @@ public struct OpenApi {
         var written: OpenApiWritten[] = []
         // The endpoint of each operation: "get /items/{id}".
         var sources: Dictionary<String, Endpoint> = Dictionary()
+        // The first template of each path, by the path with no names in it.
+        var firsts: Dictionary<String, RouteTemplate> = Dictionary()
         for endpoint in endpoints {
-            let path = OpenApi.path(of: endpoint.template)
+            let shape = OpenApi.path(of: endpoint.template, named: false)
             for method in endpoint.methods {
                 guard let key = OpenApi.key(of: method) else {
                     continue
                 }
 
+                let first = firsts[shape] ?? endpoint.template
+                let path = OpenApi.path(of: first)
                 // Its types' schemas are its own until it is known to be in
                 // the document.
                 var operation = OpenApiOperation(method, path: path)
@@ -715,9 +757,16 @@ public struct OpenApi {
                     operation.operationId = endpoint.methods.count > 1 ? "\(name)_\(key)" : name
                 }
 
-                let routeParameters = OpenApi.parameters(of: endpoint.template)
+                var routeParameters = OpenApi.parameters(of: endpoint.template)
                 operation.parameters = routeParameters
+                operation.apiVersion = options.apiVersion
                 endpoint.describe(&operation)
+                if first.segments != endpoint.template.segments {
+                    let names = OpenApi.parameters(of: first).map { $0.name }
+                    OpenApi.rename(routeParameters.map { $0.name }, names, in: &operation.parameters)
+                    OpenApi.rename(routeParameters.map { $0.name }, names, in: &routeParameters)
+                }
+
                 for step in options.operationSteps {
                     step.body(&operation)
                 }
@@ -737,6 +786,7 @@ public struct OpenApi {
                 }
 
                 sources[named] = endpoint
+                firsts[shape] = first
 
                 // A path's parameters are each required, and none is left out.
                 for parameter in routeParameters {
@@ -850,16 +900,31 @@ public struct OpenApi {
     /// assert(OpenApi.path(of: try! RouteTemplate.parse("/")) == "/")
     /// ```
     public static fn path(of template: RouteTemplate) -> String {
+        return path(of: template, named: true)
+    }
+
+    /// The path; with no names in the braces, the same for each of which
+    /// OpenAPI says that they are identical.
+    static fn path(of template: RouteTemplate, named: Bool) -> String {
         var parts: String[] = []
         for segment in template.segments {
             match segment {
                 case .Literal(let text)        => parts.append(text)
-                case .Parameter(let parameter) => parts.append("{\(parameter.name)}")
-                case .CatchAll(let name)       => parts.append("{\(name)}")
+                case .Parameter(let parameter) => parts.append(named ? "{\(parameter.name)}" : "{}")
+                case .CatchAll(let name)       => parts.append(named ? "{\(name)}" : "{}")
             }
         }
 
         return "/" + parts.joined(separator: "/")
+    }
+
+    /// The path parameters of the names under the others, one for one.
+    static fn rename(_ names: String[], _ others: String[], in parameters: inout OpenApiParameter[]) {
+        for i in 0..<parameters.count {
+            if parameters[i].location == .Path, let at = names.firstIndex(of: parameters[i].name) {
+                parameters[i].name = others[at]
+            }
+        }
     }
 
     /// The template's parameters, as an operation's path parameters.

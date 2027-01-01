@@ -209,6 +209,11 @@ public struct WavFile {
     /// past two channels. A sample that does not fit in the buffer's bits is
     /// held to their range.
     ///
+    /// The format counts in 32 bits, and the channels in 16: a buffer with
+    /// more than 65,535 bytes a frame (32,767 channels of 16 bits), one of
+    /// 4 GiB a second or more, and one whose file would be of 4 GiB or more
+    /// trap, before memory is taken for the file.
+    ///
     /// ```sable
     /// let twelve = SampleBuffer(samples: [-2048, 2047, 5], channels: 1, sampleRate: 8000, bitsPerSample: 12)
     /// let file = try! WavFile(parsing: WavFile.encode(twelve))
@@ -247,7 +252,8 @@ public struct WavFile {
         return target.takeBytes()
     }
 
-    /// A WAV file of the floats, as 32-bit IEEE floats.
+    /// A WAV file of the floats, as 32-bit IEEE floats. The format's limits
+    /// are those the integer samples have: 16,383 channels of 32 bits.
     public static fn encode(_ buffer: AudioBuffer) -> U8[] {
         var target = WavFile.header(tag: 3, channels: buffer.channels, rate: buffer.sampleRate, bits: 32, valid: 32, dataBytes: buffer.frameCount * buffer.channels * 4)
         for sample in buffer.samples {
@@ -261,17 +267,22 @@ public struct WavFile {
     static fn header(tag: Int, channels: Int, rate: Int, bits: Int, valid: Int, dataBytes: Int) -> ByteBuffer {
         let extensible = channels > 2 || valid < bits
         let fmtBytes = extensible ? 40 : 16
+        let frame = channels * bits / 8
+        precondition(frame <= Int(U16.max), "WavFile: \(channels) channels of \(bits) bits are \(frame) bytes a frame, and the format has room for 65535")
+        precondition(rate <= Int(U32.max) / frame, "WavFile: \(rate) frames a second of \(frame) bytes are more bytes a second than the format has room for, 4294967295")
+        let riffBytes = 4 + 8 + fmtBytes + 8 + dataBytes + (dataBytes & 1)
+        precondition(riffBytes <= Int(U32.max), "WavFile: the samples take \(dataBytes) bytes, and a file of the format is less than 4 GiB")
         var target = ByteBuffer()
         target.reserveCapacity(20 + fmtBytes + 8 + dataBytes)
         target.write(bytes: [0x52, 0x49, 0x46, 0x46])
-        target.writeU32(U32(4 + 8 + fmtBytes + 8 + dataBytes + (dataBytes & 1)))
+        target.writeU32(U32(riffBytes))
         target.write(bytes: [0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20])
         target.writeU32(U32(fmtBytes))
         target.writeU16(extensible ? 0xFFFE : U16(tag))
         target.writeU16(U16(channels))
         target.writeU32(U32(rate))
-        target.writeU32(U32(rate * channels * bits / 8))
-        target.writeU16(U16(channels * bits / 8))
+        target.writeU32(U32(rate * frame))
+        target.writeU16(U16(frame))
         target.writeU16(U16(bits))
         if extensible {
             target.writeU16(22)

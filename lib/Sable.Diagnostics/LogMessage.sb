@@ -20,7 +20,8 @@ module Sable.Diagnostics
 ///
 /// `@logMessage` writes the method a message is logged by, its
 /// placeholders checked against the method's parameters, and redacts the
-/// value of a `@sensitive` parameter or property:
+/// value of a `@sensitive` parameter or property, as data of the kinds its
+/// `as:` says (`@sensitive(as: [DataClassification("Payments", "Card")])`):
 ///
 /// ```sable
 /// struct Customer {
@@ -67,8 +68,9 @@ public struct LogMessage {
     let pieces: String[]
     let specs: FormatSpec[]
 
-    // Whether each placeholder's value is redacted.
-    var redacted: Bool[]
+    // The placeholders whose values are redacted, each with the kinds of
+    // data its value is.
+    var redacted: (placeholder: Int, kinds: DataClassification[])[]
 
     /// The message of the template, at the level.
     public init(_ level: Level, _ template: String) {
@@ -137,12 +139,14 @@ public struct LogMessage {
         self.names = names
         self.pieces = pieces
         self.specs = specs
-        self.redacted = Bool[](repeating: false, count: names.count)
+        redacted = []
     }
 
     /// The message with the value of each placeholder of the name redacted,
     /// in the text and in its field, as its logger's `Redactor` makes it:
-    /// what `@sensitive` asks of a `@logMessage` method's.
+    /// what `@sensitive` asks of a `@logMessage` method's. The value is of the
+    /// kinds of data given, which a `ClassifiedRedactor` tells apart, or of
+    /// one not said.
     ///
     /// ```sable
     /// let signedIn = LogMessage(.Info, "{user} signed in from {address}").redacting("address")
@@ -150,14 +154,20 @@ public struct LogMessage {
     /// log.keepLines()
     /// signedIn.log(log, 7, "10.0.0.1")
     /// assert(log.lines() == ["INFO accounts: 7 signed in from  user=7 address=\"\""])
+    ///
+    /// let card = DataClassification("Payments", "Card")
+    /// log.redactor = ClassifiedRedactor().redacting(card, by: ReplacingRedactor("****"))
+    /// LogMessage(.Info, "paid with {card}").redacting("card", as: [card]).log(log, "4111111111111111")
+    /// assert(log.lines().last == "INFO accounts: paid with **** card=****")
     /// ```
-    public fn redacting(_ name: String) -> LogMessage {
+    public fn redacting(_ name: String, as classifications: DataClassification[] = [DataClassification.unknown]) -> LogMessage {
         precondition(names.contains(name), "the log template \"\(template)\" has no placeholder {\(name)}")
         var redacting = self
+        redacting.redacted = redacted.filter { names[$0.placeholder] != name }
         var i = 0
         while i < names.count {
             if names[i] == name {
-                redacting.redacted[i] = true
+                redacting.redacted.append((i, classifications))
             }
 
             i += 1
@@ -271,8 +281,8 @@ public struct LogMessage {
         var written = values
         var i = 0
         while i < values.count && i < names.count {
-            if redacted[i] {
-                let field = sensitive(names[i], values[i])
+            if let (_, kinds) = redacted.first(where: { $0.placeholder == i }) {
+                let field = sensitive(names[i], values[i], as: kinds)
                 fields.append(field)
                 written[i] = logger.redactor.redact(field)
             } else {

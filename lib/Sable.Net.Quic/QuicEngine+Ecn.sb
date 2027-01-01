@@ -26,8 +26,10 @@ enum QuicEcnState: Sendable {
 
 extension QuicEngine {
     /// The ECN codepoint the datagrams `poll` gives now are to be sent with:
-    /// ECT(0) while ECN is tested or known to work, none otherwise.
-    public var ecnCodepoint: EcnCodepoint => ecnState == .Testing || ecnState == .Capable ? .Ect0 : .NotEct
+    /// ECT(0) while ECN is tested or known to work, none otherwise, nor while
+    /// a path is asked whether it answers: one that drops what is marked
+    /// would seem not to.
+    public var ecnCodepoint: EcnCodepoint => (ecnState == .Testing || ecnState == .Capable) && pathChallenge == none ? .Ect0 : .NotEct
 
     /// Whether the peer's ACKs have shown that the path carries ECN's
     /// marks.
@@ -38,18 +40,41 @@ extension QuicEngine {
         ecnState = .Off
     }
 
+    /// Datagrams go another way from now on, by which ECN is tested anew (RFC
+    /// 9000 §13.4.2): whether it worked before says nothing of this one.
+    /// Marking begins once the path has answered (`beginMarking`).
+    mutating fn testEcn() {
+        ecnFirst = spaces[2].nextPacketNumber
+        if ecnState != .Off {
+            ecnState = .Testing
+        }
+    }
+
+    /// The path in use has answered, and what goes on it is marked from now
+    /// on: a PING first, as an end that has only ACKs to send would never
+    /// learn that they are dropped for their marks.
+    mutating fn beginMarking() {
+        if ecnState == .Testing {
+            pingPending = true
+        }
+    }
+
     /// The packets an ACK of the space acknowledged, and the counts it
     /// carried, checked against what was marked (RFC 9000 §13.4.2.1).
     mutating fn ecnAcknowledged(_ index: Int, _ acknowledged: SentPacket[:], _ ecn: QuicEcnCounts?, _ now: Instant) {
-        if ecnState != .Testing && ecnState != .Capable {
+        if ecnState == .Off {
             return
         }
 
         var marked = 0
+        // Whether any was marked on the path being judged: what went before
+        // says nothing of it.
+        var isJudged = false
         var newest: Instant? = none
         for packet in acknowledged {
             if packet.isEcnMarked {
                 marked += 1
+                isJudged = ecnState != .Failed && (index == 2 ? packet.number >= ecnFirst : ecnFirst == 0)
                 // One marked on another path says nothing of this one.
                 newest = isOnPath(packet, index) ? packet.time : none
             }
@@ -59,7 +84,7 @@ extension QuicEngine {
         guard let counts = ecn else {
             // Marked packets acknowledged with no counts: the marks were
             // cleared on the way, or the peer does not count them.
-            if marked > 0 {
+            if isJudged {
                 ecnState = .Failed
             }
 
@@ -74,13 +99,13 @@ extension QuicEngine {
         spaces[index].ecnAcked = counts
         // Fewer marks counted than packets marked newly acknowledged, or
         // ECT(1), which this end never sends, counted: the path or the
-        // peer cannot be trusted with ECN.
-        if counts.ect0 - before.ect0 + counts.ce - before.ce < marked || counts.ect1 > 0 {
+        // peer cannot be trusted with ECN. They are counted for all paths.
+        if isJudged && (counts.ect0 - before.ect0 + counts.ce - before.ce < marked || counts.ect1 > before.ect1) {
             ecnState = .Failed
             return
         }
 
-        if marked > 0 {
+        if isJudged {
             ecnState = .Capable
         }
 

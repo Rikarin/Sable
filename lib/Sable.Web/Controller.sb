@@ -2,6 +2,7 @@ module Sable.Web
 
 import Sable.Concurrency
 import Sable.Net.Http
+import Sable.Serialize.Json
 import Sable.Validation
 import Sable.Web.Server
 
@@ -97,6 +98,11 @@ public struct ControllerAction: Sendable {
 
     /// The versions it answers; none, any.
     public var versions: ApiVersion[] = []
+
+    /// Those of them that are going away, answered as the others and said in
+    /// `api-deprecated-versions`: one that `versions` does not have is
+    /// answered too.
+    public var deprecatedVersions: ApiVersion[] = []
 
     /// The policies a request must meet, by their names in
     /// `AuthorizationOptions`: what `Endpoint.requireAuthorization` says of an
@@ -226,8 +232,9 @@ public struct ControllerOptions: Sendable {
     /// Filters of every action, before the controllers' own.
     public var filters: (any ActionFilter)[] = []
 
-    /// The formats actions write their values in, the first that a
-    /// request's `Accept` takes; and read their bodies in.
+    /// The formats actions write their values in, the one that a request's
+    /// `Accept` gives the greatest weight, or the first of those alike; and
+    /// read their bodies in.
     public var formats: ResponseFormat[] = [.Json]
 
     /// How versions are read and answered.
@@ -441,6 +448,12 @@ extension RouteBuilder {
                 convention.apply(&action)
             }
 
+            for version in action.deprecatedVersions {
+                if !action.versions.contains(version) {
+                    action.versions.append(version)
+                }
+            }
+
             action.consumes = action.consumes.map { $0.asciiLowercased() }
             if let media = action.consumes.first, !action.consumes.contains(where: { action.reads.isRead($0) }) {
                 throw .UnreadBody(action.pattern, media, action.reads)
@@ -474,7 +487,7 @@ extension RouteBuilder {
 
             endpoint.with("controller", group[0].action.controller).with("action", group[0].action.name)
             ControllerDispatch.authorize(endpoint, group, options.versioning)
-            ControllerDispatch.describe(endpoint, group)
+            ControllerDispatch.describe(endpoint, group, options.versioning)
             endpoints.append(endpoint)
         }
 
@@ -651,27 +664,45 @@ struct ControllerDispatch {
     /// what it asks for.
     static fn choose(_ context: RequestContext, _ all: MappedAction[], _ versioning: ApiVersioning) -> ActionChoice {
         let group = ControllerDispatch.answering(context, all)
-        var asked = versioning.defaultVersion
+        var asked: ApiVersion? = none
+        var ofRoute: ActionChoice? = none
         for reader in versioning.readers {
             if case .Route(let name) = reader, all.contains(where: { $0.segments != none }) {
                 if let choice = ControllerDispatch.choose(context, group, among: all, byRoute: name) {
-                    return choice
+                    guard case .Chosen(_, let version) = choice else {
+                        return choice
+                    }
+
+                    if let other = asked, other != version {
+                        return ControllerDispatch.twice(other, version)
+                    }
+
+                    asked = version
+                    ofRoute = choice
                 }
 
                 continue
             }
 
-            if let text = reader.read(context) {
-                guard let parsed = try? ApiVersion.parse(text) else {
-                    return .Refused(detail: "the API version '\(text)' is not valid")
+            let (one, another) = reader.read(context)
+            if let text = one {
+                if let refused = ControllerDispatch.note(text, &asked) {
+                    return refused
                 }
+            }
 
-                asked = parsed
-                break
+            if let text = another {
+                if let refused = ControllerDispatch.note(text, &asked) {
+                    return refused
+                }
             }
         }
 
-        guard let wanted = asked else {
+        if let choice = ofRoute {
+            return choice
+        }
+
+        guard let wanted = asked ?? versioning.defaultVersion else {
             return .Refused(detail: "an API version is required: one of \(ControllerDispatch.list(ControllerDispatch.supported(group)))")
         }
 
@@ -680,6 +711,26 @@ struct ControllerDispatch {
         }
 
         return .Chosen(action: found, version: wanted)
+    }
+
+    /// The version of the text noted as the one asked for; the refusal of one
+    /// that is not valid, or is another than one the request says elsewhere.
+    static fn note(_ text: String, _ asked: inout ApiVersion?) -> ActionChoice? {
+        guard let version = try? ApiVersion.parse(text) else {
+            return .Refused(detail: "the API version '\(text)' is not valid")
+        }
+
+        if let other = asked, other != version {
+            return ControllerDispatch.twice(other, version)
+        }
+
+        asked = version
+        return none
+    }
+
+    /// The refusal of a request that asks for two versions.
+    static fn twice(_ one: ApiVersion, _ another: ApiVersion) -> ActionChoice {
+        return .Refused(detail: "the request asks for the API versions '\(one)' and '\(another)': it is to ask for one")
     }
 
     /// The action of the group whose version the route says, each asked by
@@ -738,6 +789,28 @@ struct ControllerDispatch {
         return all
     }
 
+    /// The versions the actions answer said in the response's fields, those
+    /// that are going away in one of their own.
+    static fn report(_ group: MappedAction[], in context: RequestContext) {
+        var texts: String[] = []
+        var deprecated: String[] = []
+        for each in ControllerDispatch.supported(group) {
+            if group.contains(where: { $0.action.deprecatedVersions.contains(each) }) {
+                deprecated.append("\(each)")
+            } else {
+                texts.append("\(each)")
+            }
+        }
+
+        if !texts.isEmpty {
+            context.responseHeaders.add("api-supported-versions", texts.joined(separator: ", "))
+        }
+
+        if !deprecated.isEmpty {
+            context.responseHeaders.add("api-deprecated-versions", deprecated.joined(separator: ", "))
+        }
+    }
+
     /// The request answered by the action of the version it asks for: its
     /// policies were held to by `AuthorizationMiddleware`.
     static fn run(_ context: RequestContext, _ group: MappedAction[], _ options: ControllerOptions) async throws -> HttpResponse {
@@ -745,12 +818,7 @@ struct ControllerDispatch {
         var version: ApiVersion? = none
         if !chosen.action.versions.isEmpty {
             if options.versioning.reportsVersions {
-                var texts: String[] = []
-                for each in ControllerDispatch.supported(ControllerDispatch.answering(context, group)) {
-                    texts.append("\(each)")
-                }
-
-                context.responseHeaders.add("api-supported-versions", texts.joined(separator: ", "))
+                ControllerDispatch.report(ControllerDispatch.answering(context, group), in: context)
             }
 
             match context.item(VersionedActions.itemKey, as: ActionChoice.self) ?? ControllerDispatch.choose(context, group, options.versioning) {
@@ -780,10 +848,14 @@ struct ControllerDispatch {
         }
 
         if !chosen.action.allowsAnonymous {
-            for filter in chosen.action.filters {
-                if let answered = try await filter.authorize(action) {
-                    return answered
+            do {
+                for filter in chosen.action.filters {
+                    if let answered = try await filter.authorize(action) {
+                        return answered
+                    }
                 }
+            } catch {
+                return try await action.failed(error)
             }
         }
 
@@ -792,17 +864,26 @@ struct ControllerDispatch {
 
     /// What the actions that answer the operation's method say of it, tagged
     /// by their controller and named by it and the first action unless they
-    /// name it.
-    static fn describe(_ endpoint: Endpoint, _ group: MappedAction[]) {
+    /// name it: of the version the document is of, if it is of one, and with
+    /// the parameter a request says its version by.
+    static fn describe(_ endpoint: Endpoint, _ group: MappedAction[], _ versioning: ApiVersioning) {
         var collected: (MappedAction, OpenApiStep[], Dictionary<String, String>)[] = []
         for mapped in group {
             collected.append((mapped, mapped.action.invoke.openApi.withLock { $0 }, ControllerDispatch.names(mapped, endpoint.template.segments)))
         }
 
         let actions = collected
+        // Not the endpoint, which keeps the closure.
+        let segments = endpoint.template.segments
         endpoint.withOpenApi { operation in
             let method = operation.method
-            let answering = actions.filter({ $0.0.answers(method) })
+            let wanted = operation.apiVersion
+            let answering = actions.filter({ $0.0.answers(method) && (wanted == none || $0.0.action.versions.isEmpty || $0.0.action.versions.contains(wanted!)) })
+            if answering.isEmpty {
+                operation.isExcluded = true
+                return
+            }
+
             let first = answering[0].0.action
             if operation.operationId == none {
                 // One for each method of an action of several, as a named
@@ -824,6 +905,58 @@ struct ControllerDispatch {
                     ControllerDispatch.describe(&operation, steps, names)
                 }
             }
+
+            if !first.versions.isEmpty {
+                ControllerDispatch.describeVersion(&operation, answering.map { $0.0 }, segments, versioning)
+            }
+        }
+    }
+
+    /// What says the version of a request of the operation: the first query's
+    /// item or field the version is read from, unless the route has it.
+    /// Required, but where a request without it is answered by what the
+    /// operation says.
+    static fn describeVersion(_ operation: inout OpenApiOperation, _ group: MappedAction[], _ segments: RouteSegment[], _ versioning: ApiVersioning) {
+        let versions = operation.apiVersion.map({ [$0] }) ?? ControllerDispatch.supported(group)
+        if versions.allSatisfy({ version in
+            group.contains(where: { $0.action.deprecatedVersions.contains(version) })
+        }) {
+            operation.isDeprecated = true
+        }
+
+        var found: (String, OpenApiParameterLocation)? = none
+        for reader in versioning.readers {
+            match reader {
+                case .Route(let name) => {
+                    if segments.contains(where: { ControllerDispatch.isParameter($0, name) }) {
+                        return
+                    }
+                }
+                case .Query(let name)  => found = found ?? (name, .Query)
+                case .Header(let name) => found = found ?? (name, .Header)
+                case .MediaType(_)     => { }
+            }
+        }
+
+        guard let (name, location) = found else {
+            return
+        }
+
+        if operation.parameters.contains(where: { $0.location == location && $0.name == name }) {
+            return
+        }
+
+        let schema = JsonValue.Object(members: [Member("type", .Text(value: "string")), Member("enum", .Array(items: versions.map { JsonValue.Text(value: "\($0)") }))])
+        let isAssumed = versioning.defaultVersion.map({ versions.contains($0) }) ?? false
+        operation.add(OpenApiParameter(name, location: location, schema: schema, isRequired: !isAssumed))
+    }
+
+    /// Whether the segment is the parameter of the name.
+    static fn isParameter(_ segment: RouteSegment, _ name: String) -> Bool {
+        return match segment {
+            case .Parameter(let parameter) => parameter.name == name
+            case .CatchAll(let rest)       => rest == name
+            case .Literal(_)               => false
         }
     }
 

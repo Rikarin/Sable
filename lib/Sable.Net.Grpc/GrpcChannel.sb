@@ -37,8 +37,13 @@ import Sable.Time
 /// ```
 @immutable
 public final class GrpcChannel {
-    /// The server's address: a call's path is added to it.
+    /// The server's address: a call's path, "/service/method", is added to
+    /// its own, as of a proxy at "https://host/api/grpc". It has no query and
+    /// no fragment.
     public let address: Url
+
+    /// The address's path, that a method's begins after: empty for "/".
+    let prefix: String
 
     /// What sends each call's request.
     public let sender: any HttpHandler
@@ -70,6 +75,7 @@ public final class GrpcChannel {
     public init<C: Clock>(_ address: String, options: GrpcChannelOptions = GrpcChannelOptions(), clock: C) throws(GrpcStatus) {
         let (url, listed) = try GrpcChannel.target(address, options.security)
         self.address = url
+        prefix = GrpcChannel.prefix(url)
         self.options = options
         let policy = options.loadBalancing ?? options.serviceConfig?.loadBalancing
         let target = !(address.hasPrefix("http://") || address.hasPrefix("https://"))
@@ -92,6 +98,7 @@ public final class GrpcChannel {
     /// A channel whose requests the sender (any handler) sends.
     public init(_ address: String, over sender: any HttpHandler, options: GrpcChannelOptions = GrpcChannelOptions()) throws(GrpcStatus) {
         self.address = try GrpcChannel.parse(address, options.security)
+        prefix = GrpcChannel.prefix(self.address)
         self.sender = sender
         self.options = options
         owned = none
@@ -115,6 +122,10 @@ public final class GrpcChannel {
 
         if let given = security, given.scheme != url!.scheme {
             throw GrpcStatus(.invalidArgument, "the address '\(Url.redact(address))' is \(url!.scheme)'s, and GrpcChannelOptions.security says \(given)")
+        }
+
+        if url!.query != none || url!.fragment != none {
+            throw GrpcStatus(.invalidArgument, "a channel's address has no query and no fragment, and '\(Url.redact(address))' has")
         }
 
         return url!
@@ -203,13 +214,59 @@ public final class GrpcChannel {
         return (try parse("\(scheme)://\(host):\(first.port)", security), addresses)
     }
 
-    /// The URL a method's calls are sent to.
+    static fn prefix(_ address: Url) -> String {
+        return address.path.trimmedEnd { $0 == '/' }
+    }
+
+    /// The URL a method's calls are sent to: its path after the address's.
+    /// InvalidArgument for what is not "/service/method", which could else
+    /// name another host.
     fn url(_ method: String) throws(GrpcStatus) -> Url {
-        do {
-            return try Url.parse(method, relativeTo: address)
-        } catch {
-            throw GrpcStatus(.invalidArgument, "'\(method)' is not a method's path")
+        if GrpcChannel.isMethod(method) {
+            do {
+                return try Url.parse(prefix.isEmpty ? method : prefix + method, relativeTo: address)
+            } catch { }
         }
+
+        throw GrpcStatus(.invalidArgument, "'\(method)' is not a method's path: \"/service/method\"")
+    }
+
+    /// Whether it is two parts, each after a slash, of what stays as it is
+    /// in a URL's path.
+    static fn isMethod(_ method: String) -> Bool {
+        let text = method.utf8
+        var slashes = 0
+        // Whether the part is none yet, or dots alone, which a path takes
+        // for a step up.
+        var isBare = true
+        for i in 0..<text.count {
+            match text[i] {
+                case 0x2F => {
+                    if slashes > 0 && isBare {
+                        return false
+                    }
+
+                    slashes += 1
+                    isBare = true
+                }
+                // Another slash to a URL, a query, a fragment, an escape.
+                case 0x5C, 0x3F, 0x23, 0x25, 0x7F => return false
+                case 0x2E                         => { }
+                default => {
+                    if text[i] <= 0x20 {
+                        return false
+                    }
+
+                    isBare = false
+                }
+            }
+
+            if slashes == 0 {
+                return false
+            }
+        }
+
+        return slashes == 2 && !isBare
     }
 
     /// The connections the channel opened closed; calls still going fail.

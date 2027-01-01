@@ -9,10 +9,11 @@ territory, and common/bcp47/timezone.xml, each zone's aliases. Each is
 checked against its SHA-256; nothing in them is run. A file already there is
 not fetched again."""
 
-import hashlib
 import pathlib
 import sys
-import urllib.request
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[2]))
+import fetching  # noqa: E402
 
 RELEASE = "release-49"
 FILES = {
@@ -25,18 +26,8 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     data = pathlib.Path(sys.argv[1])
-    data.mkdir(parents=True, exist_ok=True)
     for path, digest in FILES.items():
-        target = data / path.split("/")[-1]
-        if not target.exists():
-            url = f"https://raw.githubusercontent.com/unicode-org/cldr/{RELEASE}/{path}"
-            with urllib.request.urlopen(url, timeout=120) as response:
-                body = response.read()
-            if hashlib.sha256(body).hexdigest() != digest:
-                sys.exit(f"{url} is not the file this script was written for (SHA-256 {digest})")
-            target.write_bytes(body)
-        elif hashlib.sha256(target.read_bytes()).hexdigest() != digest:
-            sys.exit(f"{target} is not the file this script was written for (SHA-256 {digest})")
+        fetching.fetch(f"https://raw.githubusercontent.com/unicode-org/cldr/{RELEASE}/{path}", digest, data / path.split("/")[-1])
     print(f"CLDR {RELEASE}'s windowsZones.xml and timezone.xml are in {data}")
 
 

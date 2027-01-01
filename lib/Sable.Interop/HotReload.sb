@@ -1,12 +1,15 @@
 module Sable.Interop
 
+import Sable.Concurrency
 import Sable.IO
 
 @builtin("hot_apply")
 unsafe fn hotApply(_ path: Int) -> Int
 
 /// How many of the patches `sable run --hot` writes this program has applied.
-private let hotPatchesApplied: Atomic<Int> = Atomic(0)
+/// Held while the next ones are, so that they are applied one by one and in
+/// their order, whatever threads ask.
+private let hotPatchesApplied: Mutex<Int> = Mutex(0)
 
 /// Hot reload: a program's functions given new bodies as it runs. A program
 /// built with `sable build --hot` (as `sable run --hot` builds it) calls
@@ -22,7 +25,7 @@ private let hotPatchesApplied: Atomic<Int> = Atomic(0)
 ///
 /// ```sable ignore
 /// while running {
-///     _ = try HotReload.applyPending()   // what 'sable run --hot' has rebuilt
+///     try HotReload.applyPending()   // what 'sable run --hot' has rebuilt
 ///     update()
 /// }
 /// ```
@@ -40,12 +43,13 @@ public struct HotReload {
     ///
     /// ```sable
     /// do {
-    ///     _ = try HotReload.apply(patch: "no-such.patch")
+    ///     try HotReload.apply(patch: "no-such.patch")
     ///     assert(false)
     /// } catch {
     ///     assert(!error.description().isEmpty)
     /// }
     /// ```
+    @discardable
     public static fn apply<P: PathLike>(patch path: P) throws(PluginError) -> Int {
         let file = path.filePath
         let name = "\(file)"
@@ -69,21 +73,26 @@ public struct HotReload {
     /// Applies the patches `sable run --hot` has written since the last call
     /// (`SABLE_HOT_PATCHES` names where, `1.patch`, `2.patch`, …): how many
     /// functions they gave new bodies; 0 where it wrote none, or the program
-    /// was not started by it.
+    /// was not started by it. Any thread may call it, several at once too:
+    /// each patch is applied once, and in order, by the first that comes, and
+    /// the others wait for it. One that fails is passed over by the next call.
+    @discardable
     public static fn applyPending() throws(PluginError) -> Int {
         guard let directory = Environment.variable("SABLE_HOT_PATCHES") else {
             return 0
         }
 
-        var replaced = 0
-        while true {
-            let next = FilePath(directory).appending("\(hotPatchesApplied.load() + 1).patch")
-            if !File.exists(next) {
-                return replaced
-            }
+        return try hotPatchesApplied.withLock { (applied: inout Int) throws(PluginError) in
+            var replaced = 0
+            while true {
+                let next = FilePath(directory).appending("\(applied + 1).patch")
+                if !File.exists(next) {
+                    return replaced
+                }
 
-            hotPatchesApplied.add(1)
-            replaced += try HotReload.apply(patch: next)
+                applied += 1
+                replaced += try HotReload.apply(patch: next)
+            }
         }
     }
 }

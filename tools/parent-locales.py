@@ -3,11 +3,11 @@
 
     python3 -I tools/parent-locales.py [--from <directory>]
 
-The data is the Unicode CLDR's own, from its repository at the release of
-the version the rest of the locale data is from (`cldrVersion` in
-lib/Sable.Globalization/LocaleTables.sb): common/supplemental/
-supplementalData.xml and the LICENSE beside it. They are downloaded into a
-new temporary directory, or read from <directory> when they are already
+The data is the Unicode CLDR's own, from its repository at the commit of the
+release the rest of the locale data is from (VERSION and COMMIT, which must
+be `cldrVersion`'s in lib/Sable.Globalization/LocaleTables.sb):
+common/supplemental/supplementalData.xml and the LICENSE beside it. They are
+downloaded into a new temporary directory, each held to its SHA-256, or read from <directory> when they are already
 there; either way they are data only, parsed and never run. The compiler
 never runs this: the table it writes is committed.
 
@@ -26,16 +26,26 @@ a locale with no record of its own is, which ICU's aliases decide too.
 """
 
 import os
+import pathlib
 import re
 import sys
 import tempfile
-import urllib.request
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.join(ROOT, "tools"))
+import fetching  # noqa: E402
+
 GLOBALIZATION = os.path.join(ROOT, "lib", "Sable.Globalization")
-SOURCE = "https://raw.githubusercontent.com/unicode-org/cldr/release-{0}/{1}"
-FILES = {"supplementalData.xml": "common/supplemental/supplementalData.xml", "LICENSE": "LICENSE"}
+# The release, the commit its tag names, and each file's path there and SHA-256:
+# a new version changes them all.
+VERSION = "49"
+COMMIT = "96e54b273d2da4ec6fbad350ba19ff23fa24a588"
+SOURCE = f"https://raw.githubusercontent.com/unicode-org/cldr/{COMMIT}/"
+FILES = {
+    "supplementalData.xml": ("common/supplemental/supplementalData.xml", "745150ec1408d50e1a272b65654a5dd645f3e60f5cc2898b576f725b28538d1a"),
+    "LICENSE": ("LICENSE", "65eb33419e22a297550a811b5b535f5e532f9a7e0114b516c0ea18afd53c3804"),
+}
 # The rules of <parentLocale localeRules=…> that Locale.parent applies.
 KNOWN_RULES = {"nonlikelyScript"}
 
@@ -46,12 +56,10 @@ def cldr_version():
 
 
 def fetch(version, directory):
-    for name, path in FILES.items():
-        url = SOURCE.format(version.replace(".", "-"), path)
-        with urllib.request.urlopen(url, timeout=60) as response:
-            data = response.read()
-        with open(os.path.join(directory, name), "wb") as out:
-            out.write(data)
+    if version != VERSION:
+        sys.exit(f"the locale data is CLDR {version}'s, and this script has the commit and digests of {VERSION}")
+    for name, (path, digest) in FILES.items():
+        fetching.fetch(SOURCE + path, digest, pathlib.Path(directory, name))
 
 
 def bcp47(name):

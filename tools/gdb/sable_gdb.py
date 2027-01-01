@@ -480,7 +480,7 @@ def _quote(text):
             out.append("\\t")
         elif ch == "\r":
             out.append("\\r")
-        elif ord(ch) < 0x20:
+        elif not ch.isprintable():
             out.append("\\u{%x}" % ord(ch))
         else:
             out.append(ch)

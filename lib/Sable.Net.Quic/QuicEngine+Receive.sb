@@ -193,7 +193,8 @@ extension QuicEngine {
         let body = packet[plainHeader.count..<packet.count]
         var isOpen = false
         var updatesKeys = false
-        if space == 2 && !early && ((plainHeader[0] & 0x04) != 0) != keyPhase {
+        let isOtherPhase = space == 2 && !early && ((plainHeader[0] & 0x04) != 0) != keyPhase
+        if isOtherPhase {
             // The other phase: the next keys, or the last ones for a packet
             // that came late, or that the peer sent before it saw this
             // end's update.
@@ -237,7 +238,11 @@ extension QuicEngine {
 
         if updatesKeys {
             updateKeys(firstNumber: number)
-        } else if space == 2 && !early && number >= keyPhaseStart {
+        } else if !keyUpdateAnswered && space == 2 && !early && !isOtherPhase {
+            // The peer's first packet of the phase this end began: those
+            // before it may be of the last one, and are opened with its keys
+            // where they come late (RFC 9001 §6.5).
+            keyPhaseStart = number
             keyUpdateAnswered = true
         }
 
@@ -542,6 +547,16 @@ extension QuicEngine {
 
         retrySource = header.source.toArray()
         initialToken = datagram[header.numberAt..<tagAt].toArray()
+        let left = QuicEngine.datagramSize - (1 + 4 + 1 + header.source.count + 1 + localIds[0].id.count + varintLength(initialToken.count) + initialToken.count + 2 + 4 + 16)
+        if left < QuicEngine.leastPayload {
+            // The server takes no Initial packet without it, and there is no
+            // one to tell: it keeps nothing of what it answered (RFC 9000
+            // §8.1.2).
+            error = .Transport(.internalError, reason: "the token of the server's Retry, \(initialToken.count) bytes, leaves no room in an Initial packet", byPeer: false)
+            phase = .Closed
+            return
+        }
+
         peerIds[0].id = header.source.toArray()
         spaces[0].readKeys = .initial(connectionId: header.source, client: false, version: version)
         spaces[0].writeKeys = .initial(connectionId: header.source, client: true, version: version)
@@ -583,7 +598,7 @@ extension QuicEngine {
                     throw .Transport(.protocolViolation, reason: "a client sent NEW_TOKEN", byPeer: false)
                 }
 
-                if let cache = tokenCache {
+                if let cache = tokenCache, QuicEngine.isOfUse(token) {
                     cache.add(token, server: tokenServer)
                 }
             }
@@ -645,6 +660,7 @@ extension QuicEngine {
                         pathChallengeAgain = none
                         previousAddress = none
                         pathValidated = true
+                        beginMarking()
                     }
 
                     setLossTimer(now)
@@ -959,6 +975,11 @@ extension QuicEngine {
     }
 
     mutating fn receiveNewConnectionId(_ sequence: Int, _ retirePriorTo: Int, _ id: U8[], _ token: U8[]) throws(QuicError) {
+        if initialPeerSource?.isEmpty ?? false {
+            // RFC 9000 §19.15.
+            throw .Transport(.protocolViolation, reason: "NEW_CONNECTION_ID from a peer whose connection id is empty", byPeer: false)
+        }
+
         for each in peerIds {
             if each.sequence == sequence {
                 return
@@ -1050,6 +1071,7 @@ extension QuicEngine {
     mutating fn migrate(to address: SocketAddress, _ now: Instant) {
         if pathChallenge == none {
             previousAddress = remoteAddress
+            ecnBefore = ecnState
         }
 
         let sameHost = address.ip == remoteAddress.ip
@@ -1060,6 +1082,8 @@ extension QuicEngine {
         _ = useNewPeerId()
         if !sameHost {
             beginPath()
+        } else {
+            testEcn()
         }
     }
 
@@ -1144,6 +1168,10 @@ extension QuicEngine {
             return false
         }
 
+        if pathChallenge == none {
+            ecnBefore = ecnState
+        }
+
         challengePath(now)
         pingPending = true
         beginPath()
@@ -1176,6 +1204,8 @@ extension QuicEngine {
         // state was given up for the new one's unless both are one host's.
         if previousAddress == none || previousAddress!.ip != remoteAddress.ip {
             beginPath()
+        } else {
+            testEcn()
         }
 
         if let address = previousAddress {
@@ -1193,6 +1223,10 @@ extension QuicEngine {
         pathDeadline = none
         pathChallengeAgain = none
         pathValidated = false
+        if ecnState != .Off {
+            ecnState = ecnBefore
+        }
+
         setLossTimer(now)
     }
 }

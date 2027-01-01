@@ -1,10 +1,11 @@
 module Sable.Diagnostics
 
 import Sable.Text
+import Sable.Time
 
 /// The exporter that writes spans and metrics as text, a line each and an
-/// indented line for each event or point: to standard error, or to where it
-/// is told. OpenTelemetry's console exporter, for development.
+/// indented line for each event, link, point or exemplar: to standard error,
+/// or to where it is told. OpenTelemetry's console exporter, for development.
 ///
 /// ```sable
 /// let kept = InMemorySpanExporter()
@@ -12,7 +13,7 @@ import Sable.Text
 /// Tracer("demo").withSpan("work", attributes: [KeyValue("n", 1)]) { _ in }
 /// listening.cancel()
 /// let lines = ConsoleExporter.lines(kept.spans[0])
-/// assert(lines[0].hasPrefix("span work ") && lines[0].hasSuffix("status=unset n=1"))
+/// assert(lines[0].hasPrefix("span work ") && lines[0].hasSuffix("status=unset tracer=demo n=1"))
 /// ConsoleExporter().export(kept.spans)
 /// ```
 @immutable
@@ -45,26 +46,36 @@ public final class ConsoleExporter: SpanExporter, MetricExporter {
         }
     }
 
-    /// A span as written: "span NAME trace=… span=… parent=… kind=…
-    /// duration=…ms status=…", its attributes, and a line for each event, a
-    /// line break of what they hold escaped (`LogText`).
+    /// A span as written: "span NAME trace=… span=… parent=… kind=… start=…
+    /// end=… duration=…ms status=… tracer=… version=…", its attributes, and a
+    /// line for each event and each link, a line break of what they hold
+    /// escaped (`LogText`). A version, a trace state and what was dropped past
+    /// the limits are written where there are any.
     public static fn lines(_ span: SpanRecord) -> String[] {
-        let line = TextBuilder("span \(LogText.escaped(span.name)) trace=\(span.context.traceId.hex) span=\(span.context.spanId.hex)")
+        let line = TextBuilder("span \(LogText.escaped(span.name))")
+        ConsoleExporter.append(span.context, into: line)
         line.append(" parent=\(span.parentSpanId?.hex ?? "-") kind=\(span.kind.name)")
+        line.append(" start=\(ConsoleExporter.moment(span.startTime)) end=\(ConsoleExporter.moment(span.endTime))")
         line.append(" duration=\(ConsoleExporter.milliseconds(span.duration))ms status=\(LogText.escaped(span.status.description()))")
-        for attribute in span.attributes {
-            line.append(' ')
-            LogText.write(attribute.description(), into: line)
+        line.append(" tracer=\(LogText.escaped(span.tracer))")
+        if !span.tracerVersion.isEmpty {
+            line.append(" version=\(LogText.escaped(span.tracerVersion))")
         }
 
+        ConsoleExporter.append(span.attributes, dropped: span.droppedAttributes, into: line)
+        ConsoleExporter.append(dropped: span.droppedEvents, "events", into: line)
+        ConsoleExporter.append(dropped: span.droppedLinks, "links", into: line)
         var lines = [line.build()]
         for event in span.events {
-            let text = TextBuilder("  event \(LogText.escaped(event.name))")
-            for attribute in event.attributes {
-                text.append(' ')
-                LogText.write(attribute.description(), into: text)
-            }
+            let text = TextBuilder("  event \(LogText.escaped(event.name)) time=\(ConsoleExporter.moment(event.time))")
+            ConsoleExporter.append(event.attributes, dropped: event.droppedAttributes, into: text)
+            lines.append(text.build())
+        }
 
+        for link in span.links {
+            let text = TextBuilder("  link")
+            ConsoleExporter.append(link.context, into: text)
+            ConsoleExporter.append(link.attributes, dropped: link.droppedAttributes, into: text)
             lines.append(text.build())
         }
 
@@ -72,7 +83,9 @@ public final class ConsoleExporter: SpanExporter, MetricExporter {
     }
 
     /// A metric as written: "metric METER/NAME (UNIT) KIND", and a line for
-    /// each point.
+    /// each point, followed by one for each of its exemplars: "exemplar
+    /// value=… time=… trace=… span=…", and the attributes its point does not
+    /// have.
     public static fn lines(_ metric: MetricData) -> String[] {
         let unit = metric.unit.isEmpty ? "" : " (\(metric.unit))"
         var lines = ["metric \(metric.meter)/\(metric.name)\(unit) \(metric.kind.name)"]
@@ -97,9 +110,48 @@ public final class ConsoleExporter: SpanExporter, MetricExporter {
             }
 
             lines.append(text)
+            for exemplar in point.exemplars {
+                let value = exemplar.integer.map { "\($0)" } ?? "\(exemplar.value)"
+                let kept = TextBuilder("    exemplar value=\(value) time=\(ConsoleExporter.moment(exemplar.time))")
+                if let context = exemplar.context {
+                    ConsoleExporter.append(context, into: kept)
+                }
+
+                ConsoleExporter.append(exemplar.filteredAttributes, dropped: 0, into: kept)
+                lines.append(kept.build())
+            }
         }
 
         return lines
+    }
+
+    // " trace=… span=… sampled=…", and the trace state where there is one.
+    static fn append(_ context: SpanContext, into line: TextBuilder) {
+        line.append(" trace=\(context.traceId) span=\(context.spanId) sampled=\(context.isSampled)")
+        if !context.traceState.isEmpty {
+            line.append(" state=\(LogText.escaped(context.traceState))")
+        }
+    }
+
+    // " key=value" for each attribute, and how many were dropped.
+    static fn append(_ attributes: KeyValue[], dropped: Int, into line: TextBuilder) {
+        for attribute in attributes {
+            line.append(' ')
+            LogText.write(attribute.description(), into: line)
+        }
+
+        ConsoleExporter.append(dropped: dropped, "attributes", into: line)
+    }
+
+    static fn append(dropped count: Int, _ what: String, into line: TextBuilder) {
+        if count > 0 {
+            line.append(" dropped_\(what)=\(count)")
+        }
+    }
+
+    // A time in nanoseconds since 1970, as a date and a time in UTC.
+    static fn moment(_ nanoseconds: Int) -> String {
+        return "\(UtcDateTime.fromUnix(0).adding(.nanoseconds(nanoseconds)))"
     }
 
     static fn number(_ value: F64, _ isInteger: Bool) -> String {

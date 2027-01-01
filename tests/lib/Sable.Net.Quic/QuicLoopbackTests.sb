@@ -1143,3 +1143,111 @@ fn callsThatWaitForOneStreamEachGoOn() async throws {
     await client.close(errorCode: 0)
     await listener.close()
 }
+
+/// A listener and a connection to it, both ends.
+fn connected() async throws -> (QuicListener, QuicConnection, QuicConnection) {
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let accepting = Task.spawn { try! await listener.accept() }
+    let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    return (listener, client, await accepting.value)
+}
+
+@test(timeout: .seconds(60))
+fn whatThisEndClosedIsDisconnected() async throws {
+    // As a TcpStream's, and a stream's the peer aborted.
+    let (listener, client, server) = try await connected()
+    let stream = try await client.openStream(bidirectional: true)
+    try await stream.write([1])
+    stream.finishWriting()
+    await expectThrows(IoError.Disconnected) { try await stream.write([1]) }
+    expect(stream.error?.description() == QuicError.Closed.description(), "\(stream.error:?)")
+    let other = try await server.acceptStream()
+    expect(try await other.readToEnd() == [1])
+    try await other.write([2])
+    expect(try await stream.read(upTo: 10) == [2])
+    await client.close(errorCode: 4)
+    await expectThrows(IoError.Disconnected) { _ = try await stream.read(upTo: 10) }
+    await listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aUseEndedOnceTooOftenStopsTheProgram() async throws {
+    let (listener, client, _) = try await connected()
+    client.beginUse()
+    client.endUse()
+    expectPanic("QuicConnection.endUse() without a beginUse() of its own") { client.endUse() }
+    await client.close(errorCode: 0)
+    await listener.close()
+}
+
+// #3648: a server's end whose idle time is up finds what came for it even
+// where that was joined, in one read of the socket, to what begins other
+// connections, which takes a while to answer: all of it is in the inboxes by
+// the time the socket is another's to look in. The end looks once the first of
+// the others is answered, with more of them still to be. Linux joins them
+// over loopback; where the system does not, they are read one by one.
+@test(timeout: .seconds(60))
+fn anEndHasWhatCameJoinedToOthersBeforeItGivesUpAsIdle() async throws {
+    try skip(if: Platform.processorCount < 2, "one processor runs one task at a time")
+    let identity = QuicTestIdentity()
+    for _ in 0..<5 {
+        let pair = try await relayed()
+        await Task.settle()
+        pair.holds.store(true)
+        let stream = try await pair.client.openStream(bidirectional: false)
+        let writing = Task.spawn { _ = try? await stream.write([1, 2, 3]) }
+        var (fromServer, waiting) = (await pair.held.receive())!
+        // Any but a probe of the path's size, which is longer than the others.
+        while fromServer || waiting.count > 1200 {
+            (fromServer, waiting) = (await pair.held.receive())!
+        }
+
+        var joined: U8[] = []
+        for _ in 0..<8 {
+            var other = QuicEngine(host: "localhost", address: pair.listener.localAddress, options: identity.clientOptions(), now: pair.clientClock.inner.now())
+            let first = require(other.poll(now: pair.clientClock.inner.now()))
+            require(first.count == 1200)
+            joined.append(contentsOf: first)
+        }
+
+        joined.append(contentsOf: waiting)
+        let clock = pair.serverClock
+        let to = pair.listener.localAddress
+        let datagrams = joined
+        clock.step.store(1)
+        let sending = Task.spawn {
+            await Task.blocking {
+                while clock.step.load() == 1 { }
+            }
+
+            while pair.held.tryReceive() != none { }
+            _ = try? await pair.between.send(datagrams, to: to, segmentSize: 1200)
+            if let marker = clock.marker {
+                _ = try? await pair.between.send([1], to: marker.address)
+            }
+
+            while let (isAnswer, _) = await pair.held.receive(), !isAnswer { }
+            clock.step.store(3)
+        }
+
+        while clock.step.load() == 1 {
+            await clock.inner.advance(by: .seconds(1))
+        }
+
+        await sending.value
+        await Task.settle()
+        require(pair.server.error == none, "\(pair.server.error:?)")
+        writing.cancel()
+        await pair.listener.close()
+        pair.between.close()
+        let closing = Task.spawn { await pair.client.close(errorCode: 0) }
+        for _ in 0..<3 {
+            await pair.clientClock.inner.advance(by: .seconds(31))
+            await pair.serverClock.inner.advance(by: .seconds(31))
+        }
+
+        await closing.value
+        await writing.value
+    }
+}

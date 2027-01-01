@@ -132,12 +132,14 @@ public struct TextEncoder {
         }
 
         var run = AllowedRun()
-        return allows(wide: code, &run)
+        return allows(wide: code, &run) || hasNoReference(code)
     }
 
     /// Whether a code point past ASCII is written as it is: 'run' is where
     /// the one before it was found, so that the settings' ranges are searched
-    /// only once the text leaves it.
+    /// only once the text leaves it. One that is not may still be written so,
+    /// where 'hasNoReference' says it: the callers ask that, past the loops'
+    /// own way, which any more in here makes slower.
     @inline(always)
     fn allows(wide code: Int, _ run: inout AllowedRun) -> Bool {
         if !everyWide {
@@ -146,15 +148,16 @@ public struct TextEncoder {
             }
 
             if !run.isAllowed {
-                return hasNoReference(code)
+                return false
             }
         }
 
-        return !checksCategories || isWrittenAsIs(code) || hasNoReference(code)
+        return !checksCategories || isWrittenAsIs(code)
     }
 
     /// Whether the code point, past ASCII, is one that no reference of HTML's
     /// stands for, and HTML is what is written.
+    @inline(never)
     fn hasNoReference(_ code: Int) -> Bool {
         return code < 0xA0 && context == .Html
     }
@@ -193,7 +196,8 @@ public struct TextEncoder {
             }
 
             let width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
-            if !allows(wide: scalarCode(text, i, width), &allowed) {
+            let code = scalarCode(text, i, width)
+            if !allows(wide: code, &allowed) && !hasNoReference(code) {
                 return i
             }
 
@@ -257,7 +261,7 @@ public struct TextEncoder {
             } else {
                 let width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
                 let code = scalarCode(text, i, width)
-                count += allows(wide: code, &allowed) ? width : escapedCount(code)
+                count += allows(wide: code, &allowed) || hasNoReference(code) ? width : escapedCount(code)
                 i += width
             }
         }
@@ -354,7 +358,7 @@ public struct TextEncoder {
                 return (status: .NeedMoreData, read: i)
             }
 
-            if code >= 0 && allows(wide: code, &allowed) {
+            if code >= 0 && (allows(wide: code, &allowed) || hasNoReference(code)) {
                 i += width
                 continue
             }
@@ -419,7 +423,7 @@ public struct TextEncoder {
             } else {
                 width = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
                 code = scalarCode(text, i, width)
-                if allows(wide: code, &allowed) {
+                if allows(wide: code, &allowed) || hasNoReference(code) {
                     i += width
                     scalars += 1
                     continue
@@ -542,13 +546,16 @@ fn isWrittenAsIs(_ code: Int) -> Bool {
 // The code point of the scalar of so many bytes at the text's offset.
 @inline(always)
 fn scalarCode(_ text: String, _ at: Int, _ width: Int) -> Int {
+    // Without a loop over the bytes, for which the loops over the text, that
+    // this is in, would keep less in registers.
     let bytes = text.utf8
-    var code = Int(bytes[at]) & (0x7F >> width)
-    for k in 1..<width {
-        code = code << 6 | Int(bytes[at + k]) & 0x3F
+    let two = (Int(bytes[at]) & (0x7F >> width)) << 6 | Int(bytes[at + 1]) & 0x3F
+    if width == 2 {
+        return two
     }
 
-    return code
+    let three = two << 6 | Int(bytes[at + 2]) & 0x3F
+    return width == 3 ? three : three << 6 | Int(bytes[at + 3]) & 0x3F
 }
 
 // The scalar whose UTF-8 starts at the offset, and how many bytes it takes;

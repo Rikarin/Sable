@@ -65,6 +65,10 @@ public struct CorsPolicy: Sendable {
         return none
     }
 
+    /// Whether what a response says is another for another origin: a policy
+    /// of any origin, without credentials, says `*` to all.
+    var dependsOnOrigin: Bool => !allowAnyOrigin || allowCredentials
+
     /// Whether a request from the origin is allowed.
     public fn allows(origin: String) -> Bool {
         if allowAnyOrigin {
@@ -140,6 +144,11 @@ public struct CorsPolicy: Sendable {
 /// request of an origin the policy does not allow is answered
 /// as it would be, without the fields that let a script read it.
 ///
+/// Under a policy that names its origins, each response says `Vary:
+/// Origin`, one to a request without an `Origin` too, so that a cache gives
+/// no script the answer to another (the Fetch standard's "CORS protocol and
+/// HTTP caches"). One of any origin is `*` for all, and says nothing of it.
+///
 /// ```sable
 /// var policy = CorsPolicy()
 /// policy.origins = ["https://app.example"]
@@ -150,6 +159,7 @@ public struct CorsPolicy: Sendable {
 /// assert(read.headers["Access-Control-Allow-Origin"] == "https://app.example" && read.headers["Vary"] == "Origin")
 /// let other = await app.handle(HttpServerRequest(.get, "/data", headers: HttpHeaders([HttpField("Origin", "https://evil.example")])))
 /// assert(other.headers["Access-Control-Allow-Origin"] == none)
+/// assert((await app.handle(HttpServerRequest(.get, "/data"))).headers["Vary"] == "Origin")
 /// ```
 @immutable
 public final class CorsMiddleware: Middleware {
@@ -180,9 +190,18 @@ public final class CorsMiddleware: Middleware {
     /// The metadata key that names an endpoint's policy.
     public static var policyKey: String => "cors"
 
-    /// The method a preflight asks for; none for any other request.
-    static fn preflighted(_ request: HttpServerRequest) -> String? {
-        return request.method == .options && request.headers.contains("Origin") ? request.headers["Access-Control-Request-Method"] : none
+    /// The origin of a preflight, and the method it asks for; none for any
+    /// other request.
+    static fn asked(_ request: HttpServerRequest) -> (String, String)? {
+        if request.method != .options {
+            return none
+        }
+
+        guard let origin = request.headers["Origin"], let method = request.headers["Access-Control-Request-Method"] else {
+            return none
+        }
+
+        return (origin, method)
     }
 
     /// The policy of the context's endpoint; of a preflight, that of the
@@ -190,13 +209,13 @@ public final class CorsMiddleware: Middleware {
     /// where none does, its own.
     public fn policy(for context: RequestContext) -> CorsPolicy? {
         var endpoint = context.endpoint
-        if let wanted = CorsMiddleware.preflighted(context.request) {
+        if let (_, wanted) = CorsMiddleware.asked(context.request) {
             if let found = context.item("Sable.Web.Router", as: Router.self)?.match(HttpMethod(wanted), context.request.path) {
                 endpoint = found.0
             }
         }
 
-        if let name = endpoint?.metadata[CorsMiddleware.policyKey] {
+        if let name = endpoint?.metadata(of: CorsMiddleware.policyKey) {
             return policies[name]
         }
 
@@ -205,16 +224,17 @@ public final class CorsMiddleware: Middleware {
 
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
         let request = context.request
-        guard let origin = request.headers["Origin"] else {
-            return try await next.run(context)
-        }
-
+        let origin = request.headers["Origin"]
         guard let policy = policy(for: context) else {
             return try await next.run(context)
         }
 
-        if let wanted = CorsMiddleware.preflighted(request) {
-            return preflight(policy, origin, wanted, request.headers)
+        if let (from, wanted) = CorsMiddleware.asked(request) {
+            return preflight(policy, from, wanted, request.headers)
+        }
+
+        if origin == none && !policy.dependsOnOrigin {
+            return try await next.run(context)
         }
 
         do {
@@ -228,15 +248,19 @@ public final class CorsMiddleware: Middleware {
         }
     }
 
-    /// The fields of a response to the origin: those that let a script read
-    /// it, where the policy allows the origin.
-    static fn mark(_ policy: CorsPolicy, _ origin: String, _ headers: inout HttpHeaders) {
-        headers.add("Vary", "Origin")
-        if !policy.allows(origin: origin) {
+    /// The fields of a response to the origin, or to a request that names
+    /// none: that it is another's for another origin, and those that let a
+    /// script read it, where the policy allows the origin.
+    static fn mark(_ policy: CorsPolicy, _ origin: String?, _ headers: inout HttpHeaders) {
+        if policy.dependsOnOrigin {
+            headers.add("Vary", "Origin")
+        }
+
+        guard let from = origin, policy.allows(origin: from) else {
             return
         }
 
-        CorsMiddleware.allowOrigin(policy, origin, &headers)
+        CorsMiddleware.allowOrigin(policy, from, &headers)
         if !policy.exposedHeaders.isEmpty {
             headers.set("Access-Control-Expose-Headers", policy.exposedHeaders.joined(separator: ", "))
         }
@@ -246,7 +270,8 @@ public final class CorsMiddleware: Middleware {
     /// (which the browser takes as no).
     fn preflight(_ policy: CorsPolicy, _ origin: String, _ method: String, _ headers: HttpHeaders) -> HttpResponse {
         var response = HttpResponse(.noContent)
-        response.headers.add("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+        let asks = "Access-Control-Request-Method, Access-Control-Request-Headers"
+        response.headers.add("Vary", policy.dependsOnOrigin ? "Origin, " + asks : asks)
         if !policy.allows(origin: origin) || !policy.allows(method: method) {
             return response
         }
@@ -283,7 +308,7 @@ public final class CorsMiddleware: Middleware {
     static fn allowOrigin(_ policy: CorsPolicy, _ origin: String, _ headers: inout HttpHeaders) {
         // "*" only where no credentials are sent; otherwise the origin
         // itself, which "Vary: Origin" keeps caches from sharing.
-        headers.set("Access-Control-Allow-Origin", policy.allowAnyOrigin && !policy.allowCredentials ? "*" : origin)
+        headers.set("Access-Control-Allow-Origin", policy.dependsOnOrigin ? origin : "*")
         if policy.allowCredentials {
             headers.set("Access-Control-Allow-Credentials", "true")
         }

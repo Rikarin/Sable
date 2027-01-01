@@ -38,6 +38,11 @@ protocol ServerConnection {
     /// is the connection's, it is closed.
     fn endSlow(_ streams: Int[])
 
+    /// The connection's time is up: it is closed, after what its protocol
+    /// says before the end where it has something to say. Called again each
+    /// second until the connection has ended.
+    fn endExpired()
+
     /// Whether a request is answered while nothing reads what the client
     /// sends, so that `watchClient` is to look whether it has gone.
     var isUnwatched: Bool { get }
@@ -58,6 +63,10 @@ extension ServerConnection {
     var isUnwatched: Bool => false
 
     fn watchClient() { }
+
+    fn endExpired() {
+        close()
+    }
 
     fn cancelRequests() { }
 
@@ -122,6 +131,9 @@ struct ServerState {
     var listeners: BoundListener[] = []
     var connections: Dictionary<Int, ConnectionEntry> = Dictionary()
     var nextId: Int = 1
+
+    /// Whether it stops, or has stopped: it takes no connection from then on,
+    /// and does not listen again.
     var stopping: Bool = false
 
     /// Told once the last connection has ended, while stopping: one for each
@@ -186,8 +198,8 @@ public final class HttpServer: HostedService {
         self.init(options: options, app: ClosureHandler(handle), clock: MonotonicClock())
     }
 
-    /// Where it listens, once started: a TCP endpoint's with the port the
-    /// system chose for port 0.
+    /// Where it listens, once started and until it has shut down: a TCP
+    /// endpoint's with the port the system chose for port 0.
     public var addresses: EndpointAddress[] => state.withLock { all in
         var found: EndpointAddress[] = []
         for listener in all.listeners {
@@ -197,7 +209,8 @@ public final class HttpServer: HostedService {
         return found
     }
 
-    /// The ports of its TCP endpoints, once started.
+    /// The ports of its TCP endpoints, once started and until it has shut
+    /// down.
     public var ports: Int[] {
         get {
             var found: Int[] = []
@@ -217,13 +230,15 @@ public final class HttpServer: HostedService {
     /// Listens on every endpoint: AddressInUse and the like if one cannot
     /// be listened on, and none is then; InvalidData for a `serverHeader`
     /// that no field's value may be, and InvalidInput for a window of
-    /// HTTP/2's that its limit does not allow. Listening twice does nothing.
+    /// HTTP/2's that its limit does not allow. Listening twice does nothing;
+    /// a server that was shut down or stopped listens no more (InvalidData),
+    /// and another is made in its place.
     public async fn start(cancellation: CancellationToken) throws {
         try await bind()
     }
 
     fn bind() async throws(IoError) {
-        if state.withLock({ !$0.listeners.isEmpty }) {
+        if try isListening() {
             return
         }
 
@@ -254,12 +269,39 @@ public final class HttpServer: HostedService {
         }
 
         let date = HttpDate.format(.now())
-        state.withLock { all in
+        let isStopped = state.withLock { all in
+            if all.stopping {
+                return true
+            }
+
             // Nothing changes a listener: it is accepted from, and closed.
             all.listeners = unsafe { bound }
             all.date = date
+            return false
+        }
+
+        if isStopped {
+            for listener in bound {
+                await listener.close()
+            }
+
+            throw HttpServer.hasStopped
         }
     }
+
+    /// Whether it listens already: `hasStopped` where it was shut down.
+    fn isListening() throws(IoError) -> Bool {
+        return try state.withLock { all throws(IoError) in
+            if all.stopping {
+                throw HttpServer.hasStopped
+            }
+
+            return !all.listeners.isEmpty
+        }
+    }
+
+    /// What a start of a server that was shut down is.
+    static var hasStopped: IoError => .InvalidData(what: "the HTTP server has been shut down and does not listen again: make another")
 
     /// Serves until the token is canceled, then shuts down: listening if
     /// it was not.
@@ -290,19 +332,23 @@ public final class HttpServer: HostedService {
         await shutdown()
     }
 
-    /// Closes whatever a shutdown left: nothing, when `run` ended.
+    /// Closes whatever there is at once, its listeners too: what a shutdown
+    /// left, which is nothing when `run` ended, and all of a server that was
+    /// started and did not run.
     public async fn stop(cancellation: CancellationToken) throws {
+        let listeners = stopListening()
         await abort()
+        await end(listeners)
     }
 
-    /// Stops listening and waits for the connections to end, each once its
-    /// requests are answered, as long as the shutdown timeout lets them.
-    /// Those left then are closed, and the tasks of their handlers canceled:
-    /// a handler has a second more to end, and one that goes on after that is
-    /// waited for no longer. Each of several calls waits so.
-    public fn shutdown() async {
+    /// No connection is taken from now on, unless it never listened: the
+    /// listeners, to be closed once their connections are.
+    fn stopListening() -> BoundListener[] {
         let listeners = state.withLock { all in
-            all.stopping = true
+            if !all.listeners.isEmpty {
+                all.stopping = true
+            }
+
             return unsafe { all.listeners }
         }
 
@@ -311,6 +357,37 @@ public final class HttpServer: HostedService {
             listener.stopAccepting()
         }
 
+        return listeners
+    }
+
+    /// The listeners closed and forgotten, and the tasks that accepted from
+    /// them ended.
+    fn end(_ listeners: BoundListener[]) async {
+        for listener in listeners {
+            await listener.close()
+        }
+
+        state.withLock { $0.listeners = [] }
+        let running = tasks.withLock { all in
+            let each = all
+            all = []
+            return each
+        }
+
+        for task in running {
+            task.cancel()
+            await task.value
+        }
+    }
+
+    /// Stops listening and waits for the connections to end, each once its
+    /// requests are answered, as long as the shutdown timeout lets them.
+    /// Those left then are closed, and the tasks of their handlers canceled:
+    /// a handler has a second more to end, and one that goes on after that is
+    /// waited for no longer. Each of several calls waits so.
+    public fn shutdown() async {
+        state.withLock { $0.stopping = true }
+        let listeners = stopListening()
         let waiter = Oneshot<Bool>()
         let live = state.withLock { all in
             var each: (any ServerConnection)[] = []
@@ -355,20 +432,7 @@ public final class HttpServer: HostedService {
             }
         }
 
-        for listener in listeners {
-            await listener.close()
-        }
-
-        let running = tasks.withLock { all in
-            let each = all
-            all = []
-            return each
-        }
-
-        for task in running {
-            task.cancel()
-            await task.value
-        }
+        await end(listeners)
     }
 
     /// How long a handler whose task was canceled has to end, once the
@@ -607,11 +671,9 @@ public final class HttpServer: HostedService {
         if tls != none {
             http2 = connection.applicationProtocol == "h2" || (!endpoint.protocols.http1 && connection.applicationProtocol == none)
         } else if endpoint.protocols.http2 {
-            http2 = !endpoint.protocols.http1
-            if endpoint.protocols.http1 {
-                timer.expire(after: options.limits.keepAliveTimeout)
-                http2 = await HttpServer.startsWithPreface(transport)
-            }
+            timer.expire(after: options.limits.keepAliveTimeout)
+            let isPreface = await HttpServer.startsWithPreface(transport, within: options.limits.requestHeadersTimeout)
+            http2 = isPreface || !endpoint.protocols.http1
         }
 
         if http2 {
@@ -625,6 +687,7 @@ public final class HttpServer: HostedService {
         } else {
             let served = Http1ServerConnection(self, transport, timer, connection)
             served.altSvc = altSvc
+            served.hasBegun = transport.hasGivenBack
             if register(id, served) {
                 await served.run()
             } else {
@@ -634,8 +697,10 @@ public final class HttpServer: HostedService {
     }
 
     /// Whether what the client sends first is HTTP/2's preface: bytes are
-    /// read until they are, or are not, and given back to be read again.
-    static fn startsWithPreface(_ transport: ServerTransport) async -> Bool {
+    /// read until they are, or are not, and given back to be read again. The
+    /// first of them, which may begin a request of HTTP/1.1 as well, begins
+    /// the time a head has.
+    static fn startsWithPreface(_ transport: ServerTransport, within headTime: Duration) async -> Bool {
         let preface = Http2Frame.clientPreface
         var seen: U8[] = []
         while seen.count < preface.count {
@@ -648,6 +713,10 @@ public final class HttpServer: HostedService {
 
             if more.isEmpty {
                 break
+            }
+
+            if seen.isEmpty {
+                transport.timer.expire(after: headTime)
             }
 
             seen.append(contentsOf: more)
@@ -695,7 +764,7 @@ public final class HttpServer: HostedService {
             }
 
             for connection in expired {
-                connection.close()
+                connection.endExpired()
             }
 
             for connection in unwatched {
@@ -927,7 +996,7 @@ public final class HttpServer: HostedService {
     /// one. None for a status that has no length to say, or where neither
     /// says. The body is held to it by every protocol: a client takes what
     /// comes after it for the next response (RFC 9112 §6.3).
-    static fn promisedLength(_ response: HttpResponse) -> Int? {
+    package static fn promisedLength(_ response: HttpResponse) -> Int? {
         let code = response.status.code
         if code < 200 || code == 204 {
             return none

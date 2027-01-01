@@ -1320,7 +1320,8 @@ the churn** — is the idiom the language is designed to make natural.
   a closure may give it out: it has ended by then, and says so when used.
   `pool.keep(move lease)` takes an object out of its pool for good, and
   gives any.
-- The `CStr` that `withCString` lends, a text's or a `CString`'s, is a pointer to
+- The `CStr` that `withCString` lends, a text's or a `CString`'s, and the
+  `CWStr` that `withWideCString` lends, is a pointer to
   text that is there for the call alone, and safe code may read one. So the
   closure given it neither gives it out, itself or in what may hold it, nor
   leaves it in what the code around has, nor throws it (S3227); what is made

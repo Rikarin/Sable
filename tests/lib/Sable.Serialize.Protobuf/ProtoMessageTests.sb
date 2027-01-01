@@ -276,14 +276,47 @@ fn deepMessagesStopAtTheLimit() {
 @test
 fn aTypeTheRegistryHasNotIsAnError() {
     let lonely = ProtoMessageDescriptor("demo.Lonely", fields: [ProtoField(number: 1, name: "other", type: .Message, typeName: "demo.Missing")])
-    var reason = ""
-    do {
-        _ = try ProtoMessage.parse(bytes("0a00"), as: lonely)
-    } catch {
-        reason = error.description()
+    let error = expectThrows(ProtoError.self) { _ = try ProtoMessage.parse(bytes("0a00"), as: lonely) }
+    expect(error == .UnknownType(name: "demo.Missing", field: "demo.Lonely.other"))
+    expect(error?.description() == "the type 'demo.Missing' of demo.Lonely.other is not in the registry")
+}
+
+/// What is read by a registry that lacks a field's type is not what is wrong,
+/// in the binary format or in JSON, for a message and for an enum, one of a
+/// repeated field or of a map: the error names the field of the message it is
+/// of, however deep. No option hides it.
+@test
+fn aTypeTheRegistryHasNotIsOneErrorInBothFormats() {
+    let enumeration = ProtoField(number: 1, name: "an_enum", type: .Enum, typeName: ".demo.E")
+    let message = ProtoField(number: 2, name: "a_message", type: .Message, typeName: "demo.M")
+    let enums = ProtoField(number: 3, name: "enums", type: .Enum, typeName: "demo.E", isRepeated: true, isPacked: true)
+    let map = ProtoField(number: 4, name: "map", type: .Message, typeName: "demo.Outer.MapEntry", isRepeated: true)
+    let inner = ProtoField(number: 5, name: "inner", type: .Message, typeName: "demo.Outer")
+    let entry = ProtoMessageDescriptor("demo.Outer.MapEntry", fields: [
+        ProtoField(number: 1, name: "key", type: .String), ProtoField(number: 2, name: "value", type: .Enum, typeName: "demo.E"),
+    ], isMapEntry: true)
+    let outer = ProtoMessageDescriptor("demo.Outer", fields: [enumeration, message, enums, map, inner])
+    let registry = ProtoRegistry(messages: [outer, entry])
+    for (binary, json, name, field) in [
+        ("2a020801", #"{"inner":{"anEnum":"X"}}"#, "demo.E", "demo.Outer.an_enum"),
+        ("0801", #"{"an_enum":1}"#, "demo.E", "demo.Outer.an_enum"),
+        ("1200", #"{"aMessage":{}}"#, "demo.M", "demo.Outer.a_message"),
+        ("1a020102", #"{"enums":["X"]}"#, "demo.E", "demo.Outer.enums"),
+    ] {
+        let wanted = ProtoError.UnknownType(name: name, field: field)
+        expect(expectThrows(ProtoError.self) { _ = try ProtoMessage.parse(bytes(binary), as: outer, registry: registry) } == wanted)
+        for ignores in [false, true] {
+            let options = ProtoJsonOptions(ignoreUnknownFields: ignores)
+            expect(expectThrows(ProtoError.self) { _ = try ProtoJson.read(json, as: outer, registry: registry, options: options) } == wanted)
+        }
     }
 
-    expect(reason == "byte 0: the type 'demo.Missing' of demo.Lonely.other is not in the registry")
+    // A map's value is the entry's in the binary format, which has a type of
+    // its own there, and the map's in JSON.
+    let read = expectThrows(ProtoError.self) { _ = try ProtoMessage.parse(bytes("22050a01611001"), as: outer, registry: registry) }
+    expect(read == .UnknownType(name: "demo.E", field: "demo.Outer.MapEntry.value"))
+    let parsed = expectThrows(ProtoError.self) { _ = try ProtoJson.read(#"{"map":{"a":"X"}}"#, as: outer, registry: registry, options: ProtoJsonOptions(ignoreUnknownFields: true)) }
+    expect(parsed == .UnknownType(name: "demo.E", field: "demo.Outer.map"))
 }
 
 // ---- Values and descriptors ------------------------------------------------------

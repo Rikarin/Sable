@@ -102,7 +102,9 @@ static void plugin_failed(const char *format, const char *a, const char *b, cons
     plugin_message = strdup(text);
 }
 
-// Why this thread's last load or unload failed.
+// Why this thread's last load or unload failed: where it says that a library
+// was not loaded (PLUGIN_NOT_LOADED, PLUGIN_TOO_MANY) the reason alone, which
+// PluginError's description gives the path before, and else the whole of it.
 const char *sable_plugin_error(void) {
     return plugin_message != NULL ? plugin_message : "";
 }
@@ -275,14 +277,14 @@ static int64_t plugin_load(const char *path) {
     }
 
     if (slot < 0) {
-        plugin_failed("'%s' is one plugin too many: %s are loaded%s", path, "64", "");
+        plugin_failed("%s plugins are loaded, which is as many as can be%s%s", "64", "", "");
         return PLUGIN_TOO_MANY;
     }
 
     char *message = NULL;
     void *library = plugin_open(path, &message);
     if (library == NULL) {
-        plugin_failed("'%s' could not be loaded: %s%s", path, message != NULL ? message : "", "");
+        plugin_failed("%s%s%s", message != NULL ? message : "the system does not say why", "", "");
         free(message);
         return PLUGIN_NOT_LOADED;
     }
@@ -292,7 +294,7 @@ static int64_t plugin_load(const char *path) {
     for (int i = 0; i < PLUGIN_IMAGES; i++) {
         if (plugins[i].image != 0 && plugins[i].library == library) {
             library_close(library);
-            plugin_failed("'%s' is loaded already%s%s", path, plugins[i].stopped ? ": it is stopped, and some of its objects are alive" : "", "");
+            plugin_failed("it is loaded already%s%s%s", plugins[i].stopped ? ", stopped, and some of its objects are alive" : "", "", "");
             return PLUGIN_NOT_LOADED;
         }
     }
@@ -314,7 +316,7 @@ static int64_t plugin_load(const char *path) {
     uintptr_t low = 0, high = 0;
     if (!library_bounds(library, manifest, &low, &high)) {
         library_close(library);
-        plugin_failed("'%s' was loaded, and where it lies in memory cannot be told%s%s", path, "", "");
+        plugin_failed("where it lies in memory cannot be told%s%s%s", "", "", "");
         return PLUGIN_NOT_LOADED;
     }
 
@@ -453,7 +455,6 @@ static int64_t image_objects(int64_t image, char *list, size_t size) {
 static int64_t plugin_unload(int64_t image) {
     SablePlugin *plugin = plugin_of(image);
     if (plugin == NULL) {
-        plugin_failed("no plugin is loaded as image %s%s%s", "", "", "");
         return -1;
     }
 
@@ -570,7 +571,8 @@ static void plugins_abandon(int32_t held) {
 
 // Stops the plugin and, once none of its objects is alive, unloads it: 0
 // when it is gone; how many of its objects are alive, which keep it loaded
-// (stopped), with their types in sable_plugin_error; -1 for no such plugin;
+// (stopped), with their types in sable_plugin_error; -1 for no such plugin,
+// one that is gone already;
 // PLUGIN_UNSUPPORTED, with nothing done, where this thread may not.
 int64_t sable_plugin_unload(int64_t image) {
     if (!images_begin()) {
@@ -687,7 +689,7 @@ static int64_t hot_apply(const char *path) {
     char *message = NULL;
     void *library = plugin_open(path, &message);
     if (library == NULL) {
-        plugin_failed("'%s' could not be loaded: %s%s", path, message != NULL ? message : "", "");
+        plugin_failed("%s%s%s", message != NULL ? message : "the system does not say why", "", "");
         free(message);
         return PLUGIN_NOT_LOADED;
     }

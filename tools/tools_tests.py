@@ -25,8 +25,10 @@ fails its comparison with a base; where tools/conformance/jsonschema/run.py
 finds its suite's tests; where tools/bench/arc_overhead.py finds
 nothing to measure; which text the scripts of tools/ read or write in the
 system's encoding; which programs of tools/ and examples/ the lint test names; which thresholds
-tools/stdlib-coverage.sh asks to be raised; and what
-tools/bench/sizes.py reads of a program's file, and which growth it fails.
+tools/stdlib-coverage.sh asks to be raised; what
+tools/bench/sizes.py reads of a program's file, and which growth it fails; and
+which files tools/fetching.py takes, and that each script's download has a
+time limit.
 
     python -I tools/tools_tests.py
 """
@@ -34,6 +36,7 @@ tools/bench/sizes.py reads of a program's file, and which growth it fails.
 import ast
 import contextlib
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -82,6 +85,7 @@ sizes = compare.sizes
 arc_overhead = load("bench/arc_overhead.py")
 # What each script of tools/conformance imports as `common`, so all share it.
 common = load("conformance/common.py")
+fetching = load("fetching.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -615,7 +619,7 @@ class ABackgroundProgramsReader(unittest.TestCase):
 
     def test_one_that_goes_on_failing_is_said_to_the_case_that_waits(self):
         background = self.read([b"one\n"] + [ValueError("no buffer")] * compiler_tests.READS)
-        said, match = background.wait(re.compile("ready"), time.monotonic() + 60)
+        said, match = background.wait(re.compile("ready"), 60, time.monotonic() + 60)
         self.assertIsNone(match)
         self.assertIn("one\n(the runner could not read its stdout: ValueError: no buffer)", said)
 
@@ -1214,7 +1218,7 @@ class EventsSeqHasAlready(unittest.TestCase):
             self.stored += [{"Level": level, "RenderedMessage": message, "Run": "".join(mark)} for level, message, *_ in changed(self.WANTED)]
             return subprocess.CompletedProcess(command, 0, "".join(json.dumps(want) + "\n" for want in self.WANTED).encode())
 
-        def opened(url):
+        def opened(url, timeout):
             asked = self.clef.urllib.parse.parse_qs(self.clef.urllib.parse.urlsplit(url).query)["filter"][0]
             run = re.search(r'Run = "(\w+)"', asked)
             return io.BytesIO(json.dumps([event for event in self.stored if run is None or event["Run"] == run[1]]).encode())
@@ -2416,6 +2420,49 @@ class TheCoverageOfTheStandardLibrary(unittest.TestCase):
         self.assertNotIn("raise these lines", said)
         self.assertIn("### Under their thresholds", report)
         self.assertNotIn("### Well over", report)
+
+
+class AFileThatIsFetched(unittest.TestCase):
+    """A download is held to the SHA-256 its script has, and ends (#6030)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        self.there = self.root / "there.txt"
+        self.there.write_bytes(b"data")
+        self.digest = hashlib.sha256(b"data").hexdigest()
+
+    def test_one_of_its_digest_is_written_and_fetched_once(self):
+        path = self.root / "a" / "b" / "here.txt"
+        fetching.fetch(self.there.as_uri(), self.digest, path)
+        self.assertEqual(path.read_bytes(), b"data")
+        self.there.unlink()
+        fetching.fetch(self.there.as_uri(), self.digest, path)
+
+    def test_another_is_not_written(self):
+        path = self.root / "here.txt"
+        with self.assertRaisesRegex(SystemExit, f"SHA-256 {self.digest}, not 00"):
+            fetching.fetch(self.there.as_uri(), "00", path)
+        self.assertFalse(path.exists())
+        path.write_bytes(b"other")
+        with self.assertRaisesRegex(SystemExit, "here.txt: SHA-256"):
+            fetching.fetch(self.there.as_uri(), self.digest, path)
+
+    def test_a_server_that_says_nothing_is_given_up(self):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            url = f"http://127.0.0.1:{server.getsockname()[1]}/"
+            with self.assertRaisesRegex(SystemExit, "could not download"):
+                fetching.fetched(url, self.digest, timeout=0.2)
+
+    def test_every_script_has_a_time_limit(self):
+        unlimited = []
+        for path in pathlib.Path(HERE).rglob("*.py"):
+            for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in ("urlopen", "urlretrieve") \
+                        and not any(k.arg == "timeout" for k in call.keywords):
+                    unlimited.append(f"{path.relative_to(HERE).as_posix()}:{call.lineno}")
+        self.assertEqual(unlimited, [])
 
 
 if __name__ == "__main__":

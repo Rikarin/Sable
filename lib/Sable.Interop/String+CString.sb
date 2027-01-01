@@ -39,33 +39,35 @@ extension String {
 
     /// The text as a wide C string, of `wchar_t`s and one of 0, for as long
     /// as 'body' runs: UTF-16 on Windows, whose functions take it, and the
-    /// scalars elsewhere.
+    /// scalars elsewhere. 'body' may not give it out or leave it anywhere
+    /// (S3227). Text with a NUL in it traps, as `withCString`'s does.
     ///
     /// ```sable
     /// unsafe {
-    ///     let wideLength: (RawPtr<CWChar>) -> CSize = try! DynamicLibrary.program.function("wcslen")
+    ///     let wideLength: (CWStr) -> CSize = try! DynamicLibrary.program.function("wcslen")
     ///     assert("añb".withWideCString { wideLength($0) } == 3)
     /// }
     /// ```
-    public fn withWideCString<R, E: Error>(_ body: (RawPtr<CWChar>) throws(E) -> R) throws(E) -> R {
-        precondition(!contains('\u{0}'), "a C string cannot have a NUL in it")
-        var units: CWChar[] = []
-        for char in self {
-            let scalar = char.codePoint
-            #if os(windows)
-            if scalar >= 0x10000 {
-                units.append(U16(0xD800 + ((scalar - 0x10000) >> 10)))
-                units.append(U16(0xDC00 + ((scalar - 0x10000) & 0x3FF)))
-            } else {
-                units.append(U16(scalar))
+    public fn withWideCString<R, E: Error>(_ body: (CWStr) throws(E) -> R) throws(E) -> R {
+        let count = utf8Count
+        // Short text on the stack, as 'withCString' has it.
+        if (count + 1) * MemoryLayout<CWChar>.size <= MemoryLayout<ShortText>.size {
+            var room = ShortText()
+            return try Memory.withPointer(to: &room) { (place) throws(E) in
+                unsafe {
+                    return try body(written(self, at: place.cast(to: CWChar.self)))
+                }
             }
-            #else
-            units.append(CWChar(scalar))
-            #endif
         }
 
-        units.append(0)
-        return try units.withPointer(body)
+        unsafe {
+            let place = RawPtr<CWChar>.allocate(count: count + 1)
+            defer {
+                place.deallocate()
+            }
+
+            return try body(written(self, at: place))
+        }
     }
 }
 
@@ -119,6 +121,20 @@ unsafe fn written(_ text: String, at place: RawPtr<U8>, _ count: Int) -> CStr {
     text.copyUtf8(to: place)
     place.initialize(to: 0, at: count)
     let made = CStr.viewing(place.cast(to: CChar.self))
+    precondition(made.count == count, "a C string cannot have a NUL in it")
+    return made
+}
+
+// The text's units and one of 0 written there, as a wide C string: no more of
+// them than it has bytes.
+unsafe fn written(_ text: String, at place: RawPtr<CWChar>) -> CWStr {
+    #if os(windows)
+    let count = text.copyUtf16(to: place)
+    #else
+    let count = text.copyUtf32(to: place.cast(to: U32.self))
+    #endif
+    place.initialize(to: 0, at: count)
+    let made = CWStr.viewing(place)
     precondition(made.count == count, "a C string cannot have a NUL in it")
     return made
 }

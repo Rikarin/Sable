@@ -730,6 +730,7 @@ def run_script(case, sable, directory, hidden):
     cwd = directory
     timeout = float(d.get("timeout") or 300)
     deadline = time.monotonic() + timeout
+    patience = max(BACKGROUND_PATIENCE, float(d.get("timeout") or 0) / 2)
     out = []
 
     def said():
@@ -868,12 +869,12 @@ def run_script(case, sable, directory, hidden):
                 program, more = named(rest)
                 place = here(more[5:].strip())
                 out.append(f"//--- {text}\n")
-                until = min(deadline, time.monotonic() + BACKGROUND_PATIENCE)
+                until = min(deadline, time.monotonic() + patience)
                 while not os.path.exists(place):
                     if program.process.poll() is not None:
                         return Result(case, failure=f"'{text}': it ended, and the file is not there; it wrote:\n{program.left()}", actual=said())
                     if time.monotonic() > until:
-                        return Result(case, failure=f"'{text}': the file was not there within {BACKGROUND_PATIENCE}s", actual=said())
+                        return Result(case, failure=f"'{text}': the file was not there within {patience:g}s", actual=said())
                     time.sleep(UNTIL_PAUSE)
                 out.append(f"{more[5:].strip()} is there\n")
             elif word == "wait":
@@ -882,7 +883,7 @@ def run_script(case, sable, directory, hidden):
                     pattern = re.compile(expression)
                 except re.error as e:
                     raise BadTest(f"{case.name}: '{text}': {e}")
-                line, match = program.wait(pattern, min(deadline, time.monotonic() + BACKGROUND_PATIENCE))
+                line, match = program.wait(pattern, patience, deadline)
                 out.append(f"//--- {text}\n")
                 if match is None:
                     return Result(case, failure=f"'{text}': {line}", actual=said())
@@ -922,7 +923,7 @@ def run_script(case, sable, directory, hidden):
 
 
 READS = 3  # times a background program's output is read where reading it fails
-BACKGROUND_PATIENCE = 60  # seconds a 'wait' waits for its line
+BACKGROUND_PATIENCE = 60  # seconds a 'wait' waits for its line or file, or half the 'timeout:' a case states if that is more
 UNTIL_TRIES = 300  # times 'until' runs its command at most
 UNTIL_PAUSE = 0.1  # seconds between them, and between looks for a file
 SIGNALS = ("HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM")
@@ -1065,10 +1066,11 @@ class Background:
             return None
         return send_console_event(self.process.pid, WINDOWS_EVENTS[name])
 
-    def wait(self, pattern, until):
+    def wait(self, pattern, patience, deadline):
         """The first line of its output not taken yet that the pattern
         matches (standard output's before standard error's), taken, and the
         match; or why there is none: it ended, or wrote none in time."""
+        until = min(deadline, time.monotonic() + patience)
         with self.changed:
             while True:
                 for name in ("stdout", "stderr"):
@@ -1083,7 +1085,7 @@ class Background:
                     return "it ended without such a line, having written:\n" + self.left(), None
                 left = until - time.monotonic()
                 if left <= 0:
-                    return f"no such line within {BACKGROUND_PATIENCE}s; it has written:\n" + self.left(), None
+                    return f"no such line within {patience:g}s; it has written:\n" + self.left(), None
                 self.changed.wait(left)
 
     def left(self, name=None):

@@ -66,6 +66,38 @@ public struct Http3Frame: Sendable {
         return !(type == Http3Frame.cancelPush || type == Http3Frame.settings || type == Http3Frame.goaway || type == Http3Frame.maxPushId || type == 0x02 || type == 0x06 || type == 0x08 || type == 0x09)
     }
 
+    /// Whether a frame of the type may come on a control stream after its
+    /// SETTINGS (RFC 9114 §7.2): CANCEL_PUSH, GOAWAY, MAX_PUSH_ID, which a
+    /// server may not send, and the types of extensions.
+    package static fn isAllowedOnControl(_ type: Int) -> Bool {
+        return match type {
+            case Http3Frame.data, Http3Frame.headers, Http3Frame.settings, Http3Frame.pushPromise => false
+            case 0x02, 0x06, 0x08, 0x09                                                           => false
+            default                                                                               => true
+        }
+    }
+
+    /// Whether RFC 9114 says what a frame of the type is, or that it may not
+    /// be sent (§7.2.8): any other is an extension's.
+    static fn isKnown(_ type: Int) -> Bool {
+        return match type {
+            case Http3Frame.pushPromise => true
+            default                     => !(isAllowedOnRequest(type) && isAllowedOnControl(type))
+        }
+    }
+
+    /// The ID that is all the payload of GOAWAY, MAX_PUSH_ID or CANCEL_PUSH:
+    /// H3_FRAME_ERROR where it is cut short or something follows it (RFC 9114
+    /// §7.1).
+    package fn id() throws(HttpError) -> Int {
+        var at = 0
+        guard let id = QuicVarint.read(payload, at: &at), at == payload.count else {
+            throw .Http3(.frameError, "frame \(type) is not an ID alone")
+        }
+
+        return id
+    }
+
     /// The types of a unidirectional stream (RFC 9114 §6.2, RFC 9204
     /// §4.2), its first integer.
     public static var controlStream: Int => 0x00
@@ -196,7 +228,7 @@ public final class Http3FrameReader {
     /// once what came has all been read, and the next frame must wait.
     public var bufferedCount: Int => buffer.count - at
 
-    /// The most a frame other than DATA may be: a longer one is
+    /// The most a frame that `next` gives whole may be: a longer one is
     /// H3_EXCESSIVE_LOAD.
     public var maxFrameSize: Int = 1 << 20
 
@@ -208,6 +240,12 @@ public final class Http3FrameReader {
     /// frame before passed over; none at the stream's end between frames.
     public fn nextHead() async throws(HttpError) -> (Int, Int)? {
         while remaining > 0 {
+            // A long one may come without a wait, which alone notices that
+            // the read was given up.
+            if Task.isCanceled {
+                throw .Canceled
+            }
+
             let skipped = try await readPayload(upTo: remaining)
             if skipped.isEmpty {
                 throw .Http3(.frameError, "a frame is cut short")
@@ -226,10 +264,27 @@ public final class Http3FrameReader {
         return (type, length)
     }
 
-    /// The next frame whole; none at the stream's end between frames.
+    /// The next frame whole; none at the stream's end between frames. Of one
+    /// of an extension, which is to be passed over whatever its length (RFC
+    /// 9114 §9), only the type is given: its payload is not kept, and the next
+    /// read passes over it.
+    ///
+    /// ```sable
+    /// var bytes = Http3Frame(0x21, payload: U8[](repeating: 0, count: 1000)).encoded()
+    /// bytes.append(contentsOf: Http3Frame.goaway(id: 4).encoded())
+    /// let reader = Http3FrameReader(HttpBody(bytes: bytes))
+    /// reader.maxFrameSize = 16
+    /// let unknown = try! await reader.next()!
+    /// assert(unknown.type == 0x21 && unknown.payload.isEmpty)
+    /// assert(try! await reader.next()!.payload == [4])
+    /// ```
     public fn next() async throws(HttpError) -> Http3Frame? {
         guard let (type, length) = try await nextHead() else {
             return none
+        }
+
+        if !Http3Frame.isKnown(type) {
+            return Http3Frame(type)
         }
 
         if length > maxFrameSize {
@@ -321,7 +376,7 @@ public final class Http3FrameReader {
     /// The stream's next bytes as they come, of no frame: what is left of
     /// those read, else as many as come next; none at its end. A QPACK
     /// stream's instructions are read so, after its type.
-    fn readRaw() async throws(HttpError) -> U8[] {
+    package fn readRaw() async throws(HttpError) -> U8[] {
         if at == buffer.count {
             if !(try await fill()) {
                 return []

@@ -381,14 +381,14 @@ fn aRequestThatIsNotForAWebSocketIsRefused() async throws {
     headers.add("Connection", "Upgrade")
     let pipe = Pipe()
     let reader = Http1Reader(pipe.reader)
-    await expectThrows(saying: "the request cannot be sent: the request has no Sec-WebSocket-Key") {
+    await expectThrows(saying: "the request is not valid: the request has no Sec-WebSocket-Key") {
         _ = try await WebSocket.accept(Http1RequestHead(.get, "/", headers: headers), reader: reader, writer: pipe.writer)
     }
     headers.add("Sec-WebSocket-Key", "k")
-    await expectThrows(saying: "the request cannot be sent: the request is not for a WebSocket") {
+    await expectThrows(saying: "the request is not valid: the request is not for a WebSocket") {
         _ = try await WebSocket.accept(Http1RequestHead(.post, "/", headers: headers), reader: reader, writer: pipe.writer)
     }
-    await expectThrows(saying: "the request cannot be sent: the request's Sec-WebSocket-Version is not 13") {
+    await expectThrows(saying: "the request is not valid: the request's Sec-WebSocket-Version is not 13") {
         _ = try await WebSocket.accept(Http1RequestHead(.get, "/", headers: headers), reader: reader, writer: pipe.writer)
     }
 }
@@ -2186,4 +2186,38 @@ fn aHandshakeIsTakenOrHasItsAnswer(_ key: String?, _ version: String?, _ status:
     expect((accepted != none) == (status == 101))
     await output.writer.complete()
     expect(try await output.reader.read(upTo: 1000).isEmpty == (status != 101))
+}
+
+// #3824: a frame's payload that comes in pieces, over longer than the
+// timeout, is something heard: no pong can come before its end.
+@test(arguments: [false, true], timeout: .seconds(60))
+fn theKeepAliveHearsAFramesPayload(_ stops: Bool) async throws {
+    let clock = TestClock()
+    let piped = Piped()
+    let socket = piped.socket
+    let reading = Task.spawn { try? await socket.receive() }
+    let keeping = Task.spawn { await socket.keepAlive(every: .seconds(10), timeout: .seconds(15), clock: clock) }
+    try await clock.waitForSleepers()
+    // Ten bytes of binary, its mask's key all zero.
+    try await piped.input.writer.write([0x82, 0x8A, 0, 0, 0, 0])
+    for n in 0..<(stops ? 5 : 10) {
+        try await piped.input.writer.write([U8(n)])
+        await Task.settle()
+        await clock.advance(by: .seconds(10))
+        await Task.settle()
+        expect(!socket.isClosed, "after \(n + 1) bytes")
+    }
+
+    if stops {
+        // Nothing more in the middle of the frame.
+        await clock.advance(by: .seconds(15))
+        await keeping.value
+        expect(socket.closeStatus == .goingAway)
+        await piped.input.writer.complete()
+        expect(await reading.value == none)
+    } else {
+        expect(await reading.value == .Binary([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]))
+        keeping.cancel()
+        await keeping.value
+    }
 }

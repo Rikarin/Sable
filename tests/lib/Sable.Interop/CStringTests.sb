@@ -5,6 +5,7 @@ module CStringTests
 
 import Sable.Interop
 import Sable.Testing
+import Sable.Text
 
 @extern("c", "atoi")
 unsafe fn parseInteger(_ text: CStr) -> CInt
@@ -13,7 +14,7 @@ unsafe fn parseInteger(_ text: CStr) -> CInt
 unsafe fn find(_ text: CStr, _ character: CInt) -> RawPtr<CChar>
 
 @extern("c", "wcslen")
-unsafe fn wideLength(_ text: RawPtr<CWChar>) -> CSize
+unsafe fn wideLength(_ text: CWStr) -> CSize
 
 @test
 fn cReadsText() {
@@ -112,6 +113,90 @@ fn wideTextIsWcharTs() {
     #else
     assertEqual(Int(length), 3)
     #endif
+}
+
+fn smaller(_ a: Int, _ b: Int) -> Int => a < b ? a : b
+
+// Short, on the stack; long, in a block; about where the one becomes the
+// other; and where sixteen bytes at a time meet scalars of each length.
+@test(arguments: [0, 1, 14, 15, 16, 30, 31, 32, 33, 62, 63, 64, 65, 200, 5000])
+fn wideTextGoesOutAndComesBackUnchanged(_ length: Int) {
+    for odd in ["", "é", "€", "😀", "é€😀"] {
+        for at in [0, 1, length / 2, length] {
+            let text = "a".repeated(smaller(at, length)) + odd + "z".repeated(length - smaller(at, length))
+            text.withWideCString { wide in
+                expect(wide.string == text)
+                expect(wide.validated == text)
+                expect(wide.units.count == wide.count)
+                expect(wide.isEmpty == text.isEmpty)
+                #if os(windows)
+                expect(wide.units == text.utf16Units())
+                #endif
+            }
+
+            unsafe {
+                let room = RawPtr<U32>.allocate(count: text.utf8Count + 1)
+                let count = text.copyUtf32(to: room)
+                expect(room.copied(count: count) == text.utf32Units())
+                room.deallocate()
+            }
+        }
+    }
+}
+
+@test
+fn aWideUnitThatIsNoTextIsReplacedInText() {
+    // Half of a surrogate pair is no scalar, in UTF-16 nor in UTF-32.
+    let units: CWChar[] = [0x61, 0xD800, 0x62, 0]
+    units.withPointer { at in
+        unsafe {
+            let text = CWStr.viewing(at)
+            expect(text.string == "a\u{FFFD}b")
+            expect(text.validated == none)
+            expect(text.units == [0x61, 0xD800, 0x62])
+            expect(text.debugDescription() == "a\u{FFFD}b".debugDescription())
+            // As many as C says there are, one of 0 among them.
+            expect(CWStr.string(at: at, count: 4) == "a\u{FFFD}b\0")
+            expect(CWStr.string(at: at, count: 0) == "")
+        }
+    }
+}
+
+@test
+fn cStringsAreEqualByTheirBytes() {
+    let held = try! CString("naïve")
+    expect(held == (try! CString("naïve")) && held != (try! CString("naïv")) && held != (try! CString("naive")))
+    expect("\(held)" == "\"naïve\"")
+    let counts = [held: 1, try! CString(""): 2]
+    expect(counts[try! CString("naïve")] == 1 && counts[try! CString("")] == 2 && counts[try! CString("n")] == none)
+
+    "naïve".withCString { a in
+        held.withCString { b in
+            expect(a == b && a.pointer != b.pointer && [a: 1][b] == 1)
+        }
+
+        "nai".withCString { b in expect(a != b) }
+    }
+
+    "é".withWideCString { a in
+        "é".withWideCString { b in expect(a == b && [a: 1][b] == 1) }
+        "e".withWideCString { b in expect(a != b) }
+    }
+}
+
+@test
+fn textInAFieldOfSoManyBytesEndsInThem() {
+    let full: CChar[] = [0x61, 0x62, 0x63, 0x64]
+    let last: CChar[] = [0x61, 0x62, 0x63, 0]
+    unsafe {
+        full.withPointer { expect(CStr.viewing($0, atMost: 4) == none) }
+        last.withPointer { at in
+            expect(CStr.viewing(at, atMost: 4)?.string == "abc")
+            expect(CStr.viewing(at, atMost: 3) == none)
+            expect(CStr.viewing(at, atMost: 0) == none)
+            expect(CStr.viewing(at.advanced(by: 3), atMost: 1)?.isEmpty == true)
+        }
+    }
 }
 
 @test

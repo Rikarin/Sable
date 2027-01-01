@@ -357,7 +357,12 @@ own image that jumps to it (`sable.through.<name>`).
 existential metatype (SYNTAX.md "Metatypes"): a pointer at the type's
 metadata. `T.self` is one — `metadata $T`, a constant, as each instance of
 generic code is compiled for its types — and every `T.Type` lowers to the
-same pointer, so it converts to a `Type` as it is. `type(of: x)` reads a
+same pointer, so it converts to a `Type` as it is. The metadata of `T.Type`
+itself, which a box of a `T.self` and an instance of generic code for it have,
+is of kind `Metatype` with `T` as its one argument, and `Type`'s has none
+(`SilGen.describedMetatype`): a cast of a box to a metatype compares the type
+the box holds, and not the box's class, as a `Type` given holds any.
+`type(of: x)` reads a
 value's dynamic type: an object's own class from its header (its object
 metadata's `type`, the builtin `object_metadata`), what an existential's box
 holds (`sable_box_dynamic_type`, which an `any Error`'s object answers too,
@@ -1508,7 +1513,11 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   the interface must be the same.
 - *Loaded once at a time.* A library that is loaded is refused
   (`NotLoaded`), by whatever path: the system would give the same image
-  again, and starting it again would reset the globals its code uses.
+  again, and starting it again would reset the globals its code uses. At
+  most 64 are loaded at once.
+- *Loaded until it is unloaded.* A context let go of unloads nothing, as the
+  plugin's objects may be anywhere: `PluginContext.loaded` has each plugin
+  that is not gone. Unloading one that is does nothing.
 - *Unloaded when nothing holds it.* What a plugin registers is tagged with
   its image, and from the first one loaded the runtime tracks the objects
   whose metadata lies in a plugin's image — which hold its code — as the leak
@@ -2609,8 +2618,10 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     its level; a literal one checked as the program is
                     compiled, and `@logMessage` functions, whose level
                     is a constant and whose placeholders are their
-                    parameters, `@sensitive` ones redacted),
-                    Backtrace, Panic, Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
+                    parameters, `@sensitive` ones redacted, by the
+                    kind of data that `as:` says),
+                    Backtrace and its BacktraceFrame, Panic,
+                    Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
                     startSpan, a parent a SpanParent), Span (made current
                     by withCurrent),
                     SpanContext (W3C traceparent),
@@ -2672,7 +2683,7 @@ Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     FixtureLifetime, TestContext, skip; Bencher,
                     BenchStatistics, MannWhitney, BenchComparison
 Sable.Interop       C's types by name (CInt, CLong, CChar, CSize, CWChar),
-                    CStr, CString, withCString, withWideCString,
+                    CStr, CWStr, CString, withCString, withWideCString,
                     withCStrings, CFunction and cFunction, CCallback,
                     withCallback, DynamicLibrary (open, symbol, function,
                     variable, address), LibraryVariable, OwnedFd,
@@ -4065,9 +4076,16 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   made from one; a `DiagnosticBag` collects them, `SyntaxTree.diagnostics`
   gives the tree's own as `Diagnostic`s, and `DiagnosticFormatter` writes
   them as `path(line,col): error CODE: message` with the source line
-  underlined.
+  underlined, by the columns of a terminal, and after it the other places the
+  diagnostic is about (`additionalLocations`), each with its line. A
+  `DiagnosticConfiguration` says how they are reported, as an `.editorconfig`
+  and pragmas do: a severity, or none, for a code, a category or all of them
+  in the files a pattern matches, the suppressions of each file, and
+  `warningsAsErrors`.
 - **Text.** `SourceText` is a text with its line index (`LinePosition`:
-  line and UTF-16 column from 0, as an editor counts) and, when made by
+  line and UTF-16 column from 0, as an editor counts; its lines end at each of
+  Unicode's line breaks, or, with `lineBreaks: .Editor`, where the Language
+  Server Protocol ends them) and, when made by
   `withChanges`, the edits that made it: `changes(since:)` is what a reparse
   passes `SyntaxReuse`.
 - **A parser's tokens.** `TokenStream` reads a lexer's `LexedToken`s, trivia
@@ -4123,7 +4141,8 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
 - **Trivia.** `GreenNode.trivia(_:structure:)` is trivia with a tree of its
   own (a doc comment, a directive), and `trivia(_:_:elastic:)` white space a
   formatter may replace: `normalizingWhitespace` lays a tree out as a
-  `SyntaxLayout` says, or only its elastic gaps; a node inside a tree is kept
+  `SyntaxLayout` says (a space, a line, an empty line between two tokens), or
+  only its elastic gaps; a node inside a tree is kept
   apart from the tokens around it, whose trivia stays.
 - **`@syntax`** on a union describes a language: a case with no payload is a
   kind of token (`@trivia`: of trivia), one with a payload a kind of node,
@@ -4131,11 +4150,14 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   a union `L` it writes `LKind`, a `<Case>Syntax` view for each kind of node
   and a `<Category>Syntax` for each category, with an accessor per slot and a
   `make` that builds the green node, and `LVisitor`, whose `walk` calls each
-  kind's `visit`, and `LRewriter`. `@text("(")` on a kind of token is its one
+  kind's `visit`, `visit(token:)` for each token where it is in the text and
+  `leave` after what is in a node, and `LRewriter`. `@text("(")` on a kind of token is its one
   text (`LKind.text`); `@tokens(open: "OpenParen", op: "Plus|Star")` on a
   node names the kinds a token slot holds, which `make` checks and, for one
   kind with a text, fills in by default; `@body("block")` names the slots
-  top-level equivalence passes over (`LKind.isBody`). `tests/lib/Sable.Syntax/Calc.sb` is a language described
+  top-level equivalence passes over (`LKind.isBody`). On a `@base` case both
+  say it of every node of the category; a node's own `@tokens` for a slot wins
+  over the category's. `tests/lib/Sable.Syntax/Calc.sb` is a language described
   this way, with a parser that reparses incrementally.
 - **Shared views and shared slots.** `@kinds("UnaryPlus", "UnaryMinus")` on a
   node case gives several kinds one view, whose `make` takes the kind. `@base`
@@ -5083,7 +5105,7 @@ parts; "No" is not done, and "—" does not apply.
   `@t`, `@tr`, `@sp`, `@p['any name']`). Its other functions, arithmetic,
   `if`, wildcards (`Items[?]`) and object literals are not there.
 - **Sinks never block the caller.** Each has a bounded queue and a task that
-  sends it batches (a size and a period; a period of zero is none), retries with backoff and jitter, and counts
+  sends it batches (a size and an interval; an interval of zero is none), retries with backoff and jitter, and counts
   what it emitted, dropped and failed (`deliveries`); what is logged as a
   pipeline closes is sent or counted as dropped. A `DurableLogBuffer`
   keeps batches in files until the sink takes them, so a restart while the
@@ -5110,7 +5132,7 @@ parts; "No" is not done, and "—" does not apply.
   backtrace's frames are. JSON (CLEF, `JsonEventFormatter`,
   `JsonLogFormatter`) has its own escapes and is as it was, and
   `LogEvent.message` is the text itself.
-- **Rolling files** by interval and size, keeping the newest `retain`;
+- **Rolling files** by interval and size, keeping the newest `maxFiles`;
   processes sharing one file append whole batches.
 - **Configured from a file**: `LoggerConfiguration.from(section)` reads
   Serilog's settings shape (`MinimumLevel`, `Enrich`, `Properties`,
@@ -5190,7 +5212,8 @@ a reference-counted runtime (#244):
   (`runtime/diagnostics.c`) as lines of the Chrome trace format. With neither,
   a write costs two loads. Unlike a log or a span, an event is for tools.
   `@events("Shop.Checkout")` on a protocol of methods has Sable.Diagnostics'
-  generator write `<Name>Source`, which writes each call as an event — the
+  generator write `<Name>Source`, in the type the protocol is in where it is
+  in one, which writes each call as an event — the
   method's name, or its `@event("Name")`, and each parameter (Int, F64,
   String, Bool) an attribute by its label — making the attributes only when
   something listens: .NET's `[Event]` methods and `LoggerMessage`.
@@ -7071,7 +7094,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   (`WebResult.describeResponses`), and its route's constraints. It adds what
   they cannot say by `withSummary`, `withDescription`, `withTags`,
   `withSecurity`, `accepts`, `produces`, `producesProblem` and, for anything
-  else, `withOpenApi`, or leaves itself out by `excludeFromDescription`. A
+  else, `withOpenApi`, or leaves itself out by `excludeFromDescription`. An
+  operation of a versioned action has the parameter its version is read from,
+  and `OpenApiOptions.apiVersion` makes the document of one version
+  (`app.mapOpenApi("/v2.json", options)`). A
   request costs nothing for it: a description is run only as a document is
   made. The other way, `@openApiClient` (docs/08) writes a typed client from
   a document as the program is compiled. `examples/11-openapi.sb` has both
@@ -7119,8 +7145,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   that names nothing, an attribute where it says nothing, are errors, never
   left out.
   `ActionResult<T>` is a value or another result; a value is written in
-  the first of the formats (`ResponseFormat`: JSON, XML) the request's
-  `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415. A
+  the one of the formats (`ResponseFormat`: JSON, XML) that the request's
+  `Accept` gives the greatest weight (`Negotiation.best`), the first of those
+  alike, or as `@produces` says, else 406; `@consumes` is 415. A
   `@produces` of a media type no format writes is an error of the build, and
   one a convention says of `mapActions` (`ControllerError.UnknownFormat`);
   so is a `@consumes` of a type the action does not read (a value is read of
@@ -7131,7 +7158,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   Asp.Versioning's API versions: a controller's `versions:` and an
   action's `@apiVersion`; the actions of one route and methods are one
   endpoint, whatever each names the route's parameters, which answers by the version the request asks for in its query,
-  a header or its route (`ApiVersioning`), and says `api-supported-versions`.
+  a header, its route or a media type's parameter (`ApiVersioning`,
+  `ApiVersionReader`), 400 where it asks for two, and says
+  `api-supported-versions`; those a `deprecated:` of either attribute names
+  (`ControllerAction.deprecatedVersions`) are answered too, and said in
+  `api-deprecated-versions`.
   `ControllerConvention`s change actions before they are mapped. The
   `web-controllers` benchmark holds a controller's action to the minimal
   handler of the same route.
@@ -7237,7 +7268,7 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `HttpsRedirectionMiddleware`, `HstsMiddleware` | `UseHttpsRedirection`, `UseHsts` | 307 (keeps method and body, not remembered); HSTS 30 days, over HTTPS only, not subdomains, not preloaded, never for loopback |
 | `CorsMiddleware` (`CorsPolicy`) | `UseCors` | no origin, simple methods and fields only (`Content-Type` is named to be allowed), no credentials; any origin with credentials refused (`CorsError`); `Vary: Origin`; a preflight held to the policy of the endpoint which answers the method it asks for |
 | `StaticFileMiddleware` | `UseStaticFiles`, `UseDefaultFiles`, `UseDirectoryBrowser` | unknown media types, hidden names (".env", ".git"), Windows' short names ("PRIVAT~1") and paths out of the root are not served; no directory listing; `ETag`, `Last-Modified`, 304/412, one byte range (206/416), `.br`/`.gz` beside a file; a file on disk read as it is sent (`FileSystem.openFile`), and not opened where none of it is |
-| `StaticAssets` | `MapStaticAssets` | content fingerprints (SHA-256, ten base-36 digits); fingerprinted URLs `immutable` for a year, plain ones `no-cache`; Brotli and gzip made once |
+| `StaticAssets` | `MapStaticAssets` | content fingerprints (SHA-256, ten base-36 digits); fingerprinted URLs `immutable` for a year, plain ones `no-cache`, or as the options say; Brotli and gzip made once; the options are `StaticFileOptions`, each held to |
 | `ResponseCompressionMiddleware` | `UseResponseCompression` | br, zstd, gzip; not over HTTPS (BREACH) until enabled; text types only; only bodies of known length, 256 B to 8 MB; a strong `ETag` made weak |
 | `RequestDecompressionMiddleware` | `UseRequestDecompression` | held to the request's limit (else 30 MB) and to 100 times its coded length (413); unknown codings 415 |
 | `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a client's address is its /64 where it is IPv6; a lease held while the request is answered, to the end of a body that is a file or a stream, and of a WebSocket's handler |
@@ -8240,7 +8271,11 @@ async fn readme() throws(JavaScriptError) -> String {
   string as it is, an object as JSON, nothing as "", anything else as
   `String` writes it, which the loader encodes as UTF-8 into room the
   runtime makes (`sable_page_room`) before it settles the call
-  (`sable_page_settle`). Any of Unicode crosses, either way.
+  (`sable_page_settle`). Any of Unicode crosses, either way, a U+FEFF that
+  text begins with too. What cannot be written as text (an object that
+  refers to itself, or holds a BigInt) is thrown, as a rejection is; an
+  answer with no memory left for it stops the program, as any allocation
+  that fails does.
 - **The task waits; the program returns.** A task waiting for the page parks
   in a wait list, as on a `WaitList`; when no task can run until the page
   settles a call or a sleeper is due, the executor goes back to the page,
@@ -8599,7 +8634,8 @@ struct Player {
 
 It makes `pack(into:)`, `static unpack(from:)`, and the two against a
 baseline, `pack(into:against:)` and `static unpack(from:against:)`, which
-send each field against the baseline's: a bit for one that packs alike.
+send each field against the baseline's: a bit for one that packs alike,
+and one for sixteen elements of an array that do.
 
 Conformances defined outside the standard library are written by source
 generators (docs/08). A package declares a `@generator("name")` function, and
@@ -8917,8 +8953,9 @@ actor or the task that started them may start or run any.
   shared as a task's is. `Thread.current` (`id`, `name`: the main thread's is
   `main`, a worker's `sable-worker-N`), `sleep`, `yield`, `park` and `unpark`
   (one token a thread), `availableParallelism`: the processors the process is
-  bound to and, on Linux, its control groups' quota rounded up, which is also
-  how many workers the pool has. A stack is at least 256 KiB; a priority is a
+  bound to and the time it may have of them rounded up, by its control groups'
+  quota on Linux and the cap of its job object's CPU rate on Windows, which is
+  also how many workers the pool has. A stack is at least 256 KiB; a priority is a
   hint (a quality-of-service class on Apple's systems, a nice value on Linux),
   which `Thread.setPriority` gives the calling thread too (below).
 - **Topology and placement** (runtime/topology.c). `ProcessorTopology.current`

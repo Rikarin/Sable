@@ -1335,3 +1335,125 @@ async fn aStatusThatIsNotAFinalOneIsAnswered500(_ code: Int) {
     raw.close()
     await running.stop()
 }
+
+/// The first byte of a cleartext connection begins the time of a head, though
+/// it may begin HTTP/2's preface, and one that sends none has the
+/// keep-alive's: the other time is a year, which never comes.
+@test(arguments: ["G", "P", "PRI * HTTP/2.0\r\n", ""], [HttpProtocols.http1AndHttp2, .http2Only], timeout: .seconds(60))
+fn aHeadBegunByItsFirstByteHasItsTime(_ sent: String, _ protocols: HttpProtocols) async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.endpoints = [ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: protocols)]
+    options.limits.requestHeadersTimeout = sent.isEmpty ? .days(365) : .seconds(2)
+    options.limits.keepAliveTimeout = sent.isEmpty ? .seconds(2) : .days(365)
+    let running = await start(options, clock: clock) { _ in text("ok") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send(sent)
+    let stream = raw.stream
+    let closed = Task.spawn { _ = try? await stream.read(upTo: 1) }
+    await advance(clock, until: { closed.isFinished })
+    await closed.value
+    raw.close()
+    await running.stop()
+}
+
+/// `stop` of a server that listens and does not run closes its listeners.
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aServerStoppedBeforeItRanListensNoMore(_ byShutdown: Bool) async throws {
+    let server = HttpServer(options: HttpServerOptions(endpoints: [.loopback(port: 0)])) { _ in text("ok") }
+    try await server.start(cancellation: .never)
+    let port = server.ports[0]
+    if byShutdown {
+        await server.shutdown()
+    } else {
+        try await server.stop(cancellation: .never)
+    }
+
+    expect(server.addresses.isEmpty && server.ports.isEmpty)
+    // The port is free: another may have it.
+    let other = try TcpListener.bind(SocketAddress(.v4Loopback, port: port))
+    other.close()
+}
+
+/// A server that has shut down does not pretend to listen again.
+@test(timeout: .seconds(60))
+fn aServerThatHasShutDownDoesNotStartAgain() async throws {
+    let running = await start { _ in text("ok") }
+    await running.stop()
+    expect(running.server.addresses.isEmpty)
+    for isRun in [false, true] {
+        do {
+            if isRun {
+                try await running.server.run(cancellation: .never)
+            } else {
+                try await running.server.start(cancellation: .never)
+            }
+
+            recordFailure("a server that was shut down started")
+        } catch {
+            expect("\(error)".contains("has been shut down"), "\(error)")
+        }
+    }
+
+    // One that never listened may be stopped, which is nothing, and started.
+    let server = HttpServer(options: HttpServerOptions(endpoints: [.loopback(port: 0)])) { _ in text("ok") }
+    try await server.stop(cancellation: .never)
+    try await server.start(cancellation: .never)
+    expect(server.ports.count == 1)
+    try await server.stop(cancellation: .never)
+}
+
+/// A response's body that reads the request's once it is asked for its own
+/// first bytes, as a gRPC-Web method that streams does: the response's head
+/// is on its way by then.
+final class ReadingTheRequest: AsyncReader {
+    let request: HttpBody
+    let found: Atomic<Bool>
+    var isOver: Bool = false
+
+    init(_ request: HttpBody, _ found: Atomic<Bool>) {
+        self.request = request
+        self.found = found
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if isOver {
+            return []
+        }
+
+        isOver = true
+        do {
+            while !(try await request.read(upTo: 100)).isEmpty { }
+        } catch {
+            found.store(true)
+        }
+
+        return "read".utf8Bytes()
+    }
+}
+
+// #3648: what the handler finds of the body after the response's head has
+// gone counts too. What came after a body that is none was taken for the
+// connection's next request (RFC 9112 §11.2).
+@test(timeout: .seconds(60))
+fn aBodyFoundMalformedAsTheResponseIsSentEndsTheConnection() async throws {
+    let asked = Atomic(0)
+    let found = Atomic(false)
+    let running = await start { request in
+        asked.add(1)
+        if request.path != "/stream" {
+            return text("smuggled")
+        }
+
+        return HttpResponse(.ok, body: HttpBody(stream: ReadingTheRequest(request.body, found)))
+    }
+
+    let client = await RawClient.connect(running.port)
+    await client.send("POST /stream HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n")
+    let answer = await client.response()
+    expect(answer?.0.status == .ok && answer?.1 == "read" && found.load())
+    expect(await client.isClosed())
+    expect(asked.load() == 1)
+    client.close()
+    await running.stop()
+}

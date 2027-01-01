@@ -784,20 +784,10 @@ done:
 // One cycle through 'start', inside its component: the shortest way back,
 // found breadth first. 'path' has room for every object; it is filled with
 // the objects along the cycle, 'start' first, and their count returned.
-static int64_t find_cycle(int64_t start, const int64_t *first_edge, const int64_t *targets, int64_t *path) {
-    int64_t n = leaked_count;
-    int64_t *parent = malloc((size_t)n * sizeof(int64_t));
-    int64_t *queue = malloc((size_t)n * sizeof(int64_t));
-    if (parent == NULL || queue == NULL) {
-        free(parent);
-        free(queue);
-        return 0;
-    }
-
-    for (int64_t i = 0; i < n; i++) {
-        parent[i] = -1;
-    }
-
+// 'parent' and 'queue' have that room too, for the search: 'parent' is -1 of
+// every object, and is left so, by way of those it came to alone, as a search
+// of a small component among many objects is to take the component's time.
+static int64_t find_cycle(int64_t start, const int64_t *first_edge, const int64_t *targets, int64_t *path, int64_t *parent, int64_t *queue) {
     int64_t head = 0, tail = 0, back = -1;
     queue[tail++] = start;
     while (head < tail && back < 0) {
@@ -833,8 +823,10 @@ static int64_t find_cycle(int64_t start, const int64_t *first_edge, const int64_
         path[j] = swap;
     }
 
-    free(parent);
-    free(queue);
+    for (int64_t i = 0; i < tail; i++) {
+        parent[queue[i]] = -1;
+    }
+
     return length;
 }
 
@@ -1232,9 +1224,12 @@ static void heap_write(Buffer *out, bool human, bool cycles) {
     int64_t *first_of = malloc((size_t)leaked_count * sizeof(int64_t));
     bool *cyclic = calloc((size_t)leaked_count, sizeof(bool));
     int64_t *path = malloc((size_t)leaked_count * sizeof(int64_t));
-    if (found != NULL && first_of != NULL && cyclic != NULL && path != NULL) {
+    int64_t *parent = malloc((size_t)leaked_count * sizeof(int64_t));
+    int64_t *queue = malloc((size_t)leaked_count * sizeof(int64_t));
+    if (found != NULL && first_of != NULL && cyclic != NULL && path != NULL && parent != NULL && queue != NULL) {
         for (int64_t c = 0; c < leaked_count; c++) {
             first_of[c] = -1;
+            parent[c] = -1;
         }
 
         for (int64_t i = 0; i < leaked_count; i++) {
@@ -1257,7 +1252,7 @@ static void heap_write(Buffer *out, bool human, bool cycles) {
 
         qsort(found, (size_t)count, sizeof(HeapCycle), compare_cycles);
         for (int64_t c = 0; c < count && (!human || c < CYCLES_SHOWN); c++) {
-            int64_t length = find_cycle(found[c].start, first_edge, targets, path);
+            int64_t length = find_cycle(found[c].start, first_edge, targets, path, parent, queue);
             if (length > 0) {
                 write_cycle(out, path, length, human);
             }
@@ -1274,6 +1269,8 @@ static void heap_write(Buffer *out, bool human, bool cycles) {
     free(first_of);
     free(cyclic);
     free(path);
+    free(parent);
+    free(queue);
 
 done:
     free(first_edge);

@@ -33,26 +33,78 @@ public struct DiagnosticSuppression: Sendable {
 
     /// Whether it hides a diagnostic: one of its code, in its file, that
     /// starts in its span, and whose kind is not an error (`isConfigurable`).
+    /// A span that ends with the text, as that of a pragma with no `restore`,
+    /// has the end of the text in it too, where nothing but an empty
+    /// diagnostic can be: "no new line at the end of the file".
+    ///
+    /// ```sable
+    /// let noNewLine = DiagnosticDescriptor("RVN3002", "No new line", "no new line at the end", "Lint", .Warning)
+    /// let text = SourceText("#disable RVN3002\nval a = 1")
+    /// let rest = DiagnosticSuppression("RVN3002", "A.rvn", TextSpan(start: 0, length: text.length))
+    /// assert(rest.suppresses(Diagnostic(noNewLine, SourceLocation("A.rvn", TextSpan(start: text.length, length: 0), text))))
+    /// ```
     public fn suppresses(_ diagnostic: Diagnostic) -> Bool {
         let location = diagnostic.location
-        return diagnostic.code == code && diagnostic.descriptor.isConfigurable && location.path == path && span.contains(location.span.start)
+        return diagnostic.code == code && diagnostic.descriptor.isConfigurable && location.path == path && DiagnosticSuppression.covers(span, location)
+    }
+
+    // Whether a place starts in the span, or at its end where the text ends.
+    static fn covers(_ span: TextSpan, _ location: SourceLocation) -> Bool {
+        let start = location.span.start
+        return span.contains(start) || (start == span.end && location.text?.length == start)
+    }
+}
+
+/// Which diagnostics a rule of a DiagnosticConfiguration is for.
+///
+/// ```sable
+/// assert(DiagnosticSelector.Code("RVN3001") != .Category("RVN3001"))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public union DiagnosticSelector: Sendable {
+    /// Those of a code: `RVN3001`.
+    Code(String)
+
+    /// Those of every code of a category (`DiagnosticDescriptor.category`).
+    Category(String)
+
+    /// Every one.
+    All
+
+    // Which rule goes before which: the more it says, the higher.
+    var rank: Int => match self {
+        case .Code(_)     => 2
+        case .Category(_) => 1
+        case .All         => 0
+    }
+
+    fn selects(_ diagnostic: Diagnostic) -> Bool {
+        return match self {
+            case .Code(let code)         => diagnostic.code == code
+            case .Category(let category) => diagnostic.descriptor.category == category
+            case .All                    => true
+        }
     }
 }
 
 /// How the diagnostics of a compilation are reported, file by file, as an
-/// `.editorconfig` and pragmas say: a code made an error, a warning or
-/// info, or hidden, in the files a pattern matches, the last rule that
-/// matches a diagnostic winning; and the suppressions found in the files.
-/// A diagnostic whose kind is an error is reported as it is.
+/// `.editorconfig` and pragmas say: a code, a category or all of them made an
+/// error, a warning or info, or hidden, in the files a pattern matches; and
+/// the suppressions found in the files. Of the rules that match a diagnostic,
+/// one for its code wins over one for its category and that over one for all,
+/// and of equals the last. A diagnostic whose kind is an error is reported as
+/// it is.
 ///
 /// ```sable
 /// let unused = DiagnosticDescriptor("RVN3001", "Unused", "'{0}' is never used", "Lint", .Warning)
 /// let text = SourceText("val a = 1\n")
 /// let diagnostic = Diagnostic(unused, SourceLocation("src/A.rvn", TextSpan(start: 4, length: 1), text), ["a"])
 /// var configuration = DiagnosticConfiguration()
-/// configuration.setSeverity(.Error, of: "RVN3001")
+/// configuration.setSeverity(.Error, of: .Code("RVN3001"))
 /// assert(configuration.apply([diagnostic])[0].isError)
-/// configuration.hide("RVN3001", in: try! Glob("src/*.rvn"))
+/// configuration.hide(.Category("Lint"))
+/// assert(configuration.apply([diagnostic])[0].isError)
+/// configuration.hide(.Code("RVN3001"), in: try! Glob("src/*.rvn"))
 /// assert(configuration.apply([diagnostic]).isEmpty)
 /// ```
 public struct DiagnosticConfiguration {
@@ -61,19 +113,32 @@ public struct DiagnosticConfiguration {
     /// The suppressions it applies, from every file.
     public var suppressions: DiagnosticSuppression[] = []
 
+    /// Whether what is a warning once the rules are applied is made an error,
+    /// as `-warnaserror` does.
+    ///
+    /// ```sable
+    /// let unused = DiagnosticDescriptor("RVN3001", "Unused", "unused", "Lint", .Warning)
+    /// let hint = DiagnosticDescriptor("RVN4001", "Hint", "a hint", "Style", .Info)
+    /// var configuration = DiagnosticConfiguration()
+    /// configuration.warningsAsErrors = true
+    /// let reported = configuration.apply([Diagnostic(unused, .nowhere), Diagnostic(hint, .nowhere)])
+    /// assert(reported.map({ $0.severity }) == [.Error, .Info])
+    /// ```
+    public var warningsAsErrors: Bool = false
+
     /// One that changes nothing.
     public init() { }
 
-    /// Makes a code that bad in the files the pattern matches, or in every
-    /// file.
-    public mutating fn setSeverity(_ severity: Severity, of code: String, in files: Glob? = none) {
-        rules.append(DiagnosticRule(code: code, files: files, severity: severity))
+    /// Makes those diagnostics that bad in the files the pattern matches, or
+    /// in every file.
+    public mutating fn setSeverity(_ severity: Severity, of which: DiagnosticSelector, in files: Glob? = none) {
+        rules.append(DiagnosticRule(which: which, files: files, severity: severity))
     }
 
-    /// Hides a code in the files the pattern matches, or in every file:
-    /// `none` in an `.editorconfig`.
-    public mutating fn hide(_ code: String, in files: Glob? = none) {
-        rules.append(DiagnosticRule(code: code, files: files, severity: none))
+    /// Hides those diagnostics in the files the pattern matches, or in every
+    /// file: `none` in an `.editorconfig`.
+    public mutating fn hide(_ which: DiagnosticSelector, in files: Glob? = none) {
+        rules.append(DiagnosticRule(which: which, files: files, severity: none))
     }
 
     /// Adds a suppression.
@@ -82,41 +147,52 @@ public struct DiagnosticConfiguration {
     }
 
     /// A diagnostic as it is reported: none when it is suppressed or
-    /// hidden, otherwise as bad as the last rule for its code and file says.
+    /// hidden, otherwise as bad as the rule that wins says.
     public fn configured(_ diagnostic: Diagnostic) -> Diagnostic? {
+        return suppressions.contains(where: { $0.suppresses(diagnostic) }) ? none : ruled(diagnostic)
+    }
+
+    // The diagnostic as the rules say, no suppression looked at.
+    fn ruled(_ diagnostic: Diagnostic) -> Diagnostic? {
         if !diagnostic.descriptor.isConfigurable {
             return diagnostic
         }
 
-        for suppression in suppressions {
-            if suppression.suppresses(diagnostic) {
+        var winner: DiagnosticRule? = none
+        for rule in rules {
+            if rule.which.rank >= (winner?.which.rank ?? 0) && rule.applies(to: diagnostic) {
+                winner = rule
+            }
+        }
+
+        var severity = diagnostic.severity
+        if let rule = winner {
+            guard let set = rule.severity else {
                 return none
             }
+
+            severity = set
         }
 
-        var index = rules.count - 1
-        while index >= 0 {
-            let rule = rules[index]
-            if rule.applies(to: diagnostic) {
-                guard let severity = rule.severity else {
-                    return none
-                }
-
-                return severity == diagnostic.severity ? diagnostic : diagnostic.withSeverity(severity)
-            }
-
-            index -= 1
+        if warningsAsErrors && severity == .Warning {
+            severity = .Error
         }
 
-        return diagnostic
+        return severity == diagnostic.severity ? diagnostic : diagnostic.withSeverity(severity)
     }
 
     /// The diagnostics as they are reported, in order: a bag's
-    /// (`toArray()`) or a tree's.
+    /// (`toArray()`) or a tree's. Each is what `configured` gives, but the
+    /// suppressions are put in order once, so that many of them cost little.
     public fn apply(_ diagnostics: Diagnostic[:]) -> Diagnostic[] {
+        let suppressed = SuppressedSpans(suppressions)
         var reported: Diagnostic[] = []
         for diagnostic in diagnostics {
-            if let kept = configured(diagnostic) {
+            if suppressed.hide(diagnostic) {
+                continue
+            }
+
+            if let kept = ruled(diagnostic) {
                 reported.append(kept)
             }
         }
@@ -125,14 +201,15 @@ public struct DiagnosticConfiguration {
     }
 }
 
-// A code's severity, or hidden (none), in the files a pattern matches.
+// The severity of those diagnostics, or hidden (none), in the files a pattern
+// matches.
 struct DiagnosticRule {
-    let code: String
+    let which: DiagnosticSelector
     let files: Glob?
     let severity: Severity?
 
     fn applies(to diagnostic: Diagnostic) -> Bool {
-        if diagnostic.code != code {
+        if !which.selects(diagnostic) {
             return false
         }
 
@@ -141,5 +218,64 @@ struct DiagnosticRule {
         }
 
         return files.matches(diagnostic.location.path)
+    }
+}
+
+// A code in a file, which a suppression is of.
+@derive(Equatable, Hashable)
+struct SuppressionPlace {
+    let code: String
+    let path: String
+}
+
+// The spans suppressions are of, by code and file: in order and apart, those
+// that overlap or meet made one.
+struct SuppressedSpans {
+    var spans: [SuppressionPlace: TextSpan[]] = [:]
+
+    init(_ suppressions: DiagnosticSuppression[]) {
+        var found: [SuppressionPlace: TextSpan[]] = [:]
+        for each in suppressions {
+            found[SuppressionPlace(code: each.code, path: each.path), default: []].append(each.span)
+        }
+
+        for (place, each) in found {
+            var joined: TextSpan[] = []
+            for span in each.sorted() {
+                if let last = joined.last, span.start <= last.end {
+                    joined[joined.count - 1] = last.union(span)
+                } else {
+                    joined.append(span)
+                }
+            }
+
+            spans[place] = joined
+        }
+    }
+
+    // Whether one of the suppressions hides it (`DiagnosticSuppression.suppresses`).
+    fn hide(_ diagnostic: Diagnostic) -> Bool {
+        if spans.isEmpty || !diagnostic.descriptor.isConfigurable {
+            return false
+        }
+
+        let location = diagnostic.location
+        guard let all = spans[SuppressionPlace(code: diagnostic.code, path: location.path)] else {
+            return false
+        }
+
+        // The last that starts at the place or before it.
+        var low = 0
+        var high = all.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if all[middle].start <= location.span.start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low > 0 && DiagnosticSuppression.covers(all[low - 1], location)
     }
 }

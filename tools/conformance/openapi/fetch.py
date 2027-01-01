@@ -7,10 +7,11 @@ against, and the JSON Schema meta-schemas they refer to, into a directory.
 Each file is checked against its SHA-256 and kept as <data>/<name>.json; a
 file already there is checked, not fetched again. Nothing is run."""
 
-import hashlib
 import pathlib
 import sys
-import urllib.request
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[2]))
+import fetching  # noqa: E402
 
 # name: (URL, SHA-256)
 FILES = {
@@ -33,17 +34,8 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     data = pathlib.Path(sys.argv[1])
-    data.mkdir(parents=True, exist_ok=True)
     for name, (url, digest) in FILES.items():
-        path = data / f"{name}.json"
-        if not path.exists():
-            request = urllib.request.Request(url, headers={"User-Agent": "sable-conformance"})
-            with urllib.request.urlopen(request, timeout=60) as response:
-                path.write_bytes(response.read())
-        found = hashlib.sha256(path.read_bytes()).hexdigest()
-        if found != digest:
-            path.unlink()
-            sys.exit(f"{url}: SHA-256 {found}, not {digest}")
+        fetching.fetch(url, digest, data / f"{name}.json")
         print(f"{name}: ok")
 
 

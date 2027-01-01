@@ -993,7 +993,9 @@ not. So are two that differ only in whether it may throw: a closure that says
 `throws`, or has a `try` or a `throw` that nothing in it catches, is passed to
 the one that takes a throwing closure, and `q({ 1 })` to the one that does not.
 A `for try` is a `try`, and what a function, a type or a closure inside it
-awaits or throws is not the closure's.
+awaits or throws is not the closure's. A function held in a variable, or named,
+says which it is by its type: `measure(work)` is the async one where `work` is
+`async`, and else the one that is not, whether or not both may throw.
 
 The types a closure's header writes choose as an argument's type does: of
 `each(_ f: (Int) -> Int)` and `each(_ f: (String) -> Int)`,
@@ -2928,6 +2930,12 @@ the runtime's metadata does (docs/06 §6.2): `name`, `kind`, `size`,
 `alignment`, `stride`, its fields and its type arguments. A name a type has
 no static member of reaches the `Type`'s, so `Int?.self.name` is `"Int?"`.
 
+A type given as an `any Any` is asked for as any value is: `a as? Int.Type`,
+`a is Int.Type` and `case let t as Int.Type` find `Int` and no other type, of
+whichever metatype it was given, a `Type` too; `a as? any Named.Type` finds a
+type that conforms to `Named`, and `a as? Type` any type. Metatypes are types of
+their own: `Int.Type.self` is not `String.Type.self`, nor `Type.self`.
+
 ```sable whole
 protocol Named { }
 open class Animal { }
@@ -4503,7 +4511,7 @@ written into the program as a constant is. A parameter may be an
 | `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the level is a constant, a case of `Level`, as anything else would be worked out more than once (S3511); the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
 | `@serialize(rename: "id")` | type, property, case | How a type that derives `Serializable` or `Deserializable` is written: another name, `skip`, `defaulted`, `renameAll: .SnakeCase` for all of a type's names, and others (docs/06 §6.5) |
 | `@bits(.Ranged(0...100))` | property of a struct that derives `BitPackable` | The precision it is packed with (docs/06 §6.5) |
-| `@sensitive` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it; on a field of a struct that derives `Validatable`, it is in no failure either |
+| `@sensitive`, `@sensitive(as: [DataClassification("Payments", "Card")])` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it, which is told the kinds of data `as:` says; of a property of a parameter, the property's kinds are told where it has any; on a field of a struct that derives `Validatable`, it is in no failure either |
 | `@MainActor` | a type, an extension, a function, a property, a subscript, an operator | Main-executor isolation |
 | `@frozen` | union | Never gains a case: another module may match it without `default` |
 

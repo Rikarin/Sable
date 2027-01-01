@@ -210,6 +210,7 @@ final class GeneratorRequests {
 
             d.common(parts.typeParameters, parts.baseTypes)
             d.attributes(parts.attributes, "d")
+            d.documentation(node, "d")
             for member in parts.members {
                 if let field = FieldDeclarationSyntax.cast(member), GeneratorRequests.isStored(field) {
                     let identifier = BindingPatternSyntax.cast(field.declarator.pattern.node)!.identifier
@@ -232,6 +233,7 @@ final class GeneratorRequests {
                     d.line(["F", name, written, GeneratorRequests.flag(isVar), GeneratorRequests.flag(field.declarator.initializer != none), GeneratorRequests.flag(GeneratorRequests.isPublic(field.modifiers)), d.location(identifier.span), GeneratorRequests.id(typeId),
                         GeneratorRequests.flag(settable)])
                     d.attributes(field.attributes, "f")
+                    d.documentation(member, "f")
                 } else if let unionCase = UnionCaseDeclarationSyntax.cast(member) {
                     var caseSymbol: UnionCaseSymbol? = none
                     if let owner = symbol as? NamedTypeSymbol {
@@ -262,12 +264,14 @@ final class GeneratorRequests {
 
                     d.line(["K", unionCase.identifier.text, "0", "", d.location(unionCase.identifier.span)])
                     d.attributes(unionCase.attributes, "c")
+                    d.documentation(member, "c")
                     for i in 0..<payload.count {
                         d.line(["P", payload[i].nameToken?.text ?? "", payload[i].type.node.text.trimmed(), GeneratorRequests.id(payloadIds[i]), d.location(payload[i].nameToken?.span ?? payload[i].type.node.span)])
                     }
                 } else if let enumCase = EnumCaseDeclarationSyntax.cast(member) {
                     d.line(["K", enumCase.identifier.text, GeneratorRequests.flag(enumCase.value != none), enumCase.value?.node.text.trimmed() ?? "", d.location(enumCase.identifier.span)])
                     d.attributes(enumCase.attributes, "c")
+                    d.documentation(member, "c")
                 }
             }
 
@@ -291,6 +295,7 @@ final class GeneratorRequests {
                 GeneratorRequests.id(thrownId), GeneratorRequests.flag(functionSymbol?.isMutating ?? false), GeneratorRequests.flag(functionSymbol?.isConsuming ?? false)])
             d.common(function.typeParameters, none)
             d.attributes(function.attributes, "d")
+            d.documentation(node, "d")
             d.parameters(GeneratorRequests.parametersOf(function.parameters), functionSymbol)
         }
 
@@ -630,6 +635,14 @@ final class GeneratorDescription {
         return label.text == "_" ? "" : label.text
     }
 
+    /// 'H', a declaration's doc comment, where it has one: 'target' says
+    /// whose, as an attribute's does.
+    fn documentation(_ declaration: SyntaxNode, _ target: String) {
+        if let text = DocComment.text(before: declaration) {
+            line(["H", target, text])
+        }
+    }
+
     fn parameters(_ parameters: ParameterSyntax[], _ function: FunctionSymbol?) {
         for i in 0..<parameters.count {
             let parameter = parameters[i]
@@ -720,18 +733,20 @@ final class GeneratorDescription {
                 declared = true
                 let initSymbol = owner.symbolOf(tree, member) as? FunctionSymbol
                 self.member("init", "init", initSymbol, initializer.modifiers, GeneratorRequests.isPublic(initializer.modifiers), initSymbol?.isAsync ?? false, initSymbol?.thrownType != none, initializer.attributes, initializer.initKeyword.span)
+                documentation(member, "m")
                 parameters(GeneratorRequests.parametersOf(initializer.parameters), initSymbol)
                 line(["ME"])
             } else if let method = FunctionDeclarationSyntax.cast(member) {
                 let methodSymbol = owner.symbolOf(tree, member) as? FunctionSymbol
                 self.member("fn", method.identifier.text, methodSymbol, method.modifiers, GeneratorRequests.isPublic(method.modifiers), GeneratorRequests.isAsync(method), method.throwsSpec != none,
                     method.attributes, method.identifier.span)
+                documentation(member, "m")
                 parameters(GeneratorRequests.parametersOf(method.parameters), methodSymbol)
                 line(["ME"])
             } else if let field = FieldDeclarationSyntax.cast(member), let binding = BindingPatternSyntax.cast(field.declarator.pattern.node) {
-                property(type, binding.identifier, field.letOrVarKeyword?.kind == SableKind.VarKeyword.raw ? "var" : "let", field.modifiers, field.attributes, field.accessors != none)
+                property(type, binding.identifier, field.letOrVarKeyword?.kind == SableKind.VarKeyword.raw ? "var" : "let", member, field.modifiers, field.attributes, field.accessors != none)
             } else if let constant = ConstDeclarationSyntax.cast(member) {
-                property(type, constant.identifier, "const", constant.modifiers, constant.attributes, false)
+                property(type, constant.identifier, "const", member, constant.modifiers, constant.attributes, false)
             }
         }
 
@@ -785,7 +800,7 @@ final class GeneratorDescription {
 
     /// A property a type declares, stored or computed, static or not (#1409):
     /// 'M' as a requirement's is, and whether it is computed.
-    fn property(_ type: NamedTypeSymbol?, _ identifier: SyntaxToken, _ keyword: String, _ modifiers: SyntaxTokenList, _ written: SyntaxList<AttributeSyntax>, _ computed: Bool) {
+    fn property(_ type: NamedTypeSymbol?, _ identifier: SyntaxToken, _ keyword: String, _ declaration: SyntaxNode, _ modifiers: SyntaxTokenList, _ written: SyntaxList<AttributeSyntax>, _ computed: Bool) {
         var symbol: FieldSymbol? = none
         for each in type?.members(named: identifier.name) ?? [] {
             if let field = each as? FieldSymbol, field.containingSymbol is NamedTypeSymbol {
@@ -799,6 +814,7 @@ final class GeneratorDescription {
             GeneratorRequests.flag(symbol?.isAsyncGetter ?? false), "0", GeneratorRequests.id(types.add(symbol?.type)), location(identifier.span),
             "0", "-1", GeneratorRequests.flag(settable), "", GeneratorRequests.flag(symbol?.isComputed ?? computed), GeneratorRequests.flag(GeneratorRequests.isPackage(symbol))])
         attributes(written, "m")
+        documentation(declaration, "m")
         line(["ME"])
     }
 
@@ -920,10 +936,19 @@ final class GeneratorDescription {
     }
 
     /// The attributes written on a requirement of any kind: a method, an
-    /// initializer, an operator, a subscript, a property or an associated type.
+    /// initializer, an operator, a subscript, a property or an associated
+    /// type; and its doc comment.
     fn writtenAttributes(_ requirement: Symbol) {
         guard let declared = requirement.declarations.first else {
             return
+        }
+
+        // The standard library's are read from its symbols, or its files,
+        // which alone have its comments.
+        defer {
+            if !CoreLibrary.isStandardLibrary(requirement.containingModule?.name) {
+                documentation(declared, "m")
+            }
         }
 
         if let function = FunctionDeclarationSyntax.cast(declared) {

@@ -725,7 +725,10 @@ public struct FilePath {
 
     /// The path from the root: as it is when absolute, else inside the
     /// working directory, lexically — `..` and links are left as they are.
-    /// `.NotFound` where there is no working directory
+    /// On Windows a path relative to a drive (`C:a`) is inside the working
+    /// directory where that is on the drive, and else inside the one the
+    /// program has on the drive, which is its root unless it was told
+    /// another. `.NotFound` where there is no working directory
     /// (`Environment.currentDirectory`) for a relative path to start from.
     public fn absolute() throws(IoError) -> FilePath {
         if isAbsolute {
@@ -737,21 +740,44 @@ public struct FilePath {
             throw .NotFound(path: Path.text(self))
         }
 
+        #if os(windows)
+        if prefixKind == .Disk {
+            return insideDrive(FilePath(directory, style: style))
+        }
+        #endif
+
         return FilePath(directory, style: style).appending(self)
     }
+
+    #if os(windows)
+    // This path, relative to a drive, from the drive's root on, as
+    // GetFullPathNameW has it: the working directory of a drive that is not
+    // the program's own is a variable, '=D:'.
+    fn insideDrive(_ working: FilePath) -> FilePath {
+        let letter = piece(0, 1).string!.uppercased()
+        var directory = working
+        let isVerbatim = working.prefixKind == .VerbatimDisk
+        if !isVerbatim && working.prefixKind != .Disk || working.piece(isVerbatim ? 4 : 0, isVerbatim ? 5 : 1).string!.uppercased() != letter {
+            directory = FilePath(Runtime.environment("=\(letter):") ?? "\(letter):\\", style: style)
+        }
+
+        return bytes.count == 2 ? directory : directory.appending(withoutPrefix(bytes[2...].toArray()))
+    }
+    #endif
 
     /// The path as the system resolves it: absolute, with every link and
     /// every `.` and `..` resolved (realpath, or a handle's final path on
     /// Windows). It must be there. On Windows it is written as any other
     /// path is, `C:\a` or `\\server\share\a`, and with the `\\?\` the
     /// system gives only where it has to be (`withoutVerbatimPrefix()`).
+    /// `.InvalidInput` for one with a NUL in it, which names nothing.
     ///
     /// ```sable
     /// let here = try! FilePath(".").canonical()
     /// assert(here.isAbsolute)
     /// ```
     public fn canonical() throws(IoError) -> FilePath {
-        let resolved = Runtime.fileCanonical(systemString)
+        let resolved = Runtime.fileCanonical(try given())
         if resolved.isEmpty {
             throw .lastFileError(.fromUtf8Lossy(bytes))
         }

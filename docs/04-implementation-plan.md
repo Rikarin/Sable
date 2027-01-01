@@ -3850,13 +3850,17 @@ in the program and write nothing to it (#1174, #1187):
   its `"name"` and the `"expression"` that is it, to ask for its own by. An
   expression is made of variables, stored fields (`self`'s by name alone too),
   subscripts of arrays, slices and dictionaries, `count` and `isEmpty`,
-  `?.`, `!`, `??`, literals, and arithmetic, comparison and logic, which do as
+  `a?[i]`, `?.`, `!`, `??`, literals (numbers in each base, characters, strings
+  on one line, raw ones too), and arithmetic, comparison and logic, which do as
   Sable's do: two types do not mix, and what would trap is an error. What
   would need the program's code (a call, a computed property, an `==` of its
   own), and what is not there to read (a local before its declaration, `none`
   unwrapped, a key past a dictionary's first 4,096 entries), is
   `{"expression", "error"}`, which says why. `p` reads the same expressions,
-  for a person, and hands on to lldb's C what it cannot read.
+  for a person, and hands on to lldb's C what it cannot read, and what names a
+  result or a register of lldb's (`$0`, `$rip`). lldb's options come before a
+  `--`, `p -f x -- size`, and a format by itself, `p /x size`: without one of
+  these a `-` is a minus.
 - `sable-async [--json]`: the calls of async functions the thread is in
   (below).
 

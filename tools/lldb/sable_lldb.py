@@ -2388,7 +2388,7 @@ def break_command(debugger, command, result, internal_dict):
         _break(debugger, command, result)
         return
     try:
-        _parsed(match.group(2))
+        _shallow(lambda: _parsed(match.group(2)))
     except SableExpressionError as error:
         result.SetError("error: no breakpoint is set, as its condition cannot be read, '%s': %s" % (match.group(2), error))
         return
@@ -2434,12 +2434,13 @@ def _break(debugger, command, result):
 # ('line.from.x', 'pair.0', a class's, a union case's), subscripts of a list,
 # a slice, an inline array or a dictionary ('numbers[1]', 'ages["ann"]'),
 # '.count' and '.isEmpty' of those and of a string, optionals ('a?.b', 'a!',
-# 'a ?? b', 'a == none'), literals, and arithmetic and comparison as Sable
+# 'a?[i]', 'a ?? b', 'a == none'), literals, and arithmetic and comparison as Sable
 # does them: both sides of one type, a literal taking the other side's, a
 # result out of its type's range an error, as it would trap, '/' and '%'
 # truncating toward zero. What it cannot read (a call, a cast, lldb's own
-# '/x' or options) goes to lldb's 'dwim-print', as C. 'sable-expr' is the
-# same command by its own name.
+# '/x' or options, which end with a '--'), and what names a result or a
+# register of lldb's ('$0', '$rip'), goes to lldb's 'dwim-print', as C.
+# 'sable-expr' is the same command by its own name.
 #
 # 'sable-eval' reads the same expressions for a program, such as an editor's
 # debugger: it answers in JSON, and hands nothing on. Neither runs any code
@@ -2451,11 +2452,13 @@ class SableExpressionError(Exception):
 
 
 _TOKEN = re.compile(r"""\s*(?:
-    (?P<number>0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?)
+    (?P<number>0[xX][0-9a-fA-F][0-9a-fA-F_]*(?:(?:\.[0-9a-fA-F][0-9a-fA-F_]*)?[pP][+-]?[0-9][0-9_]*)?
+        |0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)
   | (?P<string>"(?:[^"\\]|\\.)*")
+  | (?P<raw>(?P<hashes>\#+)"(?!""(?!(?P=hashes)))(?:(?!"(?P=hashes)).)*"(?P=hashes))
   | (?P<char>'(?:[^'\\]|\\u\{[0-9a-fA-F]+\}|\\.)')
   | (?P<name>[^\W\d]\w*|\$\w+)
-  | (?P<op>===|!==|==|!=|<=|>=|&&|\|\||<<|>>|&\+|&-|&\*|\?\?|\?\.|[-+*/%<>!()\[\].,&|^~])
+  | (?P<op>===|!==|==|!=|<=|>=|&&|\|\||<<|>>|&\+|&-|&\*|\?\?|\?\.|\?\[|[-+*/%<>!()\[\].,&|^~])
 )""", re.VERBOSE)
 
 # Loosest first (spec/SYNTAX.md, "Expressions and operators").
@@ -2532,8 +2535,26 @@ def _unescaped(text):
     return re.sub(r"(?s)\\(?:u\{([0-9a-fA-F]{1,8})\}|(.))", one, text)
 
 
+def _number(text):
+    """What a number literal's text stands for: an int, or a float."""
+    digits = text.replace("_", "").lower()
+    base = {"0x": 16, "0b": 2, "0o": 8}.get(digits[:2], 10)
+    if base == 16 and "p" in digits or base == 10 and re.search("[.e]", digits):
+        try:
+            value = float.fromhex(digits) if base == 16 else float(digits)
+        except OverflowError:
+            value = float("inf")
+        if math.isinf(value):
+            raise SableExpressionError("%s is too large for an F64" % text)
+        return value
+    # Python refuses a decimal one of some thousand digits, which is none of Sable's either.
+    if base == 10 and len(digits.lstrip("0")) > 39 or int(digits, 0 if base != 10 else 10) >> 128:
+        raise SableExpressionError("%s is too large for an integer" % (text if len(text) <= 50 else text[:50] + "..."))
+    return int(digits, 0 if base != 10 else 10)
+
+
 class _Parser(object):
-    """Expressions as trees: ('name', n), ('literal', v), ('member', e, n), ('chain', e, n), ('force', e), ('index', e, i), ('unary', op, e), ('binary', op, a, b)."""
+    """Expressions as trees: ('name', n), ('literal', v), ('member', e, n), ('chain', e, n), ('force', e), ('index', e, i), ('chainindex', e, i), ('unary', op, e), ('binary', op, a, b)."""
 
     def __init__(self, text):
         self.tokens = _tokens(text)
@@ -2561,7 +2582,8 @@ class _Parser(object):
         left = self.binary(level + 1)
         while self.peek()[0] == "op" and self.peek()[1] in _BINARY[level]:
             op = self.take()[1]
-            left = ("binary", op, left, self.binary(level + 1))
+            # 'a ?? b ?? c' is 'a ?? (b ?? c)'; every other groups from the left.
+            left = ("binary", op, left, self.binary(level if op == "??" else level + 1))
         return left
 
     def unary(self):
@@ -2571,7 +2593,7 @@ class _Parser(object):
 
     def postfix(self):
         tree = self.primary()
-        while self.peek()[0] == "op" and self.peek()[1] in (".", "[", "!", "?."):
+        while self.peek()[0] == "op" and self.peek()[1] in (".", "[", "!", "?.", "?["):
             op = self.take()[1]
             if op in (".", "?."):
                 kind, text = self.take()
@@ -2586,21 +2608,19 @@ class _Parser(object):
             elif op == "!":
                 tree = ("force", tree)
             else:
-                tree = ("index", tree, self.binary(0))
+                tree = ("index" if op == "[" else "chainindex", tree, self.binary(0))
                 self.take("]")
         return tree
 
     def primary(self):
         kind, text = self.take()
         if kind == "number":
-            digits = text.replace("_", "")
-            if digits[:2] in ("0x", "0X"):
-                return ("literal", _Number(int(digits, 16)))
-            if digits[:2] in ("0b", "0B"):
-                return ("literal", _Number(int(digits[2:], 2)))
-            return ("literal", _Number(float(digits) if "." in digits or "e" in digits or "E" in digits else int(digits)))
+            return ("literal", _Number(_number(text)))
         if kind == "string":
             return ("literal", _unescaped(text[1:-1]))
+        if kind == "raw":
+            hashes = text.index('"')
+            return ("literal", text[hashes + 1:-hashes - 1])
         if kind == "char":
             return ("literal", _Char(_unescaped(text[1:-1])))
         if kind == "name":
@@ -2800,7 +2820,7 @@ def _child(value, name, shown):
         raise SableExpressionError("%s, a String, has no '%s' that can be read here" % (shown, name))
     if not isinstance(value, lldb.SBValue):
         raise SableExpressionError("%s has no field '%s'" % (shown, name))
-    if re.match(r"^\$\d+$", name):
+    if re.match(r"^\$\d{1,9}$", name):
         # The child of that number, for one no field's name reaches.
         index = int(name[1:])
         if index >= value.GetNumChildren():
@@ -3024,8 +3044,8 @@ def _text(tree):
         return "%s%s%s" % (_operand(tree[1]), "." if kind == "member" else "?.", tree[2])
     if kind == "force":
         return "%s!" % _operand(tree[1])
-    if kind == "index":
-        return "%s[%s]" % (_operand(tree[1]), _text(tree[2]))
+    if kind in ("index", "chainindex"):
+        return "%s%s%s]" % (_operand(tree[1]), "[" if kind == "index" else "?[", _text(tree[2]))
     if kind == "unary":
         return "%s%s" % (tree[1], _operand(tree[2]) if tree[2][0] == "binary" else _text(tree[2]))
     return "%s %s %s" % tuple(_operand(t) if isinstance(t, tuple) and t[0] == "binary" else _text(t) if isinstance(t, tuple) else t for t in (tree[2], tree[1], tree[3]))
@@ -3045,7 +3065,18 @@ def _shown_literal(value):
         return "'\"'" if value.value == '"' else "'\\''" if value.value == "'" else "'%s'" % _quote(value.value)[1:-1]
     if isinstance(value, str):
         return _quote(value)
-    return repr(value.value) if isinstance(value.value, float) else str(value.value)
+    return _shown_float(value) if isinstance(value.value, float) else str(value.value)
+
+
+def _shown_float(number):
+    """A float as Sable writes it: with the fewest digits that are it in its type, '0.1' for the F32 nearest to that."""
+    value = number.value
+    if number.type not in (None, "F64") and math.isfinite(value):
+        for digits in range(9):
+            shorter = float("%.*e" % (digits, value))
+            if _fitted(shorter, number.type, "").value == value:
+                return repr(shorter)
+    return repr(value)
 
 
 class _FrameScope(object):
@@ -3197,15 +3228,12 @@ def evaluate(scope, tree):
         if value is not None:
             return value
         return _child(evaluate(scope, tree[1]), tree[2], _operand(tree[1]))
-    if kind == "chain":
-        base = evaluate(scope, tree[1])
-        held = _held(base, _operand(tree[1]))
-        if held is None:
+    if kind in ("chain", "chainindex"):
+        held = _held(evaluate(scope, tree[1]), _operand(tree[1]))
+        if held is None or isinstance(held, _None):
             return _None()
-        found = _child(held, tree[2], _operand(tree[1]))
-        if isinstance(found, _Optional) or isinstance(found, lldb.SBValue) and _is_optional(_known(found, _text(tree))):
-            return found
-        return _Optional(_type_of(found) + "?", found)
+        found = _child(held, tree[2], _operand(tree[1])) if kind == "chain" else _subscript(held, _scalar(evaluate(scope, tree[2]), _text(tree[2])), _operand(tree[1]))
+        return found if _is_an_optional(found, _text(tree)) else _Optional(_type_of(found) + "?", found)
     if kind == "force":
         base = evaluate(scope, tree[1])
         held = _held(base, _operand(tree[1]))
@@ -3244,11 +3272,22 @@ def evaluate(scope, tree):
         return value
     if op == "??":
         base = evaluate(scope, tree[2])
-        if not isinstance(base, (_None, _Optional)) and not (isinstance(base, lldb.SBValue) and _is_optional(_known(base, _text(tree[2])))):
+        if not _is_an_optional(base, _text(tree[2])):
             raise SableExpressionError("'??' takes an optional: %s" % _text(tree))
         held = None if isinstance(base, _None) else _held(base, _text(tree[2]))
-        return held if held is not None else evaluate(scope, tree[3])
+        if held is None:
+            return evaluate(scope, tree[3])
+        try:
+            # With an optional on the right, it is one.
+            return base if _is_an_optional(evaluate(scope, tree[3]), _text(tree[3])) else held
+        except SableExpressionError:
+            return held
     return _operate(op, _scalar(evaluate(scope, tree[2]), _text(tree[2])), _scalar(evaluate(scope, tree[3]), _text(tree[3])), _text(tree))
+
+
+def _is_an_optional(value, shown):
+    """Whether what an expression came to is an optional: one of the program's, or one made here."""
+    return isinstance(value, (_None, _Optional)) or isinstance(value, lldb.SBValue) and _is_optional(_known(value, shown))
 
 
 def _result(scope, tree):
@@ -3298,11 +3337,28 @@ def _shown(value, text):
 
 
 def _parsed(text):
-    """An expression's tree, however deep it nests."""
+    """An expression's tree."""
+    return _Parser(text).parse()
+
+
+def _shallow(work):
+    """What the work on an expression comes to; an error for one that nests too deep to read, evaluate or write, as a sum of some thousand terms does."""
     try:
-        return _Parser(text).parse()
+        return work()
     except RecursionError:
         raise SableExpressionError("the expression nests too deep")
+
+
+def _names(tree):
+    """The names an expression reads that are no field's."""
+    left, names = [tree], []
+    while left:
+        tree = left.pop()
+        if tree[0] == "name":
+            names.append(tree[1])
+        elif tree[0] != "literal":
+            left += [part for part in tree[1:] if isinstance(part, tuple)]
+    return names
 
 
 def expression_command(debugger, command, result, internal_dict):
@@ -3310,18 +3366,21 @@ def expression_command(debugger, command, result, internal_dict):
     text = command.strip()
     frame = debugger.GetSelectedTarget().GetProcess().GetSelectedThread().GetSelectedFrame()
     tree = None
-    if text and not text.startswith(("/", "-")) and frame.IsValid():
+    # lldb's own options end with a '--': '-f x -- value', where '-value' is an expression.
+    if text and not text.startswith("/") and not re.match(r"-.*\s--(\s|$)", text, re.DOTALL) and frame.IsValid():
         try:
-            tree = _parsed(text)
+            tree = _shallow(lambda: _parsed(text))
         except SableExpressionError:
             tree = None
-    if tree is None:
+    # A result of lldb's, '$0', or a register, '$rip'.
+    if tree is None or any(name.startswith("$") and not frame.FindVariable(name).IsValid() for name in _names(tree)):
         interpreter = debugger.GetCommandInterpreter()
         forwarded = "dwim-print" if interpreter.CommandExists("dwim-print") else "expression --"
-        interpreter.HandleCommand("%s %s" % (forwarded, command), result)
+        # A format is part of lldb's command: 'dwim-print/x value'.
+        interpreter.HandleCommand("%s%s%s" % (forwarded, "" if text.startswith("/") else " ", text), result)
         return
     try:
-        result.AppendMessage(_shown(_result(_FrameScope(frame), tree), text))
+        result.AppendMessage(_shallow(lambda: _shown(_result(_FrameScope(frame), tree), text)))
         result.SetStatus(lldb.eReturnStatusSuccessFinishResult)
     except SableExpressionError as error:
         result.SetError("error: %s" % error)
@@ -3387,11 +3446,20 @@ def _options(command, flags):
     """A command's options, '--start 5', before what they are of: a number for each of the flags, and the rest."""
     values, rest = dict(flags), command.strip()
     while True:
-        match = re.match(r"^--([a-z]+)[ =](\d+)(?:\s+|$)", rest)
+        match = re.match(r"^--([a-z]+)[ =]([0-9]{1,9})(?:\s+|$)", rest)
         if match is None or match.group(1) not in values:
             return values, rest
         values[match.group(1)] = int(match.group(2))
         rest = rest[match.end():]
+
+
+def _evaluated(scope, text, start, count):
+    """What 'sable-eval' answers for an expression that has a value."""
+    tree = _parsed(text)
+    value = _result(scope, tree)
+    answer = _json_value(value, text)
+    answer["children"] = _json_children(value, tree, start, count)
+    return answer
 
 
 def eval_command(debugger, command, exe_ctx, result, internal_dict):
@@ -3412,10 +3480,7 @@ def eval_command(debugger, command, exe_ctx, result, internal_dict):
         if not frame.IsValid():
             raise SableExpressionError("the program is not stopped in a frame")
         scope = _FrameScope(frame) if options["call"] < 0 else _call_scope(frame, options["call"])
-        tree = _parsed(text)
-        value = _result(scope, tree)
-        answer = _json_value(value, text)
-        answer["children"] = _json_children(value, tree, options["start"], options["count"])
+        answer = _shallow(lambda: _evaluated(scope, text, options["start"], options["count"]))
     except SableExpressionError as error:
         answer = {"expression": text, "error": str(error)}
     result.AppendMessage(json.dumps(answer))
@@ -3449,13 +3514,13 @@ def _condition_holds(place, frame, stream):
     condition = place.GetCondition() or ""
     text = condition[len(SABLE_CONDITION):] if condition.startswith(SABLE_CONDITION) else condition
     try:
-        tree = _parsed(text)
+        tree = _shallow(lambda: _parsed(text))
     except SableExpressionError as error:
         if text != condition:
             stream.Print("stopped at a condition that cannot be read, '%s': %s\n" % (text, error))
         return True
     try:
-        value = _scalar(_result(_FrameScope(frame), tree), text)
+        value = _shallow(lambda: _scalar(_result(_FrameScope(frame), tree), text))
         if not isinstance(value, bool):
             raise SableExpressionError("it is no Bool")
     except SableExpressionError as error:

@@ -2770,7 +2770,7 @@ switch exitCode {                  // an Int?
  11  a | b
  12  a && b
  13  a || b
- 14  a ?? b
+ 14  a ?? b                                          — right associative
  15  a ? b : c
  16  try a   try? a   try! a
  17  a = b   a += b   (and all compound assignments)   — right associative
@@ -2793,6 +2793,10 @@ is enough for `try f() + g()`, for `try f() == 0 ? a : b` and for
 its own (S3034).
 
 `&&`, `||` and `??` short-circuit. `===` is reference identity (Tier 2 only); either side may be an optional reference, and `none` is identical only to `none`.
+
+`??` groups from the right: `a ?? b ?? 0` is `a ?? (b ?? 0)`, so each but the
+last is an optional. `? :` does too. Arithmetic, shifts, the operators on bits,
+`&&` and `||` group from the left.
 
 `&+`, `&-` and `&*` are the wrapping operators: a fixed-width integer's sum,
 difference and product with the low bits kept, never trapping (where `+`,

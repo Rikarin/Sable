@@ -5797,7 +5797,9 @@ provider.withScope { scope in
   and `@container` write a key as the attribute writes it
   (`@keyed(Region.West)`), and a container
   compares keys by that text: a key is written as it is named where the
-  container is. A service is kept as an `any Any` and given as the type
+  container is. Its `@keyed(AnyKey())` answers as the collection's does, one
+  singleton for each key, and as its `resolve` never throws or waits, what
+  makes it may do neither (S3232). A service is kept as an `any Any` and given as the type
   asked for, so one that only the running program knows is a service like
   any other: `resolve(type)`.
 - **Open generics.** `addScoped(open: Repository.self, SqlRepository.self)`

@@ -1,0 +1,222 @@
+module AnyKeyTests
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Testing
+
+// What was let go, in order.
+@immutable
+final class Ends {
+    let all: Mutex<Int[]> = Mutex([])
+    init() { }
+
+    fn add(_ number: Int) {
+        all.withLock { (all: inout Int[]) in all.append(number) }
+    }
+
+    var seen: Int[] => all.withLock { $0 }
+}
+
+// One for the whole program, for each key.
+@immutable
+final class Store: Disposable {
+    let number: Int
+    let ends: Ends
+
+    init(_ number: Int, _ ends: Ends) {
+        self.number = number
+        self.ends = ends
+    }
+
+    fn dispose() { ends.add(number) }
+}
+
+// One for a scope, for each key.
+final class Visit: Disposable {
+    let number: Int
+    let ends: Ends
+
+    init(_ number: Int, _ ends: Ends) {
+        self.number = number
+        self.ends = ends
+    }
+
+    fn dispose() { ends.add(number) }
+}
+
+final class Fresh {
+    init() { }
+}
+
+// An open generic's.
+@injectable(.Scoped, key: AnyKey())
+final class Box<T> {
+    init() { }
+}
+
+// Each way a parameter asks by a key.
+@injectable(.Scoped)
+final class Asks {
+    let one: Store
+    let same: Store
+    let other: Store
+    let own: Store
+    let any: Store
+    let optional: Store?
+    let all: Store[]
+    let later: () -> Visit
+    let lazily: LazyService<Visit>
+    let shared: Lazy<Store>
+    let box: Box<Int>
+
+    init(@keyed("a") one: Store, @keyed("a") same: Store, @keyed("b") other: Store, @keyed("own") own: Store, @keyed(AnyKey()) any: Store, @keyed("a") optional: Store?, @keyed("a") all: Store[], @keyed("v") later: @escaping () -> Visit, @keyed("v") lazily: LazyService<Visit>, @keyed("a") shared: Lazy<Store>, @keyed("x") box: Box<Int>) {
+        self.one = one
+        self.same = same
+        self.other = other
+        self.own = own
+        self.any = any
+        self.optional = optional
+        self.all = all
+        self.later = later
+        self.lazily = lazily
+        self.shared = shared
+        self.box = box
+    }
+}
+
+@container
+struct Keyed {
+    let ends: Ends
+    let count: Atomic<Int>
+
+    init(_ ends: Ends) {
+        self.ends = ends
+        count = Atomic(0)
+    }
+
+    @keyed(AnyKey())
+    @singleton
+    fn store() -> Store { return Store(count.add(1), ends) }
+
+    @keyed("own")
+    @singleton
+    fn owned() -> Store { return Store(100, ends) }
+
+    @keyed(AnyKey())
+    @scoped
+    fn visit() -> Visit { return Visit(count.add(1), ends) }
+
+    @keyed(AnyKey())
+    @transient
+    fn fresh() -> Fresh { return Fresh() }
+}
+
+/// A registration with AnyKey answers each key that has none of its own, once
+/// for each, as a collection's does (#6803).
+@test
+fn aContainersAnyKeyAnswersEachKeyAsACollectionsDoes() throws {
+    let provider = Keyed.build(Keyed(Ends()))
+    let first = provider.find(Store.self, key: "x")!
+    expect(provider.find(Store.self, key: "x")! === first)
+    expect(provider.find(Store.self, key: "y")! !== first)
+    expect(provider.find(Store.self, key: 1)! !== provider.find(Store.self, key: "1")!)
+    assertEqual(provider.find(Store.self, key: "own")!.number, 100)
+    expect(provider.find(Fresh.self, key: "x")! !== provider.find(Fresh.self, key: "x")!)
+    provider.withScope { scope in
+        expect(scope.find(Store.self, key: "x")! === first)
+        let visit = scope.find(Visit.self, key: "x")!
+        expect(scope.find(Visit.self, key: "x")! === visit)
+        expect(scope.find(Visit.self, key: "y")! !== visit)
+    }
+
+    var services = ServiceCollection()
+    services.add(Keyed(Ends()))
+    let same = try services.build()
+    let theirs = try same.resolve(Store.self, key: "x")
+    expect(try same.resolve(Store.self, key: "x") === theirs)
+    expect(try same.resolve(Store.self, key: "y") !== theirs)
+    assertEqual(try same.resolve(Store.self, key: "own").number, 100)
+    expect(try same.resolve(Fresh.self, key: "x") !== same.resolve(Fresh.self, key: "x"))
+    try same.withScope { scope in
+        let visit = try scope.resolve(Visit.self, key: "x")
+        expect(try scope.resolve(Visit.self, key: "x") === visit)
+        expect(try scope.resolve(Visit.self, key: "y") !== visit)
+    }
+}
+
+/// A parameter that asks by a key is given it, each way one may ask.
+@test
+fn aParameterIsGivenWhatAnyKeyAnswers() throws {
+    let provider = Keyed.build(Keyed(Ends()))
+    provider.withScope { scope in
+        let asks = scope.resolve(Asks.self)
+        check(asks)
+        expect(asks.one === provider.find(Store.self, key: "a")!)
+        expect(asks.any === provider.find(Store.self, key: AnyKey())!)
+        expect(asks.later() === scope.find(Visit.self, key: "v")!)
+        expect(asks.box === scope.find(Box<Int>.self, key: "x")!)
+    }
+
+    var services = ServiceCollection()
+    services.add(Keyed(Ends()))
+    try (try services.build()).withScope { scope in check(try scope.resolve(Asks.self)) }
+}
+
+fn check(_ asks: Asks) {
+    expect(asks.one === asks.same)
+    expect(asks.one !== asks.other)
+    expect(asks.any !== asks.one)
+    assertEqual(asks.own.number, 100)
+    expect((asks.optional!) === asks.one)
+    assertEqual(asks.all.count, 1)
+    expect(asks.all[0] === asks.one)
+    expect(asks.later() === asks.lazily.value)
+    expect(asks.shared.value === asks.one)
+}
+
+/// Each is let go with what holds it, the last made first.
+@test
+fn whatAnyKeyAnsweredIsDisposed() {
+    let ends = Ends()
+    let provider = Keyed.build(Keyed(ends))
+    _ = provider.find(Store.self, key: "a")
+    provider.withScope { scope in
+        for key in ["a", "b", "a", "c"] {
+            _ = scope.find(Visit.self, key: key)
+        }
+    }
+
+    assertEqual(ends.seen, [3, 2, 1])
+    _ = provider.find(Store.self, key: "b")
+    provider.dispose()
+    assertEqual(ends.seen, [3, 2, 1, 4, 0])
+}
+
+/// What only a scope gives is not the provider's, whatever the key.
+@test
+fn aProviderDoesNotGiveAScopedOneOfAnyKey() {
+    let provider = Keyed.build(Keyed(Ends()))
+    expectPanic("Visit (AnyKey()) is scoped: ask a scope for it, not the provider") { _ = provider.find(Visit.self, key: "x") }
+}
+
+/// Asked for by many tasks at once, it is one for each key.
+@test
+async fn aSingletonOfAnyKeyIsMadeOnceForEachKey() {
+    let provider = Keyed.build(Keyed(Ends()))
+    let numbers = await withTaskGroup(of: Int.self) { group in
+        for i in 0..<40 {
+            group.spawn { provider.find(Store.self, key: i % 4)!.number }
+        }
+
+        var all: Int[] = []
+        while let number = await group.next() {
+            if !all.contains(number) {
+                all.append(number)
+            }
+        }
+
+        return all
+    }
+
+    assertEqual(numbers.sorted().toArray(), [0, 1, 2, 3])
+}

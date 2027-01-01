@@ -32,7 +32,7 @@ public final class Configuration: Sendable {
     let versions: Watch<Int>
 
     // Told after each change, until they say they are gone.
-    let listeners: Mutex<ConfigurationListener[]>
+    let listeners: Mutex<ConfigurationListeners>
 
     // One reload at a time.
     let reloading: AsyncMutex
@@ -42,8 +42,7 @@ public final class Configuration: Sendable {
         self.providers = providers
         held = Mutex(.of(loaded, from: providers, version: 0))
         versions = Watch(0)
-        let empty: ConfigurationListener[] = []
-        listeners = Mutex(empty)
+        listeners = Mutex(ConfigurationListeners())
         reloading = AsyncMutex()
         refused = Mutex(none)
     }
@@ -166,11 +165,11 @@ public final class Configuration: Sendable {
 
     // The listener added: run after each change, until it says it is gone.
     fn listen(_ listener: ConfigurationListener) {
-        listeners.withLock { $0.append(listener) }
+        listeners.withLock { $0.add(listener) }
     }
 
     fn tellListeners() async {
-        let all = listeners.withLock { (all: inout ConfigurationListener[]) in all }
+        let all = listeners.withLock { $0.all }
         var gone = 0
         for listener in all {
             if !(await listener.tell()) {
@@ -180,9 +179,7 @@ public final class Configuration: Sendable {
 
         // Those gone alone: others may have been added meanwhile.
         if gone > 0 {
-            listeners.withLock { (all: inout ConfigurationListener[]) in
-                all.removeAll(where: { !$0.isHeld })
-            }
+            listeners.withLock { $0.removeGone() }
         }
     }
 
@@ -410,6 +407,29 @@ final class ConfigurationListener {
     }
 
     var isHeld: Bool => held()
+}
+
+// Those there are, and maybe some that are gone: no more than there were the
+// last time they were looked through, so that one added and let go of again
+// and again takes no more room.
+struct ConfigurationListeners: Sendable {
+    var all: ConfigurationListener[] = []
+
+    // How many there may be before those gone are taken out.
+    var room: Int = 16
+
+    mutating fn add(_ listener: ConfigurationListener) {
+        if all.count >= room {
+            removeGone()
+        }
+
+        all.append(listener)
+    }
+
+    mutating fn removeGone() {
+        all.removeAll(where: { !$0.isHeld })
+        room = all.count < 8 ? 16 : all.count * 2
+    }
 }
 
 extension ConfigurationValues {

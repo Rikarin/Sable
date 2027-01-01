@@ -76,7 +76,8 @@ fn theEncoderWritesRepeatsAndLiterals() {
     expect(RunLength.encode([]) == [128])
     expect(RunLength.encode([7]) == [0, 7, 128])
     expect(RunLength.encode([7, 7]) == [255, 7, 128])
-    expect(RunLength.encode([1, 2, 2, 3]) == [0, 1, 255, 2, 0, 3, 128])
+    expect(RunLength.encode([1, 2, 2, 3]) == [3, 1, 2, 2, 3, 128])
+    expect(RunLength.encode([2, 2, 1, 2, 2, 2, 3]) == [255, 2, 0, 1, 254, 2, 0, 3, 128])
     expect(RunLength.encode(U8[](repeating: 5, count: 128)) == [129, 5, 128])
     expect(RunLength.encode(U8[](repeating: 5, count: 129)) == [129, 5, 0, 5, 128])
     // A literal of 128 at most.
@@ -105,4 +106,53 @@ fn limitsAreKept() throws(CompressionError) {
     expect((try RunLength.decode(packed, limits: DecompressionLimits(maximumLength: 100_000))) == bytes)
     expectThrows(CompressionError.LimitExceeded) { _ = try RunLength.decode(packed, limits: DecompressionLimits(maximumLength: 99_999)) }
     expectThrows(CompressionError.LimitExceeded) { _ = try RunLength.decode(packed, limits: DecompressionLimits(maximumRatio: 10)) }
+}
+
+@test
+fn whatIsEncodedIsNeverMuchLonger() throws {
+    var kinds: U8[][] = []
+    for kind in 0..<8 {
+        for count in [0, 1, 2, 3, 127, 128, 129, 130, 256, 257, 5000] {
+            kinds.append(sample(kind, count))
+        }
+    }
+
+    // A pair after each byte alone, the worst there was; and one right after
+    // a whole literal, and runs of every length between bytes alone.
+    kinds.append((0..<9999).map { U8($0 / 3 % 128 * 2 + ($0 % 3 + 1) / 2) })
+    kinds.append(join((0..<128).map { U8($0) }, [9, 9, 1, 9, 9, 9]))
+    var runs: U8[] = []
+    for length in 1..<300 {
+        runs.append(repeating: U8(length % 251), count: length % 5 + 1)
+    }
+
+    kinds.append(runs)
+    for bytes in kinds {
+        let packed = RunLength.encode(bytes)
+        expect(packed.count <= bytes.count + bytes.count / 128 + 2, "\(bytes.count) bytes to \(packed.count)")
+        expect((try RunLength.decode(packed)) == bytes)
+        let bits = RunLength.encode(bytes, packBits: true)
+        expect(bits == packed[..<packed.count - 1])
+        expect((try RunLength.decode(bits, packBits: true)) == bytes)
+    }
+}
+
+@test
+fn whereTheDataEndsIsSaid() throws {
+    var output = ByteBuffer()
+    output.writeU8(1)
+    // The image's data, its end, and what follows it in a page.
+    let first = try RunLength.decode([1, 7, 8, 0xFE, 9, 128, 0x45, 0x49], into: &output)
+    expect(first == CompressionProgress(consumed: 6, produced: 5, status: .Finished))
+    let second = try RunLength.decode([0, 5], into: &output)
+    expect(second == CompressionProgress(consumed: 2, produced: 1, status: .NeedsInput))
+    expect(output.bytes == [1, 7, 8, 9, 9, 9, 5])
+    // PackBits has no end, and says what is cut short.
+    let bits = try RunLength.decode([128, 0xFE, 7, 128, 0, 6], into: &output, packBits: true)
+    expect(bits == CompressionProgress(consumed: 6, produced: 4, status: .NeedsInput))
+    expect(output.bytes[7...] == [7, 7, 7, 6])
+    expectThrows(CompressionError.Truncated) { _ = try RunLength.decode([128, 2, 7], packBits: true) }
+    expectThrows(CompressionError.LimitExceeded) { _ = try RunLength.decode([128, 0xFE, 7], packBits: true, limits: DecompressionLimits(maximumLength: 2)) }
+    expect(RunLength.encode([4, 4, 4, 4], into: &output) == 3)
+    expect(output.bytes[11...] == [253, 4, 128])
 }

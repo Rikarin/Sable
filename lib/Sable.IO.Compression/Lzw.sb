@@ -33,32 +33,71 @@ public struct Lzw {
     /// }
     /// ```
     public static fn decode(_ bytes: U8[:], earlyChange: Bool = true, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[] {
+        var output = ByteBuffer()
+        try decode(bytes, into: &output, earlyChange: earlyChange, limits: limits)
+        return output.takeBytes()
+    }
+
+    /// The bytes decoded at the buffer's end, to no more than the limits
+    /// allow. `consumed` is where the data ends, after the byte that the
+    /// end-of-data code ends in, and what follows it is not looked at. The
+    /// status is `.Finished` where that code was read, and `.NeedsInput`
+    /// where the bytes ended without one, which more may follow.
+    ///
+    /// ```sable
+    /// var content = Lzw.encode([1, 2, 3])
+    /// let length = content.count
+    /// content.append(contentsOf: [0x45, 0x49])
+    /// var output = ByteBuffer()
+    /// let step = try! Lzw.decode(content, into: &output)
+    /// assert(output.bytes == [1, 2, 3])
+    /// assert(step.consumed == length && step.status == .Finished)
+    /// ```
+    @discardable
+    public static fn decode(_ bytes: U8[:], into output: inout ByteBuffer, earlyChange: Bool = true, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> CompressionProgress {
         var table = LzwTable()
         var state = LzwState()
-        var output: U8[] = []
-        let first = bytes.count < (Int.max - 4097) / 3 ? bytes.count * 3 + 4097 : .max
-        output.append(repeating: 0, count: first < limits.maximumLength ? first : limits.maximumLength)
-        while !(try lzwDecode(bytes, &output, &table, &state, earlyChange: earlyChange, clip: false)) {
+        let begin = output.count
+        var room = bytes.count < (Int.max - 4097) / 3 ? bytes.count * 3 + 4097 : .max
+        while true {
+            // What was made so far stays where it is, and room for more after
+            // it.
+            let before = state.made
+            room = room < limits.maximumLength - before ? room : limits.maximumLength - before
+            var failure: CompressionError? = none
+            var finished = false
+            output.write(uncleared: room) { (target: inout U8[], start: Int) in
+                do {
+                    finished = try lzwDecode(bytes, &target[begin...], &table, &state, earlyChange: earlyChange, clip: false)
+                } catch {
+                    failure = error
+                }
+
+                return state.made - before
+            }
+
+            if let problem = failure {
+                throw problem
+            }
+
+            if finished {
+                break
+            }
+
             // A string that does not fit: room for it, and for as many again.
             let wanted = state.made + state.pending
             if !limits.allows(written: wanted, read: bytes.count) {
                 throw .LimitExceeded
             }
 
-            var grown = output.count * 2 > wanted ? output.count * 2 : wanted
-            if grown > limits.maximumLength {
-                grown = limits.maximumLength
-            }
-
-            output.append(repeating: 0, count: grown - output.count)
+            room = state.made > state.pending ? state.made : state.pending
         }
 
-        if !limits.allows(written: state.made, read: bytes.count) {
+        if !limits.allows(written: state.made, read: state.consumed) {
             throw .LimitExceeded
         }
 
-        output.removeLast(output.count - state.made)
-        return output
+        return CompressionProgress(consumed: state.consumed, produced: state.made, status: state.ended ? .Finished : .NeedsInput)
     }
 
     /// The bytes decoded into the output, as much of them as it holds: how
@@ -93,14 +132,33 @@ public struct Lzw {
     /// assert(Lzw.encode([]) == [0x80, 0x40, 0x40])
     /// ```
     public static fn encode(_ bytes: U8[:], earlyChange: Bool = true) -> U8[] {
+        var output = ByteBuffer()
+        encode(bytes, into: &output, earlyChange: earlyChange)
+        return output.takeBytes()
+    }
+
+    /// The bytes encoded at the buffer's end, as `encode(_:earlyChange:)`
+    /// encodes them: to how many.
+    ///
+    /// ```sable
+    /// var output = ByteBuffer()
+    /// for strip in [[1, 1, 1], [2, 3]] as U8[][] {
+    ///     let count = Lzw.encode(strip, into: &output)
+    ///     assert(try! Lzw.decode(output.bytes[(output.count - count)...]) == strip)
+    /// }
+    /// ```
+    @discardable
+    public static fn encode(_ bytes: U8[:], into output: inout ByteBuffer, earlyChange: Bool = true) -> Int {
+        let before = output.count
         var writer = LzwCodeWriter()
-        writer.output.reserveCapacity(bytes.count / 2 + 8)
+        output.reserveCapacity(before + bytes.count / 2 + 8)
         let early = earlyChange ? 1 : 0
         var width = 9
-        writer.put(256, width)
+        writer.put(256, width, into: &output)
         if bytes.isEmpty {
-            writer.put(257, width)
-            return writer.finish()
+            writer.put(257, width, into: &output)
+            writer.finish(into: &output)
+            return output.count - before
         }
 
         // Open addressing: each slot a code and a byte after it, and the
@@ -131,7 +189,7 @@ public struct Lzw {
                 continue
             }
 
-            writer.put(parent, width)
+            writer.put(parent, width, into: &output)
             fresh = false
             keys[slot] = key
             codes[slot] = U16(next)
@@ -143,7 +201,7 @@ public struct Lzw {
             }
 
             if next == 4094 {
-                writer.put(256, width)
+                writer.put(256, width, into: &output)
                 for k in 0..<slots {
                     keys[k] = -1
                 }
@@ -156,7 +214,7 @@ public struct Lzw {
             parent = c
         }
 
-        writer.put(parent, width)
+        writer.put(parent, width, into: &output)
         // The decoder adds an entry after the last code, as it does after
         // every one but the first of a table.
         if !fresh {
@@ -166,8 +224,9 @@ public struct Lzw {
             }
         }
 
-        writer.put(257, width)
-        return writer.finish()
+        writer.put(257, width, into: &output)
+        writer.finish(into: &output)
+        return output.count - before
     }
 }
 
@@ -207,6 +266,13 @@ struct LzwState {
 
     // The length of the string that did not fit, when one did not.
     var pending = 0
+
+    // Whether the end-of-data code was read.
+    var ended = false
+
+    // How many bytes were used: of those after the end-of-data code none, and
+    // all where there was none.
+    var consumed = 0
 }
 
 // The codes of 'data' decoded into 'output' from where 'state' is: until
@@ -259,6 +325,7 @@ fn lzwDecode(_ data: U8[:], _ output: inout U8[:], _ table: inout LzwTable, _ st
         }
 
         if code == 257 {
+            state.ended = true
             break
         }
 
@@ -320,6 +387,7 @@ fn lzwDecode(_ data: U8[:], _ output: inout U8[:], _ table: inout LzwTable, _ st
     state.held = held
     state.at = at
     state.made = made
+    state.consumed = state.ended ? at &- (held >> 3) : data.count
     return finished
 }
 
@@ -334,26 +402,23 @@ fn lzwCopy(_ output: inout U8[:], _ source: Int, _ target: Int, _ n: Int) {
 
 // Codes written the high bit first.
 struct LzwCodeWriter {
-    var output: U8[] = []
     var bits: U64 = 0
     var held = 0
 
-    mutating fn put(_ code: Int, _ width: Int) {
+    mutating fn put(_ code: Int, _ width: Int, into output: inout ByteBuffer) {
         bits = bits << U64(width) | U64(code)
         held += width
         while held >= 8 {
             held -= 8
-            output.append(U8(bits >> U64(held) & 0xFF))
+            output.writeU8(U8(bits >> U64(held) & 0xFF))
         }
     }
 
-    // The bytes, the last padded with zeros.
-    mutating fn finish() -> U8[] {
+    // The last byte, padded with zeros.
+    mutating fn finish(into output: inout ByteBuffer) {
         if held > 0 {
-            output.append(U8(bits << U64(8 - held) & 0xFF))
+            output.writeU8(U8(bits << U64(8 - held) & 0xFF))
             held = 0
         }
-
-        return output
     }
 }

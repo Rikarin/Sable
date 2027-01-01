@@ -6,7 +6,7 @@ tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
-on; what tools/process_tree.py ends; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
+on; what tools/process_tree.py ends; how tools/compiler-tests.py sends a console event, and makes the edits of a language server; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early or not at all; how
 tools/conformance/common.py starts and stops a server; what
 tools/conformance/otel/run.py reads of a collector's log; what
@@ -776,6 +776,31 @@ class AConsoleEventsSender(unittest.TestCase):
 
     def test_one_that_cannot_send_is_not_started_again(self):
         self.assertEqual(self.sent("import sys; sys.exit('no console')"), ("no console", 0))
+
+
+class TheEditsOfALanguageServer(unittest.TestCase):
+    """tools/compiler-tests.py makes those of one place in the array's order (#6010)."""
+
+    def edited(self, text, *edits):
+        places = lambda line, start, end: {"start": {"line": line, "character": start}, "end": {"line": line, "character": end}}
+        return compiler_tests.lsp_edited(text, [{"range": places(*place), "newText": new} for place, new in edits], "m.sb")
+
+    def test_inserts_at_one_place_are_in_the_arrays_order(self):
+        self.assertEqual(self.edited("foo()", ((0, 0, 0), "A"), ((0, 0, 0), "B")), "ABfoo()")
+
+    def test_an_insert_is_before_what_replaces_the_text_there(self):
+        self.assertEqual(self.edited("foo()", ((0, 0, 0), "await "), ((0, 0, 3), "bar")), "await bar()")
+
+    def test_an_insert_is_after_what_was_replaced_before_it(self):
+        self.assertEqual(self.edited("foo()", ((0, 3, 3), "s"), ((0, 0, 3), "bar")), "bars()")
+
+    def test_places_are_of_the_text_as_it_was_in_utf_16(self):
+        self.assertEqual(self.edited("\U0001F600a\nbc\n", ((1, 1, 2), "X"), ((0, 2, 3), "long\n"), ((2, 0, 0), "end")), "\U0001F600long\n\nbX\nend")
+
+    def test_edits_that_overlap_are_a_problem_of_the_case(self):
+        for edits in ((((0, 0, 3), "bar"), ((0, 1, 2), "x")), (((0, 0, 3), "bar"), ((0, 0, 0), "x")), (((0, 2, 1), "x"),)):
+            with self.subTest(edits=edits), self.assertRaisesRegex(compiler_tests.BadTest, "edits of m.sb overlap"):
+                self.edited("foo()", *edits)
 
 
 class TheCompilerHeldToTheCSharp(unittest.TestCase):

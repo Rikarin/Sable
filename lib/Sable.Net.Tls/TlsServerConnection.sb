@@ -403,6 +403,10 @@ public struct TlsServerConnection: Sendable {
     /// again after a HelloRetryRequest.
     fn chosenVersion(_ hello: ClientHello) throws(TlsError) -> TlsVersion {
         if speaks(.Tls13) && hello.versions.contains(0x0304) {
+            if hello.offersCompression {
+                throw .Failed(.illegalParameter, reason: "a ClientHello of TLS 1.3 with compression")
+            }
+
             return .Tls13
         }
 
@@ -988,6 +992,10 @@ struct ClientHello {
     var legacyVersion = 0
     var sessionId: U8[] = []
     var cipherSuites: Int[] = []
+
+    /// Whether its compression methods are more than "null" alone, which a
+    /// hello of TLS 1.3 may not have (RFC 8446 §4.1.2).
+    var offersCompression = false
     var versions: Int[] = []
     var signatureSchemes: Int[] = []
     var keyShares: (Int, U8[])[] = []
@@ -1042,14 +1050,20 @@ struct ClientHello {
             hello.renegotiationInfo = []
         }
 
-        let compressions = try body.number(1)
-        if compressions != 1 {
-            try body.skip(compressions)
-            throw .Failed(.illegalParameter, reason: "a ClientHello with compression")
+        // A client of TLS 1.2 may offer others, none of which is chosen (RFC
+        // 5246 §7.4.1.2).
+        var compressions = try body.reader(1, "the compression methods")
+        var offersNone = false
+        while !compressions.isAtEnd {
+            if try compressions.number(1) == 0 && !offersNone {
+                offersNone = true
+            } else {
+                hello.offersCompression = true
+            }
         }
 
-        if try body.number(1) != 0 {
-            throw .Failed(.illegalParameter, reason: "a ClientHello with compression")
+        if !offersNone {
+            throw .Failed(.illegalParameter, reason: "a ClientHello that does not offer to go without compression")
         }
 
         var extensions = try body.reader(2, "ClientHello's extensions")

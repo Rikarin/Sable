@@ -326,27 +326,6 @@ uint64_t sable_metadata_hash(const SableTypeMetadata *type) {
     return hash;
 }
 
-// The text's first length bytes with a zero after them: in 'room', or where
-// they do not fit there, allocated ('part_done').
-enum { PART_ROOM = 256 };
-
-static char *part_text(char room[PART_ROOM], const char *text, size_t length) {
-    char *part = length < PART_ROOM ? room : malloc(length + 1);
-    if (part == NULL) {
-        sable_trap("out of memory");
-    }
-
-    memcpy(part, text, length);
-    part[length] = 0;
-    return part;
-}
-
-static void part_done(const char room[PART_ROOM], char *part) {
-    if (part != room) {
-        free(part);
-    }
-}
-
 // Whether the type, or a superclass, conforms to the protocol named by the
 // text's first length bytes.
 static bool conforms_by_name(const SableTypeMetadata *type, const char *name, size_t length) {
@@ -3315,11 +3294,14 @@ typedef struct SableGenericRecord {
     const char *name;
     const void *what;
     const SableAssociatedAccessor *associated; // a template's, or null
+    const char *asks;                          // an asking template's; no other record has it
 } SableGenericRecord;
 
 void sable_register_generic(int64_t kind, const SableGenericRecord *made) {
     if (kind == SABLE_REGISTERS_TEMPLATE) {
         sable_register_template(SABLE_AT(made->name), SABLE_AT(made->what), SABLE_AT(made->associated));
+    } else if (kind == SABLE_REGISTERS_ASKING_TEMPLATE) {
+        sable_register_asking_template(SABLE_AT(made->name), SABLE_AT(made->what), SABLE_AT(made->associated), SABLE_AT(made->asks));
     } else {
         sable_register_generic_deinit(SABLE_AT(made->name), (void (*)(void *))(uintptr_t)SABLE_AT(made->what));
     }

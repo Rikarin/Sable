@@ -32,6 +32,9 @@ enum RegisteredKind {
     Kept
     Teller
 
+    /// A template's table that asks for others as its entries run (asksName).
+    AskingTemplate
+
     var value: Int => match self {
         case .Table          => 0
         case .Describer      => 1
@@ -44,6 +47,7 @@ enum RegisteredKind {
         case .Deinit         => 8
         case .Kept           => 9
         case .Teller         => 10
+        case .AskingTemplate => 11
     }
 
     /// The character that a unit's registration has for it, a hexadecimal
@@ -999,9 +1003,10 @@ extension LlvmEmitter {
         for table in silModule.witnessTables where table.isTemplate && !LlvmEmitter.isStructuralTemplate(table) {
             let name = LlvmEmitter.templateName(table.conformer)
             let record = LlvmEmitter.witnessTableSymbol(table, ".template")
-            genericRecord(record, name, witnessTableName(table), accessorsName(table))
-            made["#\(name)", default: []].append("\(mark(silModule.isServed(SilModule.registration(table))))\(RegisteredKind.Template.letter)\(LlvmNative.unquoted(record))")
-            generic.append((kind: .Template, record: record))
+            let kind: RegisteredKind = table.asks.isEmpty ? .Template : .AskingTemplate
+            genericRecord(record, name, witnessTableName(table), accessorsName(table), asks: asksName(table))
+            made["#\(name)", default: []].append("\(mark(silModule.isServed(SilModule.registration(table))))\(kind.letter)\(LlvmNative.unquoted(record))")
+            generic.append((kind: kind, record: record))
         }
 
         for (name, function) in genericDeinits(silModule) {
@@ -1044,9 +1049,9 @@ extension LlvmEmitter {
     }
 
     /// What was made for the instances of a generic type, by its name.
-    fn genericRecord(_ record: String, _ name: String, _ what: String, _ accessors: String?) {
+    fn genericRecord(_ record: String, _ name: String, _ what: String, _ accessors: String?, asks: String? = none) {
         let text = trapMessageName(name)
-        let made = sharedConstant(record, .structure([.pointer, .pointer, .pointer]))
+        let made = sharedConstant(record, .structure(asks == none ? [.pointer, .pointer, .pointer] : [.pointer, .pointer, .pointer, .pointer]))
         made.open()
         made.address(text)
         made.address(what)
@@ -1056,8 +1061,18 @@ extension LlvmEmitter {
             made.zero()
         }
 
+        if let tables = asks {
+            made.address(tables)
+        }
+
         made.close()
     }
+
+    /// The tables a template asks for of the type arguments, as the runtime
+    /// reads them (template_asked in runtime/objects.c):
+    /// '0 Sable.Core.Hashable;'. None where it asks for none.
+    fn asksName(_ table: SilWitnessTable) -> String? =>
+        table.asks.isEmpty ? none : trapMessageName(table.asks.map({ "\($0.argument) \($0.protocolName);" }).joined())
 
     /// A type as a unit says it registers something of it: its name in a
     /// symbol, after what tells it from a generic type's ('#').
@@ -1577,7 +1592,12 @@ extension LlvmEmitter {
         for table in templates {
             let associated = accessorsName(table).map({ body.named($0) }) ?? body.null()
             let templateName = body.named(trapMessageName(LlvmEmitter.templateName(table.conformer)))
-            body.call("sable_register_template", .void, [templateName, body.named(witnessTableName(table)), associated])
+            let tableValue = body.named(witnessTableName(table))
+            if let asks = asksName(table) {
+                body.call("sable_register_asking_template", .void, [templateName, tableValue, associated, body.named(asks)])
+            } else {
+                body.call("sable_register_template", .void, [templateName, tableValue, associated])
+            }
         }
     }
 
@@ -1873,6 +1893,7 @@ extension LlvmEmitter {
         llvm.declare("sable_register_witness_table", .void, [.pointer, .pointer])
         llvm.declare("sable_register_generic", .void, [.i64, .pointer])
         llvm.declare("sable_register_template", .void, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_register_asking_template", .void, [.pointer, .pointer, .pointer, .pointer])
         llvm.declare("sable_register_untemplated", .void, [.pointer, .pointer])
         llvm.declare("sable_register_structural", .void, [.pointer, .i64])
         llvm.declare("sable_register_generic_deinit", .void, [.pointer, .pointer])

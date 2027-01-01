@@ -3257,7 +3257,9 @@ A leading dot is for the overload whose parameter's type has a member of that
 name, a built-in one's too: `grid[.All]` is the subscript of a union with an
 `All`, not one of an Int. A type parameter of the code around has the members
 its constraints give, and no other: where a `T: Named` is wanted, `.named(1)` is
-`T.named(1)`, and so it is of an associated type, `T.Item`. Of two members of extensions of one type that fit
+`T.named(1)`, and so it is of an associated type, `T.Item`. `.make(1)` where a
+`Meters` is wanted has the overloads `Meters.make(1)` has, those of the protocols'
+extensions among them. Of two members of extensions of one type that fit
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
 

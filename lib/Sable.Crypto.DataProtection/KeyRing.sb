@@ -204,6 +204,70 @@ public final class KeyRing: Sendable {
         try revoke(document, name: "revocation-\(UUID.random())", reason: reason)
     }
 
+    /// Removes the keys that expired before the instant from the repository,
+    /// with the revocations that name them, and says how many keys it removed.
+    /// What they protected cannot be unprotected again, by any ring once it
+    /// reads the repository anew: protect what is kept anew first
+    /// (`Unprotected.needsProtecting`). A key that has not expired stays,
+    /// revoked or not, whatever the instant; give one well past, as another
+    /// process's clock may be behind and protect under a key that is expired
+    /// here.
+    ///
+    /// The repository is read again first. Where it fails it throws
+    /// `.KeyStorage`, and the keys removed until then are gone.
+    ///
+    /// ```sable
+    /// let clock = TestClock(at: UtcDateTime.unixEpoch)
+    /// let ring = KeyRing(clock: clock)
+    /// let old = try! ring.defaultKey()
+    /// await clock.advance(by: .days(500))
+    /// let current = try! ring.defaultKey()
+    /// assert(try! ring.removeKeys(expiredBefore: clock.now().adding(-Duration.days(365))) == 1)
+    /// assert(try! ring.keys().count == 1 && ring.keys()[0].id == current.id && old.id != current.id)
+    /// ```
+    @discardable
+    public fn removeKeys(expiredBefore instant: UtcDateTime) throws(DataProtectionError) -> Int {
+        let now = clock.now()
+        return try withState { (state: inout KeyRingState) throws(DataProtectionError) in
+            try self.reload(&state, at: now)
+            var removed = 0
+            var i = 0
+            while i < state.keys.count {
+                let key = state.keys[i]
+                if key.expiration >= instant || key.expiration > now {
+                    i += 1
+                    continue
+                }
+
+                // The key first: without its revocation it would be good
+                // again.
+                try self.remove(state.sources[i].name)
+                state.keys.remove(at: i)
+                state.sources.remove(at: i)
+                removed += 1
+                if state.index(of: key.id) != none {
+                    continue
+                }
+
+                for revocation in state.revocations where revocation.key == key.id && revocation.createdBefore == none {
+                    try self.remove(revocation.name)
+                }
+
+                state.revocations.removeAll { $0.key == key.id && $0.createdBefore == none }
+            }
+
+            return removed
+        }
+    }
+
+    fn remove(_ name: String) throws(DataProtectionError) {
+        do {
+            try repository.remove(name: name)
+        } catch {
+            throw .KeyStorage(reason: "the key ring could not remove '\(name)': \(error)")
+        }
+    }
+
     fn revoke(_ document: Dictionary<String, String>, name: String, reason: String) throws(DataProtectionError) {
         let now = clock.now()
         var revocation = document
@@ -349,7 +413,7 @@ public final class KeyRing: Sendable {
         let digest = try store(document, secret: options.keyEncryptor == none ? secret : none, name: name)
         var key = DataProtectionKey(id: id, creation: now, activation: activation, expiration: expiration, secret: secret)
         let source = KeySource(name: name, digest: digest, madeAfter: knows)
-        key.isRevoked = state.isRevoked(key, source)
+        key.revocation = state.revocation(of: key, source)
         state.keys.append(key)
         state.sources.append(source)
         return key
@@ -689,11 +753,19 @@ struct KeyRevocation {
     let key: UUID?
     let createdBefore: UtcDateTime?
 
+    /// When and why, as its document says.
+    let what: Revocation
+
     /// None of a document that says neither.
     static fn read(name: String, _ document: Dictionary<String, String>) -> KeyRevocation? {
         let key = try? UUID.parse(document["key"] ?? "")
         let createdBefore = try? UtcDateTime.parse(document["createdBefore"] ?? "")
-        return key == none && createdBefore == none ? none : KeyRevocation(name: name, key: key, createdBefore: createdBefore)
+        if key == none && createdBefore == none {
+            return none
+        }
+
+        let what = Revocation(instant: try? UtcDateTime.parse(document["revoked"] ?? ""), reason: document["reason"] ?? "")
+        return KeyRevocation(name: name, key: key, createdBefore: createdBefore, what: what)
     }
 
     fn revokes(_ key: DataProtectionKey, _ source: KeySource) -> Bool {
@@ -745,16 +817,28 @@ struct KeyRingState {
     mutating fn apply(_ revocations: KeyRevocation[]) {
         self.revocations.append(contentsOf: revocations)
         for i in 0..<keys.count {
-            keys[i].isRevoked = isRevoked(keys[i], sources[i])
+            keys[i].revocation = revocation(of: keys[i], sources[i])
         }
     }
 
-    /// Whether a revocation taken in revokes the key.
-    fn isRevoked(_ key: DataProtectionKey, _ source: KeySource) -> Bool {
+    /// The earliest revocation taken in that revokes the key, one that does
+    /// not say when only where no other does.
+    fn revocation(of key: DataProtectionKey, _ source: KeySource) -> Revocation? {
+        var first: Revocation? = none
         for revocation in revocations where revocation.revokes(key, source) {
-            return true
+            guard let known = first?.instant else {
+                if first == none || revocation.what.instant != none {
+                    first = revocation.what
+                }
+
+                continue
+            }
+
+            if let instant = revocation.what.instant, instant < known {
+                first = revocation.what
+            }
         }
 
-        return false
+        return first
     }
 }

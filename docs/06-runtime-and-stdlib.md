@@ -8026,7 +8026,10 @@ purposes over the same `KeyRing`.
   unprotects for as long as it is in the ring and not revoked. Revocations
   (`revoke`, `revokeAll(createdBefore:)`) are documents too; a key names
   those of all it was made after whose instant is ahead of its maker's clock,
-  which do not revoke it. The ring reads
+  which do not revoke it; a key says when and why it was revoked
+  (`DataProtectionKey.revocation`). `removeKeys(expiredBefore:)` takes expired
+  keys out of the repository, each before the revocations that name it, and
+  none that has not expired. The ring reads
   its repository again after `refreshInterval` (a day) and when a
   payload names a key it does not have. Its time is a `Clock`'s, a
   `TestClock` in tests.

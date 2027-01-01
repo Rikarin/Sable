@@ -40,8 +40,8 @@ public struct ByteSequenceReader {
         index = sequence.first
         offset = sequence.start
         consumed = 0
-        current = sequence.segments.isEmpty ? [] : sequence.segments[sequence.first]
-        limit = sequence.segments.isEmpty ? 0 : sequence.limit(sequence.first)
+        current = sequence.list.isEmpty ? [] : sequence.list[sequence.first]
+        limit = sequence.list.isEmpty ? 0 : sequence.limit(sequence.first)
         self.endian = endian
     }
 
@@ -116,6 +116,29 @@ public struct ByteSequenceReader {
         return try self.readWord(8) unchecked as I64
     }
 
+    /// Reads a U128, in the reader's order.
+    ///
+    /// ```sable
+    /// var reader = ByteSequenceReader(ByteSequence(segments: [[0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1, 2]]), endian: .Big)
+    /// assert(try! reader.readU128() == 258)
+    /// ```
+    public mutating fn readU128() throws(ByteReadError) -> U128 {
+        try self.need(16)
+        let first = U128(try self.readWord(8))
+        let second = U128(try self.readWord(8))
+        return endian == .Little ? second << 64 | first : first << 64 | second
+    }
+
+    /// Reads an I128, two's complement, in the reader's order.
+    public mutating fn readI128() throws(ByteReadError) -> I128 {
+        return try self.readU128() unchecked as I128
+    }
+
+    /// Reads an F16 from its IEEE 754 bits, in the reader's order.
+    public mutating fn readF16() throws(ByteReadError) -> F16 {
+        return .fromBits(try self.readWord(2) unchecked as U16)
+    }
+
     /// Reads an F32 from its IEEE 754 bits, in the reader's order.
     public mutating fn readF32() throws(ByteReadError) -> F32 {
         return .fromBits(try self.readWord(4) unchecked as U32)
@@ -133,6 +156,38 @@ public struct ByteSequenceReader {
         let bytes = sequence.run(segment: index, at: offset, count: count)
         self.move(count)
         return bytes
+    }
+
+    /// Fills the slice with the next bytes, as many as it has.
+    ///
+    /// ```sable
+    /// var reader = ByteSequenceReader(ByteSequence(segments: [[1, 2], [3, 4]]))
+    /// var header = U8[](repeating: 0, count: 3)
+    /// try! reader.read(into: &header[0...])
+    /// assert(header == [1, 2, 3] && reader.remaining == 1)
+    /// ```
+    public mutating fn read(into bytes: inout U8[:]) throws(ByteReadError) {
+        let count = bytes.count
+        try self.need(count)
+        sequence.fill(&bytes, segment: index, at: offset, count: count)
+        self.move(count)
+    }
+
+    /// Moves past the bytes if they are the next ones: whether they were.
+    /// .NET's `IsNext`.
+    ///
+    /// ```sable
+    /// var reader = ByteSequenceReader(ByteSequence(segments: [[0x0D], [0x0A, 0x61]]))
+    /// assert(reader.skip(prefix: [0x0D, 0x0A]) && !reader.skip(prefix: [0x0D, 0x0A]))
+    /// assert(reader.remaining == 1)
+    /// ```
+    public mutating fn skip(prefix: U8[:]) -> Bool {
+        if !sequence.has(prefix, segment: index, at: offset, of: remaining) {
+            return false
+        }
+
+        self.move(prefix.count)
+        return true
     }
 
     /// Reads 'byteCount' bytes as UTF-8 text; a byte that cannot begin a
@@ -240,16 +295,16 @@ public struct ByteSequenceReader {
     mutating fn move(_ count: Int) {
         consumed += count
         offset += count
-        if offset < current.count || sequence.segments.isEmpty {
+        if offset < current.count || sequence.list.isEmpty {
             return
         }
 
-        while index < sequence.segments.count - 1 && offset >= sequence.segments[index].count {
-            offset -= sequence.segments[index].count
+        while index < sequence.list.count - 1 && offset >= sequence.list[index].count {
+            offset -= sequence.list[index].count
             index += 1
         }
 
-        current = sequence.segments[index]
+        current = sequence.list[index]
         limit = sequence.limit(index)
     }
 
@@ -287,12 +342,12 @@ public struct ByteSequenceReader {
         var n = index
         var at = offset
         for i in 0..<width {
-            while at == sequence.segments[n].count {
+            while at == sequence.list[n].count {
                 n += 1
                 at = 0
             }
 
-            let byte = U64(sequence.segments[n][at])
+            let byte = U64(sequence.list[n][at])
             at += 1
             let shift = endian == .Little ? i * 8 : (width - 1 - i) * 8
             value |= byte << U64(shift)

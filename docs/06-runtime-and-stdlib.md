@@ -7375,7 +7375,8 @@ clap's parsing, built as a value: `ArgumentParser("tool")` with
 more said. `parse` gives `ParsedArguments` (values by name, typed through
 `Parsable`, flags counted) or an `ArgumentParseError`; `parseOrExit` is the
 program's: help and the version to the standard output with 0, a mistake,
-the usage and a pointer to `--help` to the standard error with 2.
+the usage of the command it was made in and a pointer to that one's
+`--help` (`git commit --help`) to the standard error with 2.
 
 - **Syntax.** `--name value`, `--name=value`, `-n value`, `-nvalue`,
   flags bundled (`-vq`, `-vv` counted), `--` ending the options, and a

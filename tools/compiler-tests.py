@@ -34,6 +34,8 @@ Options:
     --nightly <skip|only>
                       leave out the cases marked '//@ nightly', or run only
                       them (default: every case)
+    --deny-skips      a case that is skipped fails the run: for a job whose
+                      machine is made to have what its cases require
     --list            name the cases selected, rather than run them
     --weigh <record>...
                       write tools/ci/compiler-test-weights.txt from the
@@ -42,7 +44,7 @@ Options:
 The paths are test files or directories (every .sb file under one); the
 default is tests/compiler. Run from the repository root. The last lines say
 why cases were skipped, how many for each reason, and the counts. Exits 0 when every
-case passed, 1 when one failed, 2 on bad usage: a path or a --filter that
+case passed, 1 when one failed (or was skipped, with --deny-skips), 2 on bad usage: a path or a --filter that
 gives no case is one (with --shard or --nightly, which may leave none, it is
 not).
 """
@@ -2808,7 +2810,7 @@ def main(argv):
     # 'env: SABLE_VERIFY_PASSES='.
     os.environ.setdefault("SABLE_VERIFY_PASSES", "once")
     sable, jobs, filters, bless, keep, verbose, paths = default_sable(), os.cpu_count() or 4, [], False, False, False, []
-    times, record, shard, nightly, listing, weighing = False, None, None, None, False, None
+    times, record, shard, nightly, listing, weighing, deny_skips = False, None, None, None, False, None, False
     i = 0
     try:
         while i < len(argv):
@@ -2841,6 +2843,8 @@ def main(argv):
                 nightly, i = argv[i + 1], i + 1
                 if nightly not in ("skip", "only"):
                     raise ValueError
+            elif a == "--deny-skips":
+                deny_skips = True
             elif a == "--list":
                 listing = True
             elif a == "--weigh":
@@ -2994,6 +2998,9 @@ def main(argv):
     if bless:
         summary += f", {blessed} expected outputs written"
     print(summary)
+    if deny_skips and skipped:
+        print("compiler-tests: no case may be skipped here (--deny-skips)", file=sys.stderr)
+        return 1
     return 1 if failed else 0
 
 

@@ -742,6 +742,19 @@ class WhatNamesTheCompiler(unittest.TestCase):
                     said.seek(0)
                     self.assertIn(says, said.read())
 
+    def test_a_skip_fails_the_run_where_it_is_denied(self):
+        test = self.home / "two.sb"
+        ran = "//=== one\n//" + "@ run: check\n//" + "@ view: none\n"
+        for more, options, status in (("", ["--deny-skips"], 0), ("//=== two\n//" + "@ run: check\n//" + "@ requires: env:SABLE_NOT_SET\n", [], 0),
+                                      ("//=== two\n//" + "@ run: check\n//" + "@ requires: env:SABLE_NOT_SET\n", ["--deny-skips"], 1)):
+            test.write_text(ran + more, encoding="utf-8")
+            said, refused = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), io.StringIO()
+            with contextlib.redirect_stdout(said), contextlib.redirect_stderr(refused):
+                self.assertEqual(compiler_tests.main(["--sable", str(self.home / "sable"), *options, str(test)]), status)
+            said.seek(0)
+            self.assertIn(f"1 passed, 0 failed, {1 if more else 0} skipped", said.read())
+            self.assertEqual("--deny-skips" in refused.getvalue(), status == 1)
+
 
 class TheFilesOfACase(unittest.TestCase):
     """#6017: 'files:' read and cut the whole repository to name its cases."""

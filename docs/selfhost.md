@@ -1481,9 +1481,8 @@ The last C# release is 0.9.3. Then:
      `compiler-tests.py --filter wasi`/`mobile` on the port
      (`codegen/wasi-tests.sb`, `mobile-tests.sb`, which `requires:` what
      they need); their `sable test --target` steps run the port. Done,
-     with the files as paths rather than `--filter`. The WASI cases are
-     all `skip: not blessed yet` (moved on a machine without wasmtime), so
-     the step runs none until they are blessed where wasmtime is; the
+     with the files as paths rather than `--filter`. The WASI cases
+     all run there, and a skipped one fails the job (`--deny-skips`); the
      browser case is selfhost-browser's. `SABLE_WASI_TESTS` and
      `SABLE_MOBILE_TESTS`, which only the C# tests read, go.
    - [x] ci.yml `vscode`: the extension's freshness tests (below).

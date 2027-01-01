@@ -10,6 +10,7 @@ python -I tools/compiler-tests.py                         # all, with compiler/t
 python -I tools/compiler-tests.py --sable compiler/target/dev/sable.exe tests/compiler/syntax
 python -I tools/compiler-tests.py --filter expressions    # cases whose name holds the text
 python -I tools/compiler-tests.py --bless tests/compiler/syntax/lexer.sb   # write the .out
+python -I tools/compiler-tests.py --deny-skips tests/compiler/codegen/wasi-tests.sb   # a skip fails the run
 ```
 
 `--jobs N` runs N cases at once (default: the processor count), `-v` names

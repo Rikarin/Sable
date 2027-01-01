@@ -3478,6 +3478,9 @@ values, a `ClosedRange`'s offsets from its lower bound, since the position past
 in place or held, counts, as one over `stride(from:to:by:)` or
 `stride(from:through:by:)` does; `(0..<n).step(by: k)` is a stride.
 
+A range in `[ ]` slices a collection, by its positions, or is what a subscript of
+the type takes: `d[0..<3]` of a `[Range<Int>: String]` is the value of that key.
+
 There is no unbounded range (Swift's `xs[...]`, Rust's `xs[..]`): `..` already
 marks an inline capacity in a type (`T[..]`), and the whole of a collection is
 `xs` itself, or `xs[..<^0]` as a slice of any collection.

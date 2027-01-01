@@ -2,7 +2,8 @@
 """Tests of the scripts that run the tests, with no `sable`: what
 tools/library-tests.py leaves out, how it stops what hangs, and what it makes
 of a unit with no tests; what tools/check-jobs.py refuses and finds different; and what
-tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
+tools/conformance/drawing/run.py makes of a TIFF too large for its reader, and
+of a WebP by what decodes its reference;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
@@ -2183,6 +2184,77 @@ class TheQuicScriptsOwnCases(unittest.TestCase):
             self.assertEqual(process is None, said.startswith("not"))
             if process:
                 common.stop(process)
+
+
+class AWebPAndItsReference(unittest.TestCase):
+    """drawing/run.py's tally of libwebp's data by dwebp, by Pillow in its
+    place, and with neither; a stand-in for each, of an image of 2 by 1."""
+
+    PIXELS = bytes(range(8))
+
+    def tallied(self, by):
+        drawing = load("conformance/drawing/run.py")
+        names = {"good.webp": b"VP8L", "other.webp": b"VP8 ", "refused.webp": b"VP8L", "taken.webp": b"VP8L", "animated.webp": b"VP8X"}
+
+        def dwebp(command, **_):
+            self.assertEqual(command[:3], ["dwebp", "-quiet", "-pam"])
+            path = pathlib.Path(command[3])
+            if path.stem in ("refused", "taken"):
+                return subprocess.CompletedProcess(command, 1)
+            pathlib.Path(command[5]).write_bytes(b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n" + self.PIXELS)
+            return subprocess.CompletedProcess(command, 0)
+
+        class Opened:
+            size = (2, 1)
+
+            def __init__(self, path, formats):
+                if pathlib.Path(path).stem in ("refused", "taken"):
+                    raise OSError("broken")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def convert(self, mode):
+                return types.SimpleNamespace(tobytes=lambda: AWebPAndItsReference.PIXELS)
+
+        pillow = types.ModuleType("PIL")
+        pillow.Image = types.SimpleNamespace(open=Opened)
+        pillow.features = types.SimpleNamespace(check=lambda _: by == "Pillow", version=lambda _: "1")
+
+        def answers(_, requests):
+            replies = []
+            for request in requests:
+                _, path, out = request.split("\t")
+                name = pathlib.Path(path).stem
+                pathlib.Path(out).write_bytes(self.PIXELS if name != "other" else self.PIXELS[:-1] + b"\x0a")
+                replies.append("error ImageError.Broken" if name == "refused" else "1 2 1")
+            return replies
+
+        tally = load("conformance/common.py").Tally()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"PIL": pillow}), mock.patch.object(drawing, "ask", answers), \
+                mock.patch.object(drawing.shutil, "which", lambda _: by == "dwebp" or None), mock.patch.object(drawing.subprocess, "run", dwebp), contextlib.redirect_stdout(io.StringIO()) as said:
+            root = pathlib.Path(directory)
+            (root / "data").mkdir()
+            for name, kind in names.items():
+                (root / "data" / name).write_bytes(b"RIFF" + bytes(4) + b"WEBP" + kind + struct.pack("<I", 4) + b"\x02" + bytes(3))
+            drawing.webp(None, root / "data", tally, root)
+        return tally.parts, said.getvalue()
+
+    def test_either_decodes_the_reference(self):
+        for by in ("dwebp", "Pillow"):
+            with self.subTest(by=by):
+                parts, said = self.tallied(by)
+                self.assertEqual(parts, {"WebP lossless": [1, 0, {}], "WebP lossy": [0, 1, {}], "WebP refused as libwebp refuses": [1, 1, {}], "WebP animation": [0, 0, {"dwebp reads none": 1}]})
+                self.assertIn("FAIL WebP lossy: other.webp: 1 2 1, other pixels than from", said)
+                self.assertIn("by at most 3", said)
+                self.assertIn(f"{by} refuses", said)
+
+    def test_without_either_they_are_skipped(self):
+        why = {"no dwebp on PATH, nor Pillow with WebP": 1}
+        self.assertEqual(self.tallied(None)[0], {"WebP lossless": [0, 0, why], "WebP lossy": [0, 0, why]})
 
 
 class TheJsonSchemaSuite(unittest.TestCase):

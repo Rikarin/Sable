@@ -389,11 +389,13 @@ was on 2026-11-29, whose archive was unpacked. The commit first named here,
 archive would not download, and googlesource makes its archives as they are
 asked for, so `main`'s on that day is what counts. Its scripts are not
 run. It needs libwebp's `dwebp` on PATH (1.6.0, Homebrew, macOS, when it
-was run), and is skipped without it: each of its 43 lossless WebPs
+was run), or else a Pillow that has libwebp (the whole of the data has not
+been run with that), and is skipped without either: each of its 43 lossless
+WebPs
 (`lossless_vec_*`, `grid`, `peak`, the color cache's, the transforms' and
 the small ones) and its 88 lossy ones (VP8, with ALPH or without) must
-decode to exactly what `dwebp -pam` makes of it, and come back the same
-from `WebP.encode`; any dwebp refuses must be refused. The small WebPs of
+decode to exactly what libwebp makes of it (`dwebp -pam`), and come back the
+same from `WebP.encode`; any libwebp refuses must be refused. The small WebPs of
 `tests/lib/Sable.Drawing/images/` are made by `drawing/webp-fixtures.py`,
 with cwebp, img2webp and webpmux, and decoded by dwebp; an animation's
 frames are put together there from `webpmux -info` and dwebp's decoding of

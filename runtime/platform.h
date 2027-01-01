@@ -813,6 +813,7 @@ enum {
     FILE_ERROR_NOT_DIRECTORY = 9,
     FILE_ERROR_CROSSES = 10,
     FILE_ERROR_UNSUPPORTED = 11,
+    FILE_ERROR_WATCHES = 12, // the system watches no more directories (inotify)
 };
 
 typedef struct FileError {

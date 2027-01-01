@@ -1004,6 +1004,10 @@ static void *watch_open(void *watch, const char *name, bool recursive, FileError
     state->there.root.descriptor = -1;
     if (!watch_walk(state, &state->there.root, SAY_NOTHING)) {
         file_failed(error);
+        if (error->code == ENOSPC) {
+            // Said of a watch, it is no full disk.
+            error->kind = FILE_ERROR_WATCHES;
+        }
         watch_close(state);
         return NULL;
     }

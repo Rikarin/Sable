@@ -503,10 +503,11 @@ fn theTwoHalvesOfARenameComeToTwoLoops(temp: TemporaryFiles) async throws {
 }
 
 // The test run again in a process of its own, which is given the directory
-// (directoryAlone), after what 'sh' is to do first.
-fn runAlone(_ test: String, _ directory: FilePath, after setup: String = "") async throws {
+// (directoryAlone): by a script of sh's where there is one, in which the
+// program is "$0" and what it is given "$@".
+fn runAlone(_ test: String, _ directory: FilePath, by script: String = "") async throws {
     let program = Runtime.executablePath()
-    let command = setup.isEmpty ? Command(program) : Command("sh").arguments(["-c", "\(setup) && exec \"$0\" \"$@\"", program])
+    let command = script.isEmpty ? Command(program) : Command("sh").arguments(["-c", script, program])
     let done = try await command.arguments(["--run-test", "FileWatcherTests.\(test)"]).environment("SABLE_TEST_AGAIN", "\(directory)").output()
     expect(done.succeeded, "\(done.status:?): \(done.output)\(done.errors)")
 }
@@ -620,7 +621,7 @@ fn aTreeDeeperThanTheDescriptorsThereAreIsWatched(temp: TemporaryFiles) async th
 
         try Directory.create(deep, recursive: true)
         try File.write(deep.appending("file"), "one")
-        try await runAlone("aTreeDeeperThanTheDescriptorsThereAreIsWatched", temp.path, after: "ulimit -n 64")
+        try await runAlone("aTreeDeeperThanTheDescriptorsThereAreIsWatched", temp.path, by: "ulimit -n 64 && exec \"$0\" \"$@\"")
         return
     }
 
@@ -641,7 +642,7 @@ fn noDescriptorLeftToWatchByIsAnError(temp: TemporaryFiles) async throws {
     guard let directory = directoryAlone() else {
         try Directory.create(temp.path.appending("in"))
         try File.write(temp.path.appending("file"), "")
-        try await runAlone("noDescriptorLeftToWatchByIsAnError", temp.path, after: "ulimit -n 64")
+        try await runAlone("noDescriptorLeftToWatchByIsAnError", temp.path, by: "ulimit -n 64 && exec \"$0\" \"$@\"")
         return
     }
 
@@ -675,5 +676,50 @@ fn noDescriptorLeftToWatchByIsAnError(temp: TemporaryFiles) async throws {
     // inotify's own, and one to read directories by.
     assertEqual(free, 2)
     #endif
+}
+#endif
+
+#if os(linux)
+// More directories than the system watches for the user: the error says so,
+// and names the limit (#6335). The limit is lowered in a user namespace of
+// the test's own, which one that may not make skips it for.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn moreThanTheSystemWatchesIsSaid(temp: TemporaryFiles) async throws {
+    guard let directory = directoryAlone() else {
+        let lowered = "unshare --user --map-root-user sh -c 'echo 20 > /proc/sys/user/max_inotify_watches"
+        try skip(if: !(try await Command("sh").arguments(["-c", "\(lowered)'"]).output()).succeeded, "no user namespace may be made here")
+        for i in 0..<30 {
+            try Directory.create(temp.path.appending("\(i)"))
+        }
+
+        try await runAlone("moreThanTheSystemWatchesIsSaid", temp.path, by: "\(lowered) && exec \"$0\" \"$@\"' \"$0\" \"$@\"")
+        return
+    }
+
+    let error = expectThrows(IoError.self) { _ = try FileWatcher.watch(directory) }
+    assertEqual(error?.description(), IoError.TooManyWatches(path: "\(directory)").description())
+    expect(error!.description().contains("fs.inotify.max_user_watches"))
+
+    // One that comes to be too much as it goes on says to look again.
+    for i in 15..<30 {
+        try Directory.remove(directory.appending("\(i)"))
+    }
+
+    let watcher = try FileWatcher.watch(directory)
+    for i in 15..<30 {
+        try Directory.create(directory.appending("\(i)"))
+    }
+
+    let found = try? await withTimeout(.seconds(10)) {
+        for await event in watcher {
+            if event.kind == .Rescan {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    expect(found ?? false)
 }
 #endif

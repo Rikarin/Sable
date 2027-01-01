@@ -2148,3 +2148,32 @@ fn aRequestKnowsItsConnectionsTls(_ version: HttpVersion, _ tls: TlsVersion, _ s
     expect(try await HttpClient().getText("\(plain.base)/") == "true true")
     await plain.stop()
 }
+
+/// A connection whose keep-alive is over says what it has taken before it
+/// ends, over HTTP/3 too (RFC 9114 §5.2).
+@test(timeout: .seconds(60))
+fn anIdleConnectionOverHttp3EndsByAGoaway() async throws {
+    let pki = TestPki()
+    let clock = TestClock()
+    var options = http3Options(pki, .http3Only)
+    options.limits.keepAliveTimeout = .seconds(5)
+    let running = await start(options, clock: clock) { _ in text("ok") }
+    let quic = try await rawHttp3(running.port, pki)
+    let own = try await openControl(quic, Http3Settings().frame().encoded())
+    let control = try await quic.acceptStream()
+    // What comes after the stream's type and the server's SETTINGS.
+    let next = Task.spawn {
+        let reader = Http3FrameReader(control)
+        _ = try? await reader.varint(atStart: true)
+        _ = try? await reader.next()
+        return try? await reader.next()
+    }
+
+    await advance(clock, until: { next.isFinished })
+    let goaway = await next.value
+    expect(goaway?.type == Http3Frame.goaway && goaway?.payload == [0], "\(goaway:?)")
+    expect(await isEnded(quic))
+    expect(quic.error?.code == Http3ErrorCode.noError.code, "\(quic.error:?)")
+    _ = own.id
+    await running.stop()
+}

@@ -108,6 +108,9 @@ struct Http2ServerState {
     var isShut: Bool = false
     var peer: Http2Settings = Http2Settings()
 
+    /// Whether the server's SETTINGS are among what is sent.
+    var hasBegun: Bool = false
+
     /// The last stream taken, once GOAWAY was sent.
     var goaway: Int? = none
 
@@ -298,6 +301,30 @@ final class Http2ServerConnection: ServerConnection {
 
     fn close() {
         fail(.Io(.Canceled))
+    }
+
+    /// GOAWAY first, which says what was taken: a request the client sent as
+    /// the time ran out is answered, or may be sent again (RFC 9113 §6.8).
+    /// Closed at once where that was said, or where the server's SETTINGS,
+    /// which its first frame must be (§3.4), have not gone.
+    fn endExpired() {
+        let isSaid = state.withLock { all in
+            if !all.hasBegun || all.goaway != none {
+                return true
+            }
+
+            if all.active == 0 {
+                timer.expire(after: ServerTransport.lingerTimeout)
+            }
+
+            return false
+        }
+
+        if isSaid {
+            close()
+        } else {
+            drain()
+        }
     }
 
     /// Each stream reset with ENHANCE_YOUR_CALM, the others going on; 0 is
@@ -603,6 +630,7 @@ final class Http2ServerConnection: ServerConnection {
             hold(.windowUpdate(0, limits.http2ConnectionWindow - 65535))
         }
 
+        state.withLock { $0.hasBegun = true }
         do {
             do {
                 try await flush()

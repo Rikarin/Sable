@@ -103,6 +103,30 @@ final class Http3ServerConnection: ServerConnection {
         }
     }
 
+    /// GOAWAY first, which says what was taken: a request the client sent as
+    /// the time ran out is answered, or may be sent again (RFC 9114 §5.2).
+    /// It has a while to reach the client, which the close would else
+    /// overtake.
+    fn endExpired() {
+        let isSaid = state.withLock { all in
+            if !all.goaway && all.active == 0 {
+                timer.expire(after: ServerTransport.lingerTimeout)
+            }
+
+            return all.goaway
+        }
+
+        if isSaid {
+            close()
+            return
+        }
+
+        let connection = self
+        unsafe {
+            _ = Task.detached { await connection.goaway(isHeard: true) }
+        }
+    }
+
     /// Each stream reset with H3_EXCESSIVE_LOAD, the others going on.
     fn endSlow(_ streams: Int[]) {
         let slow = state.withLock { all in
@@ -163,8 +187,9 @@ final class Http3ServerConnection: ServerConnection {
     }
 
     /// GOAWAY sent, once: requests past the last taken are refused, and
-    /// the connection closes once those taken are answered.
-    fn goaway() async {
+    /// the connection closes once those taken are answered. `isHeard` waits
+    /// for the client to have it before that.
+    fn goaway(isHeard: Bool = false) async {
         let last = state.withLock { (all: inout Http3ServerState) -> Int? in
             if all.goaway || all.closed {
                 return none
@@ -183,6 +208,9 @@ final class Http3ServerConnection: ServerConnection {
             await withTaskCancellationShield { try! await writeLock.lock() }
             _ = try? await stream.write(Http3Frame.goaway(id: id).encoded())
             writeLock.unlock()
+            if isHeard {
+                try? await stream.flush()
+            }
         }
 
         await closeIfDone()

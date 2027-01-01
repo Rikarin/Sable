@@ -288,3 +288,52 @@ fn aTensorOfNoElementsIsLent() {
     nothing.withTensorView(shape: [0]) { (view: inout MutableTensorView<Int>) in view.fill(1) }
     expect(nothing.isEmpty)
 }
+
+// The places of a slice of a dimension, by NumPy's rule, found by looking at
+// each place there is: on the way from the first to the end, and a multiple of
+// the step from the first.
+fn placesByLooking(_ start: Int?, _ end: Int?, _ step: Int, _ length: Int) -> Int[] {
+    fn resolved(_ bound: Int) -> Int => bound < 0 ? bound + length : bound
+    let places = (0..<length).toArray()
+    if step > 0 {
+        let from = start.map { resolved($0).max(other: 0) } ?? 0
+        let to = end.map(resolved) ?? length
+        return places.filter { $0 >= from && $0 < to && ($0 - from) % step == 0 }
+    }
+
+    let from = start.map { resolved($0).min(other: length - 1) } ?? length - 1
+    let to = end.map(resolved) ?? -1
+    return places.reversed().toArray().filter { $0 <= from && $0 > to && ($0 - from) % step == 0 }
+}
+
+// #5859: a step longer than the dimension takes the first place alone, however
+// long it is.
+@test(arguments: [1, 2, 3, 5, 6, 7, .max - 1, .max, -1, -2, -3, -5, -6, -7, .min + 1, .min])
+fn aStepMayBeAnyIntegerButZero(_ step: Int) {
+    let length = 6
+    // The dimension sliced has a stride of 1, of 4, and of -4.
+    let row = Tensor<Int>(shape: [length]) { $0[0] }
+    let first = Tensor<Int>(shape: [length, 4]) { $0[0] * 4 + $0[1] }
+    let backwards = first[.reversed]
+    for start in [none, -8, -7, -6, -5, -1, 0, 1, 5, 6, 7] as Int?[] {
+        for end in [none, -8, -7, -6, -2, -1, 0, 1, 4, 6, 7] as Int?[] {
+            let places = placesByLooking(start, end, step, length)
+            let slice = TensorIndex.Slice(start: start, end: end, step: step)
+            expect(row[slice].toArray() == places, "\(start:?):\(end:?):\(step)")
+            expect(first[slice, .At(3)].toArray() == places.map { $0 * 4 + 3 }, "\(start:?):\(end:?):\(step)")
+            expect(backwards[slice].toArray() == places.flatMap { place in
+                (0..<4).map { (5 - place) * 4 + $0 }
+            }, "\(start:?):\(end:?):\(step)")
+        }
+    }
+
+    expect(row[.step(step)].toArray() == placesByLooking(none, none, step, length))
+}
+
+@test
+fn aLongStepWritesTheOnePlaceItTakes() {
+    var t = Tensor(shape: [3, 2], repeating: 0)
+    t.withMutableView([.step(.max)]) { (part: inout MutableTensorView<Int>) in part.fill(1) }
+    t.withMutableView([.step(.min)]) { (part: inout MutableTensorView<Int>) in part.fill(2) }
+    expect(t.toArray() == [1, 1, 0, 0, 2, 2])
+}

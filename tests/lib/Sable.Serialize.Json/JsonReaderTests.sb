@@ -5,6 +5,7 @@ module JsonReaderTests
 // its kinds.
 
 import Sable.IO
+import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Text
@@ -15,12 +16,12 @@ fn utf8(_ text: String) -> U8[] {
     return bytes
 }
 
-fn line(_ reader: JsonReader) throws(JsonError) -> String {
+fn line(_ reader: inout JsonReader) throws(JsonError) -> String {
     guard let token = reader.token else {
         return "none"
     }
 
-    let place = "\(reader.position.line):\(reader.position.column)/\(reader.depth)"
+    let place = "\(reader.position().line):\(reader.position().column)/\(reader.depth)"
     if token == .String || token == .Key || token == .Comment {
         return "\(token) \(place) \(try reader.string())"
     }
@@ -34,7 +35,7 @@ fn tokens(_ bytes: U8[:], _ options: ParseOptions = strict()) -> String {
     var reader = JsonReader(bytes, options: options)
     do {
         while try reader.next() != none {
-            lines.append(try line(reader))
+            lines.append(try line(&reader))
         }
 
         expect(reader.isAtEnd)
@@ -55,7 +56,7 @@ fn pieces(_ bytes: U8[:], _ size: Int, _ options: ParseOptions) -> String {
     do {
         while !reader.isAtEnd {
             if try reader.next() != none {
-                lines.append(try line(reader))
+                lines.append(try line(&reader))
             } else if given < bytes.count {
                 let end = given + size < bytes.count ? given + size : bytes.count
                 reader.append(bytes[given..<end])
@@ -1101,7 +1102,7 @@ fn aValueThatWasLetGoIsNotAskedFor(_ what: String) {
             case "string"      => print(try! reader.string())
             case "rawValue"    => print(reader.rawValue.count)
             case "valueEquals" => print(reader.valueEquals(""))
-            case "position"    => print(reader.position.line)
+            case "position"    => print(reader.position().line)
             case "bool"        => print(try! reader.bool())
             case "base64"      => print(try! reader.base64().count)
             case "appendString" => {
@@ -1132,4 +1133,79 @@ fn aTokensValueStaysUntilMoreIsGiven() throws {
     reader.append(utf8("te\"]"))
     assertEqual(try reader.next(), .String)
     assertEqual(try reader.string(), "d\te")
+}
+
+// A document of short lines, one of more than a reader counts at a time, and
+// characters of several bytes, its lines ended so.
+fn placedDocument(_ lineEnd: String) -> String {
+    let text = TextBuilder()
+    text.append("[")
+    for i in 0..<3000 {
+        text.append("{\"ключ\": \"é\(i)\", \"b\": [\(i), null]},")
+        text.append(i > 1000 && i < 2000 ? " " : lineEnd)
+    }
+
+    text.append("0]")
+    return text.build()
+}
+
+// Each place asked for, counted from the document's first byte.
+fn checkPlaces(_ reader: inout JsonReader, _ bytes: U8[], _ counted: inout Position) {
+    let place = reader.position()
+    while counted.offset < place.offset {
+        let byte = bytes[counted.offset]
+        counted.offset += 1
+        if byte == 0x0A {
+            counted.line += 1
+            counted.column = 1
+        } else if (byte & 0xC0) != 0x80 {
+            counted.column += 1
+        }
+    }
+
+    expect(place == counted)
+}
+
+/// Where a token is does not depend on which others were asked for theirs,
+/// nor on how the bytes came.
+@test(arguments: ["\n", "\r\n"])
+fn everyTokenOfALongDocumentSaysWhereItIs(_ lineEnd: String) throws {
+    let text = placedDocument(lineEnd)
+    let bytes = text.utf8Bytes()
+    var counted = Position(offset: 0, line: 1, column: 1)
+    var reader = JsonReader(text)
+    while try reader.next() != none {
+        checkPlaces(&reader, bytes, &counted)
+    }
+
+    for size in [700, 9000, 100_000] {
+        counted = Position(offset: 0, line: 1, column: 1)
+        var source = MemoryStream(bytes)
+        reader = JsonReader.streaming()
+        while try reader.next(from: &source, upTo: size) != none {
+            checkPlaces(&reader, bytes, &counted)
+        }
+    }
+
+    // One asked for after many that were not.
+    reader = JsonReader(text)
+    while reader.bytesRead < 50_000 {
+        _ = try reader.next()
+    }
+
+    counted = Position(offset: 0, line: 1, column: 1)
+    checkPlaces(&reader, bytes, &counted)
+}
+
+/// An error says where it is in the whole document, and the token read before
+/// it still does.
+@test
+fn aTokenSaysWhereItIsAfterAnErrorFarOn() throws {
+    let text = "[\n 1" + " ".repeated(20_000) + "\n x]"
+    var reader = JsonReader(text)
+    _ = try reader.next()
+    _ = try reader.next()
+    expectThrows(JsonError.UnexpectedCharacter(at: Position(offset: 20_006, line: 3, column: 2), found: 'x', expected: "',' or ']'")) { _ = try reader.next() }
+    expectThrows(JsonError.UnexpectedCharacter(at: Position(offset: 20_006, line: 3, column: 2), found: 'x', expected: "',' or ']'")) { _ = try reader.next() }
+    expect(reader.position() == Position(offset: 3, line: 2, column: 2))
 }

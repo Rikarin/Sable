@@ -1,0 +1,116 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize.Cbor
+
+/// A COSE Key Set (RFC 9052 §7): keys, as a CBOR array of COSE_Keys, for a
+/// message to be verified or decrypted with the one it names. A key that is
+/// malformed, or of a kind the library has not, is left out when the set is
+/// read, as §7 says.
+///
+/// ```sable
+/// let old = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey), keyId: [1])
+/// let new = CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), keyId: [2])
+/// let set = try! CoseKeySet.parse(CoseKeySet([old, new]).publicKeys.bytes)
+/// assert(set.keys == [old.publicKey!, new.publicKey!])
+///
+/// let signed = try! CoseSign1.sign([1, 2, 3], with: new, algorithm: .Es256, unprotectedHeader: CoseHeader(keyId: new.keyId))
+/// try! signed.verify(with: set, algorithms: [.EdDsa, .Es256])
+/// ```
+@derive(Equatable, Debug)
+public struct CoseKeySet: Sendable {
+    /// The keys, in order.
+    public var keys: CoseKey[]
+
+    public init(_ keys: CoseKey[] = []) {
+        self.keys = keys
+    }
+
+    /// The set the CBOR is, of those of its keys that the library reads. One
+    /// without an element is no set. The bytes of one with secret or private
+    /// keys are a secret themselves, which are the caller's to zero
+    /// (`secureZero`).
+    public static fn parse(_ bytes: U8[]) throws(JoseError) -> CoseKeySet {
+        guard let items = try? CborValue.items(ofArray: bytes, conformance: .Strict), !items.isEmpty else {
+            throw .Malformed(reason: "a COSE_KeySet is not a CBOR array of one or more")
+        }
+
+        var keys: CoseKey[] = []
+        for item in items {
+            var own = item.toArray()
+            if let key = try? CoseKey.parse(own) {
+                keys.append(key)
+            }
+
+            secureZero(&own)
+        }
+
+        return CoseKeySet(keys)
+    }
+
+    /// The set as CBOR: each key's `bytes`, in an array. With a secret or
+    /// private key in it the array is that key, and the caller's to zero
+    /// (`secureZero`): who checks or encrypts is given `publicKeys`'.
+    public var bytes: U8[] {
+        get {
+            var written = keys.map({ $0.bytes })
+            var all = secretArray(capacity: written.reduce(9, { $0 + $1.count }))
+            CborValue.append(arrayOf: written.count, to: &all)
+            var i = 0
+            while i < written.count {
+                all.append(contentsOf: written[i])
+                secureZero(&written[i])
+                i += 1
+            }
+
+            return all
+        }
+    }
+
+    /// The set of each key's public one (`CoseKey.publicKey`): secret keys
+    /// have none, and are left out.
+    public var publicKeys: CoseKeySet => CoseKeySet(keys.compactMap({ $0.publicKey }))
+
+    /// The first key of that id.
+    public fn key(id: U8[]) -> CoseKey? {
+        return keys.first(where: { $0.keyId == id })
+    }
+
+    /// The keys that may be the one a message or a part of it means by an
+    /// id, if it says one. Of a set to choose from, those of that id, or all
+    /// where it says none; of a key that is given, that one unless it says
+    /// another.
+    fn candidates(_ id: U8[]?, choosing: Bool) -> CoseKey[] {
+        guard let id else {
+            return keys
+        }
+
+        return keys.filter({ $0.keyId == id || (!choosing && $0.keyId == none) })
+    }
+
+    /// What is made with the first key that the message may mean and that does
+    /// it. It throws why none does: that a signature or a tag is none of
+    /// theirs, before what is said against a key.
+    fn first<T>(for message: CoseMessage, _ what: String, _ body: (CoseKey) throws(JoseError) -> T) throws(JoseError) -> T {
+        var refused: JoseError? = none
+        for key in candidates(message.keyId, choosing: true) {
+            do {
+                return try body(key)
+            } catch {
+                refused = CoseKeySet.telling(refused, error)
+            }
+        }
+
+        throw refused ?? CoseKeySet.hasNone(what)
+    }
+
+    /// Which of two errors is told: the first, but that a key does not open
+    /// or verify before any other.
+    static fn telling(_ first: JoseError?, _ next: JoseError) -> JoseError {
+        return next == .DecryptionFailed || next == .InvalidSignature ? next : first ?? next
+    }
+
+    static fn hasNone(_ what: String) -> JoseError {
+        return .UnsuitableKey(reason: "\(what) is of the id of no key of the set")
+    }
+}

@@ -108,22 +108,28 @@ public struct CoseRecipient {
 
     /// A content key for the algorithm and the recipients that have it:
     /// the key of the one recipient "direct", else a random key wrapped for
-    /// each.
-    static fn contentKey(for keys: (CoseKey, CoseAlgorithm)[:], _ content: CoseAlgorithm) throws(JoseError) -> (SymmetricKey, CoseRecipient[]) {
+    /// each. The headers are the recipients' own, in the keys' order, if any
+    /// are given.
+    static fn contentKey(for keys: (CoseKey, CoseAlgorithm)[:], _ headers: CoseHeader[:], _ content: CoseAlgorithm) throws(JoseError) -> (SymmetricKey, CoseRecipient[]) {
         if keys.isEmpty {
             throw .Malformed(reason: "a COSE message without recipients")
         }
 
+        if !headers.isEmpty && headers.count != keys.count {
+            throw .Malformed(reason: "\(headers.count) headers for \(keys.count) recipients of a COSE message")
+        }
+
         var recipients: CoseRecipient[] = []
         var made: SymmetricKey? = none
-        for (key, algorithm) in keys {
+        for i in 0..<keys.count {
+            let (key, algorithm) = keys[i]
             if !algorithm.isRecipient {
                 throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) is not a recipient's")
             }
 
             let isCode = algorithm == .Direct && content.isMac
             try CoseMessage.check(key, algorithm, content: content, for: isCode ? [.MacCreate] : [.Encrypt, .WrapKey])
-            let header = CoseHeader(algorithm: algorithm, keyId: key.keyId)
+            let header = (headers.isEmpty ? CoseHeader() : headers[i]).naming(algorithm, key.keyId)
             if made == none && algorithm != .Direct {
                 made = .random(byteCount: content.keyByteCount)
             }
@@ -181,26 +187,22 @@ public struct CoseRecipient {
         return recipients
     }
 
-    /// The content key of the first recipient the key is for: of its id,
-    /// if both say one, by an algorithm of those allowed.
-    static fn open<T>(_ recipients: CoseRecipient[:], with key: CoseKey, algorithms: CoseAlgorithm[:], for content: CoseAlgorithm, _ what: String, _ body: (SymmetricKey) throws(JoseError) -> T) throws(JoseError) -> T {
+    /// What is made with the content key of the first recipient that a key is
+    /// for, by an algorithm of those allowed: of a set to choose from, of
+    /// the recipient's id if it says one; of a key that is given, of its id
+    /// if both say one.
+    static fn open<T>(_ recipients: CoseRecipient[:], with keys: CoseKeySet, choosing: Bool, algorithms: CoseAlgorithm[:], for content: CoseAlgorithm, _ what: String, _ body: (SymmetricKey, CoseKey) throws(JoseError) -> T) throws(JoseError) -> T {
         var refused: JoseError? = none
         for recipient in recipients {
-            if let id = key.keyId, let theirs = recipient.keyId {
-                if id != theirs {
-                    continue
-                }
-            }
-
-            do {
-                return try body(try recipient.contentKey(with: key, algorithms: algorithms, for: content))
-            } catch {
-                if error == .DecryptionFailed || error == .InvalidSignature || refused == none {
-                    refused = error
+            for key in keys.candidates(recipient.keyId, choosing: choosing) {
+                do {
+                    return try body(try recipient.contentKey(with: key, algorithms: algorithms, for: content), key)
+                } catch {
+                    refused = CoseKeySet.telling(refused, error)
                 }
             }
         }
 
-        throw refused ?? .UnsuitableKey(reason: "\(what) has no recipient of the key's id")
+        throw refused ?? (choosing ? CoseKeySet.hasNone("every recipient of \(what)") : .UnsuitableKey(reason: "\(what) has no recipient of the key's id"))
     }
 }

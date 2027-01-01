@@ -2559,7 +2559,7 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     a 'kid' it has not, at most once an interval, a stale
                     set served while a new one is fetched, for an hour at
                     most (maximumStaleAge); over
-                    Sable.Net.Http, core as this is); CoseKey,
+                    Sable.Net.Http, core as this is); CoseKey, CoseKeySet,
                     CoseSign1, CoseSign, CoseMac0, CoseMac, CoseEncrypt0
                     and CoseEncrypt (RFC 9052, RFC 9053, RFC 8230: ECDSA,
                     EdDSA, both by RFC 9864's names too, as in JWS, a key

@@ -49,13 +49,16 @@ public struct CoseMac {
     /// recipient's algorithm: "direct" of one key alone, else a random
     /// content key wrapped for each. External data is authenticated too if
     /// given, and the payload left out if it is to be detached.
+    /// The recipients' own unprotected headers, one for each key, may be
+    /// given: each gets the recipient's algorithm, and the key's id if it
+    /// says none.
     /// A critical header must be one the caller says it understands.
-    public static fn authenticate(_ payload: U8[:], for keys: (CoseKey, CoseAlgorithm)[:], algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = [], detached: Bool = false, understood: CborValue[:] = []) throws(JoseError) -> CoseMac {
+    public static fn authenticate(_ payload: U8[:], for keys: (CoseKey, CoseAlgorithm)[:], recipientHeaders: CoseHeader[:] = [], algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = [], detached: Bool = false, understood: CborValue[:] = []) throws(JoseError) -> CoseMac {
         if !algorithm.isMac {
             throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not authenticate")
         }
 
-        let (content, recipients) = try CoseRecipient.contentKey(for: keys, algorithm)
+        let (content, recipients) = try CoseRecipient.contentKey(for: keys, recipientHeaders, algorithm)
         var header = protectedHeader
         header[1] = .integer(algorithm.identifier)
         let tag = try algorithm.mac(CoseMessage.structure("MAC", header.encoded, externalData, [payload.toArray()]), key: content)
@@ -70,6 +73,17 @@ public struct CoseMac {
     /// one) by an algorithm of those allowed, with the external data and
     /// the payload if it is detached. Throws why it is not the key's.
     public fn verify(with key: CoseKey, algorithms: CoseAlgorithm[:], externalData: U8[:] = [], detachedPayload: U8[]? = none) throws(JoseError) {
+        try verify(with: CoseKeySet([key]), choosing: false, algorithms, externalData, detachedPayload)
+    }
+
+    /// Checks the tag with the content key of the first recipient that a key
+    /// of the set is for: of the recipient's 'kid' (4) if it has one, else
+    /// any. Throws why it is none's.
+    public fn verify(with keys: CoseKeySet, algorithms: CoseAlgorithm[:], externalData: U8[:] = [], detachedPayload: U8[]? = none) throws(JoseError) {
+        try verify(with: keys, choosing: true, algorithms, externalData, detachedPayload)
+    }
+
+    fn verify(with keys: CoseKeySet, choosing: Bool, _ algorithms: CoseAlgorithm[:], _ externalData: U8[:], _ detachedPayload: U8[]?) throws(JoseError) {
         let what = "a COSE_Mac"
         let algorithm = try message.algorithm(what)
         if !algorithms.contains(algorithm) {
@@ -89,7 +103,7 @@ public struct CoseMac {
         }
 
         let structure = CoseMessage.structure("MAC", message.signedProtected, externalData, [authenticated])
-        try CoseRecipient.open(recipients, with: key, algorithms: algorithms, for: algorithm, what) { (content) throws(JoseError) in
+        try CoseRecipient.open(recipients, with: keys, choosing: choosing, algorithms: algorithms, for: algorithm, what) { (content, _) throws(JoseError) in
             if !constantTimeEquals(try algorithm.mac(structure, key: content), tag) {
                 throw .InvalidSignature
             }

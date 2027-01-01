@@ -117,12 +117,19 @@ public struct Color: Sendable {
     }
 
     /// The color CSS writes so, or none: `#rgb`, `#rgba`, `#rrggbb` or
-    /// `#rrggbbaa` in hexadecimal; `rgb()` or `rgba()` of numbers to 255 or
-    /// percentages, `hsl()` or `hsla()` of a hue in degrees and
-    /// percentages, each with an alpha (a number to 1 or a percentage) or
-    /// without, separated by commas or by spaces and a `/`; `transparent`;
-    /// or one of CSS's named colors, in any case. White space around it is
-    /// allowed.
+    /// `#rrggbbaa` in hexadecimal; `rgb()` or `hsl()`, or `rgba()` or
+    /// `hsla()`, which are the same; `transparent`; or one of CSS's named
+    /// colors. Names and units are of any case, in ASCII, and CSS's white
+    /// space around the color is allowed.
+    ///
+    /// A function's arguments are in one of CSS's two forms (Color 4, §4):
+    /// three with a comma between each two, and a comma and the alpha or
+    /// not, `rgb()`'s then all numbers or all percentages and the last two
+    /// of `hsl()` percentages; or three with no commas, and a `/` and the
+    /// alpha or not, each a number or a percentage. `rgb()`'s are to 255 or
+    /// 100%, the alpha to 1 or 100%, and a hue is a number of degrees, with
+    /// `deg` or without. As in all of CSS, white space is needed only where
+    /// two would be read as one: `rgb(1-2-3)` is `rgb(1 -2 -3)`.
     ///
     /// ```sable
     /// assert(Color.parse("#3366ff80")!.a == F32(0x80) / 255)
@@ -132,16 +139,35 @@ public struct Color: Sendable {
     /// assert(Color.parse("#12345") == none && Color.parse("nocolor") == none && Color.parse("rgb(1, 2)") == none)
     /// ```
     public static fn parse(_ text: String) -> Color? {
-        let bytes = text.trimmed().utf8Bytes()
-        if !bytes.isEmpty && bytes[0] == 0x23 {
+        var bytes = text.utf8Bytes()
+        var start = 0
+        var end = bytes.count
+        while start < end && isCssSpace(bytes[start]) {
+            start += 1
+        }
+
+        while end > start && isCssSpace(bytes[end - 1]) {
+            end -= 1
+        }
+
+        if start == end {
+            return none
+        }
+
+        let trimmed = end - start != bytes.count
+        if trimmed {
+            bytes = bytes[start..<end].toArray()
+        }
+
+        if bytes[0] == 0x23 {
             return parseHex(bytes)
         }
 
-        if !bytes.isEmpty && bytes[bytes.count - 1] == 0x29 {
+        if bytes[bytes.count - 1] == 0x29 {
             return parseFunction(bytes)
         }
 
-        return named(text.trimmed())
+        return named(trimmed ? .fromUtf8Lossy(bytes) : text)
     }
 
     /// `rgb()`, `rgba()`, `hsl()` or `hsla()`, the closing parenthesis last.
@@ -155,58 +181,68 @@ public struct Color: Sendable {
             return none
         }
 
-        let name = String.fromUtf8Lossy(bytes[0..<paren]).trimmed().lowercased()
+        let name = String.fromUtf8Lossy(bytes[0..<paren]).asciiLowercased()
         let hsl = name == "hsl" || name == "hsla"
         if !hsl && name != "rgb" && name != "rgba" {
             return none
         }
 
-        // Each argument a number and whether it is a percentage.
-        var values: F32[] = []
-        var percent: Bool[] = []
+        var values = F32[4](repeating: 0)
+        var units = [CssUnit.None, .None, .None, .None]
+        var count = 0
+        // Whether there are commas between them, as after the first.
+        var commas = false
         var reader = PathDataReader(bytes: bytes)
         reader.at = paren + 1
         // The parenthesis there ends any number.
         let end = bytes.count - 1
-        while reader.at < end {
-            let b = bytes[reader.at]
-            if b == 0x20 || b == 0x2C || b == 0x2F || (b >= 0x09 && b <= 0x0D) {
-                reader.at += 1
-                continue
+        while true {
+            reader.skipCssSpace()
+            guard count < 4, let (value, unit) = reader.colorArgument() else { return none }
+            values[count] = value
+            units[count] = unit
+            count += 1
+            reader.skipCssSpace()
+            if reader.at == end {
+                break
             }
 
-            // None of a fifth.
-            guard values.count < 4, let n = reader.number() else { return none }
-            let i = reader.at
-            var isPercent = false
-            if i < end && bytes[i] == 0x25 {
-                isPercent = true
-                reader.at += 1
-            } else if i + 2 < end && bytes[i] == 0x64 && bytes[i + 1] == 0x65 && bytes[i + 2] == 0x67 {
-                reader.at += 3
+            let comma = bytes[reader.at] == 0x2C
+            let slash = bytes[reader.at] == 0x2F
+            if count == 1 {
+                commas = comma
             }
 
-            values.append(n)
-            percent.append(isPercent)
+            if comma != commas || slash != (!commas && count == 3) {
+                return none
+            }
+
+            if comma || slash {
+                reader.at += 1
+            }
         }
 
-        if values.count != 3 && values.count != 4 {
+        if count < 3 || units[3] == .Degrees || units[1] == .Degrees || units[2] == .Degrees {
             return none
         }
 
-        var alpha: F32 = 1
-        if values.count == 4 {
-            alpha = clamp(percent[3] ? values[3] / 100 : values[3])
+        if hsl {
+            if units[0] == .Percent || commas && (units[1] != .Percent || units[2] != .Percent) {
+                return none
+            }
+        } else if units[0] == .Degrees || commas && (units[1] != units[0] || units[2] != units[0]) {
+            return none
         }
 
+        let alpha = count == 4 ? clamp(units[3] == .Percent ? values[3] / 100 : values[3]) : 1
         if hsl {
             return .hsl(values[0], clamp(values[1] / 100), clamp(values[2] / 100), alpha)
         }
 
-        var c: F32[] = []
+        var c = F32[3](repeating: 0)
         for k in 0..<3 {
-            let v = percent[k] ? values[k] * 255 / 100 : values[k]
-            c.append(v.maximum(0).minimum(255).rounded() / 255)
+            let v = units[k] == .Percent ? values[k] * 255 / 100 : values[k]
+            c[k] = v.maximum(0).minimum(255).rounded() / 255
         }
 
         return Color(r: c[0], g: c[1], b: c[2], a: alpha)
@@ -393,6 +429,45 @@ public struct Color: Sendable {
         }
 
         return none
+    }
+}
+
+/// What follows the number of an argument of a CSS color function.
+enum CssUnit {
+    None
+    Percent
+    Degrees
+}
+
+extension PathDataReader {
+    /// Skips CSS's white space, and no comma.
+    mutating fn skipCssSpace() {
+        while at < bytes.count && isCssSpace(bytes[at]) {
+            at += 1
+        }
+    }
+
+    /// A number, a percentage or an angle in degrees from here on, with
+    /// nothing before it; none where there is none, and for another unit.
+    mutating fn colorArgument() -> (F32, CssUnit)? {
+        guard let value = bareNumber() else { return none }
+        // CSS's numbers have a digit after their point.
+        if bytes[at - 1] == 0x2E {
+            return none
+        }
+
+        if at < bytes.count && bytes[at] == 0x25 {
+            at += 1
+            return (value, .Percent)
+        }
+
+        if at + 2 < bytes.count && (bytes[at] | 0x20) == 0x64 && (bytes[at + 1] | 0x20) == 0x65 && (bytes[at + 2] | 0x20) == 0x67 {
+            at += 3
+            // `deg5` and `deg-5` are units of their own.
+            return at < bytes.count && feIdentByte(bytes[at]) ? none : (value, .Degrees)
+        }
+
+        return (value, .None)
     }
 }
 

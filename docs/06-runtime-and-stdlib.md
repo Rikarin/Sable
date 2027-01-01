@@ -2979,6 +2979,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   and shrinks, a case whose body leaves more bytes alive than that
   (`Heap.watch`'s `bytes`); SABLE_TEST_TRACE_CASES=1 says each case on
   standard error before it runs. None of them uses the clock.
+  `forAll(…, examples: [(0, "")])` tries values of one's own before any is
+  drawn, whatever the seed and the scale: what a property failed of once, kept.
+  One that fails is said by its number, as it is.
   `Choices(bytes:)` makes a fuzz target's values of its input, each choice
   of as many bytes as it needs: a `@fuzz` function may take any `Arbitrary`
   values (docs/05 §5.1).

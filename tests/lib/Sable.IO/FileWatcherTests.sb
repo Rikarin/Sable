@@ -723,3 +723,62 @@ fn moreThanTheSystemWatchesIsSaid(temp: TemporaryFiles) async throws {
     expect(found ?? false)
 }
 #endif
+
+#if os(linux) || os(macos)
+// The directory watched removed, with the one it is in, and made again: it
+// is watched again, as what comes to be in it is (#2033).
+@test
+fn aDirectoryRemovedAndMadeAgainIsWatchedAgain(temp: TemporaryFiles) async throws {
+    let above = temp.path.appending("above")
+    let built = above.appending("built")
+    try Directory.create(built.appending("old"), recursive: true)
+    let watcher = try FileWatcher.watch(built)
+
+    // At once, before its removal is read.
+    try Directory.remove(built, recursive: true)
+    try Directory.create(built.appending("deep"), recursive: true)
+    try File.write(built.appending("deep/x"), "x")
+    expect(await comes(watcher, .Created, built.appending("deep/x")))
+    try File.write(built.appending("deep/y"), "y")
+    expect(await comes(watcher, .Created, built.appending("deep/y")))
+
+    // And once it is, a step at a time, from one further up.
+    try Directory.remove(above, recursive: true)
+    expect(await comes(watcher, .Removed, built))
+    try Directory.create(above)
+    try File.write(above.appending("other"), "")
+    try Directory.create(built)
+    expect(await comes(watcher, .Created, built))
+    try File.write(built.appending("z"), "z")
+    expect(await comes(watcher, .Created, built.appending("z")))
+
+    // Renamed away, and another renamed to its place.
+    try File.rename(from: built, to: above.appending("away"))
+    expect(await comes(watcher, .Removed, built))
+    try File.write(above.appending("away/not"), "")
+    try Directory.create(above.appending("next/in"), recursive: true)
+    try File.rename(from: above.appending("next"), to: built)
+    let events = await eventsUpTo(watcher, built.appending("in")) ?? []
+    expect(!events.isEmpty && !events.contains { $0.path.fileName == "not" }, "\(events:?)")
+    try File.write(built.appending("in/last"), "")
+    expect(await comes(watcher, .Created, built.appending("in/last")))
+}
+
+// So is a file, whose directory is.
+@test
+fn aFileWhoseDirectoryIsMadeAgainIsWatchedAgain(temp: TemporaryFiles) async throws {
+    let directory = temp.path.appending("d")
+    let path = directory.appending("file")
+    try Directory.create(directory)
+    try File.write(path, "one")
+    let watcher = try FileWatcher.watch(path)
+    for i in 0..<2 {
+        try Directory.remove(directory, recursive: true)
+        expect(await comes(watcher, .Removed, path), "\(i)")
+        try Directory.create(directory)
+        try File.write(directory.appending("other"), "")
+        try File.write(path, "two")
+        expect(await comes(watcher, .Created, path), "\(i)")
+    }
+}
+#endif

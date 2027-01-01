@@ -679,12 +679,14 @@ static void watch_close(void *handle) {
 // reported as made (inotify may say so too: twice is better than not). A
 // file is watched by the directory it is in, the rest of which is ignored:
 // a watch of its own would be of the file there is now, and not of the one
-// that takes its place.
+// that takes its place. Once the root is gone, the nearest directory above it
+// that is there is watched until it comes back.
 
 #include <sys/inotify.h>
 
 enum {
     INOTIFY_WANTED = IN_CREATE | IN_DELETE | IN_MODIFY | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_EXCL_UNLINK,
+    INOTIFY_ABOVE = IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR,
 };
 
 typedef struct WatchState {
@@ -692,6 +694,11 @@ typedef struct WatchState {
     char *root; // its real path, or that of the directory of the file watched
     char *only; // the one name in it watched, or NULL
     bool recursive;
+    bool gone; // the one path watched, as was last said
+    // While the root is gone: the directory above it watched for its return,
+    // -1 for none, and the name in it that is the next of the way to it.
+    int above;
+    char *awaited;
     int inotify;
     PathTree there; // the directories watched
     PathNode **watched; // and a table of them by their descriptors
@@ -829,6 +836,13 @@ static PathNode *watch_one(WatchState *state, PathNode *node, bool *known) {
     }
 
     PathNode *there = watch_find(state, descriptor);
+    if (there != NULL && there != node && node->parent == NULL) {
+        // One that was in the root has its place.
+        watch_unnote(state, there);
+        watch_prune(state, there);
+        there = NULL;
+    }
+
     *known = there != NULL;
     if (there == node) {
         return node;
@@ -946,6 +960,7 @@ static void watch_close(void *handle) {
     free(state->watched);
     free(state->root);
     free(state->only);
+    free(state->awaited);
     free(state->moved);
     free(state);
 }
@@ -964,6 +979,92 @@ static void watch_moved_out(WatchState *state) {
 
     free(state->moved);
     state->moved = NULL;
+}
+
+// The path watched itself gone, or there, told once each.
+static void watch_tell(WatchState *state, bool gone) {
+    if (state->gone != gone) {
+        state->gone = gone;
+        watch_report(state->watch, gone ? WATCH_REMOVED : WATCH_CREATED, "", 0);
+    }
+}
+
+// The directory of the root, gone, watched again with what is in it, if one is
+// there by now; else what it is to come back in, which is looked for there
+// once more as soon as it is watched. Where that may not be read, or the
+// system watches no more, nothing is heard of it again.
+static void watch_seek(WatchState *state) {
+    for (;;) {
+        if (state->above >= 0) {
+            inotify_rm_watch(state->inotify, state->above);
+            state->above = -1;
+        }
+
+        struct stat info;
+        if (stat(state->root, &info) == 0 && S_ISDIR(info.st_mode)) {
+            bool known;
+            PathNode *root = watch_one(state, &state->there.root, &known);
+            int code = errno;
+            if (root != NULL) {
+                // That of a file says nothing of the file.
+                char *file = state->only == NULL ? NULL : watch_join(state->root, state->only);
+                if (file == NULL || lstat(file, &info) == 0) {
+                    watch_tell(state, false);
+                }
+
+                free(file);
+                if (!watch_walk(state, root, SAY_ALL)) {
+                    // Gone again, its own events say so.
+                    watch_report(state->watch, WATCH_RESCAN, "", 0);
+                }
+                return;
+            }
+
+            if (code != ENOENT && code != ENOTDIR) {
+                watch_report(state->watch, WATCH_RESCAN, "", 0);
+                return;
+            }
+        }
+
+        // Up, until one is there. ("/" always is.)
+        char *path = watch_copy(state->root);
+        free(state->awaited);
+        state->awaited = NULL;
+        int code = ENOENT;
+        while (state->above < 0 && (code == ENOENT || code == ENOTDIR)) {
+            char *last = strrchr(path, '/');
+            if (last[1] == '\0') {
+                break;
+            }
+
+            free(state->awaited);
+            state->awaited = watch_copy(last + 1);
+            last[last == path ? 1 : 0] = '\0';
+            state->above = inotify_add_watch(state->inotify, path, INOTIFY_ABOVE);
+            code = errno;
+        }
+
+        // What came to be there before it was watched is told by no event.
+        bool come = false;
+        if (state->above >= 0) {
+            char *next = watch_join(path, state->awaited);
+            come = stat(next, &info) == 0 && S_ISDIR(info.st_mode);
+            free(next);
+        }
+
+        free(path);
+        if (!come) {
+            return;
+        }
+    }
+}
+
+// The root is gone, or moved: nothing in it is watched any more, as what
+// happens there is at no path of its old name.
+static void watch_lost(WatchState *state) {
+    watch_tell(state, true);
+    watch_leave(state, &state->there.root);
+    watch_seek(state);
 }
 
 static void *watch_open(void *watch, const char *name, bool recursive, FileError *error) {
@@ -1000,6 +1101,7 @@ static void *watch_open(void *watch, const char *name, bool recursive, FileError
         last[last == root ? 1 : 0] = '\0';
     }
 
+    state->above = -1;
     state->inotify = descriptor;
     state->there.root.descriptor = -1;
     if (!watch_walk(state, &state->there.root, SAY_NOTHING)) {
@@ -1028,11 +1130,21 @@ static void watch_event(WatchState *state, const struct inotify_event *event) {
     }
 
     if (event->mask & IN_Q_OVERFLOW) {
-        // A directory made meanwhile may be watched by no one.
-        if (state->recursive) {
-            (void)!watch_walk(state, &state->there.root, SAY_NOTHING);
+        // A directory made meanwhile may be watched by no one, and the root
+        // may be gone, or another by now.
+        if (state->above >= 0) {
+            watch_seek(state);
+        } else if (!watch_walk(state, &state->there.root, SAY_NOTHING) && (errno == ENOENT || errno == ENOTDIR)) {
+            watch_lost(state);
         }
         watch_report(state->watch, WATCH_RESCAN, "", 0);
+        return;
+    }
+
+    if (event->wd == state->above) {
+        if ((event->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) || (event->len > 0 && strcmp(event->name, state->awaited) == 0)) {
+            watch_seek(state);
+        }
         return;
     }
 
@@ -1041,22 +1153,16 @@ static void watch_event(WatchState *state, const struct inotify_event *event) {
         return;
     }
 
-    if (event->mask & IN_IGNORED) {
-        watch_unnote(state, found);
-        watch_prune(state, found);
+    bool root = found->parent == NULL;
+    if (root && (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED))) {
+        // (Ignored before it is known to be gone, its file system is.)
+        watch_lost(state);
         return;
     }
 
-    bool root = found->parent == NULL;
-    if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
-        // Any other's is said by the directory it is in.
-        if (root) {
-            watch_report(state->watch, WATCH_REMOVED, "", 0);
-            if (event->mask & IN_MOVE_SELF) {
-                // What happens in it now is at no path of its old name.
-                watch_leave(state, found);
-            }
-        }
+    if (event->mask & IN_IGNORED) {
+        watch_unnote(state, found);
+        watch_prune(state, found);
         return;
     }
 
@@ -1082,6 +1188,7 @@ static void watch_event(WatchState *state, const struct inotify_event *event) {
             watch_report(state->watch, WATCH_RESCAN, inside, length);
         }
     } else if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
+        state->gone = false;
         watch_report(state->watch, WATCH_CREATED, inside, length);
         if ((event->mask & IN_ISDIR) && state->recursive && !watch_walk(state, watch_node(state, found, event->name), SAY_ALL)) {
             // No more can be watched: what is in it must be looked for.
@@ -1095,6 +1202,7 @@ static void watch_event(WatchState *state, const struct inotify_event *event) {
             state->moved_directory = event->mask & IN_ISDIR ? path_find(&state->there, found, event->name, strlen(event->name)) : NULL;
             state->moved_cookie = event->cookie;
         } else {
+            state->gone = state->only != NULL;
             watch_report(state->watch, WATCH_REMOVED, inside, length);
         }
     } else if ((event->mask & IN_MODIFY) && !(event->mask & IN_ISDIR)) {

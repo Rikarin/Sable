@@ -4637,7 +4637,9 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   of the reactor's (§6.7), and `ReadDirectoryChangesW` on Windows, heard by
   the thread pool. FSEvents says only where something happened, so the paths
   there are remembered to say what. A file is watched by the directory it is
-  in, so that one that takes its place is watched too. A rename within it is
+  in, so that one that takes its place is watched too. A directory removed
+  and made again is watched again on macOS and Linux, where the nearest one
+  above it that is there is watched meanwhile. A rename within it is
   one `.Renamed` where the system pairs its two names: inotify's moves by
   their cookie, Windows' old and new names in one notification; FSEvents
   does not, so on macOS it is a removal and a making. What the system drops,

@@ -688,3 +688,55 @@ fn aGlyphShorterThanItsHeaderIsTruncated(_ count: Int) {
     expect((try? font.subset([GlyphID(2)])) != none)
     expect((try? cutGlyph(0).subset([GlyphID(1)])) != none)
 }
+
+/// The CID-keyed font, each of its Font DICTs begun with the bytes: an
+/// FDArray of them put after the CFF table's end.
+fn withFontDictEntries(_ entries: U8[]) -> Font {
+    let bytes = try! File.readBytes(fonts + "SableTestCid.otf")
+    var cff = cid().table("CFF ")!.toArray()
+    // The Top DICT's FDArray (operator 12 36), its operand of five bytes.
+    var at = 0
+    while !(cff[at] == 0x1D && cff[at + 5] == 0x0C && cff[at + 6] == 0x24) {
+        at += 1
+    }
+
+    let array = Int(cff.readU32(at: at + 1, endian: .Big))
+    cff.writeU32(U32(cff.count), at: at + 1, endian: .Big)
+    let count = Int(cff.readU16(at: array, endian: .Big))
+    // The font's has offsets of one byte.
+    let data = array + 3 + count
+    var made = [0, U8(count), 2, 0, 1]
+    var dicts: U8[] = []
+    for k in 0..<count {
+        dicts.append(contentsOf: entries)
+        dicts.append(contentsOf: cff[data + Int(cff[array + 3 + k])..<data + Int(cff[array + 4 + k])])
+        put16(&made, [1 + dicts.count])
+    }
+
+    cff.append(contentsOf: made)
+    cff.append(contentsOf: dicts)
+    return try! Font(withTables(bytes, [(0x43464620, cff)]))
+}
+
+@test
+fn aCidKeyedSubsetsFontDictsNameNoString() {
+    // String 393, which neither the font nor its subset has, as the version,
+    // Notice, FullName, FamilyName, Weight, Copyright, PostScript,
+    // BaseFontName and FontName.
+    var named: U8[] = []
+    for op in [[0], [1], [2], [3], [4], [12, 0], [12, 21], [12, 22], [12, 38]] as U8[][] {
+        named.append(contentsOf: [28, 1, 0x89])
+        named.append(contentsOf: op)
+    }
+
+    var options = FontSubsetOptions()
+    options.cffFormat = .Cff
+    let glyphs = [GlyphID(3), GlyphID(9), GlyphID(17), GlyphID(22)]
+    let plain = try! cid().subset(glyphs, options: options).data
+    let subset = try! withFontDictEntries(named).subset(glyphs, options: options).data
+    expect(subset == plain, "\(subset.count) bytes, not \(plain.count)")
+
+    // UnderlinePosition is a number, and kept: 4 bytes for each of the 5.
+    let numbered = try! withFontDictEntries([28, 1, 0x89, 12, 3]).subset(glyphs, options: options).data
+    expect(numbered.count > plain.count)
+}

@@ -284,12 +284,6 @@ static bool offset_fits(int64_t offset, int32_t width) {
     return offset >= -most - 1 && offset <= most;
 }
 
-static void collect_element(const SableInlineSlot *slot, const uint8_t *base, const uint8_t *p, InlineLinks *links) {
-    if (slot->element_kind == INLINE_STRUCT) {
-        collect_value(slot->layout, base, p, links);
-    }
-}
-
 static void collect_value(const SableInlineLayout *layout, const uint8_t *base, const uint8_t *p, InlineLinks *links) {
     const uint8_t *q = p + layout->prefix;
     for (int32_t i = 0; i < layout->count; i++) {
@@ -306,13 +300,16 @@ static void collect_value(const SableInlineLayout *layout, const uint8_t *base, 
                 links->links[links->count++] = (InlineLink){ field - base, field - base + offset, slot->width, slot->layout };
             }
         } else if (slot->kind == INLINE_STRUCT) {
-            collect_value(slot->layout, base, field, links);
-        } else if (slot->kind == INLINE_BOUNDED || slot->kind == INLINE_GROW) {
+            if (slot->layout->references) {
+                collect_value(slot->layout, base, field, links);
+            }
+        } else if (slot->element_kind == INLINE_STRUCT && slot->layout->references) {
+            // An array whose elements hold none is passed over whole.
             const uint8_t *element;
             int64_t count = array_count(slot, field, &element);
             for (int64_t j = 0; j < count; j++) {
-                collect_element(slot, base, element, links);
-                element = skip_element(slot, element);
+                collect_value(slot->layout, base, element, links);
+                element = skip_value(slot->layout, element);
             }
         }
 
@@ -348,7 +345,7 @@ static void check_links_inside(const SableInlineLayout *layout, const uint8_t *v
 // bytes are a value, before a change that takes more than one splice.
 static InlineLinks collect_links(SableBlock *block, const SableInlineLayout *layout) {
     InlineLinks links = { NULL, 0, 0 };
-    if (block->header.flags & SABLE_LINKED) {
+    if (layout->references && block->header.flags & SABLE_LINKED) {
         collect_value(layout, block->bytes, block->bytes, &links);
     }
 

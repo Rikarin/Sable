@@ -1,0 +1,189 @@
+module ProtobufGenerators
+
+import Sable.Text
+
+// The comments of a `.proto` file: which declaration each is of, as protoc
+// finds it, and the doc comments the generated code has of them.
+
+/// Comments one after another: lines of `//` with no other line between, or
+/// one `/* */`.
+struct ProtoCommentBlock {
+    var lines: String[]
+    var first: Int
+    var last: Int
+    var isLines: Bool
+}
+
+/// The comments of a file's tokens. One just before a declaration is its,
+/// and one after its header is too: on the line of its `;` or `{`, or from
+/// the next line on where a blank line, another comment or the scope's end
+/// follows. One with a blank line before and after is no one's.
+struct ProtoComments {
+    /// Those before a token and those after one, by its place.
+    var before: [Int: String[]] = [:]
+    var after: [Int: String[]] = [:]
+
+    /// Those since the last token.
+    var waiting: ProtoCommentBlock[] = []
+
+    /// A comment of `//` to its line's end, and the line of the token before.
+    mutating fn add(line bytes: U8[:], at line: Int, after token: Int) {
+        var start = bytes.startIndex
+        while start < bytes.endIndex && bytes[start] == 0x2F {
+            start += 1
+        }
+
+        let text = String.fromUtf8Lossy(bytes[start..<bytes.endIndex])
+        if let last = waiting.last, last.isLines && last.last == line - 1 && last.first != token {
+            waiting[waiting.count - 1].lines.append(text)
+            waiting[waiting.count - 1].last = line
+        } else {
+            waiting.append(ProtoCommentBlock(lines: [text], first: line, last: line, isLines: true))
+        }
+    }
+
+    /// A comment of `/* */`, with the asterisks its lines begin with left out.
+    mutating fn add(block bytes: U8[:], from first: Int, to last: Int) {
+        var lines: String[] = []
+        let text = String.fromUtf8Lossy(bytes[bytes.startIndex + 2..<bytes.endIndex - 2])
+        for line in text.split(separator: '\n') {
+            let rest = line.trimmedStart().trimmedStart(where: { $0 == '*' })
+            lines.append(rest.dropFirst(rest.hasPrefix(" ") ? 1 : 0).toString())
+        }
+
+        waiting.append(ProtoCommentBlock(lines: lines, first: first, last: last, isLines: false))
+    }
+
+    /// Gives the comments waiting to the token before them and the one after,
+    /// each with its line; `isLast` where that one ends the scope.
+    mutating fn settle(after previous: Int, _ previousLine: Int, before line: Int, isLast: Bool) {
+        let block = waiting[0]
+        let follows = waiting.count > 1 ? waiting[1].first : line
+        var isTaken = false
+        if previous >= 0 {
+            if block.first == previousLine {
+                isTaken = follows > block.last || isLast
+            } else if block.first == previousLine + 1 {
+                isTaken = isLast || waiting.count > 1 || line > block.last + 1
+            }
+        }
+
+        if isTaken {
+            after[previous] = block.lines
+        }
+
+        let last = waiting[waiting.count - 1]
+        if (waiting.count > 1 || !isTaken) && line <= last.last + 1 {
+            before[previous + 1] = last.lines
+        }
+
+        waiting = []
+    }
+
+    /// The comments of a declaration, from its first token to the one that
+    /// ends its header.
+    fn of(_ start: Int, _ end: Int) -> String[] {
+        var lines = docLines(before[start] ?? [])
+        let more = docLines(after[end] ?? [])
+        if !lines.isEmpty && !more.isEmpty {
+            lines.append("")
+        }
+
+        lines.append(contentsOf: more)
+        return lines
+    }
+}
+
+/// A comment's lines as a doc comment's text: a space before each let go, if
+/// there is one before all, none empty at either end, and no character that
+/// would end a line. A fenced block that names no language, or has no end, is
+/// given one: `text`, as it is no example of Sable's.
+fn docLines(_ comment: String[]) -> String[] {
+    var made: String[] = []
+    var indented = true
+    for line in comment {
+        // A tab or a carriage return as a space.
+        let text = String.fromUtf8Lossy(line.utf8Bytes().map { $0 < 0x20 || $0 == 0x7F ? 0x20 : $0 }).trimmedEnd()
+        if text.isEmpty && made.isEmpty {
+            continue
+        }
+
+        indented = indented && (text.isEmpty || text.hasPrefix(" "))
+        made.append(text)
+    }
+
+    while let last = made.last, last.isEmpty {
+        made.removeLast()
+    }
+
+    var fence = ""
+    for i in 0..<made.count {
+        if indented && !made[i].isEmpty {
+            made[i] = made[i].dropFirst().toString()
+        }
+
+        let text = made[i].trimmed()
+        let mark = fenceMark(text)
+        if fence.isEmpty {
+            fence = mark
+            if !mark.isEmpty && mark.utf8Count == text.utf8Count {
+                made[i] += "text"
+            }
+        } else if mark.utf8Count == text.utf8Count && mark.hasPrefix(fence) {
+            fence = ""
+        }
+    }
+
+    if !fence.isEmpty {
+        made.append(fence)
+    }
+
+    return made
+}
+
+/// The backticks or tildes a fence is made of, three at least; empty for a
+/// line that is none.
+fn fenceMark(_ text: String) -> String {
+    let bytes = text.utf8Bytes()
+    guard let first = bytes.first, first == 0x60 || first == 0x7E else {
+        return ""
+    }
+
+    var count = 0
+    while count < bytes.count && bytes[count] == first {
+        count += 1
+    }
+
+    return count < 3 ? "" : .fromUtf8Lossy(bytes[0..<count])
+}
+
+/// The doc comment of a declaration: its own comments, that it is deprecated
+/// if the options given say so, and what the generator says of it, in
+/// paragraphs of their own.
+fn writeDoc(_ t: ProtoText, _ indent: String, _ doc: String[], _ given: ProtoGiven = ProtoGiven(), _ own: String = "") {
+    for line in doc {
+        t.appendLine(line.isEmpty ? "\(indent)///" : "\(indent)/// \(line)")
+    }
+
+    var isFirst = doc.isEmpty
+    if given.isDeprecated {
+        if !isFirst {
+            t.appendLine("\(indent)///")
+        }
+
+        t.appendLine("\(indent)/// It is deprecated.")
+        isFirst = false
+    }
+
+    if !own.isEmpty {
+        if !isFirst {
+            t.appendLine("\(indent)///")
+        }
+
+        t.appendLine("\(indent)/// \(own)")
+    }
+}
+
+fn writeDoc(_ t: ProtoText, _ indent: String, _ doc: String[], _ own: String) {
+    writeDoc(t, indent, doc, ProtoGiven(), own)
+}

@@ -2792,7 +2792,8 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
     """A misspelled option started the work, or was a file's name."""
 
     SCRIPTS = ["arabic-pua-tables.py", "brotli-dictionary.py", "float-tables.py", "hpack-tables.py", "hyphenation-patterns.py", "idna-tables.py", "language-tag-tables.py",
-               "locale-tables.py", "lsp-bench.py", "otlp-protos.py", "parent-locales.py", "qpack-tables.py", "shaping-tables.py", "unicode-tables.py", "web-encoding-tables.py", "ziggurat-tables.py",
+               "locale-tables.py", "lsp-bench.py", "otlp-protos.py", "parent-locales.py", "qpack-tables.py", "shaping-tables.py", "unicode-tables.py", "web-encoding-tables.py", "well-known-protos.py",
+               "ziggurat-tables.py",
                *(f"conformance/{name}.py" for name in (
                    "audio/opus_excerpts", "audio/run", "clef/run", "compression/run", "compression/throughput", "drawing/canvas", "drawing/font", "drawing/ico-fixtures",
                    "drawing/jpeg-fixtures", "drawing/process", "drawing/run", "drawing/shape", "drawing/svg", "drawing/tiff-fixtures", "drawing/webp-fixtures",
@@ -2843,7 +2844,7 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
             status, out, said = self.said(f"conformance/{script}.py", *arguments)
             self.assertEqual((status, out), (2, ""), (script, arguments))
             self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
-        for script in ("hpack-tables.py", "qpack-tables.py", "otlp-protos.py"):
+        for script in ("hpack-tables.py", "qpack-tables.py", "otlp-protos.py", "well-known-protos.py"):
             self.assertEqual(self.said(script)[:2], (2, ""), script)
 
     def test_what_they_are_told_reaches_their_work(self):

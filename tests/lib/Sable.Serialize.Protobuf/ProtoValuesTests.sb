@@ -1,11 +1,14 @@
 module ProtoValuesTests
 
-// Messages as values: dynamic ones compared, copied and shown; what Struct,
-// Value and FieldMask are made of and give.
+// Messages as values: generated ones in a dictionary, dynamic ones compared,
+// copied and shown; what Struct, Value and FieldMask are made of and give; the
+// well-known types beside what their files declare.
 
+import Sable.Collections
 import Sable.Serialize.Json
 import Sable.Serialize.Protobuf
 import Sable.Testing
+import Sable.Text
 
 @protobuf(source: """
     syntax = "proto3";
@@ -69,6 +72,51 @@ fn sample() -> V.All {
 
 fn dynamic(_ message: V.All) -> ProtoMessage {
     return try! .parse(message.serializedBytes(), as: V.All.protoDescriptor, registry: V.protoRegistry())
+}
+
+// ---- Messages as keys ----------------------------------------------------------
+
+@test
+fn aMessageIsADictionarysKey() {
+    let one = sample()
+    var two = sample()
+    two.by = ["q": inner(2, "two"), "p": inner(1)]
+    expect(one == two && one.hashValue == two.hashValue)
+    var seen = [one: 1]
+    seen[two] = 2
+    expect(seen == [one: 2])
+    two.which = .Name("n")
+    seen[two] = 3
+    two.x = -0.5
+    seen[two] = 4
+    expect(seen.count == 3 && seen[one] == 2)
+
+    // 0 and -0 are equal, and so are their hashes.
+    var zero = V.All()
+    var negative = V.All()
+    zero.x = 0.0
+    negative.x = -0.0
+    expect(zero == negative && zero.hashValue == negative.hashValue)
+}
+
+@test
+fn theWellKnownTypesAreKeys() {
+    expect(Set([ProtoTimestamp(seconds: 1), ProtoTimestamp(seconds: 1), ProtoTimestamp(seconds: 1, nanos: 1)]).count == 2)
+    expect(Set([ProtoDuration(seconds: 1), ProtoDuration(seconds: 1)]).count == 1)
+    expect(Set([ProtoStructValue(.BoolValue(true)), ProtoStructValue(.NumberValue(1)), ProtoStructValue(.BoolValue(true))]).count == 2)
+    expect(Set([ProtoStringValue("a"), ProtoStringValue("b")]).count == 2)
+    expect(Set([ProtoFieldMask(["a"]), ProtoFieldMask(["a"])]).count == 1 && Set([ProtoEmpty(), ProtoEmpty()]).count == 1)
+    expect(Set([ProtoAny(packing: ProtoEmpty()), ProtoAny()]).count == 2)
+}
+
+@test
+fn timestampsAndDurationsAreInOrder() {
+    var times = [ProtoTimestamp(seconds: 2), ProtoTimestamp(seconds: 1, nanos: 5), ProtoTimestamp(seconds: -1, nanos: 9), ProtoTimestamp(seconds: 1)]
+    times.sort()
+    expect(times == [ProtoTimestamp(seconds: -1, nanos: 9), ProtoTimestamp(seconds: 1), ProtoTimestamp(seconds: 1, nanos: 5), ProtoTimestamp(seconds: 2)])
+    var spans = [ProtoDuration(seconds: 0, nanos: 1), ProtoDuration(seconds: 0, nanos: -1), ProtoDuration(seconds: -1), ProtoDuration()]
+    spans.sort()
+    expect(spans == [ProtoDuration(seconds: -1), ProtoDuration(seconds: 0, nanos: -1), ProtoDuration(), ProtoDuration(seconds: 0, nanos: 1)])
 }
 
 // ---- Dynamic messages ------------------------------------------------------------
@@ -307,4 +355,57 @@ fn aMasksWrongPathIsSaid(_ path: String, _ why: String) {
     var target = V.All()
     let error = require(expectThrows(ProtoError.self) { try ProtoFieldMask(["id", path]).merge(from: sample(), into: &target) })
     expect(error.description() == why && target == V.All())
+}
+
+// ---- The well-known types -----------------------------------------------------------
+
+/// A file's descriptor with "protobof" for each "protobuf" in it.
+fn renamed(_ bytes: U8[]) -> U8[] {
+    let name = "protobuf".utf8Bytes()
+    var made = bytes
+    for i in 0...bytes.count - name.count {
+        if bytes[i..<i + name.count].toArray() == name {
+            made[i + 6] = 0x6F
+        }
+    }
+
+    return made
+}
+
+/// What a file says of its fields, with the packages' names as one.
+fn said(_ fields: ProtoField[]) -> String[] {
+    return fields.map {
+        "\($0.number) \($0.name) \($0.type) \($0.typeName) \($0.isRepeated) \($0.isOptional) \($0.oneof ?? "-")".replacing("protobof", with: "protobuf")
+    }
+}
+
+@test
+fn theTypesAreWhatTheirFilesDeclare() throws {
+    // As the generator has the files, by another package's name: a registry
+    // takes its own for theirs.
+    var files = ProtoRegistry()
+    try files.add(V.protoFiles().filter({ $0.name.hasPrefix("google/") }).map { ProtoFileDescriptor(renamed($0.bytes)) })
+    let types = [
+        ProtoAny.protoDescriptor, ProtoTimestamp.protoDescriptor, ProtoDuration.protoDescriptor, ProtoFieldMask.protoDescriptor, ProtoEmpty.protoDescriptor,
+        ProtoStruct.protoDescriptor, ProtoStructValue.protoDescriptor, ProtoListValue.protoDescriptor, ProtoDoubleValue.protoDescriptor,
+        ProtoFloatValue.protoDescriptor, ProtoInt64Value.protoDescriptor, ProtoUInt64Value.protoDescriptor, ProtoInt32Value.protoDescriptor,
+        ProtoUInt32Value.protoDescriptor, ProtoBoolValue.protoDescriptor, ProtoStringValue.protoDescriptor, ProtoBytesValue.protoDescriptor,
+    ]
+    let own = ProtoRegistry()
+    for type in types {
+        let declared = files.message(type.fullName.replacing("protobuf", with: "protobof"))!
+        expect(own.message(type.fullName)! === type && said(declared.fields) == said(type.fields))
+    }
+
+    let entry = "google.protobuf.Struct.FieldsEntry"
+    let declared = files.message("google.protobof.Struct.FieldsEntry")!
+    expect(said(declared.fields) == said(own.message(entry)!.fields) && own.message(entry)!.isMapEntry)
+    expect("\(files.enumeration("google.protobof.NullValue")!.values)" == "\(ProtoNullValue.protoDescriptor.values)")
+}
+
+@test
+fn anAnyIsUnpackedAsWhatItHoldsAlone() throws {
+    let any = ProtoAny(packing: ProtoInt32Value(7))
+    expect(any.typeName == "google.protobuf.Int32Value")
+    expect(try any.unpack(as: ProtoInt32Value.self) == ProtoInt32Value(7) && any.unpack(as: ProtoStringValue.self) == none)
 }

@@ -416,13 +416,13 @@ fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declar
         }
     }
 
-    let (tokens, problem) = tokenize(text)
+    let (tokens, comments, problem) = tokenize(text)
     if let problem = problem {
         output.error("\(path):\(problem)", at: declaration.location)
         return false
     }
 
-    var parser = ProtoParser(tokens, path: path)
+    var parser = ProtoParser(tokens, comments, path: path)
     parser.parse()
     if let problem = parser.problem {
         output.error("\(path):\(problem)", at: declaration.location)
@@ -708,9 +708,9 @@ struct Scalar {
 let scalars: Scalar[] = [
     Scalar(proto: "double", sable: "F64", method: "Double", wire: "Fixed64", zero: "0.0", fieldType: "Double", raw: "writeRawFixed64(v.bits)"),
     Scalar(proto: "float", sable: "F32", method: "Float", wire: "Fixed32", zero: "0.0", fieldType: "Float", raw: "writeRawFixed32(v.bits)"),
-    Scalar(proto: "int64", sable: "Int", method: "Int64", wire: "Varint", zero: "0", fieldType: "Int64", raw: "writeRawVarint(U64.truncating(v))"),
+    Scalar(proto: "int64", sable: "Int", method: "Int64", wire: "Varint", zero: "0", fieldType: "Int64", raw: "writeRawVarint(.truncating(v))"),
     Scalar(proto: "uint64", sable: "U64", method: "UInt64", wire: "Varint", zero: "0", fieldType: "UInt64", raw: "writeRawVarint(v)"),
-    Scalar(proto: "int32", sable: "I32", method: "Int32", wire: "Varint", zero: "0", fieldType: "Int32", raw: "writeRawVarint(U64.truncating(Int(v)))"),
+    Scalar(proto: "int32", sable: "I32", method: "Int32", wire: "Varint", zero: "0", fieldType: "Int32", raw: "writeRawVarint(.truncating(Int(v)))"),
     Scalar(proto: "fixed64", sable: "U64", method: "Fixed64", wire: "Fixed64", zero: "0", fieldType: "Fixed64", raw: "writeRawFixed64(v)"),
     Scalar(proto: "fixed32", sable: "U32", method: "Fixed32", wire: "Fixed32", zero: "0", fieldType: "Fixed32", raw: "writeRawFixed32(v)"),
     Scalar(proto: "bool", sable: "Bool", method: "Bool", wire: "Varint", zero: "false", fieldType: "Bool", raw: "writeRawVarint(v ? 1 : 0)"),
@@ -1008,6 +1008,12 @@ struct ProtoTypes {
             let wanted = upperCamel(message.oneofs[o].name)
             message.oneofs[o].sable = names.take(names.isFree(wanted) ? wanted : wanted + "Oneof")
             generated[message.oneofs[o].sable] = true
+        }
+
+        // A deprecated field's own, which the generated code uses in its stead.
+        for i in 0..<message.fields.count {
+            let field = message.fields[i]
+            message.fields[i].stored = field.given.isDeprecated && field.oneof.isEmpty ? names.take(field.camel + "Stored") : field.property
         }
 
         for i in 0..<message.fields.count {
@@ -1470,7 +1476,7 @@ struct ProtoTypes {
                 return false
             }
 
-            field.defaultLiteral = value.property.isEmpty ? "\(found.sable)(rawValue: \(value.number))" : "\(found.sable).\(value.property)"
+            field.defaultLiteral = value.property.isEmpty || value.given.isDeprecated ? "\(found.sable)(rawValue: \(value.number))" : "\(found.sable).\(value.property)"
         }
 
         return true
@@ -1769,16 +1775,19 @@ fn writeMessage(_ t: ProtoText, _ message: ProtoMessageSyntax, _ indent: String,
     let i = indent
     let namespace = types.root
     let sable = types.declared(message.sable)
-    t.appendLine("\(i)/// The message `\(message.fullName)`.")
-    t.appendLine("\(i)@derive(Equatable, Debug)")
+    writeDoc(t, i, message.doc, message.given, "The message `\(message.fullName)`.")
+    t.appendLine("\(i)@derive(Equatable, Hashable, Debug)")
     t.appendLine("\(i)\(access)struct \(sable): ProtoCodable, Sendable {")
     for field in message.fields {
         if field.oneof.isEmpty && field.boxed {
             // Held in an array: the message holds, through it, itself.
-            let name = field.property
             t.appendLine("\(i)    var \(field.box): \(valueType(field))[] = []")
             t.appendLine()
-            t.appendLine("\(i)    \(access)var \(name): \(valueType(field))? {")
+            if !field.given.isDeprecated {
+                writeDoc(t, i + "    ", field.doc)
+            }
+
+            t.appendLine("\(i)    \(field.given.isDeprecated ? "" : access)var \(field.stored): \(valueType(field))? {")
             t.appendLine("\(i)        get => \(field.box).isEmpty ? none : \(field.box)[0]")
             t.appendLine("\(i)        set {")
             t.appendLine("\(i)            if let value = newValue {")
@@ -1790,7 +1799,28 @@ fn writeMessage(_ t: ProtoText, _ message: ProtoMessageSyntax, _ indent: String,
             t.appendLine("\(i)    }")
             t.appendLine()
         } else if field.oneof.isEmpty {
-            t.appendLine("\(i)    \(access)var \(field.property): \(propertyType(field)) = \(propertyZero(field))")
+            if !field.given.isDeprecated {
+                writeDoc(t, i + "    ", field.doc)
+            }
+
+            t.appendLine("\(i)    \(field.given.isDeprecated ? "" : access)var \(field.stored): \(propertyType(field)) = \(propertyZero(field))")
+        }
+
+        if field.oneof.isEmpty && field.given.isDeprecated {
+            // Apart from what holds its value, as every use of it is warned of.
+            if !field.boxed {
+                t.appendLine()
+            }
+
+            writeDoc(t, i + "    ", field.doc)
+            t.appendLine("\(i)    @deprecated")
+            t.appendLine("\(i)    \(access)var \(field.property): \(propertyType(field)) {")
+            t.appendLine("\(i)        get => \(field.stored)")
+            t.appendLine("\(i)        set {")
+            t.appendLine("\(i)            \(field.stored) = newValue")
+            t.appendLine("\(i)        }")
+            t.appendLine("\(i)    }")
+            t.appendLine()
         }
 
         if field.defaultBytes != none {
@@ -1800,6 +1830,7 @@ fn writeMessage(_ t: ProtoText, _ message: ProtoMessageSyntax, _ indent: String,
     }
 
     for oneof in message.oneofs {
+        writeDoc(t, i + "    ", oneof.doc)
         t.appendLine("\(i)    \(access)var \(oneof.property): \(namespace).\(message.sablePath).\(oneof.sable.keywordEscaped())? = none")
     }
 
@@ -1827,13 +1858,14 @@ fn writeMessage(_ t: ProtoText, _ message: ProtoMessageSyntax, _ indent: String,
 
     for oneof in message.oneofs {
         t.appendLine()
-        t.appendLine("\(i)    /// The oneof `\(oneof.name)`: which of its fields is set.")
-        t.appendLine("\(i)    @derive(Equatable, Debug)")
+        writeDoc(t, i + "    ", oneof.doc, "The oneof `\(oneof.name)`: which of its fields is set.")
+        t.appendLine("\(i)    @derive(Equatable, Hashable, Debug)")
 
         t.appendLine("\(i)    \(access)union \(types.declared(oneof.sable)): Sendable {")
         for field in message.fields {
             if field.oneof == oneof.name {
                 let indirect = field.isIndirect ? "@indirect " : ""
+                writeDoc(t, i + "        ", field.doc, field.given)
                 t.appendLine("\(i)        \(indirect)\(types.declared(field.caseName))(\(valueType(field)))")
             }
         }
@@ -1989,13 +2021,13 @@ fn valueSize(_ field: ProtoFieldSyntax, _ v: String) -> String {
             case "uint32" => "ProtoWriter.varintSize(U64(\(v)))"
             case "sint32" => "ProtoWriter.varintSize(protoZigZag(Int(\(v))))"
             case "sint64" => "ProtoWriter.varintSize(protoZigZag(\(v)))"
-            case "int32"  => "ProtoWriter.varintSize(U64.truncating(Int(\(v))))"
-            case _        => "ProtoWriter.varintSize(U64.truncating(\(v)))"
+            case "int32"  => "ProtoWriter.varintSize(.truncating(Int(\(v))))"
+            case _        => "ProtoWriter.varintSize(.truncating(\(v)))"
         }
     }
 
     if field.kind == "enum" {
-        return "ProtoWriter.varintSize(U64.truncating(Int(\(v).rawValue)))"
+        return "ProtoWriter.varintSize(.truncating(Int(\(v).rawValue)))"
     }
 
     if field.delimited {
@@ -2006,11 +2038,16 @@ fn valueSize(_ field: ProtoFieldSyntax, _ v: String) -> String {
 }
 
 fn writeSize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    if message.fields.isEmpty {
+        t.appendLine("\(i)\(access)fn serializedSize() -> Int => unknownFields.count")
+        return
+    }
+
     t.appendLine("\(i)\(access)fn serializedSize() -> Int {")
     t.appendLine("\(i)    var size = unknownFields.count")
     var doneOneofs: String[] = []
     for field in message.fields {
-        let name = "self." + field.property
+        let name = "self." + field.stored
         // A group's end tag is its start's size.
         let tag = field.delimited && !field.isMap ? 2 * tagSize(field.number) : tagSize(field.number)
         if !field.oneof.isEmpty {
@@ -2024,7 +2061,9 @@ fn writeSize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acces
             for member in message.fields {
                 if member.oneof == field.oneof {
                     let memberTag = member.delimited ? 2 * tagSize(member.number) : tagSize(member.number)
-                    t.appendLine("\(i)            case .\(member.caseName)(let v) => { size += \(memberTag) + \(valueSize(member, "v")) }")
+                    let size = valueSize(member, "v")
+                    let isFixed = size.utf8Count == 1
+                    t.appendLine("\(i)            case .\(member.caseName)(\(isFixed ? "_" : "let v")) => { size += \(memberTag) + \(size) }")
                 }
             }
 
@@ -2097,7 +2136,7 @@ fn writeSerialize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ 
     // in a run of its fields for each gap, each run matching only its own.
     for at in 0..<fields.count {
         let field = fields[at]
-        let name = "self." + field.property
+        let name = "self." + field.stored
         if !field.oneof.isEmpty {
             if at > 0 && fields[at - 1].oneof == field.oneof {
                 continue
@@ -2135,7 +2174,7 @@ fn writeSerialize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ 
             t.appendLine("\(i)        writer.endLengthDelimited()")
             t.appendLine("\(i)    }")
         } else if isPacked(field) {
-            var raw = "writeRawVarint(U64.truncating(Int(v.rawValue)))"
+            var raw = "writeRawVarint(.truncating(Int(v.rawValue)))"
             if let s = scalar(field.type) {
                 raw = s.raw
             }
@@ -2211,7 +2250,7 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
     t.appendLine("\(i)\(access)mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {")
     t.appendLine("\(i)    while true {")
     t.appendLine("\(i)        let start = reader.offset")
-    t.appendLine("\(i)        guard let tag = try reader.next() else {")
+    t.appendLine("\(i)        \(message.fields.isEmpty ? "if try reader.next() == none" : "guard let tag = try reader.next() else") {")
     t.appendLine("\(i)            return")
     t.appendLine("\(i)        }")
     t.appendLine()
@@ -2219,13 +2258,13 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
     var keyword = "if"
     let keep = "unknownFields.append(contentsOf: reader.raw(from: start))"
     for field in message.fields {
-        let name = "self." + field.property
+        let name = "self." + field.stored
         let n = field.number
         if field.isMap {
             let key = scalar(field.keyType)!
             t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .LengthDelimited {")
             t.appendLine("\(j)    var entry = try reader.readMessage()")
-            t.appendLine("\(j)    var k: \(key.sable) = \(key.zero)")
+            t.appendLine("\(j)    var k\(key.sable == "String" ? "" : ": \(key.sable)") = \(key.zero)")
             if let s = scalar(field.valueType) {
                 t.appendLine("\(j)    var v: \(s.sable) = \(s.zero)")
             } else {
@@ -2390,7 +2429,7 @@ fn writeJsonWriting(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, 
     t.appendLine("\(i)    json.beginObject()")
     var doneOneofs: String[] = []
     for field in message.fields {
-        let name = "self." + field.property
+        let name = "self." + field.stored
         let key = "json.key(\(jsonLiteral(field)), \(quoted(field.name)))"
         if !field.oneof.isEmpty {
             if doneOneofs.contains(field.oneof) {
@@ -2541,7 +2580,7 @@ fn writeJsonReading(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, 
     for field in message.fields {
         let bit = index
         index += 1
-        let name = "self." + field.property
+        let name = "self." + field.stored
         var test = "key == \(jsonLiteral(field))"
         // Another field's JSON name is that field's.
         if field.json != field.name && !jsonNames.contains(field.name) {
@@ -2683,6 +2722,11 @@ fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ acce
     let short = types.declared(enumeration.sable)
     let sable = types.root + "." + enumeration.sablePath
     let first = enumeration.values[0].number
+    writeDoc(t, i, enumeration.doc, enumeration.given)
+    if !enumeration.doc.isEmpty || enumeration.given.isDeprecated {
+        t.appendLine("\(i)///")
+    }
+
     t.appendLine("\(i)/// The enum `\(enumeration.fullName)`: a value's number, which may be one")
     t.appendLine("\(i)/// the `.proto` file does not name.")
     if !enumeration.isOpen {
@@ -2704,6 +2748,11 @@ fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ acce
     t.appendLine("\(i)    }")
     for value in enumeration.values {
         t.appendLine()
+        writeDoc(t, i + "    ", value.doc)
+        if value.given.isDeprecated {
+            t.appendLine("\(i)    @deprecated")
+        }
+
         t.appendLine("\(i)    \(access)static var \(value.property): \(sable) => \(sable)(rawValue: \(value.number))")
     }
 
@@ -2785,7 +2834,11 @@ fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String)
         t.appendLine()
     }
 
-    t.appendLine("    /// The extension `\(full)` (\(n)), kept in the unknown fields.")
+    writeDoc(t, "    ", field.doc, "The extension `\(full)` (\(n)), kept in the unknown fields.")
+    if field.given.isDeprecated {
+        t.appendLine("    @deprecated")
+    }
+
     t.appendLine("    \(access)var \(ext.property): \(type) {")
     t.appendLine("        get {")
     t.appendLine("            var found: \(type) = \(repeated ? "[]" : "none")")
@@ -2838,7 +2891,7 @@ fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String)
 
     t.appendLine("            var writer = ProtoWriter()")
     if repeated && isPacked(field) {
-        var raw = "writeRawVarint(U64.truncating(Int(v.rawValue)))"
+        var raw = "writeRawVarint(.truncating(Int(v.rawValue)))"
         if let s = scalar(field.type) {
             raw = s.raw
         }
@@ -2876,7 +2929,11 @@ fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
         for service in file.services {
             t.appendLine()
             t.appendLine("extension \(types.namespace) {")
-            t.appendLine("    /// A client of the service `\(service.fullName)`, over a channel.")
+            writeDoc(t, "    ", service.doc, "A client of the service `\(service.fullName)`, over a channel.")
+            if service.given.isDeprecated {
+                t.appendLine("    @deprecated")
+            }
+
             t.appendLine("    \(access)struct \(types.declared(service.client)): Sendable {")
             t.appendLine("        \(access)let channel: GrpcChannel")
             t.appendLine()
@@ -2893,7 +2950,12 @@ fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
                 let r = method.outputSable
                 let name = method.function
                 t.appendLine()
-                t.appendLine("        /// `\(method.name)`.")
+                let deprecated = method.given.isDeprecated ? "        @deprecated" : ""
+                writeDoc(t, "        ", method.doc, "`\(method.name)`.")
+                if !deprecated.isEmpty {
+                    t.appendLine(deprecated)
+                }
+
                 if !method.clientStreaming && !method.serverStreaming {
                     t.appendLine("        \(access)fn \(name)(_ request: \(q), options: GrpcCallOptions? = none) async throws(GrpcStatus) -> \(r) {")
                     // An alias has no arguments of its own to infer.
@@ -2902,6 +2964,10 @@ fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
                     t.appendLine("        }")
                     t.appendLine()
                     t.appendLine("        /// `\(method.name)`, its call returned, for its metadata and trailers too: `response()` gives what the other returns.")
+                    if !deprecated.isEmpty {
+                        t.appendLine(deprecated)
+                    }
+
                     t.appendLine("        \(access)fn \(name)(calling request: \(q), options: GrpcCallOptions? = none) async throws(GrpcStatus) -> GrpcCall<\(q), \(r)> {")
                     t.appendLine("            return try await .unaryCall(channel, \(path), request, options: options ?? self.options)")
                 } else if !method.clientStreaming {
@@ -2929,6 +2995,11 @@ fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
         for service in file.services {
             let protocolName = service.server
             t.appendLine()
+            writeDoc(t, "", service.doc, service.given)
+            if !service.doc.isEmpty || service.given.isDeprecated {
+                t.appendLine("///")
+            }
+
             t.appendLine("/// The service `\(service.fullName)`, as a server implements it: what")
             t.appendLine("/// `mapGrpcService` serves.")
             t.appendLine("\(access)protocol \(protocolName): GrpcService {")
@@ -2936,6 +3007,7 @@ fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
                 let q = method.inputSable
                 let r = method.outputSable
                 let name = method.function
+                writeDoc(t, "    ", method.doc, method.given)
                 if !method.clientStreaming && !method.serverStreaming {
                     t.appendLine("    fn \(name)(_ request: \(q), _ context: GrpcContext) async throws -> \(r)")
                 } else if !method.clientStreaming {

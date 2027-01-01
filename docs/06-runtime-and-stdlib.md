@@ -3088,7 +3088,7 @@ it moves to the heap. Inline arrays' elements are where the value is (docs/02
 `Sable.Core` reaches the runtime through `@builtin("name")`: a bodiless
 declaration, allowed only in the standard library (`Sable.Core` and the
 other `Sable.*` modules), whose calls are the named SIL builtin applied in
-place — `String.count`, `print`, `Runtime.readFile`'s floor — so the
+place — `String.count`, `print`, `Runtime.readLine`'s floor — so the
 library is Sable down to the operations only the runtime can perform, at no
 cost over the compiler doing it by special case (docs/04, "Sable.Core in
 Sable"). Outside the core, `Sable.Math` declares the elementary functions

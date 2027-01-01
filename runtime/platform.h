@@ -702,11 +702,7 @@ static FILE *open_file(const char *name, const char *mode);
 // seeks to the end and then writes, so two processes can write over each
 // other). False if the file could not be opened or the write fell short.
 static bool append_file(const char *name, const char *bytes, size_t length);
-static bool file_exists(const char *name);
 static bool is_directory(const char *name);
-// A file, or an empty directory.
-static bool remove_file(const char *name);
-static bool make_directory(const char *name);
 // A copy of the text, in memory the caller frees.
 static inline char *copy_text(const char *text) {
     char *copy = strdup(text);
@@ -717,29 +713,6 @@ static inline char *copy_text(const char *text) {
     return copy;
 }
 
-// Names as they are found, each in memory of its own: what is added is the
-// list's, and the caller of what filled it frees them and the array.
-typedef struct NameList {
-    char **names;
-    size_t count, capacity;
-} NameList;
-
-static inline void name_list_add(NameList *list, char *name) {
-    if (list->count == list->capacity) {
-        list->capacity = list->capacity == 0 ? 16 : list->capacity * 2;
-        list->names = realloc(list->names, list->capacity * sizeof *list->names);
-    }
-
-    if (list->names == NULL || name == NULL) {
-        sable_trap("out of memory");
-    }
-
-    list->names[list->count++] = name;
-}
-
-// The names in a directory, but '.' and '..', added to the list in no order:
-// false when it cannot be read.
-static bool list_directory(const char *name, NameList *list);
 static char *environment_variable(const char *name);
 // The variable set to the value, or removed when the value is NULL: false
 // when the system refused (a name it does not take).

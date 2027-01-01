@@ -4179,33 +4179,6 @@ static bool is_directory(const char *name) {
     return stat(name, &info) == 0 && S_ISDIR(info.st_mode);
 }
 
-static bool remove_file(const char *name) {
-    return remove(name) == 0;
-}
-
-static bool make_directory(const char *name) {
-    return mkdir(name, 0777) == 0;
-}
-
-static bool list_directory(const char *name, NameList *list) {
-    DIR *directory = opendir(name);
-    if (directory == NULL) {
-        return false;
-    }
-
-    struct dirent *entry;
-    while ((entry = readdir(directory)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-            continue;
-        }
-
-        name_list_add(list, strdup(entry->d_name));
-    }
-
-    closedir(directory);
-    return true;
-}
-
 static char *environment_variable(const char *name) {
     const char *value = getenv(name);
     return value == NULL ? NULL : copy_text(value);

@@ -1574,7 +1574,7 @@ this was measured on) and every benchmark in `benchmarks/programs` and
 `benchmarks/library` build to the same number of bytes, and run at the
 same speed, before and after. A builtin that answers with a flag — parsing,
 a fallible runtime call — is a raw, internal `@builtin` with a public Sable
-function over it (`toInt`, `Char.fromCodePoint`, `Runtime.readFile`), which
+function over it (`toInt`, `Char.fromCodePoint`, `Runtime.readLine`), which
 LTO inlines. Writing them in Sable gave real bodies to members the compiler
 used to declare and could not lower: `toI8`…`toUInt`, `abs`/`min`/`max` on
 every width, `Char.code`.

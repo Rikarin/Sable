@@ -2555,70 +2555,11 @@ static bool append_file(const char *name, const char *bytes, size_t length) {
     return ok && written == length;
 }
 
-static DWORD attributes_of(const char *name) {
+static bool is_directory(const char *name) {
     wchar_t *wide = to_wide_path(name);
     DWORD attributes = GetFileAttributesW(wide);
     free(wide);
-    return attributes;
-}
-
-static bool file_exists(const char *name) {
-    return attributes_of(name) != INVALID_FILE_ATTRIBUTES;
-}
-
-static bool is_directory(const char *name) {
-    DWORD attributes = attributes_of(name);
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-}
-
-static bool remove_file(const char *name) {
-    wchar_t *wide = to_wide_path(name);
-    bool removed = DeleteFileW(wide) || RemoveDirectoryW(wide);
-    free(wide);
-    return removed;
-}
-
-static bool make_directory(const char *name) {
-    wchar_t *wide = to_wide_path(name);
-    bool made = CreateDirectoryW(wide, NULL) != FALSE;
-    free(wide);
-    return made;
-}
-
-static bool list_directory(const char *name, NameList *list) {
-    size_t length = strlen(name);
-    char *pattern = malloc(length + 3);
-    if (pattern == NULL) {
-        sable_trap("out of memory");
-    }
-
-    memcpy(pattern, name, length);
-    if (length > 0 && pattern[length - 1] != '/' && pattern[length - 1] != '\\') {
-        pattern[length++] = '\\';
-    }
-
-    pattern[length++] = '*';
-    pattern[length] = '\0';
-    wchar_t *wide = to_wide_path(pattern);
-    free(pattern);
-    WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW(wide, &found);
-    free(wide);
-    // A directory has '.' at least: nothing at all is no directory.
-    if (search == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    do {
-        if (wcscmp(found.cFileName, L".") == 0 || wcscmp(found.cFileName, L"..") == 0) {
-            continue;
-        }
-
-        name_list_add(list, from_wide(found.cFileName));
-    } while (FindNextFileW(search, &found));
-
-    FindClose(search);
-    return true;
 }
 
 static char *environment_variable(const char *name) {

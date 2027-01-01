@@ -3,9 +3,9 @@
 
 // ---- The operating system (Sable.IO's floor) ----------------------------
 
-// A call that can fail gives a value either way — an empty string, an empty
-// array — and sets this; the compiler reads it straight after, to make the
-// optional. One task runs at a time, so one flag serves them all.
+// A call that can fail gives a value either way — an empty string — and sets
+// this; the library reads it straight after, on the same thread, to make the
+// optional.
 static _Thread_local bool io_last_failed;
 
 bool sable_io_succeeded(void) {
@@ -275,116 +275,6 @@ SableString *sable_io_read_line(void) {
     SableString *result = make_text(line, (int64_t)length);
     free(line);
     return result;
-}
-
-SableString *sable_io_read_file(const SableString *path) {
-    char *name = c_string(path);
-    FILE *file = open_file(name, "rb");
-    free(name);
-    if (file == NULL) {
-        io_last_failed = true;
-        return make_string("", 0);
-    }
-
-    size_t capacity = 4096;
-    size_t length = 0;
-    char *bytes = malloc(capacity);
-    if (bytes == NULL) {
-        sable_trap("out of memory");
-    }
-
-    size_t read;
-    while ((read = fread(bytes + length, 1, capacity - length, file)) > 0) {
-        length += read;
-        if (length == capacity) {
-            capacity *= 2;
-            char *grown = realloc(bytes, capacity);
-            if (grown == NULL) {
-                free(bytes);
-                sable_trap("out of memory");
-            }
-
-            bytes = grown;
-        }
-    }
-
-    io_last_failed = ferror(file) != 0;
-    fclose(file);
-    SableString *result = make_text(bytes, (int64_t)length);
-    free(bytes);
-    return result;
-}
-
-bool sable_io_write_file(const SableString *path, const SableString *text, bool append) {
-    char *name = c_string(path);
-    FILE *file = open_file(name, append ? "ab" : "wb");
-    free(name);
-    if (file == NULL) {
-        return false;
-    }
-
-    bool written = fwrite(text->bytes, 1, (size_t)text->length, file) == (size_t)text->length;
-    return fclose(file) == 0 && written;
-}
-
-bool sable_io_file_exists(const SableString *path) {
-    char *name = c_string(path);
-    bool exists = file_exists(name);
-    free(name);
-    return exists;
-}
-
-bool sable_io_is_directory(const SableString *path) {
-    char *name = c_string(path);
-    bool directory = is_directory(name);
-    free(name);
-    return directory;
-}
-
-// A file, or an empty directory.
-bool sable_io_remove_file(const SableString *path) {
-    char *name = c_string(path);
-    bool removed = remove_file(name);
-    free(name);
-    return removed;
-}
-
-bool sable_io_make_directory(const SableString *path) {
-    char *name = c_string(path);
-    bool made = make_directory(name);
-    free(name);
-    return made;
-}
-
-static int compare_names(const void *a, const void *b) {
-    return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
-// The entries' names, sorted byte by byte so that every platform agrees;
-// '.' and '..' left out.
-SableArray *sable_io_list_directory(const SableString *path) {
-    char *name = c_string(path);
-    NameList list = { 0 };
-    bool read = list_directory(name, &list);
-    free(name);
-    SableArray *entries = NULL;
-    if (!read) {
-        io_last_failed = true;
-        return entries;
-    }
-
-    if (list.count > 0) {
-        qsort(list.names, list.count, sizeof(char *), compare_names);
-    }
-
-    for (size_t i = 0; i < list.count; i++) {
-        *(SableString **)sable_array_append_slot(&entries, &string_array_metadata) = make_ctext(list.names[i]);
-        free(list.names[i]);
-    }
-
-    free(list.names);
-    io_last_failed = false;
-    return entries;
 }
 
 SableString *sable_io_environment(const SableString *variable) {

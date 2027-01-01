@@ -56,19 +56,77 @@ fn blockOf(_ bytes: U8[:], _ at: Int) -> U64 {
 /// deciphering and the third enciphering again; of two keys, the third is
 /// the first.
 struct TripleDes {
-    let first: U64[]
-    let second: U64[]
-    let third: U64[]
+    // The 48 round keys, in the order a block is deciphered with them.
+    let keys: U64[]
 
     init(key: U8[:]) {
         precondition(key.count == 16 || key.count == 24, "a Triple DES key has 16 or 24 bytes")
-        first = TripleDes.schedule(blockOf(key, 0))
-        second = TripleDes.schedule(blockOf(key, 8))
-        third = key.count == 24 ? TripleDes.schedule(blockOf(key, 16)) : first
+        let first = TripleDes.schedule(blockOf(key, 0))
+        var keys = key.count == 24 ? TripleDes.schedule(blockOf(key, 16)) : first
+        keys.reverse()
+        keys.append(contentsOf: TripleDes.schedule(blockOf(key, 8)))
+        keys.append(contentsOf: first.reversed())
+        self.keys = keys
     }
 
+    /// A block deciphered: the three passes one after another, as the final
+    /// permutation of one and the initial one of the next cancel out.
     fn decrypt(_ block: U64) -> U64 {
-        return TripleDes.run(TripleDes.run(TripleDes.run(block, third, decrypting: true), second, decrypting: false), first, decrypting: true)
+        let boxes = TripleDes.combinedBoxes()
+        var (left, right) = TripleDes.initial((block >> 32) unchecked as U32, block unchecked as U32)
+        var round = 0
+        while round < 48 {
+            let end = round + 16
+            while round < end {
+                left = left ^ TripleDes.feistel(right, keys[round], boxes)
+                right = right ^ TripleDes.feistel(left, keys[round + 1], boxes)
+                round += 2
+            }
+
+            // A pass gives its halves the other way round.
+            let half = left
+            left = right
+            right = half
+        }
+
+        let (high, low) = TripleDes.final(left, right)
+        return U64(high) << 32 | U64(low)
+    }
+
+    /// DES's initial permutation of a block's halves, which is the transpose
+    /// of a matrix of bits: five exchanges of the bits under a mask.
+    @inline(always)
+    static fn initial(_ high: U32, _ low: U32) -> (U32, U32) {
+        var left = high
+        var right = low
+        exchange(&left, &right, 4, 0x0F0F_0F0F)
+        exchange(&left, &right, 16, 0x0000_FFFF)
+        exchange(&right, &left, 2, 0x3333_3333)
+        exchange(&right, &left, 8, 0x00FF_00FF)
+        exchange(&left, &right, 1, 0x5555_5555)
+        return (left, right)
+    }
+
+    /// The final permutation, which undoes the initial one.
+    @inline(always)
+    static fn final(_ high: U32, _ low: U32) -> (U32, U32) {
+        var left = high
+        var right = low
+        exchange(&left, &right, 1, 0x5555_5555)
+        exchange(&right, &left, 8, 0x00FF_00FF)
+        exchange(&right, &left, 2, 0x3333_3333)
+        exchange(&left, &right, 16, 0x0000_FFFF)
+        exchange(&left, &right, 4, 0x0F0F_0F0F)
+        return (left, right)
+    }
+
+    /// The bits of b under the mask exchanged with those of a so many places
+    /// above them.
+    @inline(always)
+    static fn exchange(_ a: inout U32, _ b: inout U32, _ shift: U32, _ mask: U32) {
+        let other = ((a >> shift) ^ b) & mask
+        b = b ^ other
+        a = a ^ other << shift
     }
 
     /// The bits of a value of so many bits, in the table's order, the first
@@ -98,52 +156,44 @@ struct TripleDes {
         return keys
     }
 
-    static fn run(_ block: U64, _ keys: U64[:], decrypting: Bool) -> U64 {
-        let permuted = permute(block, desInitial, from: 64)
-        var left = permuted >> 32
-        var right = permuted & 0xFFFF_FFFF
-        var round = 0
-        while round < 16 {
-            let key = keys[decrypting ? 15 - round : round]
-            let next = left ^ feistel(right, key)
-            left = right
-            right = next
-            round += 1
-        }
-
-        return permute(right << 32 | left, desFinal, from: 64)
+    /// A round's function of half a block. The expansion gives each S-box its
+    /// four bits and the one on either side of them: six bits of the half,
+    /// rotated so that they are the lowest.
+    @inline(always)
+    static fn feistel(_ half: U32, _ key: U64, _ boxes: Int) -> U32 {
+        return box(0, half, key, boxes) ^ box(1, half, key, boxes) ^ box(2, half, key, boxes) ^ box(3, half, key, boxes)
+            ^ box(4, half, key, boxes) ^ box(5, half, key, boxes) ^ box(6, half, key, boxes) ^ box(7, half, key, boxes)
     }
 
-    static fn feistel(_ half: U64, _ key: U64) -> U64 {
-        let mixed = permute(half, desExpansion, from: 32) ^ key
-        var boxed: U64 = 0
-        var box = 0
-        while box < 8 {
-            let six = Int((mixed >> U64(42 - 6 * box)) & 0x3F)
-            let row = (six >> 4) & 2 | six & 1
-            let column = (six >> 1) & 0xF
-            boxed = boxed << 4 | U64(desBoxes[box * 64 + row * 16 + column])
-            box += 1
+    @inline(always)
+    static fn box(_ number: Int, _ half: U32, _ key: U64, _ boxes: Int) -> U32 {
+        let six = (half.rotatedLeft(by: 4 &* number &+ 5) unchecked as Int) ^ ((key >> ((42 &- 6 &* number) unchecked as U64)) unchecked as Int)
+        unsafe {
+            return load32(boxes &+ 256 &* number &+ 4 &* (six & 0x3F))
         }
+    }
 
-        return permute(boxed, desPermutation, from: 32)
+    /// The eight S-boxes of 64 entries each, and the permutation after them:
+    /// the 32 bits each of a box's entries comes to.
+    static fn combinedBoxes() -> Int {
+        return desCombinedBoxes.get { () in
+            var words: U32[] = []
+            words.reserveCapacity(512)
+            for index in 0..<512 {
+                let box = index / 64
+                let six = index % 64
+                let row = (six >> 4) & 2 | six & 1
+                let column = (six >> 1) & 0xF
+                let four = U64(desBoxes[box * 64 + row * 16 + column]) << U64(28 - 4 * box)
+                words.append(permute(four, desPermutation, from: 32) unchecked as U32)
+            }
+
+            return constantTable(words)
+        }
     }
 }
 
-let desInitial: U8[] = [
-    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
-    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
-]
-
-let desFinal: U8[] = [
-    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
-    36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27, 34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
-]
-
-let desExpansion: U8[] = [
-    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
-    16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
-]
+let desCombinedBoxes: LazyTable = LazyTable()
 
 let desPermutation: U8[] = [16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25]
 

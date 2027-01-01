@@ -289,6 +289,77 @@ public struct Parallel<Source: ParallelSource> {
         return try reduce(identity, combine, combine: combine)
     }
 
+    /// As `reduce(_:_:combine:)`, where the closures change a result in place:
+    /// one that is an array or a dictionary grows where it is rather than
+    /// being copied each time. Each thread begins with `identity`, which
+    /// combining changes nothing with: an empty array, a zero.
+    ///
+    /// ```sable
+    /// let counts = ["a", "b", "a"].parallel.reduce(into: [String: Int](), { $0[$1, default: 0] += 1 }, combine: { all, part in
+    ///     for (word, count) in part {
+    ///         all[word, default: 0] += count
+    ///     }
+    /// })
+    /// assert(counts["a"] == 2)
+    /// ```
+    public fn reduce<R: Sendable, E: Error>(into identity: R, _ update: @Sendable (inout R, Source.Reader.Element) throws(E) -> Void, combine: (inout R, R) throws(E) -> Void) throws(E) -> R {
+        let parts = try inOrder.parts { (reader, chunk) throws(E) in
+            var total = identity
+            var i = chunk.lowerBound
+            while i < chunk.upperBound {
+                try update(&total, reader.read(i))
+                i += 1
+            }
+
+            return total
+        }
+
+        guard var total = parts.first else {
+            return identity
+        }
+
+        for part in parts[1...] {
+            try combine(&total, part)
+        }
+
+        return total
+    }
+
+    /// The elements, each under its key, in their order: PLINQ's `GroupBy`.
+    ///
+    /// ```sable
+    /// let byParity = [1, 2, 3, 4, 5].parallel.grouped(by: { $0 % 2 })
+    /// assert(byParity[1] == [1, 3, 5])
+    /// ```
+    public fn grouped<K: Hashable & Sendable, E: Error>(by key: @Sendable (Source.Reader.Element) throws(E) -> K) throws(E) -> [K: Source.Reader.Element[]] {
+        return try reduce(into: [:], { (groups, element) throws(E) in
+            groups[try key(element), default: []].append(element)
+        }, combine: { (groups, part) throws(E) in
+            for (key, elements) in part {
+                groups[key, default: []].append(contentsOf: elements)
+            }
+        })
+    }
+
+    /// Each key's own reduction of the elements that have it, as
+    /// `reduce(into:_:combine:)` is of all: each thread begins a key with
+    /// `identity`, and what the threads made for a key is combined, in order
+    /// (PLINQ's `GroupBy` with an `Aggregate` of each group).
+    ///
+    /// ```sable
+    /// let lengths = ["fig", "pear", "plum"].parallel.reduced(by: { $0.count }, into: 0, { total, _ in total += 1 }, combine: { $0 += $1 })
+    /// assert(lengths[3] == 1 && lengths[4] == 2)
+    /// ```
+    public fn reduced<K: Hashable & Sendable, R: Sendable, E: Error>(by key: @Sendable (Source.Reader.Element) throws(E) -> K, into identity: R, _ update: @Sendable (inout R, Source.Reader.Element) throws(E) -> Void, combine: (inout R, R) throws(E) -> Void) throws(E) -> [K: R] {
+        return try reduce(into: [:], { (totals, element) throws(E) in
+            try update(&totals[try key(element), default: identity], element)
+        }, combine: { (totals, part) throws(E) in
+            for (key, total) in part {
+                try combine(&totals[key, default: identity], total)
+            }
+        })
+    }
+
     var inOrder: Parallel<Source> => Parallel<Source> { source: source, degree: degree, grain: grain, isOrdered: true }
 
     /// What the closure makes of each element, added up.
@@ -406,6 +477,81 @@ public struct Parallel<Source: ParallelSource> {
         return !(try contains { (element) throws(E) in !(try predicate(element)) })
     }
 
+    /// The least element, as the closure orders them ('a' before 'b' when it
+    /// is true), the first of those equal; none if there are none.
+    ///
+    /// ```sable
+    /// assert(["pear", "fig", "yam"].parallel.min(by: { $0.count < $1.count }) == "fig")
+    /// ```
+    public fn min<E: Error>(by areInIncreasingOrder: @Sendable (Source.Reader.Element, Source.Reader.Element) throws(E) -> Bool) throws(E) -> Source.Reader.Element? {
+        return try best({ $0 }) { (best, element) throws(E) in try areInIncreasingOrder(element, best) }
+    }
+
+    /// The greatest element, as the closure orders them, the last of those
+    /// equal; none if there are none.
+    ///
+    /// ```sable
+    /// assert(["pear", "fig", "plum"].parallel.max(by: { $0.count < $1.count }) == "plum")
+    /// ```
+    public fn max<E: Error>(by areInIncreasingOrder: @Sendable (Source.Reader.Element, Source.Reader.Element) throws(E) -> Bool) throws(E) -> Source.Reader.Element? {
+        return try best({ $0 }) { (best, element) throws(E) in !(try areInIncreasingOrder(element, best)) }
+    }
+
+    /// The element whose key is least, the first of those equal; none if
+    /// there are none. Each key is computed once. A key that is a NaN is
+    /// passed over while there is a number.
+    ///
+    /// ```sable
+    /// assert(["pear", "fig", "yam"].parallel.min(byKey: { $0.count }) == "fig")
+    /// ```
+    public fn min<K: Comparable & Sendable, E: Error>(byKey key: @Sendable (Source.Reader.Element) throws(E) -> K) throws(E) -> Source.Reader.Element? {
+        let found = try best({ (element) throws(E) in (element: element, key: try key(element)) }) { $1.key.sortsBefore($0.key) }
+        return found.map { $0.element }
+    }
+
+    /// The element whose key is greatest, the last of those equal; none if
+    /// there are none. Each key is computed once. A key that is a NaN is
+    /// passed over while there is a number.
+    ///
+    /// ```sable
+    /// assert(["pear", "fig", "plum"].parallel.max(byKey: { $0.count }) == "plum")
+    /// ```
+    public fn max<K: Comparable & Sendable, E: Error>(byKey key: @Sendable (Source.Reader.Element) throws(E) -> K) throws(E) -> Source.Reader.Element? {
+        let found = try best({ (element) throws(E) in (element: element, key: try key(element)) }) { !($1.key < $0.key || $1.key != $1.key) }
+        return found.map { $0.element }
+    }
+
+    // The best of what is made of each element, each held to the best of
+    // those before it.
+    fn best<P, E: Error>(_ make: @Sendable (Source.Reader.Element) throws(E) -> P, _ isBetter: @Sendable (P, P) throws(E) -> Bool) throws(E) -> P? {
+        let parts = try inOrder.parts { (reader, chunk) throws(E) in
+            var best = try make(reader.read(chunk.lowerBound))
+            var i = chunk.lowerBound + 1
+            while i < chunk.upperBound {
+                let candidate = try make(reader.read(i))
+                if try isBetter(best, candidate) {
+                    best = candidate
+                }
+
+                i += 1
+            }
+
+            return best
+        }
+
+        guard var best = parts.first else {
+            return none
+        }
+
+        for part in parts[1...] {
+            if try isBetter(best, part) {
+                best = part
+            }
+        }
+
+        return best
+    }
+
     /// The elements in the order the closure says ('a' before 'b' when it is
     /// true): stable. The closure must be a strict weak order, as an array's
     /// 'sort(by:)' says; with one that is not, the elements are all still
@@ -419,6 +565,47 @@ public struct Parallel<Source: ParallelSource> {
         var elements = shared()
         elements.sortShared(degree, GivenOrder<Source.Reader.Element> { body: before })
         return elements
+    }
+
+    /// As the other, with a closure that may throw: the first error is thrown
+    /// once the threads have stopped.
+    ///
+    /// ```sable
+    /// enum Odd: Error {
+    ///     Found
+    /// }
+    ///
+    /// let even = [4, 2, 6]
+    /// let sorted = try! even.parallel.sorted(by: { (a, b) throws(Odd) in
+    ///     if a % 2 == 1 {
+    ///         throw .Found
+    ///     }
+    ///
+    ///     return a < b
+    /// })
+    /// assert(sorted == [2, 4, 6])
+    /// ```
+    public fn sorted<E: Error>(by before: @escaping @Sendable (Source.Reader.Element, Source.Reader.Element) throws(E) -> Bool) throws(E) -> Source.Reader.Element[] {
+        let failure = OnceCell<E>()
+        // Once one has failed the rest are equal, which ends the sort soonest.
+        let sorted = sorted(by: { a, b in
+            if failure.get() != none {
+                return false
+            }
+
+            do {
+                return try before(a, b)
+            } catch {
+                failure.set(error)
+                return false
+            }
+        })
+
+        if let error = failure.get() {
+            throw error
+        }
+
+        return sorted
     }
 
     // The elements, each shared by the thread that read it, which has it alone
@@ -450,7 +637,7 @@ extension Parallel where Source.Reader.Element: Comparable {
     /// assert([3, 1, 2].parallel.min() == 1)
     /// ```
     public fn min() -> Source.Reader.Element? {
-        return best { $1.sortsBefore($0) }
+        return best({ $0 }) { $1.sortsBefore($0) }
     }
 
     /// The greatest element, the last of those equal; none if there are none.
@@ -460,36 +647,7 @@ extension Parallel where Source.Reader.Element: Comparable {
     /// assert([3, 1, 2].parallel.max() == 3)
     /// ```
     public fn max() -> Source.Reader.Element? {
-        return best { !($1 < $0 || $1 != $1) }
-    }
-
-    fn best(_ isBetter: @Sendable (Source.Reader.Element, Source.Reader.Element) -> Bool) -> Source.Reader.Element? {
-        let parts = inOrder.parts { reader, chunk in
-            var best = reader.read(chunk.lowerBound)
-            var i = chunk.lowerBound + 1
-            while i < chunk.upperBound {
-                let element = reader.read(i)
-                if isBetter(best, element) {
-                    best = element
-                }
-
-                i += 1
-            }
-
-            return best
-        }
-
-        guard var best = parts.first else {
-            return none
-        }
-
-        for part in parts[1...] {
-            if isBetter(best, part) {
-                best = part
-            }
-        }
-
-        return best
+        return best({ $0 }) { !($1 < $0 || $1 != $1) }
     }
 
     /// The elements in order, least first: stable.

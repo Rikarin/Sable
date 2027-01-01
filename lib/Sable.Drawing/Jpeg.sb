@@ -4,7 +4,9 @@ module Sable.Drawing
 /// sequential and progressive Huffman-coded images of 8-bit samples, in
 /// scans interleaved or not, with restart markers; gray, YCbCr and RGB, and Adobe's CMYK and
 /// YCCK; and chroma subsampled 4:4:4, 4:2:2, 4:4:0, 4:2:0 and 4:1:1, or in
-/// any other whole ratio. Its inverse DCT is libjpeg's accurate integer one
+/// any other whole ratio. A Huffman table 0 or 1 that no DHT gives is
+/// T.81's own of luminance or chrominance (Annex K.3), which the frames of
+/// Motion JPEG leave out. Its inverse DCT is libjpeg's accurate integer one
 /// (`jpeg_idct_islow`), and its chroma is upsampled as libjpeg's default
 /// ("fancy") does, triangularly where the ratio is 2, so that it decodes as
 /// libjpeg-turbo's `djpeg -dct int` does. A progressive image's
@@ -683,6 +685,26 @@ struct JpegDecoder {
         }
     }
 
+    /// T.81's table of the class for the place, 0 luminance and 1
+    /// chrominance; no other has one.
+    mutating fn defineStandardHuffman(_ kind: Int, _ place: Int) throws(ImageError) {
+        if place > 1 {
+            throw .Corrupt("a scan of Huffman tables not defined")
+        }
+
+        var at = 0
+        for k in 0...(2 * place + kind) {
+            let size = 16 + jpegStandardHuffman[at..<at + 16].reduce(0) { $0 + Int($1) }
+            if k == 2 * place + kind {
+                var table = [U8(kind << 4 | place)]
+                table.append(contentsOf: jpegStandardHuffman[at..<at + size])
+                try readHuffman(table)
+            }
+
+            at += size
+        }
+    }
+
     /// DQT: tables of 8-bit or 16-bit steps.
     mutating fn readQuantization(_ s: U8[:]) throws(ImageError) {
         var at = 0
@@ -900,8 +922,16 @@ struct JpegDecoder {
         let needsAc = !progressive || ss > 0
         for found in scan {
             let c = components[found]
-            if c.dc > 3 || c.ac > 3 || (needsDc && !tableDefined[c.dc]) || (needsAc && !tableDefined[4 + c.ac]) {
+            if c.dc > 3 || c.ac > 3 {
                 throw .Corrupt("a scan of Huffman tables not defined")
+            }
+
+            if needsDc && !tableDefined[c.dc] {
+                try defineStandardHuffman(0, c.dc)
+            }
+
+            if needsAc && !tableDefined[4 + c.ac] {
+                try defineStandardHuffman(1, c.ac)
             }
 
             if !quantDefined[c.quant] {

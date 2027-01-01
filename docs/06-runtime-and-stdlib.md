@@ -4391,7 +4391,10 @@ supernodal and left-looking: columns that share a pattern (or nearly, by
 CHOLMOD's rules of relaxation) are factored as a dense block, four columns of
 each update at a time, in an AMD order postordered. `SparseLU` is Gilbert and
 Peierls's, with partial pivoting, its columns in COLAMD's order. Both are
-sequential, so both are the same bits on every run.
+sequential, so both are the same bits on every run. Both are `Sendable`, so
+tasks may solve with one at a time, and both solve for the columns of a dense
+matrix (`solve(dense:columns:)`), a row of them at a time, to the bits each
+column has alone; the LU also solves the transposed system.
 
 `tools/conformance/sparse` solves matrices of the SuiteSparse Matrix
 Collection with each solver and with dense Gaussian elimination, every night

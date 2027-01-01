@@ -3,6 +3,7 @@ module FactorizationTests
 // AMD and COLAMD, the supernodal Cholesky's two forms and sparse LU, against
 // Gaussian elimination and the factors' own products.
 
+import Sable.Collections
 import Sable.Concurrency
 import Sable.Math.Sparse
 import Sable.Testing
@@ -445,3 +446,74 @@ fn manyThreadsSolveWithOneFactorization() {
 }
 
 fn zeroVector(_ count: Int) -> F64[] => F64[](repeating: 0, count: count)
+
+// The sign of a permutation: 1 or -1.
+fn sign(_ order: Int[:]) -> Int {
+    var swaps = 0
+    for i in 0..<order.count {
+        for j in (i + 1)..<order.count {
+            swaps += order[i] > order[j] ? 1 : 0
+        }
+    }
+
+    return swaps % 2 == 0 ? 1 : -1
+}
+
+// #5826.
+@test
+fn aTransposedSolveAgreesWithElimination() {
+    var signs = Set<Int>()
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(40)))
+        let a = randomSparse(&random, size, Int(random.next(upperBound: U64(5))), symmetric: false).permuted(rows: shuffledOrder(&random, size), columns: shuffledOrder(&random, size))
+        let right = randomVector(&random, size, -5, 5)
+        let lu = SparseLU.factor(a)!
+        var x = zeroVector(size)
+        lu.solveTransposed(right, into: &x)
+        assertClose(x, solveDense(a.transposed().toDense(), right, size), 1e-9)
+        signs.insert(sign(lu.rowOrder))
+        signs.insert(2 * sign(lu.columnOrder))
+    }
+
+    expect(signs.count == 4, "permutations of both signs")
+    expectPanic("vectors of 2 and 3 for 3 rows") {
+        var x = zeroVector(3)
+        SparseLU.factor(SparseMatrix<F64>(diagonal: [1, 2, 3]))!.solveTransposed([1, 2], into: &x)
+    }
+}
+
+fn shuffledOrder(_ random: inout SeededRandomNumberGenerator, _ count: Int) -> Int[] {
+    var order = Int[](0..<count)
+    order.shuffle(using: &random)
+    return order
+}
+
+@test
+fn manyRightHandSidesAreTheBitsOfEachAlone() {
+    forAll(cases: 60) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(40)))
+        let columns = [0, 1, 3, 8, 17][Int(seed % 5)]
+        let right = randomVector(&random, size * columns, -5, 5)
+        fn check(_ together: F64[:], _ alone: (F64[:], inout F64[:]) -> Void) {
+            expect(together.count == right.count)
+            for column in 0..<columns {
+                var x = zeroVector(size)
+                alone((0..<size).map { right[$0 * columns + column] }, &x)
+                assertSameBits((0..<size).map { together[$0 * columns + column] }, x)
+            }
+        }
+
+        let symmetric = randomSparse(&random, size, Int(random.next(upperBound: U64(5))), symmetric: true)
+        let cholesky = SparseCholesky.factor(symmetric, form: seed % 2 == 0 ? .LLT : .LDLT)!
+        check(cholesky.solve(dense: right, columns: columns)) { cholesky.solve($0, into: &$1) }
+        let general = randomSparse(&random, size, Int(random.next(upperBound: U64(5))), symmetric: false).permuted(rows: shuffledOrder(&random, size), columns: Int[](0..<size))
+        let lu = SparseLU.factor(general)!
+        check(lu.solve(dense: right, columns: columns)) { lu.solve($0, into: &$1) }
+    }
+
+    let a = SparseMatrix<F64>(diagonal: [1, 2, 3])
+    expectPanic("a dense matrix of 4 values for 3 rows of 2") { _ = SparseCholesky.factor(a)!.solve(dense: [1, 2, 3, 4], columns: 2) }
+    expectPanic("a dense matrix of 4 values for 3 rows of 2") { _ = SparseLU.factor(a)!.solve(dense: [1, 2, 3, 4], columns: 2) }
+}

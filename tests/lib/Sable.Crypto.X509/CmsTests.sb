@@ -788,3 +788,103 @@ fn aDigestBySha3IsVerified(_ last: U128, _ hash: HashAlgorithm) throws {
     expect(try message.verify(digest: digest, hash: hash) == [ecCertificate])
     expectThrows { _ = try message.verify(content: [1]) }
 }
+
+// RFC 5652 §6.2.2: one ephemeral key, and the content's key wrapped for each
+// of several certificates of its curve, the last named by its key's
+// identifier and a date.
+@test
+fn eachRecipientOfOneAgreementDecrypts() throws {
+    let keys = [EcdhPrivateKey<P256>.generate(), EcdhPrivateKey<P256>.generate(), EcdhPrivateKey<P256>.generate()]
+    let certificates = try keys.map { (key) throws in
+        try CertificateBuilder(subject: DistinguishedName(commonName: "Recipient")).selfSigned(with: key.anyKey)
+    }
+
+    let ephemeral = EcdhPrivateKey<P256>.generate()
+    let contentKey = SymmetricKey.random(byteCount: 16)
+    let box = try AesGcm(key: contentKey).seal(content)
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 5]))
+    try writer.endSequence()
+    let wrapAlgorithm = try writer.bytes()
+    writer.reset()
+    try writer.beginSequence()
+    try writer.writeEncoded(wrapAlgorithm)
+    try writer.beginExplicit(.context(2))
+    try writer.writeOctetString([0, 0, 0, 128])
+    try writer.endExplicit()
+    try writer.endSequence()
+    let sharedInfo = try writer.bytes()
+    writer.reset()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 1, 23]))
+    try writer.beginExplicit(.context(0))
+    try writer.beginSequence()
+    try writer.writeInt(0)
+    try writer.beginSetOf()
+    try writer.beginSequence(tag: .context(1))
+    try writer.writeInt(3)
+    try writer.beginExplicit(.context(0))
+    try writer.beginSequence(tag: .context(1))
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 10045, 2, 1]))
+    try writer.endSequence()
+    try writer.writeBitString(AsnBitString(bytes: ephemeral.publicKey.bytes))
+    try writer.endSequence()
+    try writer.endExplicit()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 3, 132, 1, 11, 1]))
+    try writer.writeEncoded(wrapAlgorithm)
+    try writer.endSequence()
+    try writer.beginSequence()
+    for i in 0..<3 {
+        // X9.63's derivation (RFC 5753 §7.2), of one block.
+        var derived = ephemeral.sharedSecret(with: keys[i].publicKey).bytes()
+        derived.append(contentsOf: [0, 0, 0, 1])
+        derived.append(contentsOf: sharedInfo)
+        let wrapping = SymmetricKey(Sha256.hash(derived).bytes[..<16])
+        try writer.beginSequence()
+        if i == 2 {
+            try writer.beginSequence(tag: .context(0))
+            try writer.writeOctetString(require(certificates[i].subjectKeyIdentifier))
+            try writer.writeGeneralizedTime(UtcDateTime.fromUnix(1_900_000_000).withOffset(.utc))
+            try writer.endSequence()
+        } else {
+            try writer.beginSequence()
+            try writer.writeEncoded(certificates[i].issuer.der)
+            try writer.writeIntegerBytes(certificates[i].serialNumber)
+            try writer.endSequence()
+        }
+
+        try writer.writeOctetString(try AesKeyWrap(key: wrapping).wrap(contentKey))
+        try writer.endSequence()
+    }
+
+    try writer.endSequence()
+    try writer.endSequence()
+    try writer.endSetOf()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(dataType)
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 6]))
+    try writer.beginSequence()
+    try writer.writeOctetString(box.nonce)
+    try writer.writeInt(16)
+    try writer.endSequence()
+    try writer.endSequence()
+    try writer.writeOctetString(box.ciphertext, tag: .context(0))
+    try writer.endSequence()
+    try writer.writeOctetString(box.tag)
+    try writer.endSequence()
+    try writer.endExplicit()
+    try writer.endSequence()
+    let message = try CmsEnvelopedData.parse(der: try writer.bytes())
+    for i in 0..<3 {
+        let key = keys[i].anyKey
+        expect(try message.decrypt(with: key) == content)
+        expect(try message.decrypt(with: key, certificate: certificates[i]) == content)
+        expectThrows { _ = try message.decrypt(with: key, certificate: certificates[(i + 1) % 3]) }
+    }
+
+    expectThrows { _ = try message.decrypt(with: EcdsaPrivateKey<P256>.generate().anyKey) }
+}

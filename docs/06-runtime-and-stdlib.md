@@ -7422,8 +7422,9 @@ the usage of the command it was made in and a pointer to that one's
   move, read and print above them itself. They draw on a
   `ProgressTarget`: `standardError()` is the terminal's (a Windows
   console's escape sequences turned on), or `hidden`, which writes
-  nothing, outside a terminal, with `TERM=dumb` or in CI. A bar dropped
-  while drawn is erased, and one left on standard error by an exit, a panic
+  nothing, outside a terminal, with `TERM=dumb` or in CI.
+  A control character in a label or a message is drawn as a space.
+  A bar dropped while drawn is erased, and one left on standard error by an exit, a panic
   or Ctrl-C is erased by the runtime as it undoes raw mode
   (`Console.statusLines`).
 - **Completions.** `completionScript(for:)` writes a bash, zsh, fish or

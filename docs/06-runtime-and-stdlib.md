@@ -5212,7 +5212,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   has nothing extracted. .NET's port (Kestrel, an `ActivityListener` and a
   `MeterListener`) takes 344 ms of processor time off and 406 ms unsampled
   (18 %). A span no listener samples is given no attributes (none is
-  worked out: no sampler is shown them), its ids are drawn from a
+  worked out, unless one of the samplers says it decides by them:
+  `Sampler.needsAttributesAndLinks`), its ids are drawn from a
   generator of the thread seeded from the system, and the server adds
   nothing to it once it is known not to record; the request's clock is
   read only where metrics are collected. Off, a request pays one load of
@@ -5234,6 +5235,8 @@ parts; "No" is not done, and "—" does not apply.
 | Traces | Tracers by name and version; spans' attributes, events, status, kind | Yes |
 | Traces | Span links (`SpanLink`, at the start and `addLink`), link limits | Yes |
 | Traces | Samplers: AlwaysOn, AlwaysOff, TraceIdRatioBased, ParentBased (each parent kind its own) | Yes |
+| Traces | Samplers see the name, kind, parent, attributes and links a span starts with (`SpanStarting`) | Yes |
+| Traces | Start, end and event times given (`startSpan(startTime:)`, `end(at:)`, `addEvent(time:)`) | Yes |
 | Traces | Jaeger's remote sampler (its HTTP sampling API, and gRPC SamplingManager; per-operation, rate-limiting) | Yes |
 | Traces | Span limits: attribute count, value length, event count, event attributes | Yes |
 | Traces | Simple and batching processors; force flush, shutdown | Yes |

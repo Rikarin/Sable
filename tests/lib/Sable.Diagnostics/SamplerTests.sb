@@ -29,7 +29,7 @@ fn theRatioIsKeptBetweenNoneAndAll() {
     expect(TraceIdRatioSampler(2.0).ratio == 1.0)
     expect(TraceIdRatioSampler(.infinity).ratio == 1.0 && TraceIdRatioSampler(-F64.infinity).ratio == 0.0)
     let all = TraceIdRatioSampler(1.0)
-    expect(all.shouldSample(traceId: TraceId(high: 0, low: 0x00FF_FFFF_FFFF_FFFF), parent: none, name: "a", kind: .Internal) == .RecordAndSample)
+    expect(all.shouldSample(SpanStarting("a", traceId: TraceId(high: 0, low: 0x00FF_FFFF_FFFF_FFFF))) == .RecordAndSample)
     expect(AlwaysOnSampler().description == "AlwaysOnSampler" && AlwaysOffSampler().description == "AlwaysOffSampler")
     expect(TraceIdRatioSampler(0.25).description == "TraceIdRatioBased{0.25}")
 }
@@ -39,7 +39,7 @@ fn theRatioIsKeptBetweenNoneAndAll() {
 fn aRatioOfNaNSamplesNone() {
     let sampler = TraceIdRatioSampler(.nan)
     expect(sampler.ratio == 0.0)
-    expect(sampler.shouldSample(traceId: TraceId(high: 1, low: 0), parent: none, name: "x", kind: .Internal) == .Drop)
+    expect(sampler.shouldSample(SpanStarting("x", traceId: TraceId(high: 1, low: 0))) == .Drop)
 }
 
 @test
@@ -60,7 +60,7 @@ fn aSimpleProcessorExportsOnlyWhatIsSampled() {
 fn aParentBasedSamplerDoesAsTheParentDid(_ remote: Bool, _ sampled: Bool, _ decision: SamplingDecision) {
     let parent = context(sampled: sampled, remote: remote)
     let sampler = ParentBasedSampler(root: AlwaysOffSampler())
-    expect(sampler.shouldSample(traceId: parent.traceId, parent: parent, name: "a", kind: .Internal) == decision)
+    expect(sampler.shouldSample(SpanStarting("a", traceId: parent.traceId, parent: parent)) == decision)
 }
 
 @test
@@ -73,7 +73,7 @@ fn eachKindOfParentMayHaveASamplerOfItsOwn() {
         for sampled in [true, false] {
             let parent = context(sampled: sampled, remote: remote)
             let expected = sampled ? .Drop : SamplingDecision.RecordAndSample
-            expect(sampler.shouldSample(traceId: parent.traceId, parent: parent, name: "a", kind: .Internal) == expected)
+            expect(sampler.shouldSample(SpanStarting("a", traceId: parent.traceId, parent: parent)) == expected)
         }
     }
 
@@ -466,4 +466,65 @@ fn aProcessorShutDownEndsItsPeriodicTasks() async {
 
     expect(exporter.spans.map { $0.name } == ["queued"] && clock.nextDeadline == none)
     await processor.exportPeriodically(every: .seconds(60), clock: clock).value
+}
+
+// Keeps a span by what it is given at the start, and says it does, or does
+// not say so, and is shown nothing.
+@immutable
+final class Choosing: Sampler {
+    let asks: Bool
+
+    init(asks: Bool) {
+        self.asks = asks
+    }
+
+    fn shouldSample(_ span: SpanStarting) -> SamplingDecision {
+        return span.attributes.contains(KeyValue("tenant", "a")) || span.links.contains(where: { $0.context.isSampled }) ? .RecordAndSample : .Drop
+    }
+
+    var needsAttributesAndLinks: Bool => asks
+    var description: String => "Choosing"
+}
+
+@test
+fn aSamplerDecidesByTheAttributesAndTheLinksASpanStartsWith() {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter, sampler: Choosing(asks: true)))
+    let tracer = Tracer("t")
+    let sampled = SpanContext(traceId: .random(), spanId: .random(), flags: 1)
+    let unsampled = SpanContext(traceId: .random(), spanId: .random(), flags: 0)
+    tracer.withSpan("a", attributes: [KeyValue("tenant", "a")]) { _ in }
+    tracer.withSpan("b", attributes: [KeyValue("tenant", "b")]) { _ in }
+    tracer.startSpan("c", links: [SpanLink(sampled)], parent: .Root).end()
+    tracer.startSpan("d", links: [SpanLink(unsampled)], parent: .Root).end()
+    listening.cancel()
+    expect(exporter.spans.map { $0.name } == ["a", "c"])
+    expect(exporter.spans[0].attributes == [KeyValue("tenant", "a")])
+    expect(exporter.spans[1].links.count == 1)
+}
+
+@test(arguments: [false, true])
+fn whatASpanIsGivenIsMadeOnceAndOnlyWhereItIsAskedFor(_ asks: Bool) {
+    let first = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter(), sampler: Choosing(asks: asks)))
+    let second = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter(), sampler: Choosing(asks: asks)))
+    var attributes = 0
+    var links = 0
+    fn attribute() -> KeyValue {
+        attributes += 1
+        return KeyValue("tenant", "b")
+    }
+
+    fn link() -> SpanLink {
+        links += 1
+        return SpanLink(SpanContext(traceId: .random(), spanId: .random(), flags: 1))
+    }
+
+    Tracer("t").withSpan("a", attributes: [attribute()], links: [link()]) { span in expect(span.isRecording == asks) }
+    Tracer("t").startSpan("b", attributes: [attribute()], links: [link()]).end()
+    first.cancel()
+    second.cancel()
+    // A parent-based one says what those it asks say.
+    expect(ParentBasedSampler(root: Choosing(asks: asks)).needsAttributesAndLinks == asks)
+    expect(attributes == (asks ? 2 : 0))
+    expect(links == (asks ? 2 : 0))
 }

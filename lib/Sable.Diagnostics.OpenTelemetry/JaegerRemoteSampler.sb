@@ -27,9 +27,9 @@ import Sable.Time
 /// jaeger.respond(.ok, text: "{\"strategyType\":\"PROBABILISTIC\",\"probabilisticSampling\":{\"samplingRate\":1.0}}")
 /// let sampler = JaegerRemoteSampler(serviceName: "orders", initialSampler: AlwaysOffSampler(), pipeline: jaeger)
 /// let id = TraceId.random()
-/// assert(sampler.shouldSample(traceId: id, parent: none, name: "GET /", kind: .Server) == .Drop)
+/// assert(sampler.shouldSample(SpanStarting("GET /", kind: .Server, traceId: id)) == .Drop)
 /// assert(await sampler.poll())
-/// assert(sampler.shouldSample(traceId: id, parent: none, name: "GET /", kind: .Server) == .RecordAndSample)
+/// assert(sampler.shouldSample(SpanStarting("GET /", kind: .Server, traceId: id)) == .RecordAndSample)
 /// assert(jaeger.requests[0].url.href == "http://localhost:5778/sampling?service=orders")
 /// ```
 @immutable
@@ -42,6 +42,9 @@ public final class JaegerRemoteSampler: Sampler {
 
     /// How often they are asked for: a millisecond at least.
     public let pollingInterval: Duration
+
+    /// Whether the initial sampler does: what Jaeger says does not.
+    public let needsAttributesAndLinks: Bool
 
     let source: JaegerSource
     let strategy: Mutex<JaegerStrategy>
@@ -60,6 +63,7 @@ public final class JaegerRemoteSampler: Sampler {
         self.clock = ElapsedClock(clock)
         source = .Http(HttpClient(pipeline, timeout: .seconds(10)))
         strategy = Mutex(.Initial(initialSampler))
+        needsAttributesAndLinks = initialSampler.needsAttributesAndLinks
     }
 
     /// The same by the monotonic clock.
@@ -97,33 +101,34 @@ public final class JaegerRemoteSampler: Sampler {
         self.clock = ElapsedClock(clock)
         source = .Grpc(OtlpProto.SamplingManagerClient(channel, options: GrpcCallOptions(timeout: .seconds(10))))
         strategy = Mutex(.Initial(initialSampler))
+        needsAttributesAndLinks = initialSampler.needsAttributesAndLinks
     }
 
     // The time on its clock, in nanoseconds since it was made.
     fn now() -> Int => clock.elapsed.totalNanoseconds
 
-    public fn shouldSample(traceId: TraceId, parent: SpanContext?, name: String, kind: SpanKind) -> SamplingDecision {
+    public fn shouldSample(_ span: SpanStarting) -> SamplingDecision {
         let current = strategy.withLock { $0 }
         match current {
             case .Initial(let sampler) => {
-                return sampler.shouldSample(traceId: traceId, parent: parent, name: name, kind: kind)
+                return sampler.shouldSample(span)
             }
             case .Ratio(let sampler) => {
-                return sampler.shouldSample(traceId: traceId, parent: parent, name: name, kind: kind)
+                return sampler.shouldSample(span)
             }
             case .Limited(let limiter) => {
                 return limiter.take(now()) ? .RecordAndSample : .Drop
             }
             case .PerOperation(let operations, let fallback, let lowerBound) => {
-                let sampler = operations[name] ?? fallback
-                if sampler.shouldSample(traceId: traceId, parent: parent, name: name, kind: kind) == .RecordAndSample {
+                let sampler = operations[span.name] ?? fallback
+                if sampler.shouldSample(span) == .RecordAndSample {
                     // A credit of its bound with it, as Jaeger's samplers
                     // take: the bound is a least, not one more.
-                    _ = lowerBound.take(name, now())
+                    _ = lowerBound.take(span.name, now())
                     return .RecordAndSample
                 }
 
-                return lowerBound.take(name, now()) ? .RecordAndSample : .Drop
+                return lowerBound.take(span.name, now()) ? .RecordAndSample : .Drop
             }
         }
     }

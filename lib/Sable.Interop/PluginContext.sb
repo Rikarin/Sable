@@ -1,5 +1,6 @@
 module Sable.Interop
 
+import Sable.Concurrency
 import Sable.IO
 
 @builtin("plugin_load")
@@ -19,6 +20,9 @@ fn registeredType(_ index: Int) -> Type
 
 @builtin("callable_image")
 fn registeredImage(_ index: Int) -> Int
+
+// The plugins loaded and not yet gone, in the order they were loaded.
+private let loadedPlugins: Mutex<PluginContext[]> = Mutex([])
 
 /// A Sable library loaded as the program runs: a plugin, which .NET loads
 /// into an `AssemblyLoadContext`. One is built by
@@ -61,8 +65,12 @@ fn registeredImage(_ index: Int) -> Int
 ///
 /// A library is loaded once at a time: loading one that is loaded, by the
 /// same path or another that leads to it, fails (`PluginError.NotLoaded`)
-/// and leaves the first as it was, until the first is unloaded. Keep the
-/// context for as long as the plugin may be asked for.
+/// and leaves the first as it was, until the first is unloaded. At most 64
+/// are loaded at once.
+///
+/// A plugin stays loaded until it is unloaded, whether or not its context is
+/// kept, as its objects may be in use anywhere: `PluginContext.loaded` has
+/// the context of each.
 ///
 /// Other threads may run on as a plugin is loaded or unloaded: an unload
 /// waits for one that is in a function of the plugin's that writes out,
@@ -70,17 +78,18 @@ fn registeredImage(_ index: Int) -> Int
 /// such a function (`PluginError.Unsupported`). What is not counted among
 /// its objects is the program's to let go of first: no thread may be running
 /// the plugin's own functions, or using its types, as it is unloaded.
+@immutable
 public final class PluginContext {
     /// Where it was loaded from.
     public let path: FilePath
 
     let image: Int
-    var stopped: Bool
+    let stopped: Atomic<Bool>
 
     init(path: FilePath, image: Int) {
         self.path = path
         self.image = image
-        stopped = false
+        stopped = Atomic(false)
     }
 
     /// Loads the plugin at a path and starts it: its units' globals are set
@@ -114,8 +123,24 @@ public final class PluginContext {
             throw PluginContext.failure(image, name)
         }
 
-        return PluginContext(path: file, image: image)
+        let loaded = PluginContext(path: file, image: image)
+        loadedPlugins.withLock { $0.append(loaded) }
+        return loaded
     }
+
+    /// The plugins this program has loaded and that are not gone, in the order
+    /// they were loaded. One that was stopped while some of its objects are
+    /// alive is among them, its `isLoaded` false, until an unload finds none.
+    /// What a plugin itself has loaded is its own to list.
+    ///
+    /// ```sable
+    /// for plugin in PluginContext.loaded {
+    ///     try? plugin.unload()
+    /// }
+    ///
+    /// assert(PluginContext.loaded.isEmpty)
+    /// ```
+    public static var loaded: PluginContext[] => loadedPlugins.withLock { $0 }
 
     static fn failure(_ code: Int, _ path: String) -> PluginError {
         let reason = PluginContext.message()
@@ -135,14 +160,14 @@ public final class PluginContext {
     }
 
     /// Whether it is started: loaded, and not unloaded since.
-    public var isLoaded: Bool => !stopped
+    public var isLoaded: Bool => !stopped.load()
 
     /// The plugin's `@reflectable(callable)` types, ordered by name; none
     /// once it is unloaded.
     public var types: Type[] {
         get {
             var found: Type[] = []
-            if stopped {
+            if stopped.load() {
                 return found
             }
 
@@ -178,21 +203,20 @@ public final class PluginContext {
     /// lets its code go, unless some of its objects are alive: then it
     /// throws `PluginError.InUse`, and it stays loaded until an unload
     /// finds none. From within a plugin's own description, cast or boxing of
-    /// a value it throws `PluginError.Unsupported`, and does nothing.
+    /// a value it throws `PluginError.Unsupported`, and does nothing. One that
+    /// is gone already is left so, and nothing is thrown.
     public fn unload() throws(PluginError) {
         let alive = pluginUnload(image)
         if alive == -5 {
             throw .Unsupported(reason: PluginContext.message())
         }
 
-        stopped = true
+        stopped.store(true)
         if alive > 0 {
             let reason = PluginContext.message()
             throw .InUse(objects: alive, types: reason)
         }
 
-        if alive < 0 {
-            throw .NotLoaded(path: "\(path)", reason: PluginContext.message())
-        }
+        loadedPlugins.withLock { $0.removeAll { $0.image == image } }
     }
 }

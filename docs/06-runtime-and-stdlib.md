@@ -1508,7 +1508,11 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   the interface must be the same.
 - *Loaded once at a time.* A library that is loaded is refused
   (`NotLoaded`), by whatever path: the system would give the same image
-  again, and starting it again would reset the globals its code uses.
+  again, and starting it again would reset the globals its code uses. At
+  most 64 are loaded at once.
+- *Loaded until it is unloaded.* A context let go of unloads nothing, as the
+  plugin's objects may be anywhere: `PluginContext.loaded` has each plugin
+  that is not gone. Unloading one that is does nothing.
 - *Unloaded when nothing holds it.* What a plugin registers is tagged with
   its image, and from the first one loaded the runtime tracks the objects
   whose metadata lies in a plugin's image — which hold its code — as the leak

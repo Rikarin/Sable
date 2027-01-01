@@ -1879,3 +1879,86 @@ fn main() throws {
     print("a set of the library's: \(filter.hashed(Set([1, 2])))")
     print("the plugin's: \(filter.mine())")
 }
+//=== a-plugin-whose-context-is-let-go-of-stays-loaded-and-is-found-again
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#4917, #4918) What a plugin is when nothing keeps its context: loaded, and
+// its context in 'PluginContext.loaded', until it is unloaded; one unloaded
+// again is left as it is; and what an error says names the path once.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn apply(_ value: String) -> String
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public final class Same: Filter {
+    public init() { }
+
+    public fn apply(_ value: String) -> String => value
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+import Sable.IO
+
+fn say(_ path: String) {
+    do {
+        _ = try PluginContext.load(path)
+        print("loaded \(path)")
+    } catch {
+        print(error.description().replacing("\0", with: "NUL"))
+    }
+}
+
+fn loaded() -> String => PluginContext.loaded.map { "\($0.path) \($0.isLoaded)" }.joined(separator: ", ")
+
+@main
+fn main() throws {
+    say("")
+    say("a\0b")
+    say("./made.plugin")
+    say("./made.plugin")
+    print("loaded: \(loaded())")
+
+    let found = PluginContext.loaded[0]
+    var kept: (any Filter)? = try found.types[0].callable("init")!.call() as! any Filter
+    do {
+        try found.unload()
+    } catch {
+        print(error.description())
+    }
+
+    print("in use: \(loaded()), \(kept!.apply("same"))")
+    say("./made.plugin")
+    kept = none
+    try found.unload()
+    try found.unload()
+    print("gone: \(PluginContext.loaded.isEmpty), \(found.isLoaded)")
+
+    for i in 0..<65 {
+        try File.copy(from: "made.plugin", to: "copy\(i).plugin")
+        do {
+            _ = try PluginContext.load("./copy\(i).plugin")
+        } catch {
+            print("copy \(i): \(error.description())")
+        }
+    }
+
+    for plugin in PluginContext.loaded {
+        try plugin.unload()
+    }
+
+    say("./copy64.plugin")
+}

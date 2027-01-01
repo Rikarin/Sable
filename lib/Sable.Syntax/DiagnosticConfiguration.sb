@@ -100,14 +100,13 @@ public struct DiagnosticConfiguration {
     /// A diagnostic as it is reported: none when it is suppressed or
     /// hidden, otherwise as bad as the last rule for its code and file says.
     public fn configured(_ diagnostic: Diagnostic) -> Diagnostic? {
+        return suppressions.contains(where: { $0.suppresses(diagnostic) }) ? none : ruled(diagnostic)
+    }
+
+    // The diagnostic as the rules say, no suppression looked at.
+    fn ruled(_ diagnostic: Diagnostic) -> Diagnostic? {
         if !diagnostic.descriptor.isConfigurable {
             return diagnostic
-        }
-
-        for suppression in suppressions {
-            if suppression.suppresses(diagnostic) {
-                return none
-            }
         }
 
         var index = rules.count - 1
@@ -128,11 +127,17 @@ public struct DiagnosticConfiguration {
     }
 
     /// The diagnostics as they are reported, in order: a bag's
-    /// (`toArray()`) or a tree's.
+    /// (`toArray()`) or a tree's. Each is what `configured` gives, but the
+    /// suppressions are put in order once, so that many of them cost little.
     public fn apply(_ diagnostics: Diagnostic[:]) -> Diagnostic[] {
+        let suppressed = SuppressedSpans(suppressions)
         var reported: Diagnostic[] = []
         for diagnostic in diagnostics {
-            if let kept = configured(diagnostic) {
+            if suppressed.hide(diagnostic) {
+                continue
+            }
+
+            if let kept = ruled(diagnostic) {
                 reported.append(kept)
             }
         }
@@ -157,5 +162,64 @@ struct DiagnosticRule {
         }
 
         return files.matches(diagnostic.location.path)
+    }
+}
+
+// A code in a file, which a suppression is of.
+@derive(Equatable, Hashable)
+struct SuppressionPlace {
+    let code: String
+    let path: String
+}
+
+// The spans suppressions are of, by code and file: in order and apart, those
+// that overlap or meet made one.
+struct SuppressedSpans {
+    var spans: [SuppressionPlace: TextSpan[]] = [:]
+
+    init(_ suppressions: DiagnosticSuppression[]) {
+        var found: [SuppressionPlace: TextSpan[]] = [:]
+        for each in suppressions {
+            found[SuppressionPlace(code: each.code, path: each.path), default: []].append(each.span)
+        }
+
+        for (place, each) in found {
+            var joined: TextSpan[] = []
+            for span in each.sorted(by: { $0.start < $1.start }) {
+                if let last = joined.last, span.start <= last.end {
+                    joined[joined.count - 1] = TextSpan(from: last.start, to: last.end.max(other: span.end))
+                } else {
+                    joined.append(span)
+                }
+            }
+
+            spans[place] = joined
+        }
+    }
+
+    // Whether one of the suppressions hides it (`DiagnosticSuppression.suppresses`).
+    fn hide(_ diagnostic: Diagnostic) -> Bool {
+        if spans.isEmpty || !diagnostic.descriptor.isConfigurable {
+            return false
+        }
+
+        let location = diagnostic.location
+        guard let all = spans[SuppressionPlace(code: diagnostic.code, path: location.path)] else {
+            return false
+        }
+
+        // The last that starts at the place or before it.
+        var low = 0
+        var high = all.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if all[middle].start <= location.span.start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low > 0 && DiagnosticSuppression.covers(all[low - 1], location)
     }
 }

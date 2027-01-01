@@ -1832,8 +1832,8 @@ Sable.Math.Tensors  Tensor<T> (n-dimensional, row- or column-major), TensorView
 Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
                     Quaternion, Plane and Transform of F32s, Int2 to Int4,
                     Vector3D (F64); Ray, BoundingBox, BoundingSphere,
-                    BoundingFrustum and their tests; Half2, Half4, UNorm8x4
-                    and the like, PackedQuaternion; curves (CubicBezier,
+                    BoundingFrustum and their tests; Half2, Half4, UNorm8x4,
+                    SNorm10x3A2 and the like, PackedQuaternion; curves (CubicBezier,
                     and the PiecewiseCubic ones: CatmullRomSpline,
                     HermiteSpline, BSpline; ArcLengthTable, to go along one
                     at an even speed); BoundingVolumeHierarchy (which boxes

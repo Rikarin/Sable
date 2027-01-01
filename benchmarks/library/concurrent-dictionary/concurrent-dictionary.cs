@@ -1,8 +1,34 @@
 // Four threads each counting a quarter of a million keys of 4096 with
-// AddOrUpdate and reading one back with GetOrAdd.
-[Benchmark("library/concurrent-dictionary")]
+// AddOrUpdate and reading one back with GetOrAdd; or one looking at each of a
+// thousand strings of a thousand characters a hundred times over.
+[Benchmark("library/concurrent-dictionary", "ints")]
+[Benchmark("library/concurrent-dictionary", "long")]
 static class LibraryConcurrentDictionary {
-    public static string Run() {
+    public static Func<string> Setup(string keys) {
+        if (keys == "ints") {
+            return Run;
+        }
+
+        var all = new string[1000];
+        var numbers = new System.Collections.Concurrent.ConcurrentDictionary<string, long>();
+        for (var i = 0; i < all.Length; i++) {
+            all[i] = new string('k', 1000) + i;
+            numbers[all[i]] = i;
+        }
+
+        return () => {
+            long total = 0;
+            for (var round = 0; round < 100; round++) {
+                foreach (var key in all) {
+                    total += numbers.TryGetValue(key, out var number) ? number : 0;
+                }
+            }
+
+            return total.ToString();
+        };
+    }
+
+    static string Run() {
         checked {
             var counts = new System.Collections.Concurrent.ConcurrentDictionary<long, long>();
             var threads = new Thread[4];

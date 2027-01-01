@@ -422,3 +422,87 @@ fn aDrainBesideWritersLosesNoEntry() {
 
     expect(keys.sorted() == (0..<15000).toArray())
 }
+
+// ---- One hash for each operation (#4671) -----------------------------------------
+
+// A key that counts how often any is hashed.
+struct CountedKey: Hashable {
+    let name: Int
+    let hashes: Atomic<Int>
+
+    operator == (a: CountedKey, b: CountedKey) -> Bool {
+        return a.name == b.name
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hashes.add(1)
+        hasher.combine(name)
+    }
+}
+
+@test
+fn anOperationHashesItsKeyOnce() {
+    let hashes = Atomic(0)
+    let counts = ConcurrentDictionary<CountedKey, Int>()
+    let one = CountedKey { name: 1, hashes: hashes }
+
+    fn once(_ expected: Int?, _ operation: () -> Int?) {
+        hashes.store(0)
+        assertEqual(operation(), expected)
+        assertEqual(hashes.load(), 1)
+    }
+
+    once(none) { counts[one] }
+    once(5) { counts.getOrInsert(one, with: { 5 }) }
+    once(5) { counts.getOrInsert(one, with: { 6 }) }
+    once(5) { counts.updateValue(7, forKey: one) }
+    once(0) { counts.insert(8, forKey: one) ? 1 : 0 }
+    once(1) { counts.contains(one) ? 1 : 0 }
+    once(1) { counts.update(one) { $0 += 1 } ? 1 : 0 }
+    once(9) {
+        counts.update(one, default: 0) { value in
+            value += 1
+            return value
+        }
+    }
+
+    once(none) { counts.remove(one, where: { $0 == 1 }) }
+    once(9) { counts.remove(one, where: { $0 == 9 }) }
+    once(1) { counts.insert(3, forKey: one) ? 1 : 0 }
+    once(3) { counts.remove(one) }
+    once(none) { counts.remove(one) }
+    once(0) { counts.update(one) { $0 += 1 } ? 1 : 0 }
+    once(4) {
+        counts.update(one, default: 3) { value in
+            value += 1
+            return value
+        }
+    }
+}
+
+// A shard's table grows and is emptied with the hashes it is given: every key
+// is found again, whichever way it came.
+@test(arguments: [1, 64])
+fn keysAreFoundAsAShardGrowsAndShrinks(_ shards: Int) {
+    let squares = ConcurrentDictionary<String, Int>(shards: shards)
+    for i in 0..<3000 {
+        if i % 3 == 0 {
+            squares.updateValue(i * i, forKey: "\(i)")
+        } else if i % 3 == 1 {
+            squares.update("\(i)", default: i) { $0 *= i }
+        } else {
+            _ = squares.getOrInsert("\(i)", with: { i * i })
+        }
+    }
+
+    for i in 0..<3000 where i % 2 == 0 {
+        assertEqual(squares.remove("\(i)"), i * i)
+    }
+
+    for i in 0..<3000 {
+        assertEqual(squares["\(i)"], i % 2 == 0 ? none : i * i)
+    }
+
+    assertEqual(squares.count, 1500)
+    assertEqual(squares.snapshot()["2999"], 2999 * 2999)
+}

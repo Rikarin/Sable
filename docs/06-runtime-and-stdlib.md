@@ -1705,7 +1705,8 @@ Sable.Core          ── always linked, no dependencies
   (a template given at run time, .NET's composite formatting) and
   NumberPattern (.NET's custom numeric format strings and the CLDR's decimal
   patterns, one parser, which Sable.Globalization reads its locales' with),
-  Parsable/ParseError/NumberStyles (text back to values), and
+  Parsable/ParseError/NumberStyles (text back to values),
+  Disposable/AsyncDisposable (what a container ends), and
   RandomNumberGenerator with the system's generator and seeded ones
   (xoshiro256**, PCG XSL RR 128/64, ChaCha20, SplitMix64; the same stream on
   every platform), behind 'random(in:)' (Lemire's integers, evenly spaced
@@ -6051,8 +6052,15 @@ provider.withScope { scope in
   made in, and by nothing else. That is the scope that was asked for a scoped
   or transient service, the provider for a singleton and for what is asked of
   the provider itself, as in .NET, and an `Owned`'s own scope for all that is
-  made for it. The owner disposes it (`Disposable`, `AsyncDisposable`) as it
-  ends, the last made first, and then lets go of what it held. A scope ends as
+  made for it. The owner disposes it (`Disposable`, `AsyncDisposable`, which
+  are Sable.Core's, so that a type of any module may be one without the
+  container) as it
+  ends, the last made first, and then lets go of what it held. The library's
+  own services that must be ended are: a `DataSource` and a `GrpcChannel` are
+  `Disposable`, by their `close()`; a `LogPipeline`, by its `close()`, and an
+  `OtlpExporter` and an `OpenTelemetry`, by their `shutdown()`, are
+  `AsyncDisposable`, so the provider that makes one is ended with
+  `disposeAsync`, as a `Host`'s is. A scope ends as
   its closure does; a provider, and an `Owned`, whatever its service holds, as
   it is disposed or let go. A singleton's `Lazy` and factories, a `Factory`
   and a `KeyedServices` among them, do not keep their provider. What follows

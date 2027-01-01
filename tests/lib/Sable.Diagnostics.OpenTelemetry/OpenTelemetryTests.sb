@@ -7,6 +7,7 @@ module OpenTelemetryTests
 
 import OtelSupport
 import Sable.Concurrency
+import Sable.DependencyInjection
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
 import Sable.Net.Http
@@ -307,4 +308,43 @@ fn anExporterShutDownEndsItsPeriodicTasks() async {
     await task.value
     expect(collector.requests.count == 1 && exporter.exported == 1 && clock.nextDeadline == none)
     await exporter.exportPeriodically(every: .seconds(60), clock: clock).value
+}
+
+// #4314: a container ends the telemetry it made, and not what it was given.
+@test(arguments: [true, false])
+fn aContainerShutsDownTheTelemetryItMade(_ made: Bool) async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var services = ServiceCollection()
+    if made {
+        services.addSingleton(OpenTelemetry.self) { _scope in OpenTelemetry(options(fake)) }
+    } else {
+        services.addSingleton(OpenTelemetry.self, value: OpenTelemetry(options(fake)))
+    }
+
+    let provider = try services.build()
+    let otel = try provider.resolve(OpenTelemetry.self)
+    LoggerFactory(sinks: [otel.logSink]).logger("orders").info("placed")
+    await provider.disposeAsync()
+    expect(fake.requests.contains { $0.url.path == "/v1/logs" } == made)
+    await otel.shutdown()
+    expect(fake.requests.contains { $0.url.path == "/v1/logs" })
+}
+
+@test(arguments: [true, false])
+fn aContainerShutsDownTheExporterItMade(_ made: Bool) async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var services = ServiceCollection()
+    if made {
+        services.addSingleton(OtlpExporter.self) { _scope in OtlpExporter(pipeline: fake) }
+    } else {
+        services.addSingleton(OtlpExporter.self, value: OtlpExporter(pipeline: fake))
+    }
+
+    let provider = try services.build()
+    let exporter = try provider.resolve(OtlpExporter.self)
+    await provider.disposeAsync()
+    expect(await exporter.forceFlush() != made)
+    await exporter.shutdown()
 }

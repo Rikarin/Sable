@@ -5,6 +5,7 @@ module PipelineTests
 // buffer, and the bridge from Sable.Diagnostics' loggers.
 
 import Sable.Concurrency
+import Sable.DependencyInjection
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Logging
@@ -1586,4 +1587,44 @@ fn anEventLoggedDuringACloseIsSentOrCounted() async {
         let delivery = log.deliveries[0]
         expect(delivery.emitted + delivery.dropped == 500 && sink.events.count == delivery.emitted, "\(delivery.emitted) and \(delivery.dropped)")
     }
+}
+
+// #4314: a container ends the pipeline it made, and not one it was given.
+@test(arguments: [true, false])
+fn aContainerClosesThePipelineItMade(_ made: Bool) async throws {
+    let sink = InMemoryEventSink()
+    var services = ServiceCollection()
+    if made {
+        services.addSingleton(LogPipeline.self) { _scope in LoggerConfiguration().writeTo(sink).create() }
+    } else {
+        services.addSingleton(LogPipeline.self, value: LoggerConfiguration().writeTo(sink).create())
+    }
+
+    let provider = try services.build()
+    let log = try provider.resolve(LogPipeline.self)
+    log.info("kept")
+    await provider.disposeAsync()
+    if made {
+        // What was logged is given to the sink before the provider is gone.
+        expect(sink.events.count == 1)
+    }
+
+    log.info("late")
+    await log.flush()
+    expect(sink.events.count == (made ? 1 : 2))
+    await log.close()
+}
+
+// The sinks of what forContext gives are the other pipeline's, which goes on.
+@test
+fn aScopeThatMadeASubLoggerLeavesItsPipelineOpen() async throws {
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().writeTo(sink).create()
+    var services = ServiceCollection()
+    services.addScoped(LogPipeline.self) { _scope in log.forContext("Orders").forContext("User", "ada") }
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in try scope.resolve(LogPipeline.self).info("placed") }
+    log.info("after")
+    await log.close()
+    expect(sink.events.count == 2)
 }

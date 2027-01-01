@@ -5,8 +5,9 @@ import Sable.Net.Http
 import Sable.Text
 
 // The router: a trie of the templates' segments. A path is matched segment
-// by segment, a literal before a constrained parameter, a constrained one
-// before one of no constraint, and a catch-all last, going back to try the
+// by segment, a literal before one of text and parameters, that before a
+// constrained parameter, a constrained one before one of no constraint, and a
+// catch-all last, going back to try the
 // next when a branch matches no endpoint. An endpoint whose last parameter
 // may be left out is at two nodes, with it and without; no other of the same
 // method may be at either, so the order they were added in tells nothing.
@@ -17,6 +18,7 @@ import Sable.Text
 final class RouteNode {
     var literals: Dictionary<String, RouteNode> = Dictionary()
     var parameters: (RouteParameter, RouteNode)[] = []
+    var mixed: MixedNode[] = []
     var catchAlls: Endpoint[] = []
 
     /// The endpoints whose templates end here.
@@ -50,6 +52,63 @@ final class RouteNode {
         // Constrained parameters are tried first.
         parameters.sort { a, b in a.0.constraints.count > b.0.constraints.count }
         return made
+    }
+
+    /// The node of the parts, one of the same text and constraints shared.
+    fn mixed(_ parts: RoutePart[]) -> RouteNode {
+        let shape = RouteTemplate.shape(of: parts)
+        for each in mixed {
+            if each.shape == shape {
+                return each.node
+            }
+        }
+
+        let made = MixedNode(parts, shape)
+        mixed.append(made)
+        mixed.sort { a, b in a.isBefore(b) }
+        return made.node
+    }
+}
+
+/// The node of a segment of text and parameters.
+final class MixedNode {
+    let parts: RoutePart[]
+
+    /// What tells it from another: its text and constraints.
+    let shape: String
+
+    /// How many bytes of text it has, and how many constraints.
+    let textCount: Int
+    let constraintCount: Int
+
+    // The tree's next level, which holds nothing above it.
+    @sideways
+    let node: RouteNode = RouteNode()
+
+    init(_ parts: RoutePart[], _ shape: String) {
+        self.parts = parts
+        self.shape = shape
+        var text = 0
+        var constraints = 0
+        for part in parts {
+            match part {
+                case .Literal(let literal)     => text += literal.utf8Count
+                case .Parameter(let parameter) => constraints += parameter.constraints.count
+            }
+        }
+
+        textCount = text
+        constraintCount = constraints
+    }
+
+    /// Whether it is tried before the other: that of more text, then of more
+    /// constraints, then by their shapes, so that no order of adding tells.
+    fn isBefore(_ other: MixedNode) -> Bool {
+        if textCount != other.textCount {
+            return textCount > other.textCount
+        }
+
+        return constraintCount != other.constraintCount ? constraintCount > other.constraintCount : shape < other.shape
     }
 }
 
@@ -143,6 +202,9 @@ public final class Router {
                     }
 
                     node = node.parameter(parameter)
+                }
+                case .Mixed(let parts) => {
+                    node = node.mixed(parts)
                 }
                 case .CatchAll(_) => {
                     node.catchAlls.append(endpoint)
@@ -252,6 +314,10 @@ public final class Router {
                 }
             }
 
+            if !node.mixed.isEmpty && walkMixed(node, segments, at, visitor) {
+                return true
+            }
+
             for (parameter, next) in node.parameters {
                 if parameter.accepts(segment) {
                     if walk(next, segments, at + 1, visitor) {
@@ -271,6 +337,25 @@ public final class Router {
         return false
     }
 
+    /// Those of the node's segments of text and parameters that the segment at
+    /// the place is, and what follows them.
+    fn walkMixed(_ node: RouteNode, _ segments: String[:], _ at: Int, _ visitor: (Endpoint) -> Bool) -> Bool {
+        for each in node.mixed {
+            if RoutePart.accept(each.parts, segments[at]) && walk(each.node, segments, at + 1, visitor) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The values of a template's segment of text and parameters, by name.
+    static fn add(_ template: RouteSegment, _ parts: RoutePart[:], _ segment: String, to values: inout Dictionary<String, String>) {
+        for (name, value) in zip(template.names, RoutePart.values(parts, in: segment) ?? []) {
+            values[name] = value
+        }
+    }
+
     /// The values of the parameters of a template's segments at the path of
     /// the segments, which it matched, under the names the template gives
     /// them, and the default of one left out. A template's segment is a path's, but for a catch-all,
@@ -287,6 +372,9 @@ public final class Router {
                     } else if let value = parameter.defaultValue {
                         values[parameter.name] = value
                     }
+                }
+                case .Mixed(let parts) => {
+                    Router.add(segment, parts, segments[at], to: &values)
                 }
                 case .CatchAll(let name) => {
                     values[name] = segments[at...].joined(separator: "/")

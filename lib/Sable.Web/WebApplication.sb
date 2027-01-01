@@ -55,6 +55,9 @@ struct AppState {
     /// either is added.
     var pipeline: Pipeline? = none
 
+    /// The constraints of its own its routes may name.
+    var constraints: Dictionary<String, NamedRouteConstraint> = Dictionary()
+
     /// What was wrong with a route as it was added.
     var errors: RouteError[] = []
     var services: ServiceProvider? = none
@@ -479,11 +482,41 @@ public final class WebApplication: RouteBuilder {
         use(ClosureMiddleware(body))
     }
 
+    /// A constraint of the application's own, which the routes added after it
+    /// name as they do `int`: `{code:sku}`. The closure is given the value,
+    /// decoded, and says whether the route takes it; where none does, the
+    /// request is answered 404. It runs as each request is routed, on what its
+    /// client wrote, so it is to be quick for any text. A name is letters,
+    /// digits and '_', whose case counts, none of `RouteConstraint`'s and
+    /// added once.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.addRouteConstraint("sku") { value in value.count == 6 && value.hasPrefix("S") }
+    /// app.get("/parts/{code:sku}") { (code: RouteValue<String>) in code.value }
+    /// assert((try! app.routes()).match(.get, "/parts/S12345") != none)
+    /// assert((try! app.routes()).match(.get, "/parts/12345") == none)
+    /// ```
+    public fn addRouteConstraint(_ name: String, _ accepts: @escaping @Sendable (String) -> Bool) {
+        precondition(RouteTemplate.isName(name), "a route constraint's name is letters, digits and '_'")
+        precondition(name.asciiLowercased() != "regex" && (try? RouteConstraint.parse(name)) == none, "a route constraint has the name of one of the library's")
+        let isNew = core.state.withLock { all in
+            if all.constraints[name] != none {
+                return false
+            }
+
+            all.constraints[name] = NamedRouteConstraint(name, accepts)
+            return true
+        }
+
+        precondition(isNew, "a route constraint of the name is there already")
+    }
+
     public fn addEndpoint(_ methods: HttpMethod[:], _ pattern: String, _ body: @escaping @Sendable RequestDelegate) -> Endpoint {
         var template = RouteTemplate(text: pattern, segments: [.Literal(pattern)])
         var failure: RouteError? = none
         do {
-            template = try .parse(pattern)
+            template = try .parse(pattern, .Known(core.state.withLock { $0.constraints }))
         } catch {
             failure = error
         }

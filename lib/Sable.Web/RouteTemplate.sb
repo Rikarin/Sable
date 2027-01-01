@@ -2,6 +2,7 @@ module Sable.Web
 
 import Sable.Net
 import Sable.Text
+import Sable.Time
 
 /// Why a route could not be made, or two cannot be told apart.
 ///
@@ -42,6 +43,72 @@ public union RouteError: Error {
     }
 }
 
+/// A pattern a route's value is held to, `regex(...)` in a template: found
+/// anywhere in the value, unless '^' and '$' hold it to the whole, its case
+/// told apart. A value is the client's, so the matcher is `Regex`'s linear
+/// one, which never goes back: a pattern with what needs going back (`\\1`) is
+/// refused. Two are equal that are written alike.
+///
+/// ```sable
+/// let slug = try! RoutePattern("^[a-z0-9-]+$")
+/// assert(slug.accepts("a-tale-of-2") && !slug.accepts("A tale"))
+/// assert((try? RoutePattern("(a")) == none)
+/// ```
+public struct RoutePattern: Equatable, Hashable, Debug, Sendable {
+    /// The pattern, as written.
+    public let text: String
+
+    let regex: Regex
+
+    public init(_ text: String) throws(RegexError) {
+        self.text = text
+        regex = try Regex(text)
+    }
+
+    public fn accepts(_ value: String) -> Bool => regex.isMatch(value)
+
+    public operator == (a: RoutePattern, b: RoutePattern) -> Bool => a.text == b.text
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(text)
+    }
+
+    public fn debugDescription() -> String => "regex(\(text))"
+}
+
+/// A constraint of an application's own (`WebApplication.addRouteConstraint`),
+/// by its name. Two of one name are equal.
+@immutable
+public final class NamedRouteConstraint: Equatable, Hashable, Debug, Sendable {
+    public let name: String
+
+    let check: @Sendable (String) -> Bool
+
+    init(_ name: String, _ check: @escaping @Sendable (String) -> Bool) {
+        self.name = name
+        self.check = check
+    }
+
+    public fn accepts(_ value: String) -> Bool => check(value)
+
+    public operator == (a: NamedRouteConstraint, b: NamedRouteConstraint) -> Bool => a.name == b.name
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+    }
+
+    public fn debugDescription() -> String => name
+}
+
+/// The names a template's constraints may have beside `RouteConstraint`'s.
+union RouteNames {
+    /// An application's own, by name.
+    Known(Dictionary<String, NamedRouteConstraint>)
+
+    /// Any: the router has checked them, or will.
+    Any
+}
+
 /// What a route parameter's value must be: ASP.NET Core's route
 /// constraints, written after the name (`{id:int}`, `{name:alpha:minlength(2)}`).
 ///
@@ -50,6 +117,8 @@ public union RouteError: Error {
 /// assert(try! RouteConstraint.parse("range(1,10)").accepts("10"))
 /// assert(!(try! RouteConstraint.parse("maxlength(3)")).accepts("abcd"))
 /// assert((try? RouteConstraint.parse("nope")) == none)
+/// assert(try! RouteConstraint.parse("regex(^[A-Z]{2},[0-9]{1,4}$)").accepts("AB,123"))
+/// assert(RouteConstraint.DateTime.accepts("2026-11-17T09:05:03Z"))
 /// ```
 @derive(Equatable, Hashable, Debug)
 public union RouteConstraint: Formattable, Sendable {
@@ -83,6 +152,16 @@ public union RouteConstraint: Formattable, Sendable {
     /// `required`: not empty.
     Required
 
+    /// `datetime`: RFC 3339's date and time with its offset, OpenAPI's
+    /// `date-time`.
+    DateTime
+
+    /// `regex(pattern)`: what the pattern is found in.
+    Pattern(RoutePattern)
+
+    /// One of the application's own, by its name.
+    Named(NamedRouteConstraint)
+
     /// The constraint the text writes: `InvalidTemplate` for one that
     /// nothing can meet, a range whose first number is the greater or a
     /// negative length.
@@ -92,6 +171,10 @@ public union RouteConstraint: Formattable, Sendable {
     /// assert((try? RouteConstraint.parse("minlength(-1)")) == none)
     /// ```
     public static fn parse(_ text: String) throws(RouteError) -> RouteConstraint {
+        return try .parse(text, .Known(Dictionary()))
+    }
+
+    static fn parse(_ text: String, _ names: RouteNames) throws(RouteError) -> RouteConstraint {
         var name = text
         var arguments: Int[] = []
         if let opened = text.firstIndex(of: '(') {
@@ -101,6 +184,18 @@ public union RouteConstraint: Formattable, Sendable {
 
             name = text[..<opened].toString()
             let inner = text[text.index(after: opened)..<text.index(before: text.endIndex)].toString()
+            if name.asciiLowercased() == "regex" {
+                if inner.isEmpty {
+                    throw .InvalidTemplate(text, "a regex constraint has no pattern")
+                }
+
+                do {
+                    return .Pattern(try RoutePattern(inner))
+                } catch {
+                    throw .InvalidTemplate(text, error.description())
+                }
+            }
+
             for part in inner.split(',') {
                 guard let value = try? Int.parse(part.trimmed().toString()) else {
                     throw .InvalidTemplate(text, "'\(part)' is not an integer")
@@ -144,6 +239,19 @@ public union RouteConstraint: Formattable, Sendable {
             if lower == "required" {
                 return .Required
             }
+
+            if lower == "datetime" {
+                return .DateTime
+            }
+
+            match names {
+                case .Known(let all) => {
+                    if let own = all[name] {
+                        return .Named(own)
+                    }
+                }
+                case .Any => return .Named(NamedRouteConstraint(name) { _ in true })
+            }
         } else if count == 1 {
             if lower == "min" {
                 return .Min(arguments[0])
@@ -186,6 +294,9 @@ public union RouteConstraint: Formattable, Sendable {
             case .Uuid                        => (try? UUID.parse(value)) != none
             case .Alpha                       => RouteConstraint.isAlpha(value)
             case .Required                    => !value.isEmpty
+            case .DateTime                    => (try? OffsetDateTime.parseRfc3339(value)) != none
+            case .Pattern(let pattern)        => pattern.accepts(value)
+            case .Named(let own)              => own.accepts(value)
             case .Min(let least)              => RouteConstraint.integer(value, { $0 >= least })
             case .Max(let most)               => RouteConstraint.integer(value, { $0 <= most })
             case .Range(let least, let most)  => RouteConstraint.integer(value, { $0 >= least && $0 <= most })
@@ -225,6 +336,9 @@ public union RouteConstraint: Formattable, Sendable {
             case .Uuid                        => "guid"
             case .Alpha                       => "alpha"
             case .Required                    => "required"
+            case .DateTime                    => "datetime"
+            case .Pattern(let pattern)        => "regex(\(pattern.text))"
+            case .Named(let own)              => own.name
             case .Min(let least)              => "min(\(least))"
             case .Max(let most)               => "max(\(most))"
             case .Range(let least, let most)  => "range(\(least),\(most))"
@@ -272,12 +386,133 @@ public union RouteSegment: Sendable {
     /// A segment of any value its constraints take.
     Parameter(RouteParameter)
 
+    /// A segment of text and parameters, a text between each two parameters
+    /// (`{name}.{ext}`, `v{version:int}`). Each value has one character or
+    /// more, and a text that is there twice is taken where it is last: of
+    /// "a.tar.gz" the `name` is "a.tar".
+    Mixed(RoutePart[])
+
     /// The rest of the path, its slashes with it (`{*rest}`, `{**rest}`).
     CatchAll(String)
+
+    /// The names of its parameters, in order.
+    var names: String[] => match self {
+        case .Literal(_)               => []
+        case .Parameter(let parameter) => [parameter.name]
+        case .CatchAll(let name)       => [name]
+        case .Mixed(let parts)         => parts.compactMap { $0.parameter?.name }
+    }
+}
+
+/// A part of a segment that has text beside a parameter.
+@derive(Equatable, Hashable, Debug)
+public union RoutePart: Sendable {
+    /// Text the path's segment has there, whatever its case.
+    Literal(String)
+
+    /// A value its constraints take. None of its parameters is optional.
+    Parameter(RouteParameter)
+
+    var parameter: RouteParameter? {
+        get {
+            if case .Parameter(let parameter) = self {
+                return parameter
+            }
+
+            return none
+        }
+    }
+
+    /// The values of the parts' parameters in the segment, in order; none if
+    /// its text is not there, or a value would be empty. The constraints are
+    /// not looked at. Each text is looked for once, from the end back, so the
+    /// work is the segment's length times the text's.
+    static fn values(_ parts: RoutePart[:], in segment: String) -> String[]? {
+        let bytes = segment.utf8Bytes()
+        let lower = segment.asciiLowercased().utf8Bytes()
+        var values: String[] = []
+        // What is left of the segment is before 'end'.
+        var end = bytes.count
+        var i = parts.count - 1
+        while i >= 0 {
+            guard case .Literal(let text) = parts[i] else {
+                // The first's value is all that is left; another's is between
+                // the text before it, looked for next, and the end.
+                if i == 0 {
+                    if end == 0 {
+                        return none
+                    }
+
+                    values.append(.fromUtf8Lossy(bytes[0..<end]))
+                }
+
+                i -= 1
+                continue
+            }
+
+            let wanted = text.asciiLowercased().utf8Bytes()
+            let isLast = i == parts.count - 1
+            // Before a value, which has a byte at least.
+            var at = end - wanted.count - (isLast ? 0 : 1)
+            if i == 0 && at > 0 {
+                at = 0
+            }
+
+            while at >= 0 && !RoutePart.has(wanted, in: lower, at: at) {
+                at = isLast ? -1 : at - 1
+            }
+
+            if at < 0 {
+                return none
+            }
+
+            if !isLast {
+                values.append(.fromUtf8Lossy(bytes[at + wanted.count..<end]))
+            }
+
+            end = at
+            i -= 1
+        }
+
+        values.reverse()
+        return values
+    }
+
+    static fn has(_ wanted: U8[:], in bytes: U8[:], at start: Int) -> Bool {
+        for i in 0..<wanted.count {
+            if bytes[start + i] != wanted[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether the segment is one of the parts, its values to their
+    /// constraints.
+    static fn accept(_ parts: RoutePart[:], _ segment: String) -> Bool {
+        guard let values = RoutePart.values(parts, in: segment) else {
+            return false
+        }
+
+        var at = 0
+        for part in parts {
+            if case .Parameter(let parameter) = part {
+                if !parameter.accepts(values[at]) {
+                    return false
+                }
+
+                at += 1
+            }
+        }
+
+        return true
+    }
 }
 
 /// A route's template: ASP.NET Core's, of literal segments, parameters
-/// with constraints, optional parameters at the end, and a catch-all last.
+/// with constraints, optional parameters at the end, and a catch-all last. A
+/// segment may have text beside its parameters, which are then not optional.
 ///
 /// ```sable
 /// let template = try! RouteTemplate.parse("/orders/{id:int}/{format?}")
@@ -286,6 +521,9 @@ public union RouteSegment: Sendable {
 /// assert(template.url(["id": "7", "format": "json"]) == "/orders/7/json")
 /// assert(template.url([:]) == none)
 /// assert((try? RouteTemplate.parse("/files/{*path}/more")) == none)
+/// let file = try! RouteTemplate.parse("/v{version:int}/{name}.{ext:regex(^(png|svg)$)}")
+/// assert(file.url(["version": "2", "name": "logo", "ext": "svg"]) == "/v2/logo.svg")
+/// assert(file.url(["version": "2", "name": "logo", "ext": "exe"]) == none)
 /// ```
 @derive(Equatable, Debug)
 public struct RouteTemplate: Sendable {
@@ -298,40 +536,44 @@ public struct RouteTemplate: Sendable {
         self.segments = segments
     }
 
-    /// The template the text writes.
+    /// The template the text writes. A constraint of an application's own is
+    /// of none that is named here: its routes are read by it.
     public static fn parse(_ text: String) throws(RouteError) -> RouteTemplate {
+        return try .parse(text, .Known(Dictionary()))
+    }
+
+    static fn parse(_ text: String, _ names: RouteNames) throws(RouteError) -> RouteTemplate {
+        let bytes = text.utf8Bytes()
         var segments: RouteSegment[] = []
-        for part in text.split('/') {
-            let piece = part.toString()
-            if piece.isEmpty {
+        var at = 0
+        while at < bytes.count {
+            if bytes[at] == 0x2F {
+                at += 1
                 continue
             }
 
-            if let last = segments.last {
-                if case .CatchAll(_) = last {
+            segments.append(try RouteTemplate.segment(bytes, &at, text, names))
+        }
+
+        try RouteTemplate.check(segments, text)
+        return RouteTemplate(text: "/" + RouteTemplate.trimmed(text), segments: segments)
+    }
+
+    /// Whether the segments are a template's together.
+    static fn check(_ segments: RouteSegment[:], _ text: String) throws(RouteError) {
+        var names: String[] = []
+        for (i, segment) in segments.enumerated() {
+            if i < segments.count - 1 {
+                if case .CatchAll(_) = segment {
                     throw .InvalidTemplate(text, "a catch-all parameter is not the last segment")
                 }
 
-                if case .Parameter(let parameter) = last {
-                    if parameter.isOptional {
-                        throw .InvalidTemplate(text, "an optional parameter is not the last segment")
-                    }
+                if case .Parameter(let parameter) = segment, parameter.isOptional {
+                    throw .InvalidTemplate(text, "an optional parameter is not the last segment")
                 }
             }
 
-            segments.append(try RouteTemplate.segment(piece, text))
-        }
-
-        var names: String[] = []
-        for segment in segments {
-            var name = ""
-            if case .Parameter(let parameter) = segment {
-                name = parameter.name
-            } else if case .CatchAll(let rest) = segment {
-                name = rest
-            }
-
-            if !name.isEmpty {
+            for name in segment.names {
                 if names.contains(name.asciiLowercased()) {
                     throw .InvalidTemplate(text, "'\(name)' is a parameter twice")
                 }
@@ -339,8 +581,6 @@ public struct RouteTemplate: Sendable {
                 names.append(name.asciiLowercased())
             }
         }
-
-        return RouteTemplate(text: "/" + RouteTemplate.trimmed(text), segments: segments)
     }
 
     static fn trimmed(_ text: String) -> String {
@@ -356,58 +596,193 @@ public struct RouteTemplate: Sendable {
         return .fromUtf8Lossy(bytes)
     }
 
-    static fn segment(_ piece: String, _ text: String) throws(RouteError) -> RouteSegment {
-        let bytes = piece.utf8Bytes()
-        if !bytes.contains(0x7B) && !bytes.contains(0x7D) {
-            return .Literal(piece)
-        }
-
-        if bytes[0] != 0x7B || bytes[bytes.count - 1] != 0x7D {
-            throw .InvalidTemplate(text, "a parameter is not a whole segment, or is not closed")
-        }
-
-        var inner = String.fromUtf8Lossy(bytes[1..<bytes.count - 1])
-        if inner.hasPrefix("**") || inner.hasPrefix("*") {
-            let name = inner.hasPrefix("**") ? .fromUtf8Lossy(inner.utf8Bytes()[2...]) : String.fromUtf8Lossy(inner.utf8Bytes()[1...])
-            if !RouteTemplate.isName(name) {
-                throw .InvalidTemplate(text, "'\(name)' is not a parameter's name")
+    /// The segment at the place, which is then past it.
+    static fn segment(_ bytes: U8[:], _ at: inout Int, _ text: String, _ names: RouteNames) throws(RouteError) -> RouteSegment {
+        var parts: RoutePart[] = []
+        var from = at
+        while true {
+            let isEnd = at == bytes.count || bytes[at] == 0x2F
+            if !isEnd && bytes[at] == 0x7D {
+                throw .InvalidTemplate(text, "a '}' closes no parameter")
             }
 
-            return .CatchAll(name)
+            if !isEnd && bytes[at] != 0x7B {
+                at += 1
+                continue
+            }
+
+            if at > from {
+                parts.append(.Literal(.fromUtf8Lossy(bytes[from..<at])))
+            }
+
+            if isEnd {
+                break
+            }
+
+            at += 1
+            if at < bytes.count && bytes[at] == 0x2A {
+                let rest = try RouteTemplate.catchAll(bytes, &at, text)
+                if !parts.isEmpty || at < bytes.count && bytes[at] != 0x2F {
+                    throw .InvalidTemplate(text, "a catch-all parameter is not a whole segment")
+                }
+
+                return .CatchAll(rest)
+            }
+
+            if case .Parameter(_)? = parts.last {
+                throw .InvalidTemplate(text, "two parameters of a segment have no text between them")
+            }
+
+            parts.append(.Parameter(try RouteTemplate.parameter(bytes, &at, text, names)))
+            from = at
         }
 
-        var defaultValue: String? = none
-        if let equals = inner.firstIndex(of: '=') {
-            defaultValue = inner[inner.index(after: equals)...].toString()
-            inner = inner[..<equals].toString()
+        if parts.count == 1 {
+            return match parts[0] {
+                case .Literal(let literal)     => .Literal(literal)
+                case .Parameter(let parameter) => .Parameter(parameter)
+            }
         }
 
-        var optional = false
-        if inner.hasSuffix("?") {
-            optional = true
-            inner = .fromUtf8Lossy(inner.utf8Bytes()[0..<inner.utf8Count - 1])
+        if parts.contains(where: { $0.parameter?.isOptional ?? false }) {
+            throw .InvalidTemplate(text, "an optional parameter is not a whole segment")
         }
 
-        let parts = inner.split(':')
-        let name = parts.isEmpty ? "" : parts[0].toString()
+        return .Mixed(parts)
+    }
+
+    /// The name of the catch-all whose first '*' is at the place, which is
+    /// then past its '}'.
+    static fn catchAll(_ bytes: U8[:], _ at: inout Int, _ text: String) throws(RouteError) -> String {
+        at += at + 1 < bytes.count && bytes[at + 1] == 0x2A ? 2 : 1
+        let from = at
+        while at < bytes.count && bytes[at] != 0x7D {
+            at += 1
+        }
+
+        if at == bytes.count {
+            throw .InvalidTemplate(text, "a parameter is not closed")
+        }
+
+        let name = String.fromUtf8Lossy(bytes[from..<at])
+        at += 1
+        if name.contains(":") {
+            throw .InvalidTemplate(text, "a catch-all parameter has no constraints")
+        }
+
         if !RouteTemplate.isName(name) {
             throw .InvalidTemplate(text, "'\(name)' is not a parameter's name")
         }
 
-        var parameter = RouteParameter(name)
-        var i = 1
-        while i < parts.count {
-            parameter.constraints.append(try RouteConstraint.parse(parts[i].toString()))
-            i += 1
+        return name
+    }
+
+    /// The parameter whose text begins at the place, which is then past its
+    /// '}'.
+    static fn parameter(_ bytes: U8[:], _ at: inout Int, _ text: String, _ names: RouteNames) throws(RouteError) -> RouteParameter {
+        // The name, and then each constraint.
+        var pieces: String[] = []
+        var from = at
+        while true {
+            if at == bytes.count || bytes[at] == 0x2F || bytes[at] == 0x7B {
+                throw .InvalidTemplate(text, "a parameter is not closed")
+            }
+
+            let b = bytes[at]
+            if b == 0x28 && !pieces.isEmpty {
+                guard let end = RouteTemplate.argumentsEnd(bytes, at) else {
+                    throw .InvalidTemplate(text, "a constraint's arguments are not closed")
+                }
+
+                at = end
+                continue
+            }
+
+            if b == 0x3A || b == 0x3D || b == 0x7D {
+                pieces.append(.fromUtf8Lossy(bytes[from..<at]))
+                from = at + 1
+            }
+
+            if b == 0x3D || b == 0x7D {
+                break
+            }
+
+            at += 1
+        }
+
+        var defaultValue: String? = none
+        if bytes[at] == 0x3D {
+            while at < bytes.count && bytes[at] != 0x7D && bytes[at] != 0x2F {
+                at += 1
+            }
+
+            if at == bytes.count || bytes[at] == 0x2F {
+                throw .InvalidTemplate(text, "a parameter is not closed")
+            }
+
+            defaultValue = .fromUtf8Lossy(bytes[from..<at])
+        }
+
+        at += 1
+        var isOptional = false
+        if pieces[pieces.count - 1].hasSuffix("?") {
+            isOptional = true
+            pieces[pieces.count - 1] = pieces[pieces.count - 1].dropLast(1).toString()
+        }
+
+        if !RouteTemplate.isName(pieces[0]) {
+            throw .InvalidTemplate(text, "'\(pieces[0])' is not a parameter's name")
+        }
+
+        var parameter = RouteParameter(pieces[0])
+        for piece in pieces[1...] {
+            parameter.constraints.append(try RouteConstraint.parse(piece, names))
         }
 
         if let value = defaultValue, !parameter.accepts(value) {
             throw .InvalidTemplate(text, "the default '\(value)' breaks the parameter's own constraints")
         }
 
-        parameter.isOptional = optional || defaultValue != none
+        parameter.isOptional = isOptional || defaultValue != none
         parameter.defaultValue = defaultValue
-        return .Parameter(parameter)
+        return parameter
+    }
+
+    /// The place after the ')' that closes the '(' at the place, those of a
+    /// pattern passed over in pairs, and not counted where they are escaped
+    /// or in a set (`[(]`); none if nothing closes it.
+    static fn argumentsEnd(_ bytes: U8[:], _ opened: Int) -> Int? {
+        var depth = 0
+        var set = -1
+        var at = opened
+        while at < bytes.count {
+            let b = bytes[at]
+            if b == 0x5C {
+                at += 2
+                continue
+            }
+
+            if set >= 0 {
+                // A ']' that is a set's first is one of it.
+                let isFirst = at == set + 1 || at == set + 2 && bytes[set + 1] == 0x5E
+                if b == 0x5D && !isFirst {
+                    set = -1
+                }
+            } else if b == 0x5B {
+                set = at
+            } else if b == 0x28 {
+                depth += 1
+            } else if b == 0x29 {
+                depth -= 1
+                if depth == 0 {
+                    return at + 1
+                }
+            }
+
+            at += 1
+        }
+
+        return none
     }
 
     /// Whether the text is a parameter's name: letters, digits and '_'.
@@ -436,7 +811,11 @@ public struct RouteTemplate: Sendable {
     /// assert((try? item.prefixed(by: RouteTemplate.parse("/users/{id}"))) == none)
     /// ```
     public fn prefixed(by base: RouteTemplate) throws(RouteError) -> RouteTemplate {
-        return try .parse("/" + RouteTemplate.trimmed(base.text) + "/" + RouteTemplate.trimmed(text))
+        let whole = RouteGroup.join(base.text, text)
+        var all = base.segments
+        all.append(contentsOf: segments)
+        try RouteTemplate.check(all, whole)
+        return RouteTemplate(text: "/" + RouteTemplate.trimmed(whole), segments: all)
     }
 
     /// The names of its parameters, in order.
@@ -444,10 +823,11 @@ public struct RouteTemplate: Sendable {
         get {
             var names: String[] = []
             for segment in segments {
-                if case .Parameter(let parameter) = segment {
-                    names.append(parameter.name)
-                } else if case .CatchAll(let name) = segment {
-                    names.append(name)
+                match segment {
+                    case .Literal(_)               => { }
+                    case .Parameter(let parameter) => names.append(parameter.name)
+                    case .CatchAll(let name)       => names.append(name)
+                    case .Mixed(_)                 => names.append(contentsOf: segment.names)
                 }
             }
 
@@ -487,6 +867,13 @@ public struct RouteTemplate: Sendable {
 
                     path += "/" + PercentEncoding.encode(value, .Component)
                 }
+                case .Mixed(let parts) => {
+                    guard let written = RouteTemplate.written(parts, values) else {
+                        return none
+                    }
+
+                    path += "/" + written
+                }
                 case .CatchAll(let name) => {
                     if let value = values[name] {
                         var pieces: String[] = []
@@ -505,6 +892,58 @@ public struct RouteTemplate: Sendable {
         }
 
         return "/" + path.drop { $0 == '/' }.toString()
+    }
+
+    /// The segment of the parts, of the values: none if one has no value or
+    /// one that breaks its constraints, or if the path would be read as other
+    /// values ("b.c" of the `ext` of `{name}.{ext}`).
+    static fn written(_ parts: RoutePart[:], _ values: Dictionary<String, String>) -> String? {
+        var plain = ""
+        var encoded = ""
+        var given: String[] = []
+        for part in parts {
+            match part {
+                case .Literal(let text) => {
+                    plain += text
+                    encoded += encodedPath(text)
+                }
+                case .Parameter(let parameter) => {
+                    guard let value = values[parameter.name], parameter.accepts(value) else {
+                        return none
+                    }
+
+                    plain += value
+                    encoded += PercentEncoding.encode(value, .Component)
+                    given.append(value)
+                }
+            }
+        }
+
+        return isDotSegment(plain) || RoutePart.values(parts, in: plain) != given ? none : encoded
+    }
+
+    /// A parameter's constraints as a `shape` has them.
+    static fn shape(of parameter: RouteParameter) -> String {
+        var constraints: String[] = []
+        for constraint in parameter.constraints {
+            constraints.append("\(constraint)")
+        }
+
+        constraints.sort()
+        return "{" + constraints.joined(separator: ":") + (parameter.isOptional ? "?" : "") + "}"
+    }
+
+    /// The parts' part of a `shape`.
+    static fn shape(of parts: RoutePart[:]) -> String {
+        var key = ""
+        for part in parts {
+            key += match part {
+                case .Literal(let text)        => text.asciiLowercased()
+                case .Parameter(let parameter) => RouteTemplate.shape(of: parameter)
+            }
+        }
+
+        return key
     }
 
     /// Of each of the lengths of path it matches, a key that another
@@ -537,13 +976,10 @@ public struct RouteTemplate: Sendable {
                         key += "/" + text.asciiLowercased()
                     }
                     case .Parameter(let parameter) => {
-                        var constraints: String[] = []
-                        for constraint in parameter.constraints {
-                            constraints.append("\(constraint)")
-                        }
-
-                        constraints.sort()
-                        key += "/{" + constraints.joined(separator: ":") + (parameter.isOptional ? "?" : "") + "}"
+                        key += "/" + RouteTemplate.shape(of: parameter)
+                    }
+                    case .Mixed(let parts) => {
+                        key += "/" + RouteTemplate.shape(of: parts)
                     }
                     case .CatchAll(_) => {
                         key += "/{*}"

@@ -7319,6 +7319,16 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   until all of it has ended and throws what went wrong. A test's user is a `Principal` it makes
   (`Principal.authenticated("ada", roles: ["admin"])`), given to requests by a
   middleware or a scheme of the test's.
+- **Route templates.** A segment is text, a parameter (`{id:int}`), or both
+  (`{name}.{ext}`, `v{version:int}`), tried in that order but for the
+  parameter alone, which comes after both. A segment of both is divided one
+  way: each text is taken where it is last in the value, so that "a.tar.gz"
+  is "a.tar" and "gz", and a URL is made only of values that are read back.
+  Constraints are ASP.NET Core's, with differences: `regex(...)` tells case
+  apart and needs no escaped braces, and is matched without going back, as
+  the value is the client's; `datetime` is RFC 3339's alone, OpenAPI's
+  `date-time`. `app.addRouteConstraint("sku") { value in ... }` adds one of
+  the application's own, for the routes added after it.
 - **Controllers.** ASP.NET Core MVC's, found as the program is compiled
   rather than by reflection: `@controller("api/[controller]")` on a class
   makes it a `Controller` whose `actions()` are its methods with a verb's

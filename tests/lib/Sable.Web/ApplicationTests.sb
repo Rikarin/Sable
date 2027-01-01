@@ -654,3 +654,32 @@ async fn whatAnEndpointOrItsGroupSaysAfterARequestCounts() throws {
     endpoint.allowAnonymous()
     expect(try await answer() == "200 own inner outer")
 }
+
+@test
+async fn aRedirectKeepsTheMethodWhereItIsAsked() throws {
+    let app = WebApplication()
+    app.get("/orders/{id:int}") { (id: RouteValue<Int>) in "x" }.named("order")
+    app.get("/to/{id}") { (id: RouteValue<String>) in TypedResults.redirect(toRoute: "order", ["id": id.value], preserveMethod: true) }
+    app.get("/nowhere") { () in TypedResults.redirect(toRoute: "none") }
+    let to = await app.handle(HttpServerRequest(.get, "/to/7"))
+    expect(to.status == .temporaryRedirect && to.headers["Location"] == "/orders/7")
+    // A route of no such name, and a value its path does not take, are the program's faults.
+    for path in ["/nowhere", "/to/x"] {
+        expect((await app.handle(HttpServerRequest(.get, path))).status == .internalServerError)
+    }
+
+    let local = TypedResults.localRedirect("//evil.example", permanent: true, preserveMethod: true)
+    expect(local.status == .permanentRedirect && local.headers["Location"] == "/")
+    expect("\(RouteRedirect("a", ["token": "secret"]):?)" == "RouteRedirect(name: \"a\", status: 302 Found)")
+    expect("\(AcceptedResult("/a?token=secret", JsonBody(1)):?)".contains("secret") == false)
+}
+
+@test
+async fn resultsOfATypeOfTheirOwnDescribeThemselves() throws {
+    let app = WebApplication()
+    app.post("/a") { () in TypedResults.accepted("/a/1", JsonBody(1)) }
+    app.post("/r") { () in TypedResults.redirect(toRoute: "x") }
+    let paths = (try app.openApiDocument())["paths"]!
+    expect(paths["/a"]!["post"]!["responses"]!.text() == #"{"202":{"description":"Accepted","content":{"application/json":{"schema":{"type":"integer"}}}}}"#)
+    expect(paths["/r"]!["post"]!["responses"]!.text() == #"{"3XX":{"description":"A redirect"}}"#)
+}

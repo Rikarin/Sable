@@ -974,7 +974,7 @@ struct ProtoTypes {
         generated[message.sable] = true
         // What the generated message has of its own, and the library's
         // functions it calls.
-        var names = FreeNames(["debugDescription", "init", "protoDescriptor", "protoRegistry", "protoRemovingField", "protoZigZag", "serializedSize", "unknownFields"])
+        var names = FreeNames(["debugDescription", "init", "protoDescriptor", "protoKeepEnum", "protoRegistry", "protoRemovingEnum", "protoRemovingField", "protoZigZag", "serializedSize", "unknownFields"])
         for i in 0..<message.messages.count {
             name(&message.messages[i], message.sablePath, &names)
         }
@@ -1024,6 +1024,10 @@ struct ProtoTypes {
         enumeration.sablePath = outer.isEmpty ? enumeration.sable.keywordEscaped() : outer + "." + enumeration.sable.keywordEscaped()
         generated[enumeration.sable] = true
         var names = FreeNames(["Self", "debugDescription", "hash", "init", "name", "protoDescriptor", "rawValue", "self"])
+        if !enumeration.isOpen {
+            _ = names.take("contains")
+        }
+
         let prefix = enumValuePrefix(enumeration.name)
         for i in 0..<enumeration.values.count {
             enumeration.values[i].property = names.take(enumValueName(enumeration.values[i].name, prefix)).keywordEscaped()
@@ -1455,6 +1459,7 @@ struct ProtoTypes {
         field.fullType = found.fullName
         field.typeIndex = found.index
         field.sableType = found.sable
+        field.isClosed = found.isEnum && !found.isOpen
         if found.isEnum || isMap {
             field.delimited = false
         }
@@ -2191,6 +2196,17 @@ fn mergeValue(_ field: ProtoFieldSyntax, _ reader: String, into value: String = 
     return field.delimited ? "try \(value).merge(group: &\(reader))" : "try \(value).merge(field: &\(reader))"
 }
 
+/// The statements that read one number of a closed enum from the reader:
+/// used, as `value`, where it names one of the enum's values, and else kept.
+fn mergeClosed(_ t: ProtoText, _ field: ProtoFieldSyntax, _ j: String, _ reader: String, _ use: String, _ keep: String) {
+    t.appendLine("\(j)let number = try \(reader).readEnum()")
+    t.appendLine("\(j)if \(field.sableType).contains(number) {")
+    t.appendLine("\(j)    \(use)")
+    t.appendLine("\(j)} else {")
+    t.appendLine("\(j)    \(keep)")
+    t.appendLine("\(j)}")
+}
+
 fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
     t.appendLine("\(i)\(access)mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {")
     t.appendLine("\(i)    while true {")
@@ -2201,6 +2217,7 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
     t.appendLine()
     let j = i + "        "
     var keyword = "if"
+    let keep = "unknownFields.append(contentsOf: reader.raw(from: start))"
     for field in message.fields {
         let name = "self." + field.property
         let n = field.number
@@ -2215,12 +2232,20 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
                 t.appendLine("\(j)    var v = \(field.sableType)()")
             }
 
+            if field.isClosed {
+                t.appendLine("\(j)    var isNamed = true")
+            }
+
             t.appendLine("\(j)    while let entryTag = try entry.next() {")
             t.appendLine("\(j)        if entryTag.field == 1 && entryTag.wire == .\(key.wire) {")
             t.appendLine("\(j)            k = try entry.read\(key.method)()")
             t.appendLine("\(j)        } else if entryTag.field == 2 && entryTag.wire == .\(wireOf(field, field.valueType)) {")
             if field.kind == "message" {
                 t.appendLine("\(j)            try v.merge(field: &entry)")
+            } else if field.isClosed {
+                t.appendLine("\(j)            let number = try entry.readEnum()")
+                t.appendLine("\(j)            v = \(field.sableType)(rawValue: number)")
+                t.appendLine("\(j)            isNamed = isNamed && \(field.sableType).contains(number)")
             } else {
                 t.appendLine("\(j)            v = \(readValue(field, field.valueType, "entry"))")
             }
@@ -2230,7 +2255,16 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
             t.appendLine("\(j)        }")
             t.appendLine("\(j)    }")
             t.appendLine()
-            t.appendLine("\(j)    \(name)[k] = v")
+            if field.isClosed {
+                // The whole entry, whose value is no value of the enum.
+                t.appendLine("\(j)    if isNamed {")
+                t.appendLine("\(j)        \(name)[k] = v")
+                t.appendLine("\(j)    } else {")
+                t.appendLine("\(j)        \(keep)")
+                t.appendLine("\(j)    }")
+            } else {
+                t.appendLine("\(j)    \(name)[k] = v")
+            }
         } else if field.kind == "message" {
             t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wireOf(field, field.type)) {")
             if field.label == "repeated" {
@@ -2280,20 +2314,32 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
                 t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .LengthDelimited {")
                 t.appendLine("\(j)    var packed = try reader.readPacked()")
                 t.appendLine("\(j)    while !packed.isAtEnd {")
-                t.appendLine("\(j)        \(name).append(\(readValue(field, field.type, "packed")))")
+                if field.isClosed {
+                    mergeClosed(t, field, j + "        ", "packed", "\(name).append(\(field.sableType)(rawValue: number))", "protoKeepEnum(\(n), number, in: &unknownFields)")
+                } else {
+                    t.appendLine("\(j)        \(name).append(\(readValue(field, field.type, "packed")))")
+                }
+
                 t.appendLine("\(j)    }")
                 t.appendLine("\(j)} else if tag.field == \(n) && tag.wire == .\(wire) {")
             } else {
                 t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wire) {")
             }
 
-            t.appendLine("\(j)    \(name).append(\(readValue(field, field.type, "reader")))")
-        } else if !field.oneof.isEmpty {
-            t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wireOf(field, field.type)) {")
-            t.appendLine("\(j)    self.\(field.oneofProperty) = .\(field.caseName)(\(readValue(field, field.type, "reader")))")
+            if field.isClosed {
+                mergeClosed(t, field, j + "    ", "reader", "\(name).append(\(field.sableType)(rawValue: number))", keep)
+            } else {
+                t.appendLine("\(j)    \(name).append(\(readValue(field, field.type, "reader")))")
+            }
         } else {
+            let value = field.isClosed ? "\(field.sableType)(rawValue: number)" : readValue(field, field.type, "reader")
+            let set = field.oneof.isEmpty ? "\(name) = \(value)" : "self.\(field.oneofProperty) = .\(field.caseName)(\(value))"
             t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wireOf(field, field.type)) {")
-            t.appendLine("\(j)    \(name) = \(readValue(field, field.type, "reader"))")
+            if field.isClosed {
+                mergeClosed(t, field, j + "    ", "reader", set, keep)
+            } else {
+                t.appendLine("\(j)    \(set)")
+            }
         }
 
         keyword = "} else if"
@@ -2305,7 +2351,7 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
     } else {
         t.appendLine("\(j)} else {")
         t.appendLine("\(j)    try reader.skip()")
-        t.appendLine("\(j)    unknownFields.append(contentsOf: reader.raw(from: start))")
+        t.appendLine("\(j)    \(keep)")
         t.appendLine("\(j)}")
     }
 
@@ -2639,6 +2685,11 @@ fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ acce
     let first = enumeration.values[0].number
     t.appendLine("\(i)/// The enum `\(enumeration.fullName)`: a value's number, which may be one")
     t.appendLine("\(i)/// the `.proto` file does not name.")
+    if !enumeration.isOpen {
+        t.appendLine("\(i)///")
+        t.appendLine("\(i)/// The enum is closed: a message read has such a number in its unknown fields.")
+    }
+
     t.appendLine("\(i)@derive(Equatable, Hashable, Debug)")
     t.appendLine("\(i)\(access)struct \(short): Sendable {")
     t.appendLine("\(i)    \(access)var rawValue: I32")
@@ -2656,6 +2707,20 @@ fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ acce
         t.appendLine("\(i)    \(access)static var \(value.property): \(sable) => \(sable)(rawValue: \(value.number))")
     }
 
+    if !enumeration.isOpen {
+        t.appendLine()
+        t.appendLine("\(i)    /// Whether the number is one of the enum's values'.")
+        t.appendLine("\(i)    \(access)static fn contains(_ number: I32) -> Bool {")
+        t.appendLine("\(i)        return match number {")
+        for (low, high) in numberRuns(enumeration) {
+            t.appendLine("\(i)            case \(low == high ? "\(low)" : "\(low)...\(high)") => true")
+        }
+
+        t.appendLine("\(i)            case _ => false")
+        t.appendLine("\(i)        }")
+        t.appendLine("\(i)    }")
+    }
+
     t.appendLine()
     t.appendLine("\(i)    /// The name the `.proto` file gives the value, if it gives one.")
     t.appendLine("\(i)    \(access)var name: String? => \(sable).protoDescriptor.name(of: Int(rawValue))")
@@ -2665,9 +2730,46 @@ fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ acce
     t.appendLine("\(i)}")
 }
 
+/// The numbers of the enum's values, those that follow one another as one
+/// run from the first to the last.
+fn numberRuns(_ enumeration: ProtoEnumSyntax) -> (Int, Int)[] {
+    var numbers = ProtoNumbers()
+    for value in enumeration.values {
+        _ = numbers.insert(value.number)
+    }
+
+    var runs: (Int, Int)[] = []
+    for number in numbers.sorted {
+        if let (first, last) = runs.last, last + 1 == number {
+            runs[runs.count - 1] = (first, number)
+        } else {
+            runs.append((number, number))
+        }
+    }
+
+    return runs
+}
+
 // ---- Extensions ------------------------------------------------------------------
 
+/// The statements that read an extension's value from the reader into
+/// `found`, a closed enum's where its number names one of its values.
+fn writeFound(_ t: ProtoText, _ field: ProtoFieldSyntax, _ indent: String, _ reader: String, _ repeated: Bool) {
+    let value = field.isClosed ? "\(field.sableType)(rawValue: number)" : readValue(field, field.type, reader)
+    let use = repeated ? "found.append(\(value))" : "found = \(value)"
+    if !field.isClosed {
+        t.appendLine("\(indent)\(use)")
+        return
+    }
+
+    t.appendLine("\(indent)let number = try \(reader).readEnum()")
+    t.appendLine("\(indent)if \(field.sableType).contains(number) {")
+    t.appendLine("\(indent)    \(use)")
+    t.appendLine("\(indent)}")
+}
+
 /// The property of an extension's field: what the extended message's
+
 /// unknown fields hold of its number, read and written there.
 fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String) {
     let field = ext.field
@@ -2708,13 +2810,13 @@ fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String)
         t.appendLine("                    if tag.field == \(n) && tag.wire == .LengthDelimited {")
         t.appendLine("                        var packed = try reader.readPacked()")
         t.appendLine("                        while !packed.isAtEnd {")
-        t.appendLine("                            found.append(\(readValue(field, field.type, "packed")))")
+        writeFound(t, field, "                            ", "packed", repeated)
         t.appendLine("                        }")
         t.appendLine("                    } else if tag.field == \(n) && tag.wire == .\(wire) {")
-        t.appendLine("                        found.append(\(readValue(field, field.type, "reader")))")
+        writeFound(t, field, "                        ", "reader", repeated)
     } else {
         t.appendLine("                    if tag.field == \(n) && tag.wire == .\(wire) {")
-        t.appendLine(repeated ? "                        found.append(\(readValue(field, field.type, "reader")))" : "                        found = \(readValue(field, field.type, "reader"))")
+        writeFound(t, field, "                        ", "reader", repeated)
     }
 
     t.appendLine("                    } else {")
@@ -2728,7 +2830,12 @@ fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String)
     t.appendLine("            return found")
     t.appendLine("        }")
     t.appendLine("        set {")
-    t.appendLine("            unknownFields = protoRemovingField(\(n), from: unknownFields)")
+    if field.isClosed {
+        t.appendLine("            unknownFields = protoRemovingEnum(\(n), from: unknownFields, where: { \(field.sableType).contains($0) })")
+    } else {
+        t.appendLine("            unknownFields = protoRemovingField(\(n), from: unknownFields)")
+    }
+
     t.appendLine("            var writer = ProtoWriter()")
     if repeated && isPacked(field) {
         var raw = "writeRawVarint(U64.truncating(Int(v.rawValue)))"

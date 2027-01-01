@@ -202,14 +202,18 @@ package fn jsonExactFloat(_ bytes: U8[:], _ start: Int, _ end: Int) -> F64? {
 // A number as its significant digits, with no zero first or last, and the
 // power of ten that the first is a tenth of: 0.d1d2… × 10^exponent. Zero
 // has no digits and no sign. Equal numbers are equal JsonDecimals however
-// they are written; an exponent of more than twelve digits is held at a
-// trillion, past any F64's, and is huge.
+// they are written. An exponent of more than 18 digits is kept as its digits,
+// and held at 10^18, far past any F64's: the number is huge.
 @derive(Equatable)
 package struct JsonDecimal {
     package var negative: Bool
     package var digits: U8[]
     package var exponent: Int
-    package var isHuge: Bool = false
+
+    // The digits of a huge number's exponent, without its sign.
+    var hugeExponent: U8[] = []
+
+    package var isHuge: Bool => !hugeExponent.isEmpty
 
     // The decimal of a number in JSON's grammar, or in Sable's, whose
     // exponent may have '+'.
@@ -268,13 +272,27 @@ package struct JsonDecimal {
                 i += 1
             }
 
-            while i < end {
-                if power < 1000000000000 {
-                    power = power * 10 + Int(bytes[i]) - 0x30
-                } else {
-                    self.isHuge = true
+            while i < end && bytes[i] == 0x30 {
+                i += 1
+            }
+
+            if end - i > 17 {
+                let exact = addedTo(bytes[i..<end], minus ? -places : places)
+                if exact.count > 18 {
+                    self.hugeExponent = exact
+                    self.exponent = minus ? -JsonDecimal.hugest : JsonDecimal.hugest
+                    return
                 }
 
+                i = end
+                places = 0
+                for digit in exact {
+                    power = power * 10 + Int(digit) - 0x30
+                }
+            }
+
+            while i < end {
+                power = power * 10 + Int(bytes[i]) - 0x30
                 i += 1
             }
 
@@ -285,6 +303,8 @@ package struct JsonDecimal {
 
         self.exponent = places + power
     }
+
+    static let hugest: Int = 1_000_000_000_000_000_000
 
     // Whether the number has no fraction.
     package var isWhole: Bool => exponent >= digits.count
@@ -329,6 +349,11 @@ package struct JsonDecimal {
 
         if exponent != other.exponent {
             return exponent < other.exponent ? -sign : sign
+        }
+
+        if hugeExponent != other.hugeExponent {
+            let isLess = hugeExponent.count == other.hugeExponent.count ? hugeExponent < other.hugeExponent : hugeExponent.count < other.hugeExponent.count
+            return isLess == (exponent > 0) ? -sign : sign
         }
 
         let least = digits.count < other.digits.count ? digits.count : other.digits.count
@@ -381,12 +406,39 @@ package struct JsonDecimal {
 
             written.append(0x65)
             written.append(exponent > 0 ? 0x2B : 0x2D)
-            let power = exponent > 0 ? exponent - 1 : 1 - exponent
-            written.append(contentsOf: "\(power)".utf8Bytes())
+            if isHuge {
+                written.append(contentsOf: addedTo(hugeExponent[0...], exponent > 0 ? -1 : 1))
+            } else {
+                let power = exponent > 0 ? exponent - 1 : 1 - exponent
+                written.append(contentsOf: "\(power)".utf8Bytes())
+            }
         }
 
         unsafe {
             return Runtime.stringFromValidUtf8(written)
         }
     }
+}
+
+// The digits of the number that these digits are, with a small one added, or
+// taken from it where that is negative: it is less than these are.
+fn addedTo(_ digits: U8[:], _ n: Int) -> U8[] {
+    var sum = digits.toArray()
+    var carry = n
+    var i = sum.count - 1
+    while i >= 0 && carry != 0 {
+        let value = Int(sum[i]) - 0x30 + carry
+        // Down, so that the digit left is one.
+        carry = value >= 0 ? value / 10 : -((9 - value) / 10)
+        sum[i] = U8(value - carry * 10 + 0x30)
+        i -= 1
+    }
+
+    while carry > 0 {
+        sum.insert(U8(carry % 10 + 0x30), at: 0)
+        carry /= 10
+    }
+
+    let first = sum.firstIndex { $0 != 0x30 } ?? sum.count
+    return first == 0 ? sum : sum[first...].toArray()
 }

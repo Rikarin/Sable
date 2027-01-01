@@ -395,6 +395,56 @@ __attribute__((noinline)) SableArray *sable_backtrace_capture(void) {
     return frame_lines(frames, 1, count);
 }
 
+// The return addresses of the frames last captured on the thread
+// (sable_backtrace_take), or its last trap was told with, to its hook or to
+// what caught it: what a BacktraceFrame is asked about by.
+static _Thread_local void *kept_frames[BACKTRACE_DEPTH];
+static _Thread_local int kept_frame_count;
+
+static void frames_keep(void **frames, int first, int count) {
+    kept_frame_count = count > first ? count - first : 0;
+    memcpy(kept_frames, frames + first, (size_t)kept_frame_count * sizeof *frames);
+}
+
+// The first 'count' of them.
+void sable_frames_kept(int64_t *addresses, int64_t count) {
+    for (int64_t i = 0; i < count; i++) {
+        addresses[i] = i < kept_frame_count ? (int64_t)(intptr_t)kept_frames[i] : 0;
+    }
+}
+
+// The frames of the calls that led to the caller, its caller's first, kept
+// for sable_frames_kept; how many. Backtrace.capture() calls it itself, so
+// that what is left out is its own frame and this one.
+__attribute__((noinline)) int64_t sable_backtrace_take(void) {
+    void *frames[BACKTRACE_DEPTH];
+    int count = capture_frames(frames, BACKTRACE_DEPTH);
+    frames_keep(frames, 2, count);
+    return kept_frame_count;
+}
+
+// A frame by its address: its line of text (part 0, name_frame's), its
+// function (1) or its file (2), whole where the debug information says the
+// directory. At most 'capacity' bytes; how many, 0 where it is not known.
+int64_t sable_frame_text(int64_t address, int64_t part, uint8_t *text, int64_t capacity) {
+    char line[600];
+    FramePlace place;
+    name_frame_placed((void *)(intptr_t)address, line, sizeof line, &place);
+    const char *wanted = part == 0 ? line : part == 1 ? place.function : place.file;
+    int64_t length = (int64_t)strlen(wanted);
+    length = length < capacity ? length : capacity;
+    memcpy(text, wanted, (size_t)length);
+    return length;
+}
+
+// Its line in the file, or its column; 0 where it is not known.
+int64_t sable_frame_line(int64_t address, bool column) {
+    char line[600];
+    FramePlace place;
+    name_frame_placed((void *)(intptr_t)address, line, sizeof line, &place);
+    return (int64_t)(column ? place.column : place.line);
+}
+
 // ---- Catching a panic ----------------------------------------------------
 
 // Task.catchingPanic (Sable.Diagnostics), through Sable.Core's
@@ -464,6 +514,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     SableArray *caught = NULL;
     *(SableString **)sable_array_append_slot(&caught, &string_array_metadata) = make_string(point.message, point.message_length);
     *(SableString **)sable_array_append_slot(&caught, &string_array_metadata) = make_ctext(point.site != NULL ? point.site : "");
+    frames_keep(point.frames, point.first_frame, point.frame_count);
     for (int i = point.first_frame; i < point.frame_count; i++) {
         char text[600];
         name_frame(point.frames[i], text, sizeof text);
@@ -551,6 +602,7 @@ __attribute__((noinline)) static bool run_trap_hook(const char *message, int mes
     void *frames[BACKTRACE_DEPTH];
     int count = capture_frames(frames, BACKTRACE_DEPTH);
     SableArray *lines = frame_lines(frames, own, count);
+    frames_keep(frames, own, count);
     SableString *text = make_text(message, message_length);
     SableString *place = make_ctext(site == NULL ? "" : site);
     code(text, place, lines, context);

@@ -27,6 +27,7 @@ Sable.Diagnostics.OpenTelemetry's tests.
 The downloaded files are data: the generator reads them, nothing runs them.
 """
 
+import argparse
 import pathlib
 import re
 import subprocess
@@ -136,9 +137,9 @@ def body(path: pathlib.Path) -> str:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    scratch = pathlib.Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scratch", type=pathlib.Path, help="the directory the files go to")
+    scratch = parser.parse_args().scratch.resolve()
     protos = scratch / "protos"
     for name, digest in FILES.items():
         url = f"https://raw.githubusercontent.com/open-telemetry/opentelemetry-proto/{OTLP_COMMIT}/opentelemetry/proto/{name}"

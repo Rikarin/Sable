@@ -127,12 +127,14 @@ def run_seq(url, events):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("clef", "seq"):
-        sys.exit(__doc__)
+    parser = common.parser(__doc__)
+    parser.add_argument("reader", choices=["clef", "seq"])
+    parser.add_argument("where", help="the path of clef, or the address of Seq")
+    options = parser.parse_args()
     events = common.build(HERE / "events.sb")
-    if sys.argv[1] == "clef":
-        return run_clef(sys.argv[2], events)
-    return run_seq(sys.argv[2], events)
+    if options.reader == "clef":
+        return run_clef(options.where, events)
+    return run_seq(options.where, events)
 
 
 if __name__ == "__main__":

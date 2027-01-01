@@ -84,42 +84,25 @@ def run_client(port, tls, cases):
     return tally([run_case(case, [str(INTEROP), "client", "127.0.0.1", str(port), *secured, case], says_ok=True) for case in cases])
 
 
-def option(name):
-    """Whether the flag is among the arguments, taken out of them."""
-    if name in sys.argv:
-        sys.argv.remove(name)
-        return True
-    return False
-
-
-def option_value(name):
-    """The value after the option, both taken out of the arguments; none if
-    it is not there."""
-    if name not in sys.argv:
-        return None
-    at = sys.argv.index(name)
-    if at + 1 >= len(sys.argv):
-        sys.exit(__doc__)
-    value = sys.argv[at + 1]
-    del sys.argv[at:at + 2]
-    return value
-
-
 def main():
     global INTEROP
-    tls_dir = option_value("--tls")
-    tls = pathlib.Path(tls_dir).resolve() if tls_dir else None
-    compression = option("--compression")
-    if len(sys.argv) < 2 or sys.argv[1] not in ("self", "server", "client") or (sys.argv[1] != "self" and len(sys.argv) < 3):
-        sys.exit(__doc__)
+    parser = common.parser(__doc__)
+    parser.add_argument("mode", choices=["self", "server", "client"], help="which end is Sable's, or both")
+    parser.add_argument("program", nargs="?", help="the other end, of server and client")
+    parser.add_argument("--tls", metavar="DIR", type=pathlib.Path)
+    parser.add_argument("--compression", action="store_true")
+    options = parser.parse_args()
+    mode, program = options.mode, options.program
+    if (program is None) != (mode == "self"):
+        parser.error("self takes no program" if mode == "self" else f"{mode} takes the program of the other end")
 
+    tls = options.tls.resolve() if options.tls else None
     INTEROP = common.build(HERE / "interop.sb")
     [port] = common.free_ports(1)
-    mode = sys.argv[1]
-    cases = CASES + COMPRESSION if mode == "self" or compression else CASES
+    cases = CASES + COMPRESSION if mode == "self" or options.compression else CASES
     other_tls = ["--use_tls=true"] if tls else ["--use_tls=false"]
     if mode == "client":
-        with common.serving([sys.argv[2], f"--port={port}"] + other_tls, [port]):
+        with common.serving([program, f"--port={port}"] + other_tls, [port]):
             return run_client(port, tls, cases)
 
     secured = ["--tls", str(tls / "server1.pem"), str(tls / "server1.key")] if tls else []
@@ -130,7 +113,7 @@ def main():
         if tls:
             other_tls += ["--use_test_ca=true", f"--server_host_override={TLS_NAME}"]
         return tally([
-            run_case(case, [sys.argv[2], "--server_host=127.0.0.1", f"--server_port={port}", f"--test_case={case}"] + other_tls) for case in cases])
+            run_case(case, [program, "--server_host=127.0.0.1", f"--server_port={port}", f"--test_case={case}"] + other_tls) for case in cases])
 
 
 INTEROP = None

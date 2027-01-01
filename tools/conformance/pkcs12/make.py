@@ -15,6 +15,7 @@ tests/lib/Sable.Crypto.X509/timestamp/* and tests/lib/Sable.Crypto.X509/ocsp/*
 from the directory, and read them knowing only the passwords below.
 """
 
+import argparse
 import ctypes
 import os
 import pathlib
@@ -69,15 +70,18 @@ def make_without_password(libcrypto, key, certificate, authority, out):
 
 
 def main():
-    if len(sys.argv) not in (3, 4):
-        sys.exit(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("openssl", help="OpenSSL's command: a path, or a name on PATH")
+    parser.add_argument("directory", type=pathlib.Path, help="where the files go")
+    parser.add_argument("libcrypto", nargs="?", help="the path of OpenSSL's library")
+    options = parser.parse_args()
 
     # OpenSSL runs in the directory, so neither path may be relative to where
     # this script does. A bare name is PATH's to find.
-    openssl = sys.argv[1]
+    openssl = options.openssl
     if os.path.dirname(openssl):
         openssl = str(pathlib.Path(openssl).resolve())
-    directory = pathlib.Path(sys.argv[2]).resolve()
+    directory = options.directory.resolve()
     for part in ("pkcs8", "pkcs12", "cms", "timestamp", "ocsp"):
         (directory / part).mkdir(parents=True, exist_ok=True)
 
@@ -127,8 +131,8 @@ def main():
 
     make("pkey", "-in", "ec.key", "-out", "pkcs12/ec.key")
     make("pkey", "-in", "rsa.key", "-out", "pkcs12/rsa.key")
-    if len(sys.argv) == 4:
-        make_without_password(sys.argv[3], directory / "ec.key", directory / "ec.crt", directory / "root.crt", directory / "pkcs12/ec-null-3des.p12")
+    if options.libcrypto:
+        make_without_password(options.libcrypto, directory / "ec.key", directory / "ec.crt", directory / "root.crt", directory / "pkcs12/ec-null-3des.p12")
 
     # A bundle in PEM, as OpenSSL gives a file's contents: the key encrypted
     # (PBES2), and the certificates, each with notes of its bag before it.

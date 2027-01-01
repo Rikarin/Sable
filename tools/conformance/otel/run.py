@@ -159,11 +159,11 @@ def compare(name, want, got):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--bless"]
-    bless = "--bless" in sys.argv
-    if len(args) != 1:
-        sys.exit(__doc__)
-    collector = args[0]
+    parser = common.parser(__doc__)
+    parser.add_argument("collector", help="the path of otelcol-contrib")
+    parser.add_argument("--bless", action="store_true")
+    options = parser.parse_args()
+    collector, bless = options.collector, options.bless
     sample = common.build(HERE / "sample.sb")
     failed = 0
     debug_dir = HERE / "debug"

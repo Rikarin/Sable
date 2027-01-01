@@ -2784,13 +2784,14 @@ class AGeneratorsFile(unittest.TestCase):
 class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
     """A misspelled option started the work, or was a file's name."""
 
-    SCRIPTS = ["arabic-pua-tables.py", "brotli-dictionary.py", "float-tables.py", "hyphenation-patterns.py", "idna-tables.py", "language-tag-tables.py",
-               "locale-tables.py", "lsp-bench.py", "shaping-tables.py", "unicode-tables.py", "web-encoding-tables.py", "ziggurat-tables.py",
+    SCRIPTS = ["arabic-pua-tables.py", "brotli-dictionary.py", "float-tables.py", "hpack-tables.py", "hyphenation-patterns.py", "idna-tables.py", "language-tag-tables.py",
+               "locale-tables.py", "lsp-bench.py", "otlp-protos.py", "parent-locales.py", "qpack-tables.py", "shaping-tables.py", "unicode-tables.py", "web-encoding-tables.py", "ziggurat-tables.py",
                *(f"conformance/{name}.py" for name in (
-                   "audio/opus_excerpts", "audio/run", "compression/run", "compression/throughput", "drawing/canvas", "drawing/font", "drawing/ico-fixtures",
+                   "audio/opus_excerpts", "audio/run", "clef/run", "compression/run", "compression/throughput", "drawing/canvas", "drawing/font", "drawing/ico-fixtures",
                    "drawing/jpeg-fixtures", "drawing/process", "drawing/run", "drawing/shape", "drawing/svg", "drawing/tiff-fixtures", "drawing/webp-fixtures",
-                   "hashing/run", "jose/run", "json/fetch", "net/run", "openapi/fetch", "openapi/run", "pqc/fetch", "sparse/fetch", "sparse/run", "text/codepages",
-                   "text/html", "text/run", "text/scripts", "text/vertical", "text/width", "time/fetch", "webauthn/vectors", "xml/run", "xml/xslt-fetch", "yaml/run"))]
+                   "grpc/run", "hashing/run", "http/run", "jose/run", "json/fetch", "net/run", "openapi/fetch", "openapi/run", "otel/run", "pkcs12/make", "pqc/fetch",
+                   "quic/run", "semver/run", "sparse/fetch", "sparse/run", "text/codepages",
+                   "text/html", "text/run", "text/scripts", "text/vertical", "text/width", "time/fetch", "time/run", "webauthn/vectors", "xml/run", "xml/xslt-fetch", "yaml/run"))]
     # Those that take no argument, or none they must be given.
     NEEDLESS = {"text/width", "drawing/canvas", "drawing/ico-fixtures", "drawing/jpeg-fixtures", "drawing/process", "drawing/tiff-fixtures", "drawing/webp-fixtures"}
 
@@ -2818,10 +2819,45 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
                 self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
 
     def test_an_option_without_its_value_says_the_usage(self):
-        for script, *arguments in (("drawing/run", "--gif"), ("audio/run", "--vorbis", "one"), ("drawing/svg", "tests", "--only"), ("drawing/shape", "data", "--pick"), ("drawing/shape", "data", "--pick", "out")):
+        for script, *arguments in (("drawing/run", "--gif"), ("audio/run", "--vorbis", "one"), ("drawing/svg", "tests", "--only"), ("drawing/shape", "data", "--pick"), ("drawing/shape", "data", "--pick", "out"),
+                                  ("grpc/run", "self", "--tls"), ("http/run", "redbot", "--host"), ("time/run", "data", "--table"), ("time/run", "--links")):
             status, _, said = self.said(f"conformance/{script}.py", *arguments)
             self.assertEqual(status, 2, script)
             self.assertIn("error: ", said)
+
+    def test_what_does_not_go_together_says_the_usage(self):
+        for script, *arguments in (("grpc/run", "self", "program"), ("grpc/run", "server"), ("grpc/run", "both"), ("http/run", "redbot"), ("http/run", "h2spec"),
+                                  ("http/run", "redbot", "--host", "name"), ("quic/run", "self", "no-such-case"), ("semver/run", "fetch"), ("semver/run", "get", "data"),
+                                  ("time/run", "data", "--links", "a"), ("time/run", "data", "--table", "a", "--links", "b"), ("clef/run", "seq"), ("pkcs12/make", "openssl")):
+            status, out, said = self.said(f"conformance/{script}.py", *arguments)
+            self.assertEqual((status, out), (2, ""), (script, arguments))
+            self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
+        for script in ("hpack-tables.py", "qpack-tables.py", "otlp-protos.py"):
+            self.assertEqual(self.said(script)[:2], (2, ""), script)
+
+    def test_what_they_are_told_reaches_their_work(self):
+        def run(path, *arguments, **stands):
+            script = load(path)
+            with contextlib.ExitStack() as held, contextlib.redirect_stdout(io.StringIO()):
+                held.enter_context(mock.patch.object(sys, "argv", [path, *arguments]))
+                held.enter_context(mock.patch.object(common, "build", lambda program: program))
+                for name, stand in stands.items():
+                    held.enter_context(mock.patch.object(script, name, stand))
+                return script.main()
+
+        asked = []
+        note = lambda name: lambda *given, **more: asked.append((name, *given, *more.values()))  # noqa: E731
+        run("conformance/semver/run.py", "fetch", "data", fetch=note("fetch"), run=note("run"))
+        run("conformance/time/run.py", "data", "--table", "tz", write_table=note("table"), add_links=note("links"))
+        run("conformance/time/run.py", "--links", "tz", write_table=note("table"), add_links=note("links"))
+        self.assertEqual(asked, [("fetch", pathlib.Path("data")), ("table", pathlib.Path("data"), "tz"), ("links", "tz")])
+
+        asked = []
+        serving = lambda ports, everywhere=False: contextlib.nullcontext(asked.append(everywhere) or "asset")  # noqa: E731
+        for arguments in (["docker", "run", "--rm", "--host", "x"], ["--host", "name", "redbot", "-o", "har"]):
+            run("conformance/http/run.py", "redbot", *arguments, serving=serving, redbot=lambda command, host, port, asset: asked.append((command, host, asset)))
+        run("conformance/http/run.py", "h2spec", "path", serving=serving, h2spec=lambda path, ports: asked.append(path))
+        self.assertEqual(asked, [False, (["docker", "run", "--rm", "--host", "x"], "127.0.0.1", "asset"), True, (["redbot", "-o", "har"], "name", "asset"), False, "path"])
 
     def test_one_imported_does_nothing(self):
         with mock.patch.dict(sys.modules):

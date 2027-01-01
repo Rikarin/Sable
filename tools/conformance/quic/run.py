@@ -314,12 +314,13 @@ def unsupported(endpoint):
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] != "self":
-        sys.exit(__doc__)
-    cases = sys.argv[2:] or list(CASES)
+    parser = common.parser(__doc__)
+    parser.add_argument("mode", choices=["self"])
+    parser.add_argument("cases", nargs="*", metavar="case")
+    cases = parser.parse_args().cases or list(CASES)
     for case in cases:
         if case not in CASES:
-            sys.exit(f"no case {case}; the cases are {', '.join(CASES)}")
+            parser.error(f"no case {case}; the cases are {', '.join(CASES)}")
 
     endpoint = common.build(HERE / "endpoint.sb")
     certs = pathlib.Path(build_dir(endpoint)) / "certs"

@@ -21,6 +21,7 @@ server's choice. `--host` is the name the command reaches this machine by
 
 It prints what failed and how many passed, and exits with 1 if any failed."""
 
+import argparse
 import json
 import pathlib
 import subprocess
@@ -129,19 +130,23 @@ def redbot(command, host, port, asset):
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("h2spec", "redbot"):
-        sys.exit(__doc__)
+    parser = common.parser(__doc__)
+    tools = parser.add_subparsers(dest="tool", required=True, metavar="h2spec|redbot")
+    tools.add_parser("h2spec").add_argument("path", help="the path of h2spec")
+    asked = tools.add_parser("redbot")
+    asked.add_argument("--host", default="127.0.0.1", metavar="NAME", help="the name the command reaches this machine by")
+    # All from the first word that is no option of this script's.
+    asked.add_argument("command", nargs=argparse.REMAINDER, help="what runs REDbot, and its arguments")
+    options = parser.parse_args()
+    if options.tool == "redbot" and not options.command:
+        asked.error("no command that runs REDbot")
     ports = common.free_ports(3)
-    if sys.argv[1] == "h2spec":
+    if options.tool == "h2spec":
         with serving(ports):
-            return h2spec(sys.argv[2], ports)
+            return h2spec(options.path, ports)
 
-    rest = sys.argv[2:]
-    host = "127.0.0.1"
-    if rest[0] == "--host":
-        host, rest = rest[1], rest[2:]
-    with serving(ports, everywhere=host != "127.0.0.1") as asset:
-        return redbot(rest, host, ports[0], asset)
+    with serving(ports, everywhere=options.host != "127.0.0.1") as asset:
+        return redbot(options.command, options.host, ports[0], asset)
 
 
 if __name__ == "__main__":

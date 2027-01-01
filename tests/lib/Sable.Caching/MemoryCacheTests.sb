@@ -1044,3 +1044,28 @@ fn aNegativeSizeCountsAsNone() {
 
     expect(cache.size <= 10)
 }
+
+// An expired entry that a `set` of its key finds left for its age, whether
+// what is set fits or not (#5528). Those before it keep the look a write takes
+// at a few entries from finding it first.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu], [none, 100] as Int?[], [1, 101])
+async fn anExpiredEntrySetAgainIsAnEviction(_ eviction: CacheEviction, _ capacity: Int?, _ size: Int) {
+    let clock = TestClock()
+    let departures = Departures()
+    let reader = MetricReader()
+    let name = "expired-\(eviction:?)-\(capacity ?? 0)-\(size)"
+    let cache = MemoryCache<String, Int>(capacity: capacity, eviction: eviction, clock: clock, name: name, meter: Meter(name), parts: 1, onEvicted: { key, value, reason in departures.add(key, value, reason) })
+    for i in 0..<20 {
+        cache.set("\(i)", i)
+    }
+
+    cache.set("a", 1, options: CacheEntryOptions(expiresAfter: .seconds(1)))
+    await clock.advance(by: .seconds(5))
+    cache.set("a", 2, options: CacheEntryOptions(size: size))
+    let isTooLarge = size > (capacity ?? .max)
+    assertEqual(departures.all, isTooLarge ? "a=1 Expired, a=2 Capacity" : "a=1 Expired")
+    let evictions = reader.collect().first { $0.meter == name && $0.name == "cache.evictions" }
+    assertEqual(cache.statistics.evictions, isTooLarge ? 2 : 1)
+    assertEqual(evictions!.point([KeyValue("cache.name", name)])!.number, isTooLarge ? 2.0 : 1.0)
+    reader.shutdown()
+}

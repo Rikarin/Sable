@@ -3335,9 +3335,14 @@ bound.
   tools/conformance/audio/mp3_tables.py from dist10 and checked there
   against minimp3's, every Huffman codeword decoded both ways; dist10 has
   one band edge for MPEG-2 at 24 kHz that minimp3 has not (330 for 332),
-  taken as dist10's error. `Mp3File(parsing:)` passes over ID3v2 and ID3v1
-  tags, finds free format's frames by the next header, and refuses Layer I
-  and II. Its tests hold it to the filter bank's behavior for frames
+  taken as dist10's error. `Mp3File(parsing:)` finds free format's frames
+  by the next header, and refuses Layer I and II and a stream that changes
+  its rate or channels. It passes over what is not a frame: ID3v2, ID3v1 and
+  APEv2 tags, a last frame cut short, whatever follows the last frame
+  (Lyrics3, zeros), bytes between two frames, up to the next header of the
+  stream that another follows, and up to 64 KiB before the first, such as
+  the rest of a frame whose front was cut off. Only a file without one whole
+  frame is refused. Its tests hold it to the filter bank's behavior for frames
   written by a small encoder in the tests (a line is a tone at its
   frequency, gains and scale factors exact powers of two, joint stereo
   its sums, the reservoir the same as data in place). It has not been

@@ -12,6 +12,7 @@ module Mp3DecoderTests
 import Sable.Audio
 import Sable.Math
 import Sable.Testing
+import Sable.Text
 
 // ---- A Layer III writer --------------------------------------------------------
 
@@ -818,9 +819,6 @@ fn filesNotOfLayerThreeOrBrokenAreRefused() {
         _ = try Mp3File(parsing: [0xFF, 0xFD, 0x90, 0x00, 0, 0, 0, 0])
     }
 
-    var junk = one
-    junk.append(contentsOf: [1, 2, 3, 4, 5, 6])
-    expectThrows(AudioError.Corrupt("bytes between MPEG audio frames that are not one")) { _ = try Mp3File(parsing: junk) }
     var changing = one
     changing.append(contentsOf: frame(rate: 1, granules: alike(Granule())))
     expectThrows(AudioError.Unsupported("an MPEG audio stream changing its rate or channels")) { _ = try Mp3File(parsing: changing) }
@@ -916,4 +914,112 @@ fn aFrameAfterARefusedOneDecodesItsOwnDataOrSilence() throws(AudioError) {
     silent.table = 4
     let other = frame(rate: 1, granules: alike(silent))
     expect(try last(after: other, refused: true).allSatisfy { $0 == 0 })
+}
+
+// An APEv2 tag of one item of `length` bytes, each 0xFF or a header's: with
+// its own header or only its footer.
+fn apeTag(_ length: Int, header withHeader: Bool) -> U8[] {
+    fn end(_ flags: Int) -> U8[] {
+        var bytes = "APETAGEX".utf8Bytes()
+        for value in [2000, length + 32, 1, flags] {
+            for i in 0..<4 {
+                bytes.append(U8((value >> (8 * i)) & 0xFF))
+            }
+        }
+
+        bytes.append(contentsOf: U8[](repeating: 0, count: 8))
+        return bytes
+    }
+
+    let has = withHeader ? 0x8000_0000 : 0
+    var tag = withHeader ? end(has | 0x2000_0000) : []
+    // A picture may hold what looks like frames.
+    while tag.count < length + (withHeader ? 32 : 0) {
+        tag.append(contentsOf: [0xFF, 0xFB, 0xE0, 0xC0])
+    }
+
+    tag.append(contentsOf: end(has))
+    return tag
+}
+
+// What files of MP3 often have that is no frame, and the frames all there.
+@test
+fn whatIsNoFrameOfAFileIsPassedOver() throws(AudioError) {
+    let tone = frame(granules: alike(Granule(lines: line(70))))
+    let frames = [frame(granules: alike(Granule(lines: line(30)))), tone, tone]
+    let good = joined(frames)
+    let whole = try decodeAll(frames)
+    var id3: U8[] = [0x54, 0x41, 0x47]
+    id3.append(contentsOf: U8[](repeating: 0x20, count: 125))
+
+    fn decoded(_ parts: U8[][]) throws(AudioError) -> F32[] {
+        return try Mp3File(parsing: joined(parts)).decode().samples
+    }
+
+    let zeros = U8[](repeating: 0, count: 16)
+    expect(try decoded([good, apeTag(4000, header: true)]) == whole)
+    expect(try decoded([good, apeTag(4000, header: false), id3]) == whole)
+    expect(try decoded([apeTag(4000, header: true), good, id3, apeTag(0, header: true)]) == whole)
+    expect(try decoded([good, zeros]) == whole)
+    expect(try decoded([good, "LYRICSBEGINLYR00005words000016LYRICS200".utf8Bytes(), id3]) == whole)
+    // One that states more than the file has is but bytes after the last.
+    var long = apeTag(0, header: false)
+    long[14] = 0xFF
+    expect(try decoded([good, long]) == whole)
+
+    // The last frame cut short, and the first without its front.
+    let cut = try Mp3File(parsing: good[0..<good.count - 10])
+    assertEqual(cut.totalFrames, 2 * 1152)
+    expect(try cut.decode().samples == whole[0..<2 * 1152])
+    expect(try decoded([good, [0xFF, 0xFB]]) == whole)
+    expect(try decoded([U8[](good[100..<good.count])]) == (try decodeAll([tone, tone])))
+    expect(try decoded([zeros, good]) == whole)
+    // No frame within 64 KiB.
+    expect(try decoded([U8[](repeating: 0, count: 65535), good]) == whole)
+    expectThrows(AudioError.Corrupt("no MPEG audio frame where the file should start")) {
+        _ = try Mp3File(parsing: joined([U8[](repeating: 0, count: 65536), good[0..<1044].toArray()]))
+    }
+
+    // One frame and something after it.
+    expect(try decoded([tone, zeros]) == (try decodeAll([tone])))
+}
+
+// Between two frames bytes that are none, a header among them that no frame
+// follows: the next frames are found, and one that counts on the bytes before
+// the gap for its data is silence.
+@test
+fn framesAreFoundAgainAfterBytesThatAreNone() throws(AudioError) {
+    let tone = frame(granules: alike(Granule(lines: line(70))))
+    let false_ = [0, 0xFF, 0xFB, 0x90, 0xC0, 0, 0, 0xFF, 0xFF, 0xFB] as U8[]
+    let file = try Mp3File(parsing: joined([tone, false_, tone, tone]))
+    assertEqual(file.totalFrames, 3 * 1152)
+    expect(try file.decode().samples == (try decodeAll([tone, tone, tone])))
+
+    var main = Bits()
+    for g in alike(Granule(lines: line(50), gain: 210)) {
+        main.append(mainData(g))
+    }
+
+    let silent = frame(bitrate: 9, granules: alike(Granule()))
+    let holding = frame(bitrate: 9, granules: alike(Granule()), trailing: main.bytes)
+    let reaching = frame(bitrate: 9, granules: alike(Granule(lines: line(50), gain: 210)), reachBack: 417 - 21, own: false)
+    expect(try Mp3File(parsing: joined([holding, reaching, silent])).decode().samples.contains { $0 != 0 })
+    expect(try Mp3File(parsing: joined([holding, [1, 2, 3], reaching, silent])).decode().samples.allSatisfy { $0 == 0 })
+}
+
+@test
+fn bytesAtRandomAreAFileOrRefused() {
+    let tone = frame(granules: alike(Granule(lines: line(70))))
+    forAll(cases: 200) { (junk: U8[], at: Int) in
+        var bytes = joined([tone, tone, tone])
+        for (i, byte) in junk.enumerated() {
+            bytes[((at & 0xFFFF) + i) % bytes.count] = byte
+        }
+
+        do {
+            let file = try Mp3File(parsing: bytes)
+            expect(file.totalFrames <= 4 * 1152)
+            _ = try file.decode()
+        } catch { }
+    }
 }

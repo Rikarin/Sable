@@ -1,11 +1,16 @@
 module Sable.Audio
 
-/// An MP3 file: MPEG audio Layer III frames one after another, after any
-/// ID3v2 tags and before any ID3v1 tag, every frame of one rate and channel
-/// count. Free format, whose frames do not give their length, is found by
-/// where the next frame starts. A frame that only tells of the file (as
-/// LAME's and Xing's do) decodes as the silence it codes, and a CRC, where
-/// a frame has one, is checked.
+/// An MP3 file: MPEG audio Layer III frames one after another, every frame
+/// of one rate and channel count. Free format, whose frames do not give
+/// their length, is found by where the next frame starts. A frame that only
+/// tells of the file (as LAME's and Xing's do) decodes as the silence it
+/// codes, and a CRC, where a frame has one, is checked.
+///
+/// What is not a frame is passed over, as files often have some: ID3v2,
+/// ID3v1 and APEv2 tags, a last frame cut short, bytes after the last frame,
+/// bytes between frames up to the next of the stream's that another follows,
+/// and as many as 64 KiB before the first. A frame after such bytes that
+/// counts on those before them for its data is silence.
 ///
 /// ```sable
 /// fn decodeFile(_ bytes: U8[:]) throws(AudioError) -> AudioBuffer {
@@ -29,76 +34,72 @@ public struct Mp3File {
     let starts: Int[]
     let ends: Int[]
 
-    /// Finds the file's frames, checking each header.
+    /// Finds the file's frames, checking each header. One of a file that has
+    /// a whole frame is never refused for what is between its frames or after
+    /// them, but for a change of rate or channels.
     public init(parsing bytes: U8[:]) throws(AudioError) {
         self.bytes = U8[](bytes)
-        var at = 0
-        // ID3v2 tags: "ID3", a version, flags (a footer adds 10 bytes) and a
-        // length of four bytes of seven bits.
-        while at + 10 <= bytes.count && bytes[at] == 0x49 && bytes[at + 1] == 0x44 && bytes[at + 2] == 0x33 {
-            var length = 0
-            for i in 6..<10 {
-                length = length << 7 | Int(bytes[at + i] & 0x7F)
-            }
-
-            at += 10 + length + ((bytes[at + 5] & 0x10) != 0 ? 10 : 0)
-        }
-
-        var end = bytes.count
-        // An ID3v1 tag: "TAG" and 125 bytes, last.
-        if end - at >= 128 && bytes[end - 128] == 0x54 && bytes[end - 127] == 0x41 && bytes[end - 126] == 0x47 {
-            end -= 128
-        }
-
+        let (from, end) = Mp3File.withoutTags(bytes)
+        var at = from
         var starts: Int[] = []
         var ends: Int[] = []
         var first: Mp3FrameHeader? = none
         var freeLength = 0
         var frames = 0
+        // Where a search for the stream's first frame ends.
+        let firstLimit = (from + Mp3File.mostBeforeFirst).min(other: end)
         while at < end {
-            guard let header = Mp3FrameHeader.read(bytes[at..<end]) else {
-                if end - at >= 2 && bytes[at] == 0xFF && (bytes[at + 1] & 0xE0) == 0xE0 && (bytes[at + 1] & 6) != 2 && (bytes[at + 1] & 6) != 0 {
+            let read = Mp3FrameHeader.read(bytes[at..<end])
+            guard let header = read, first == none || first!.matches(header) else {
+                if let other = read {
+                    if Mp3File.isFollowed(bytes, at, other, end, freeLength: 0) {
+                        throw .Unsupported("an MPEG audio stream changing its rate or channels")
+                    }
+                } else if at == from && Mp3File.isOtherLayer(bytes[at..<end]) {
                     throw .Unsupported("MPEG audio of Layer I or II: only Layer III is decoded")
                 }
 
-                if starts.isEmpty {
-                    throw .Corrupt("no MPEG audio frame where the file should start")
+                guard let next = Mp3File.search(bytes, from: at + 1, to: starts.isEmpty ? firstLimit : end, end, like: first, freeLength: freeLength) else {
+                    break
                 }
 
-                throw .Corrupt("bytes between MPEG audio frames that are not one")
+                at = next
+                continue
             }
 
-            if let known = first {
-                if !known.matches(header) {
-                    throw .Unsupported("an MPEG audio stream changing its rate or channels")
-                }
-            } else {
-                first = header
-            }
-
-            var length = header.length
-            if length == 0 {
-                if freeLength == 0 {
-                    // Free format: as far as the next header of the stream.
-                    freeLength = end - at - (header.padding ? 1 : 0)
-                    var next = at + 4
-                    while next + 4 <= end {
-                        if let other = Mp3FrameHeader.read(bytes[next..<end]) {
-                            if header.matches(other) && other.bitrate == 0 {
-                                freeLength = next - at - (header.padding ? 1 : 0)
-                                break
-                            }
+            if header.length == 0 && freeLength == 0 {
+                // Free format: as far as the next header of the stream.
+                freeLength = end - at - (header.padding ? 1 : 0)
+                var next = at + 4
+                while next + 4 <= end {
+                    if let other = Mp3FrameHeader.read(bytes[next..<end]) {
+                        if header.matches(other) && other.bitrate == 0 {
+                            freeLength = next - at - (header.padding ? 1 : 0)
+                            break
                         }
-
-                        next += 1
                     }
-                }
 
-                length = freeLength + (header.padding ? 1 : 0)
+                    next += 1
+                }
             }
 
+            let length = header.length == 0 ? freeLength + (header.padding ? 1 : 0) : header.length
             if at + length > end {
-                throw .Truncated
+                // The last frame, cut short, or none at all.
+                if let next = Mp3File.search(bytes, from: at + 1, to: starts.isEmpty ? firstLimit : end, end, like: first, freeLength: freeLength) {
+                    at = next
+                    continue
+                }
+
+                if starts.isEmpty {
+                    throw .Truncated
+                }
+
+                break
+            }
+
+            if first == none {
+                first = header
             }
 
             starts.append(at)
@@ -118,6 +119,101 @@ public struct Mp3File {
         self.ends = ends
     }
 
+    // How many bytes before the first frame are passed over.
+    static let mostBeforeFirst: Int = 65536
+
+    // Where the tags before the frames end, and those after them begin.
+    static fn withoutTags(_ bytes: U8[:]) -> (Int, Int) {
+        var at = 0
+        while true {
+            if at + 10 <= bytes.count && bytes[at] == 0x49 && bytes[at + 1] == 0x44 && bytes[at + 2] == 0x33 {
+                // ID3v2: "ID3", a version, flags (a footer adds 10 bytes) and a
+                // length of four bytes of seven bits.
+                var length = 0
+                for i in 6..<10 {
+                    length = length << 7 | Int(bytes[at + i] & 0x7F)
+                }
+
+                at += 10 + length + ((bytes[at + 5] & 0x10) != 0 ? 10 : 0)
+            } else if Mp3File.isApe(bytes, at) {
+                // Its header of 32 bytes is not among those it counts.
+                at += 32 + Int(bytes.readU32(at: at + 12, endian: .Little))
+            } else {
+                break
+            }
+        }
+
+        var end = bytes.count
+        while true {
+            if end - at >= 128 && bytes[end - 128] == 0x54 && bytes[end - 127] == 0x41 && bytes[end - 126] == 0x47 {
+                // ID3v1: "TAG" and 125 bytes.
+                end -= 128
+            } else if Mp3File.isApe(bytes, end - 32) && end - 32 >= at {
+                // APEv2, its footer's 32 bytes counted, and a header's not.
+                let header = (bytes[end - 32 + 23] & 0x80) != 0 ? 32 : 0
+                let length = Int(bytes.readU32(at: end - 32 + 12, endian: .Little)) + header
+                if length < 32 || length > end - at {
+                    break
+                }
+
+                end -= length
+            } else {
+                break
+            }
+        }
+
+        return (at, end)
+    }
+
+    // Whether an APEv2 tag's header or footer is there: "APETAGEX", a
+    // version, a length, a count, flags and eight bytes.
+    static fn isApe(_ bytes: U8[:], _ at: Int) -> Bool {
+        return at >= 0 && at + 32 <= bytes.count && bytes.readU64(at: at, endian: .Big) == 0x4150_4554_4147_4558
+    }
+
+    // Whether the bytes begin with a header of Layer I or II.
+    static fn isOtherLayer(_ bytes: U8[:]) -> Bool {
+        return bytes.count >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 && (bytes[1] & 6) != 2 && (bytes[1] & 6) != 0
+    }
+
+    // Whether the frame of the header at a place ends where another of its
+    // stream begins, or the frames end.
+    static fn isFollowed(_ bytes: U8[:], _ at: Int, _ header: Mp3FrameHeader, _ end: Int, freeLength: Int) -> Bool {
+        if header.length == 0 && freeLength == 0 {
+            return false
+        }
+
+        let next = at + (header.length == 0 ? freeLength + (header.padding ? 1 : 0) : header.length)
+        if next >= end {
+            return next == end
+        }
+
+        guard let other = Mp3FrameHeader.read(bytes[next..<end]) else {
+            return false
+        }
+
+        return header.matches(other)
+    }
+
+    // The next place, below `to`, of a frame of the stream that is followed
+    // by another; of the first where it is not known. The first of free
+    // format is not looked for: nothing says where its frames end.
+    static fn search(_ bytes: U8[:], from: Int, to: Int, _ end: Int, like first: Mp3FrameHeader?, freeLength: Int) -> Int? {
+        for at in from..<to.max(other: from) {
+            if bytes[at] != 0xFF {
+                continue
+            }
+
+            if let header = Mp3FrameHeader.read(bytes[at..<end]) {
+                if (first == none || first!.matches(header)) && Mp3File.isFollowed(bytes, at, header, end, freeLength: freeLength) {
+                    return at
+                }
+            }
+        }
+
+        return none
+    }
+
     /// Every frame decoded, one after another. How many there are is known
     /// before (`totalFrames`); more than the limit throws
     /// AudioError.LimitExceeded, and none is decoded. A byte of a file may
@@ -134,6 +230,10 @@ public struct Mp3File {
         // closer than the frames they claim.
         samples.reserveCapacity((totalFrames * channels).min(other: bytes.count * 48))
         for i in 0..<starts.count {
+            if i > 0 && starts[i] != ends[i - 1] {
+                decoder.forgetMainData()
+            }
+
             _ = try decoder.decode(bytes[starts[i]..<ends[i]], into: &samples)
         }
 

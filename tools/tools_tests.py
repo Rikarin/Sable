@@ -3028,6 +3028,44 @@ class TheShellScriptsOfTools(unittest.TestCase):
         done = self.run_shell(pathlib.Path(HERE, "bench", "concurrency.sh").as_posix(), "PingPong", SABLE="./sable")
         self.assertEqual((done.returncode, done.stdout), (0, "measured\n"), done.stderr)
 
+    # linux/test.sh (#6171, #6172): its container's script is run here, each command of it a stand-in.
+
+    def linux_tests(self, *arguments, apt="exit 0"):
+        self.script(self.tools / "docker", 'while [ "$1" != sh ]; do shift; done\nshift 2\nscript=$1\nshift\nexec sh -c "$script" "$@"\n')
+        self.script(self.tools / "apt-get", f'echo "apt-get $*" >> asked\necho "no package $3"\n{apt}\n')
+        self.script(self.tools / "python3", 'for each; do echo "[$each]"; done >> "asked"\n')
+        for name in ("mkdir", "find", "clang", "cp"):
+            self.script(self.tools / name, ":\n")
+        # The container's own folders are not here.
+        text = pathlib.Path(HERE, "linux", "test.sh").read_text(encoding="utf-8")
+        for path, here in (("cd /work", "cd ."), ("/tmp/said", "said"), ("/source/", "none/")):
+            self.assertIn(path, text)
+            text = text.replace(path, here)
+        (self.root / "asked").write_text("", encoding="utf-8")
+        script = self.script(self.root / "linux" / "test.sh", text)
+        done = self.run_shell(script.as_posix(), *arguments)
+        return done, (self.root / "asked").read_text(encoding="utf-8").splitlines()
+
+    def test_the_containers_tests_get_each_argument_as_it_was_written(self):
+        given = ["--filter", "a b", "arc-tests.sb::(x)", "it's $HOME; \"q\" *", ""]
+        done, asked = self.linux_tests(*given)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        start = asked.index("[tools/compiler-tests.py]")
+        self.assertEqual(asked[start:start + 3 + len(given)], ["[tools/compiler-tests.py]", "[--sable]", "[/work/target/stages/stage1/sable]", *(f"[{each}]" for each in given)])
+        done, asked = self.linux_tests()
+        start = asked.index("[tools/compiler-tests.py]")
+        self.assertEqual(asked[start + 3:start + 5], ["[-I]", "[tools/library-tests.py]"])
+
+    def test_the_container_has_what_cis_linux_job_tests_with(self):
+        _, asked = self.linux_tests()
+        installed = next(line for line in asked if line.startswith("apt-get install")).split()
+        workflow = pathlib.Path(HERE).parent.joinpath(".github", "workflows", "ci.yml").read_text(encoding="utf-8")
+        wanted, = re.findall(r"apt-get install -y -qq (clang.*\bgdb\b.*)", workflow)
+        self.assertLessEqual({*wanted.split(), "git"}, set(installed))
+        done, _ = self.linux_tests(apt='[ "$1" = update ] || exit 100')
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("no package -qq\ntest.sh: \"apt-get install", done.stderr)
+
     # android/apk.sh (#6049, #6050).
 
     def app(self, source, log):

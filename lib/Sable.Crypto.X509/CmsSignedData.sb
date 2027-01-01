@@ -386,7 +386,8 @@ public struct CmsSignedData: Sendable {
     /// such attributes, with a content's type and digest among them, is an
     /// error too where it is signed without.
     ///
-    /// SHA-1 is Unsupported, as the content's digest and as the signature's,
+    /// A hash or a signature the library has not is Unsupported, and so is
+    /// SHA-1, as the content's digest and as the signature's,
     /// however it is written: whoever can have one message signed can find
     /// two of one SHA-1 digest, and have the signature of the other. For
     /// messages from when it was in use, `allowsSha1` takes it; there is then
@@ -414,8 +415,9 @@ public struct CmsSignedData: Sendable {
     /// is an error. SHA-1 is Unsupported unless `allowsSha1`.
     public fn verify(digest: U8[:], hash: HashAlgorithm, certificates extra: Certificate[:] = [], allowsSha1: Bool = false) throws(CertificateError) -> Certificate[] {
         return try verifyEach(extra, allowsSha1) { (signer, certificate) throws(CertificateError) in
-            if signer.digestAlgorithm != hash {
-                throw .Invalid(reason: "a digest by \(hash), where a signer's is by \(signer.digestAlgorithm)")
+            let own = try signer.hash()
+            if own != hash {
+                throw .Invalid(reason: "a digest by \(hash), where a signer's is by \(own)")
             }
 
             guard let attributes = signer.signedBytes else {
@@ -435,6 +437,7 @@ public struct CmsSignedData: Sendable {
         all.append(contentsOf: extra)
         var found: Certificate[] = []
         for signer in signers {
+            _ = try signer.hash()
             if signer.usesSha1 && !allowsSha1 {
                 throw .Unsupported(reason: "a signature by SHA-1, which is not taken unless it is asked for")
             }
@@ -464,8 +467,12 @@ public struct CmsSigner: Sendable {
     /// The signer's certificate, if the message carries it.
     public let certificate: Certificate?
 
-    /// What the content's digest is by.
-    public let digestAlgorithm: HashAlgorithm
+    /// What the content's digest is by, where the library has the hash:
+    /// `verify` is Unsupported for a message with a signer of another.
+    public let digestAlgorithm: HashAlgorithm?
+
+    /// The identifier of what the content's digest is by.
+    public let digestIdentifier: ObjectIdentifier
 
     /// How it is signed.
     public let signatureAlgorithm: SignatureAlgorithm
@@ -509,7 +516,7 @@ public struct CmsSigner: Sendable {
         var info = try reader.readSequence()
         _ = try info.readInt()
         identifier = try CmsIdentifier(reading: &info)
-        digestAlgorithm = try CmsIdentifiers.readHash(&info)
+        (digestIdentifier, digestAlgorithm) = try CmsIdentifiers.readDigestAlgorithm(&info)
         var signingTime: UtcDateTime? = none
         var bytes: U8[]? = none
         var attributes: CmsAttribute[] = []
@@ -531,12 +538,12 @@ public struct CmsSigner: Sendable {
         // digest's hash; and those of SHA-1, which certificates are not read
         // with.
         if case .Unknown(let named) = algorithm {
-            match named {
-                case CmsIdentifiers.rsaEncryption => algorithm = .RsaPkcs1(digestAlgorithm)
-                case CmsIdentifiers.ecPublicKey   => algorithm = .Ecdsa(digestAlgorithm)
-                case CmsIdentifiers.rsaOfSha1     => algorithm = .RsaPkcs1(.Sha1)
-                case CmsIdentifiers.ecdsaOfSha1   => algorithm = .Ecdsa(.Sha1)
-                default                           => { }
+            match (named, digestAlgorithm) {
+                case (CmsIdentifiers.rsaEncryption, .Some(let hash)) => algorithm = .RsaPkcs1(hash)
+                case (CmsIdentifiers.ecPublicKey, .Some(let hash))   => algorithm = .Ecdsa(hash)
+                case (CmsIdentifiers.rsaOfSha1, _)                   => algorithm = .RsaPkcs1(.Sha1)
+                case (CmsIdentifiers.ecdsaOfSha1, _)                 => algorithm = .Ecdsa(.Sha1)
+                default                                              => { }
             }
         }
 
@@ -553,6 +560,16 @@ public struct CmsSigner: Sendable {
         unsignedAttributes = unsigned
         signedBytes = bytes
         self.certificate = identifier.find(certificates)
+    }
+
+    /// What the content's digest is by, which has to be a hash the library
+    /// has for anything to be checked.
+    fn hash() throws(CertificateError) -> HashAlgorithm {
+        guard let digestAlgorithm else {
+            throw .Unsupported(reason: "a digest by \(digestIdentifier)")
+        }
+
+        return digestAlgorithm
     }
 
     /// Whether the content's digest, or what is signed, is by SHA-1.
@@ -576,7 +593,7 @@ public struct CmsSigner: Sendable {
     /// Whether the signature is the certificate's key's of the content.
     fn check(_ content: U8[:], _ contentType: ObjectIdentifier, _ certificate: Certificate) throws(CertificateError) {
         if let attributes = signedBytes {
-            try check(attributes, digestAlgorithm.digest(of: content).bytes, contentType, certificate)
+            try check(attributes, (try hash()).digest(of: content).bytes, contentType, certificate)
             return
         }
 
@@ -699,29 +716,44 @@ struct CmsIdentifiers {
     static let ecdsaOfSha1: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 10045, 4, 1])
     static let sha1: ObjectIdentifier = ObjectIdentifier([1, 3, 14, 3, 2, 26])
 
-    /// A hash's AlgorithmIdentifier.
+    // id-sha3-256, id-sha3-384 and id-sha3-512.
+    static let sha3: ObjectIdentifier[] = [
+        ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, 8]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, 9]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, 10]),
+    ]
+
+    /// A hash's AlgorithmIdentifier, of SHA-1 or SHA-2.
     static fn readHash(_ reader: inout AsnReader) throws(AsnError) -> HashAlgorithm {
+        let at = reader.position
+        let (identifier, found) = try readDigestAlgorithm(&reader)
+        guard let hash = found, !sha3.contains(identifier) else {
+            throw .Malformed(at: at, reason: "a hash function of \(identifier)")
+        }
+
+        return hash
+    }
+
+    /// A hash's AlgorithmIdentifier, and the hash where it is one the library
+    /// has. The parameters of another's may be anything.
+    static fn readDigestAlgorithm(_ reader: inout AsnReader) throws(AsnError) -> (ObjectIdentifier, HashAlgorithm?) {
         var sequence = try reader.readSequence()
         let identifier = try sequence.readObjectIdentifier()
+        var hash: HashAlgorithm? = none
+        if identifier == sha1 {
+            hash = .Sha1
+        } else if let index = SignatureIdentifiers.hashes.firstIndex(of: identifier) {
+            hash = [HashAlgorithm.Sha256, .Sha384, .Sha512][index]
+        } else if let index = sha3.firstIndex(of: identifier) {
+            hash = [HashAlgorithm.Sha3_256, .Sha3_384, .Sha3_512][index]
+        } else {
+            return (identifier, none)
+        }
+
         if !sequence.isAtEnd {
             try sequence.readNull()
         }
 
         try sequence.finish()
-        if identifier == sha1 {
-            return .Sha1
-        }
-
-        var i = 0
-        while i < 3 {
-            if identifier == SignatureIdentifiers.hashes[i] {
-                return i == 0 ? .Sha256 : i == 1 ? .Sha384 : .Sha512
-            }
-
-            i += 1
-        }
-
-        throw .Malformed(at: 0, reason: "a hash function of \(identifier)")
+        return (identifier, hash)
     }
 
     /// What `readHash` reads: of SHA-1 or SHA-2.

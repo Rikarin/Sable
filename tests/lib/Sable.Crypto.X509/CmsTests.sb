@@ -729,3 +729,62 @@ fn sha1IsTakenOnlyWhereItIsAskedFor(_ isRsa: Bool, _ hash: HashAlgorithm, _ iden
         }
     }
 }
+
+// A signer of a hash the library has not (SHA-224, here) is read, and so are
+// the message's content, its certificates and its other signer.
+@test
+fn aSignerOfAnUnknownHashIsReadAndNotVerified() throws {
+    let sha224 = ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, 4])
+    let ecdsaOfSha224 = ObjectIdentifier([1, 2, 840, 10045, 4, 3, 1])
+    let attributes = try attributesOf(U8[](repeating: 7, count: 28), dataType)
+    let alone = try CmsSignedData.parse(der: try signedMessage(content, dataType, [1, 2, 3], ecCertificate, hash: sha224, algorithm: ecdsaOfSha224, attributes: attributes))
+    let both = try CmsSignedData.parse(der: (try alone.addingSigner(key: rsaKey, certificate: rsaCertificate)).der)
+    expect(both.content == content && both.signers.count == 2)
+    expect(both.certificates.contains(ecCertificate) && both.certificates.contains(rsaCertificate))
+    let unknown = require(both.signers.first(where: { $0.certificate == ecCertificate }))
+    expect(unknown.digestAlgorithm == none && unknown.digestIdentifier == sha224 && unknown.signatureAlgorithm == .Unknown(ecdsaOfSha224))
+    let known = require(both.signers.first(where: { $0.certificate == rsaCertificate }))
+    expect(known.digestAlgorithm == .Sha256 && known.digestIdentifier == sha256Identifier)
+    for message in [alone, both] {
+        let error = CertificateError.Unsupported(reason: "a digest by 2.16.840.1.101.3.4.2.4")
+        expectThrows(error) { _ = try message.verify() }
+        expectThrows(error) { _ = try message.verify(allowsSha1: true) }
+    }
+
+    expectThrows(CertificateError.Unsupported(reason: "a digest by 2.16.840.1.101.3.4.2.4")) {
+        _ = try alone.verify(digest: HashAlgorithm.Sha256.digest(of: content).bytes, hash: .Sha256)
+    }
+
+    // RSA's and EC's key identifiers, whose hash is the digest's, are then
+    // unknown too, and the signature without attributes is not checked.
+    for identifier in [ObjectIdentifier([1, 2, 840, 113549, 1, 1, 1]), ObjectIdentifier([1, 2, 840, 10045, 2, 1])] {
+        let message = try CmsSignedData.parse(der: try signedMessage(content, dataType, [1], ecCertificate, hash: sha224, algorithm: identifier))
+        expect(message.signers[0].signatureAlgorithm == .Unknown(identifier))
+        expectThrows(CertificateError.Unsupported(reason: "a digest by 2.16.840.1.101.3.4.2.4")) { _ = try message.verify() }
+    }
+}
+
+@test(arguments: [(8, HashAlgorithm.Sha3_256), (9, .Sha3_384), (10, .Sha3_512)])
+fn aDigestBySha3IsVerified(_ last: U128, _ hash: HashAlgorithm) throws {
+    let digest = hash.digest(of: content).bytes
+    let attributes = try attributesOf(digest, dataType)
+    guard case .P256(let key) = ecKey else {
+        fail("the key is of P-256")
+    }
+
+    let signature = key.sign(attributes, hash: .Sha256).der
+    let der = try signedMessage(
+        content,
+        dataType,
+        signature,
+        ecCertificate,
+        hash: ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, last]),
+        algorithm: ObjectIdentifier([1, 2, 840, 10045, 4, 3, 2]),
+        attributes: attributes
+    )
+    let message = try CmsSignedData.parse(der: der)
+    expect(message.signers[0].digestAlgorithm == hash)
+    expect(try message.verify() == [ecCertificate])
+    expect(try message.verify(digest: digest, hash: hash) == [ecCertificate])
+    expectThrows { _ = try message.verify(content: [1]) }
+}

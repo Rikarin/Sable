@@ -38,9 +38,8 @@ public struct WebP {
         let header = try WebPHeader.read(bytes)
         try limits.check(width: header.width, height: header.height, bytesPerPixel: MemoryLayout<P>.stride + 8)
         var frames: AnimationFrame<P>[] = []
-        try header.composite(bytes, limits, &frames, firstOnly: true)
-        let image = frames[0].image
-        return applyOrientation ? image.oriented(header.orientation) : image
+        try header.composite(bytes, limits, &frames, firstOnly: true, applyOrientation ? header.orientation : .Normal)
+        return frames[0].image
     }
 
     /// Every frame of an animation, each the canvas as it is shown, with its
@@ -467,14 +466,14 @@ struct WebPHeader {
         throw .Corrupt("a frame without an image")
     }
 
-    /// The frames, each the canvas as it is shown: only the first, if
-    /// asked. As `WebPAnimDecoder` does: a key frame (the first, one that
+    /// The frames, each the canvas as it is shown, turned as the orientation
+    /// says: only the first, if asked. As `WebPAnimDecoder` does: a key frame (the first, one that
     /// covers the canvas and is opaque or not blended, or one after a frame
     /// cleared that covered it or was a key frame) is put on a cleared
     /// canvas; another's pixels are blended only where they are not opaque,
     /// and not where the frame before was cleared, as there is nothing
     /// under them.
-    fn composite<P: Pixel>(_ bytes: U8[:], _ limits: ImageLimits, _ frames: inout AnimationFrame<P>[], firstOnly: Bool) throws(ImageError) {
+    fn composite<P: Pixel>(_ bytes: U8[:], _ limits: ImageLimits, _ frames: inout AnimationFrame<P>[], firstOnly: Bool, _ orientation: ImageOrientation = .Normal) throws(ImageError) {
         // A still image is its frame; only an animation needs a canvas.
         var canvas = U32[](repeating: 0, count: animated ? width * height : 0)
         var previous = WebPFrame()
@@ -483,7 +482,7 @@ struct WebPHeader {
             // A lossless image's ALPH is not its alpha.
             let argb = frame.lossless ? try vp8lDecode(bytes[frame.start..<frame.end], limits) : try vp8Decode(bytes[frame.start..<frame.end], bytes[frame.alphaStart..<frame.alphaEnd], hasAlpha: frame.alpha, limits)
             if !animated {
-                let image: Image<P> = argbImage(argb, width, height)
+                let image: Image<P> = argbImage(argb, width, height, orientation)
                 frames.append(AnimationFrame(image: image, delay: 0))
                 return
             }
@@ -514,7 +513,7 @@ struct WebPHeader {
                 }
             }
 
-            let image: Image<P> = argbImage(canvas, width, height)
+            let image: Image<P> = argbImage(canvas, width, height, orientation)
             frames.append(AnimationFrame(image: image, delay: F64(frame.duration) / 1000))
             if firstOnly {
                 return
@@ -535,17 +534,31 @@ struct WebPHeader {
     }
 }
 
-/// The image of VP8L's ARGB words.
-fn argbImage<P: Pixel>(_ argb: U32[:], _ width: Int, _ height: Int) -> Image<P> {
+/// The image of VP8L's ARGB words, the stored one turned as the orientation
+/// says.
+fn argbImage<P: Pixel>(_ argb: U32[:], _ width: Int, _ height: Int, _ orientation: ImageOrientation) -> Image<P> {
     var pixels = P[](repeating: P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 0)), count: width * height)
     let n = argb.count < pixels.count ? argb.count : pixels.count
-    for i in 0..<n {
-        let p = argb[i]
-        pixels[i] = P(rgba8: Rgba8(r: U8(p >> 16 & 0xFF), g: U8(p >> 8 & 0xFF), b: U8(p & 0xFF), a: U8(p >> 24)))
+    if orientation == .Normal {
+        for i in 0..<n {
+            pixels[i] = argbPixel(argb[i])
+        }
+
+        return Image(width: width, height: height, pixels: pixels)
     }
 
-    return Image(width: width, height: height, pixels: pixels)
+    let places = orientation.places(width: width, height: height)
+    for i in 0..<n {
+        pixels[places.first + i % width * places.right + i / width * places.down] = argbPixel(argb[i])
+    }
+
+    let swapped = orientation.swapsSides
+    return Image(width: swapped ? height : width, height: swapped ? width : height, pixels: pixels)
 }
+
+/// The pixel of a VP8L ARGB word.
+@inline(always)
+fn argbPixel<P: Pixel>(_ p: U32) -> P => P(rgba8: Rgba8(r: U8(p >> 16 & 0xFF), g: U8(p >> 8 & 0xFF), b: U8(p & 0xFF), a: U8(p >> 24)))
 
 /// The source over the canvas, of straight alpha, as libwebp's
 /// `WebPAnimDecoder` blends them: its integer approximation, so that it

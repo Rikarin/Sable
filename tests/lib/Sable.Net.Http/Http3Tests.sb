@@ -3696,15 +3696,11 @@ fn aFrameThatMayNotBeInATunnelEndsTheConnection(_ what: String) async throws {
     await listener.close()
 }
 
-/// A handler that trusts the PKI and takes so many pushes, their streams all
-/// open at once.
+/// A handler that trusts the PKI and takes so many pushes.
 fn pushHandler(_ pki: TestPki, _ most: Int) -> HttpClientHandler {
-    var quic = QuicConnectionOptions()
-    quic.maxInboundUnidirectionalStreams = most + 3
     return directHandler { options in
         options.tls = pki.clientOptions()
         options.maxPushes = most
-        options.quic = quic
     }
 }
 
@@ -3930,5 +3926,88 @@ fn whatEndsAConnectionAsItsStreamsOpenIsSaid(_ what: String) async throws {
 fn cutShort(_ head: Http3Frame, _ rest: String) -> U8[] {
     var bytes = head.encoded()
     bytes.append(contentsOf: hex(rest))
+    return bytes
+}
+
+/// As many pushes as the client allows are open at once, each on a stream: the
+/// server ends none of them before it has begun them all.
+@test(timeout: .seconds(60))
+fn asManyPushesAsAreAllowedAreOpenTogether() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let pushes = 20
+    let server = Task.spawn {
+        guard let connection = try? await listener.accept(), let control = try? await connection.openStream(bidirectional: false) else {
+            return 0
+        }
+
+        _ = try? await control.write(joined([0x00], Http3Settings().frame().encoded()))
+        // QPACK's, which bring nothing.
+        var held = [control]
+        for type in [Http3Frame.qpackEncoderStream, Http3Frame.qpackDecoderStream] {
+            guard let stream = try? await connection.openStream(bidirectional: false) else {
+                return 0
+            }
+
+            _ = try? await stream.write([U8(type)])
+            held.append(stream)
+        }
+
+        var request: QuicStream? = none
+        while request == none {
+            guard let stream = try? await connection.acceptStream() else {
+                return 0
+            }
+
+            if stream.isBidirectional {
+                request = stream
+            } else {
+                held.append(stream)
+            }
+        }
+
+        let authority = "localhost:\(listener.localAddress.port)"
+        var open: QuicStream[] = []
+        for id in 0..<pushes {
+            _ = try? await request!.write(promise(id, "GET", "/\(id)", authority: authority).encoded())
+            guard let stream = try? await connection.openStream(bidirectional: false) else {
+                return open.count
+            }
+
+            _ = try? await stream.write(joined([U8(Http3Frame.pushStream), U8(id)], Http3Frame(Http3Frame.headers, payload: statusSection("200")).encoded()))
+            open.append(stream)
+        }
+
+        _ = try? await request!.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "fine".utf8Bytes())]))
+        request!.finishWriting()
+        for (id, stream) in open.enumerated() {
+            _ = try? await stream.write(Http3Frame(Http3Frame.data, payload: "pushed \(id)".utf8Bytes()).encoded())
+            stream.finishWriting()
+        }
+
+        while (try? await connection.acceptStream()) != none { }
+        return open.count
+    }
+
+    let connections = directHandler { options in
+        options.tls = pki.clientOptions()
+        options.maxPushes = pushes
+    }
+
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)"
+    expect(try await client.send(http3Request(.get, "\(url)/")).body.text() == "fine")
+    for id in 0..<pushes {
+        expect(try await client.send(http3Request(.get, "\(url)/\(id)")).body.text() == "pushed \(id)")
+    }
+
+    connections.closeConnections()
+    expect(await server.value == pushes)
+    await listener.close()
+}
+
+fn joined(_ first: U8[], _ rest: U8[]) -> U8[] {
+    var bytes = first
+    bytes.append(contentsOf: rest)
     return bytes
 }

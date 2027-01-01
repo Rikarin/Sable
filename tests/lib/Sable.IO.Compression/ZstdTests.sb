@@ -937,3 +937,46 @@ fn aFrameIsNoLongerThanItsWindowAllows(_ log: Int) throws {
     let most = Zstd.maxCompressedLength(300_000, windowLog: log)
     expect(most - Zstd.compress(noise(300_000, seed: 9), windowLog: log).count <= 12, "at most \(most)")
 }
+
+@test(arguments: [-5, 1, 2, 3, 4, 5, 6, 9, 13, 16, 19])
+fn anOffsetOfADictionaryIsNotUsedPastTheWindow(_ level: Int) throws {
+    // A dictionary whose stored offsets, 1, 4 and 8, are made larger than the
+    // window there is.
+    var raw = Zstd.trainDictionary((0..<400).map { noise(300, seed: U64($0) + 1) }, size: 30_000)
+    let stored = require(raw.firstRange(of: [1, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0]))
+    for (i, offset) in [20_000, 20_001, 20_002].enumerated() {
+        raw[stored.lowerBound + 4 * i] = U8(offset & 255)
+        raw[stored.lowerBound + 4 * i + 1] = U8(offset >> 8)
+    }
+
+    let dictionary = try ZstdDictionary(raw)
+    let content = raw[stored.upperBound...].toArray()
+    fn packed(_ source: U8[]) throws -> U8[] {
+        let encoder = ZstdEncoder(level: level, dictionary: dictionary, windowLog: 10)
+        var bytes = ByteBuffer()
+        encoder.compress(source, into: &bytes)
+        encoder.finish(into: &bytes)
+        expect((try Zstd.decompress(bytes.bytes, dictionary: dictionary)) == source)
+        return bytes.takeBytes()
+    }
+
+    // What an offset leads to, 20,000 back: in the dictionary, from 6000 on;
+    // in the frame, from 40,000 on. The window is 1 KiB, so neither may be
+    // copied, and nothing else repeats.
+    var source = noise(60_000, seed: 5)
+    let plain = (try packed(source)).count
+    for i in 0..<600 {
+        source[6000 + i] = content[content.count + 6000 - 20_000 + i]
+        source[40_000 + i] = source[20_000 + i]
+    }
+
+    let past = (try packed(source)).count
+    expect(past >= plain, "\(past) bytes, and \(plain) where nothing repeats")
+    // Within the first window it may be, and is.
+    for i in 0..<600 {
+        source[200 + i] = content[content.count + 200 - 20_000 + i]
+    }
+
+    let within = (try packed(source)).count
+    expect(within < plain - 500, "\(within) bytes, and \(plain) where nothing repeats")
+}

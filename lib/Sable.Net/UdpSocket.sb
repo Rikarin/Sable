@@ -79,12 +79,12 @@ public final class UdpSocket {
     /// more than one holds (65,507 bytes at most over IPv4, and fewer where
     /// a network's links are asked not to break them up).
     public fn send(_ bytes: U8[:], to address: SocketAddress) async throws(IoError) {
-        _ = try await send(bytes, address.familyNumber, address, 0)
+        try await sendDatagram(handle, bytes, address.familyNumber, address) { "\(address)" }
     }
 
     /// The bytes sent to the address it is connected to, as one datagram.
     public fn send(_ bytes: U8[:]) async throws(IoError) {
-        _ = try await send(bytes, 0, localAddress, 0)
+        try await sendDatagram(handle, bytes, 0, localAddress) { "the socket" }
     }
 
     /// The bytes sent to the address as datagrams of 'segmentSize' bytes
@@ -109,7 +109,7 @@ public final class UdpSocket {
         }
 
         if !segmentsRefused.load() {
-            if try await send(bytes, address.familyNumber, address, segmentSize) {
+            if try await sendAsOne(bytes, address, segmentSize) {
                 return
             }
 
@@ -151,46 +151,28 @@ public final class UdpSocket {
 
                 next += sent
                 times = 0
-            } else if !(try await waitToSend(&times)) {
+            } else if !(try await waitToSend(handle, &times)) {
                 throw socketError("\(address)")
             }
         }
     }
 
-    // After a send that did not go, a wait until it may be tried again:
-    // for room, a while longer each time, or for the socket. False if it
-    // failed for good, the error the last call's.
-    fn waitToSend(_ times: inout Int) async throws(IoError) -> Bool {
-        if isOutOfRoom() && times < 100 {
-            try await waitForRoom(times < 4 ? times : 4)
-            times += 1
-            return true
-        }
-
-        if Runtime.socketStatus() == 2 {
-            return false
-        }
-
-        try await waitForHandle(handle, writable: true, of: "the socket")
-        return true
-    }
-
-    // Of family 0, the address is no matter. False if the system cannot
-    // send datagrams of a segment size as one buffer.
-    fn send(_ bytes: U8[:], _ family: Int, _ address: SocketAddress, _ segment: Int) async throws(IoError) -> Bool {
+    // Datagrams of the segment size sent in one call: false if the system
+    // will not have them so.
+    fn sendAsOne(_ bytes: U8[:], _ address: SocketAddress, _ segment: Int) async throws(IoError) -> Bool {
         var times = 0
         while true {
-            _ = Runtime.sendDatagram(handle, bytes, family, address.highBits, address.lowBits, address.scopeNumber, address.port, "", segment)
+            _ = Runtime.sendDatagram(handle, bytes, address.familyNumber, address.highBits, address.lowBits, address.scopeNumber, address.port, "", segment)
             if Runtime.socketStatus() == 0 {
                 return true
             }
 
-            if !(try await waitToSend(&times)) {
-                if segment > 0 && Runtime.socketError() == 10 {
+            if !(try await waitToSend(handle, &times)) {
+                if Runtime.socketError() == 10 {
                     return false
                 }
 
-                throw socketError(family == 0 ? "the socket" : "\(address)")
+                throw socketError("\(address)")
             }
         }
     }

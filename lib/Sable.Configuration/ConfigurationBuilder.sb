@@ -41,6 +41,29 @@ public struct ConfigurationBuilder {
         providers.append(provider)
     }
 
+    /// The values in another configuration's section added, by their keys
+    /// after its path, as they are at each load: .NET's `AddConfiguration`.
+    /// A change of the other, as it is reloaded, reloads this one. What the
+    /// other's `debugView` hides, this one's does.
+    ///
+    /// ```sable
+    /// let memory = MemoryConfigurationProvider(["Plugins:Maps:Zoom": "4", "Plugins:Maps:Tiles": "osm"])
+    /// var host = ConfigurationBuilder()
+    /// host.add(memory)
+    /// let program = try! await host.build()
+    /// var builder = ConfigurationBuilder()
+    /// builder.add(program.section("Plugins:Maps"))
+    /// builder.addValues(["Tiles": "test"])
+    /// let configuration = try! await builder.build()
+    /// assert(configuration.value("Zoom") == "4" && configuration.value("Tiles") == "test")
+    /// memory.set("Plugins:Maps:Zoom", "7")
+    /// try! await program.reload()
+    /// assert(configuration.value("Zoom") == "7")
+    /// ```
+    public mutating fn add(_ section: ConfigurationSection) {
+        add(SectionConfigurationProvider(section))
+    }
+
     /// A file added (`FileConfigurationProvider`): TOML, JSON, YAML, INI,
     /// XML or `.env`, as its name says (`ConfigurationFormat.of`), unless the
     /// format is given; `build` throws where neither says. With
@@ -98,6 +121,28 @@ public struct ConfigurationBuilder {
     /// this throws.
     public fn build() async throws(ConfigurationError) -> Configuration {
         let based = providers.map { based($0) }.toArray()
-        return Configuration(based, try await Configuration.load(based))
+        let others = based.compactMap { ($0 as? SectionConfigurationProvider)?.section.configuration }.map { ($0, $0.version) }.toArray()
+        let configuration = Configuration(based, try await Configuration.load(based))
+        for (other, version) in others {
+            await configuration.follow(other, since: version)
+        }
+
+        return configuration
+    }
+}
+
+// Another configuration's section, as a provider: each of its values is told
+// of as its own provider's.
+struct SectionConfigurationProvider: ConfigurationProvider {
+    let section: ConfigurationSection
+
+    init(_ section: ConfigurationSection) {
+        self.section = section
+    }
+
+    var name: String => section.path.isEmpty ? "configuration" : "configuration " + section.path
+
+    fn load() async throws(ConfigurationError) -> ConfigurationValues {
+        return section.values
     }
 }

@@ -420,3 +420,82 @@ fn anotherFormatsCaseIsCasedAsDeclared() {
     expect((try? Json.decode(Weekday.self, from: "\"monday\"")) == none)
     assertEqual(try! Json.decode(Mode.self, from: "\"Fast\""), .Fast)
 }
+
+// ---- Keys that nothing reads (#5576) --------------------------------------------
+
+@derive(Serializable)
+struct Paging {
+    @serialize(defaulted)
+    var page: Int = 1
+}
+
+@derive(Serializable)
+union Shelf {
+    Memory
+    Disk(path: String)
+}
+
+@derive(Serializable)
+@serialize(untagged)
+union Target {
+    Host(host: String, port: Int)
+    Path(path: String)
+}
+
+@derive(Serializable)
+struct Shop {
+    var name: String
+
+    @serialize(defaulted)
+    var pools: Pool[] = []
+
+    @serialize(defaulted)
+    var byRegion: [String: Pool] = [:]
+
+    var store: Shelf?
+    var target: Target?
+
+    @serialize(flatten)
+    var paging: Paging
+
+    @serialize(rename: "0")
+    var first: String?
+}
+
+let knownShop: [String: String] = [
+    "NAME": "a", "pools:0:SIZE": "1", "Pools:1:size": "2", "pools:1:hosts:0": "h", "byregion:eu:Size": "3",
+    "Store:disk:PATH": "/", "target:path": "/", "Page": "2",
+]
+
+@test
+async fn keysThatAreReadAreKnownHoweverCased() throws {
+    let shop = try (await built([knownShop])).bind(Shop.self, rejectUnknownMembers: true)
+    expect(shop.pools.count == 2 && shop.paging.page == 2 && shop.byRegion["eu"]!.size == 3)
+    let empty = await built([["Name": "", "Pools": "", "Store": "", "ByRegion": "", "0": "x"]])
+    assertEqual(try empty.bind(Shop.self, rejectUnknownMembers: true).first, "x")
+    // One that is not there has no key at all.
+    expect(try (await built([])).section("None").bind([String: Int].self, rejectUnknownMembers: true).isEmpty)
+}
+
+@test(arguments: [
+    ("Nmae", "$: 'Nmae' is not a member of the type"),
+    ("Pools:1:Idel", "pools:1: 'Idel' is not a member of the type"),
+    ("ByRegion:eu:hosts:0:x", "byregion:eu:hosts:0: expected a string, found a section"),
+    ("byRegion:eu:Sise", "byregion:eu: 'Sise' is not a member of the type"),
+    ("Store:Disk:Size", "Store:disk: 'Size' is not a member of the type"),
+    ("Target:Hots", "target: 'Hots' is not a member of the type"),
+    ("Target:Port", "target: 'Port' is not a member of the type"),
+    ("7", "$: '7' is not a member of the type"),
+])
+async fn aKeyNoFieldReadsIsRefused(_ key: String, _ why: String) {
+    let configuration = await built([knownShop, [key: "1"]])
+    let error = expectThrows(SerializeError.self) { _ = try configuration.bind(Shop.self, rejectUnknownMembers: true) }
+    assertEqual(error?.description(), why)
+}
+
+@test
+async fn aSectionOfPositionsAloneHasUnknownKeysToo() throws {
+    let configuration = await built([["P:0": "1"]])
+    expect(try configuration.section("P").bind(Paging.self).page == 1)
+    expectThrows(saying: "P: '0' is not a member of the type") { _ = try configuration.section("P").bind(Paging.self, rejectUnknownMembers: true) }
+}

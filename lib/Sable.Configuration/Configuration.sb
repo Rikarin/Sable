@@ -64,10 +64,25 @@ public final class Configuration: Sendable {
     /// The sections at the root, in order.
     public var children: ConfigurationSection[] => section("").children
 
+    /// Every value it holds, by its key, in order: .NET's `AsEnumerable`.
+    ///
+    /// ```sable
+    /// var builder = ConfigurationBuilder()
+    /// builder.addValues(["Http:Port": "80", "Name": "shop"])
+    /// builder.addValues(["Http:Port": "8080"])
+    /// let values = (try! await builder.build()).values
+    /// for key in values.keys {
+    ///     print("\(key) = \(values.value(key)!)")
+    /// }
+    ///
+    /// assert(values.count == 2 && values.value("Http:Port") == "8080")
+    /// ```
+    public var values: ConfigurationValues => section("").values
+
     /// The whole of it as a value of the type, as `ConfigurationSection.bind`
     /// makes one.
-    public fn bind<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T {
-        return try section("").bind(type)
+    public fn bind<T: Serializable>(_ type: T.Type, rejectUnknownMembers: Bool = false) throws(SerializeError) -> T {
+        return try section("").bind(type, rejectUnknownMembers: rejectUnknownMembers)
     }
 
     /// How many times what it holds has changed: 0 as it was built.
@@ -174,6 +189,24 @@ public final class Configuration: Sendable {
     // The listener added: run after each change, until it says it is gone.
     fn listen(_ listener: ConfigurationListener) {
         listeners.withLock { $0.add(listener) }
+    }
+
+    // Reloaded as the other, whose values it has, changes, while it is held.
+    // What of that is refused, `refusal` has.
+    fn follow(_ other: Configuration, since version: Int) async {
+        other.listen(ConfigurationListener(tell: [weak self] {
+            guard let held = self else {
+                return false
+            }
+
+            try? await held.reload()
+            return true
+        }, held: [weak self] { self != none }))
+
+        // One that came before it listened.
+        if other.version != version {
+            try? await reload()
+        }
     }
 
     fn tellListeners() async {
@@ -393,7 +426,7 @@ struct ConfigurationSnapshot: Sendable {
         var sources: [String: Int] = [:]
         for (i, values) in loaded.enumerated() {
             for (folded, entry) in values.entries {
-                merged.set(entry.0, entry.1)
+                merged.set(entry.0, entry.1, from: values.origins[folded])
                 sources[folded] = i
             }
         }

@@ -7774,7 +7774,9 @@ into a `Configuration`.
   program, its arguments read by Sable.CommandLine's `ArgumentToken`; a
   directory with a file for each key (`addKeyPerFile`), as Docker and
   Kubernetes mount secrets;
-  memory; and `UserSecrets`, a JSON file under the user's settings
+  memory; another configuration's section (`add`), which reloads this one as
+  it changes, and whose hidden values stay hidden here; and `UserSecrets`,
+  a JSON file under the user's settings
   folder (`KnownFolder.Config`), outside any repository. A package's
   provider — a cloud secret store — is a conformance of its own.
 - **Binding.** `ConfigurationSection.bind` is `T.decode` from a
@@ -7783,7 +7785,10 @@ into a `Configuration`.
   number or a Bool is parsed from text, and an error names the key, and shows the value where
   the view does ("Seeing it"). A field with no key
   keeps its initial value where it is `@serialize(defaulted)`, as for any
-  format. No reflection.
+  format. A key that no field reads is let be, or refused
+  (`rejectUnknownMembers`, of `bind`, `OptionsMonitor.bind` and
+  `ServiceCollection.configure`), as the formats' options have it. No
+  reflection.
 - **Versions.** The values are an immutable tree, replaced as a whole when
   `reload` finds a provider's values changed; `changes` gives the versions
   (a `Watch`; a reload that gives the same values is none, though
@@ -7803,7 +7808,8 @@ into a `Configuration`.
   its `Options<T>`, keyed by the options' name, the monitor as a singleton
   that is waited for: the provider's build — a host's — fails on options
   that do not bind or pass, as .NET's `ValidateOnStart` has it.
-- **Seeing it.** `debugView` lists every key with its value and the
+- **Seeing it.** `values` are a section's, by their keys in it.
+  `debugView` lists every key with its value and the
   provider it came from; a key that looks secret or is in a section that
   does, a value that may hold a secret whatever its key (a connection string
   with a password, a URL with a user), or a provider's that are all secrets,

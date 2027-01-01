@@ -10,6 +10,9 @@ module UserManagerTests
 import Sable.Concurrency
 import Sable.Crypto
 import Sable.Security
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -826,4 +829,84 @@ async fn theOptionsAreGivenAsTheyAreMade() throws {
     expect(!(try await defaults.singleUses.isTaken("key", at: start)))
     _ = try await defaults.singleUses.take("other", of: "ada", until: start.adding(.minutes(1)), at: start)
     expect(!(try await IdentityOptions().singleUses.isTaken("other", at: start)))
+}
+
+// ---- Kept as text --------------------------------------------------------------------------
+
+// A user of everything a user has.
+fn fullUser() -> User {
+    var user = User(id: "u1", userName: "José \"ada\"", email: "ada@example.com")
+    user.emailConfirmed = true
+    user.phoneNumber = "+15555550100"
+    user.phoneNumberConfirmed = true
+    user.passwordHash = PasswordHasher.pbkdf2Sha256(iterations: 100).hash(password: "correct horse")
+    user.twoFactorEnabled = true
+    user.authenticatorKey = "JBSWY3DPEHPK3PXP"
+    user.authenticatorTimeStep = 57_000_000
+    user.recoveryCodes = ["$pbkdf2-sha256$1", "$pbkdf2-sha256$2"]
+    user.lockoutEnabled = false
+    user.lockoutEnd = start.adding(.nanoseconds(1))
+    user.accessFailedCount = 3
+    user.claims = [Claim(.birthdate, "1815-12-10"), Claim("level", "7", valueType: .integer, issuer: "https://a", originalIssuer: "https://b", properties: ["k": "v"])]
+    user.roles = ["Admin", "Writer"]
+    let keys: (U8[], UtcDateTime?)[] = [([0, 1, 255], start), ([2], none)]
+    for (id, used) in keys {
+        user.passkeys.append(Passkey {
+            credentialId: id,
+            publicKey: [0xA5, 1, 2],
+            algorithm: -7,
+            signCount: 9,
+            aaguid: U8[](repeating: 0xAA, count: 16),
+            transports: ["internal", "hybrid"],
+            isBackupEligible: true,
+            isBackedUp: used != none,
+            isUserVerified: true,
+            attestationFormat: "packed",
+            createdAt: start,
+            lastUsedAt: used,
+            name: used == none ? none : "Phone",
+        })
+    }
+
+    return user
+}
+
+/// What a store writes of a user is read again the same.
+@test
+fn aUserOrARoleKeptAsTextIsReadAgainTheSame() throws {
+    let user = fullUser()
+    let text = try Json.encode(user)
+    expect(try Json.decode(User.self, from: text) == user)
+    expect(text.contains("\"credentialId\":\"AAH/\""), text)
+    expect(try Cbor.decode(User.self, from: Cbor.encode(user)) == user)
+    let bare = User(userName: "bob")
+    expect(try Json.decode(User.self, from: Json.encode(bare)) == bare)
+    var role = Role(name: "Admin")
+    role.claims = [Claim("permission", "users.delete")]
+    role.formerNames = ["ROOT"]
+    role.isBeingDeleted = true
+    expect(try Json.decode(Role.self, from: Json.encode(role)) == role)
+}
+
+/// A text that lost a field is refused, and not read as a user held to less:
+/// one of no second factor, or of a code not yet used.
+@test
+fn aTextOfAUserThatLostAFieldIsRefused() throws {
+    let value = try JsonValue.parse(Json.encode(fullUser()))
+    let mayLack = ["email", "phoneNumber", "passwordHash", "authenticatorKey", "lockoutEnd"]
+    for name in value.keys {
+        let kept = JsonValue.Object(members: value.members!.filter { $0.key != name }).text()
+        let read = try? Json.decode(User.self, from: kept)
+        expect((read != none) == mayLack.contains(name), name)
+        if let read {
+            // What is left is a user who can do no more by it.
+            expect(read.twoFactorEnabled && (name != "passwordHash" || !read.hasPassword), name)
+        }
+    }
+
+    let role = try JsonValue.parse(Json.encode(Role(name: "r")))
+    for name in role.keys {
+        let kept = JsonValue.Object(members: role.members!.filter { $0.key != name }).text()
+        expect((try? Json.decode(Role.self, from: kept)) == none, name)
+    }
 }

@@ -1,6 +1,7 @@
 module Sable.Security
 
 import Sable.Concurrency
+import Sable.Serialize.Json
 
 /// Where a `UserManager` keeps its users: ASP.NET Core Identity's
 /// `IUserStore` and the stores beside it, one protocol. A database's is a
@@ -37,6 +38,73 @@ import Sable.Concurrency
 /// try! await store.create(User(id: "u1", userName: "ada"))
 /// assert(try! await store.findByName("ADA")?.id == "u1")
 /// assert(try! await store.findById("u2") == none)
+/// ```
+///
+/// A store that keeps each user as JSON, in a dictionary here and in a
+/// database's column as well: what it saves is the whole user, the password's
+/// hash and the authenticator's key with it, so it is kept as a password file
+/// is.
+///
+/// ```sable
+/// @immutable
+/// final class JsonUserStore: UserStore {
+///     let texts: Mutex<[String: String]> = Mutex([:])
+///
+///     fn all() -> User[] => texts.withLock { $0.values.map { JsonUserStore.read($0) } }
+///
+///     static fn read(_ text: String) -> User => try! Json.decode(User.self, from: text)
+///
+///     async fn create(_ user: User) throws(IdentityError) {
+///         try texts.withLock { (texts: inout [String: String]) throws(IdentityError) in
+///             for other in texts.values.map({ JsonUserStore.read($0) }) {
+///                 if other.id == user.id || other.normalizedUserName == user.normalizedUserName {
+///                     throw .DuplicateUserName(userName: user.userName)
+///                 }
+///             }
+///
+///             texts[user.id] = try! Json.encode(user)
+///         }
+///     }
+///
+///     async fn update(_ user: User, expectedStamp: String) throws(IdentityError) {
+///         try texts.withLock { (texts: inout [String: String]) throws(IdentityError) in
+///             guard let text = texts[user.id], JsonUserStore.read(text).concurrencyStamp == expectedStamp else {
+///                 throw .ConcurrencyFailure
+///             }
+///
+///             texts[user.id] = try! Json.encode(user)
+///         }
+///     }
+///
+///     async fn delete(id: String) throws(IdentityError) {
+///         texts.withLock { (texts: inout [String: String]) in texts.remove(id) }
+///     }
+///
+///     async fn findById(_ id: String) throws(IdentityError) -> User? {
+///         return texts.withLock { $0[id] }.map { JsonUserStore.read($0) }
+///     }
+///
+///     async fn findByName(_ normalized: String) throws(IdentityError) -> User? {
+///         return all().first { $0.normalizedUserName == normalized }
+///     }
+///
+///     async fn findByEmail(_ normalized: String) throws(IdentityError) -> User? {
+///         return all().first { $0.normalizedEmail == normalized }
+///     }
+///
+///     async fn findByPasskey(_ credentialId: U8[]) throws(IdentityError) -> User? {
+///         return all().first { $0.passkey(credentialId) != none }
+///     }
+///
+///     async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
+///         return all().filter { $0.isInRole(normalized) }
+///     }
+/// }
+///
+/// let users = UserManager(store: JsonUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+/// let ada = try! await users.create(userName: "ada", password: "correct horse")
+/// assert(try! await users.findById(ada.id) == ada)
+/// assert(try! await users.signIn("ada", password: "correct horse").succeeded)
 /// ```
 public protocol UserStore: Sendable {
     /// Adds the user. Throws if a user of its id, name, or address where

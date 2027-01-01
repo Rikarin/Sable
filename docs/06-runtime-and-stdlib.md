@@ -4114,7 +4114,8 @@ Quality 11 takes as long as the reference's, 10 two thirds.
   authentication code is checked over all of an entry's encrypted bytes, those
   its decompressor ends before too; AE-1's CRC is checked, AE-2's is none.
 - **7z** is read: LZMA, LZMA2, PPMd, deflate, Deflate64, bzip2 and stored, after the
-  branch filters (x86's BCJ and BCJ2, ARM's, ARM Thumb's, ARM64's, PowerPC's,
+  branch filters (x86's BCJ and BCJ2, ARM's, ARM Thumb's, ARM64's, IA-64's,
+  PowerPC's, RISC-V's,
   SPARC's) and delta, headers so too. An archive encrypted with a password is
   refused (`IoError.Unsupported`), and 7z is not written.
 - Not there: archives in parts, zip's PPMd and older methods, and zlib-wrapped or

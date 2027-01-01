@@ -10,6 +10,7 @@ using System.Numerics.Tensors;
 // IndexOfMax, max-axis TensorPrimitives' Max of each row and the best so far and
 // a loop for the places, sum-axis a loop of each column, and gathered a copy of each row's span.
 [Benchmark("library/tensor-matmul", "matmul")]
+[Benchmark("library/tensor-matmul", "matmul-large")]
 [Benchmark("library/tensor-matmul", "broadcast")]
 [Benchmark("library/tensor-matmul", "broadcast-tensor")]
 [Benchmark("library/tensor-matmul", "stack")]
@@ -21,6 +22,7 @@ static class LibraryTensorMatmul {
     public static Func<string> Setup(string name) =>
         name switch {
             "matmul" => Product(512),
+            "matmul-large" => Product(1024),
             "broadcast" => Broadcast(),
             "stack" => Stack(),
             "max" => Greatest(),

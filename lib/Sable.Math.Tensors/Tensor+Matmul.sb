@@ -4,7 +4,8 @@ module Sable.Math.Tensors
 // taken as a row or a column and its dimension dropped after; and stacks of
 // matrices, their leading dimensions broadcast together. F32 and F64 matrices
 // are multiplied by a kernel of vectors, a tile of 4 rows by a vector's width
-// of columns kept in registers; any other number type element by element.
+// of columns kept in registers, and of matrices past a size packed in blocks
+// that the caches hold; any other number type element by element.
 // Two column-major matrices give a column-major product, of their elements as
 // they lie: the product of the transposes the other way round.
 
@@ -223,7 +224,8 @@ fn multipliedF64(_ a: F64[:], _ b: F64[:], _ m: Int, _ k: Int, _ n: Int, _ c: in
 /// row of B, added in as one fused multiply-add. What is left of the rows or
 /// the columns goes a row or an element at a time. Into c's zeros, from an
 /// offset on.
-fn multipliedByVectors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int, _ c: inout T[], _ start: Int, _ _zero: SIMD<T, N>) {
+@inline(always)
+fn multipliedByVectors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int, _ c: inout T[], _ start: Int, _ zero: SIMD<T, N>) {
     if m == 0 || n == 0 || k == 0 {
         return
     }
@@ -233,6 +235,11 @@ fn multipliedByVectors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _
     }
 
     let size = MemoryLayout<T>.stride
+    if m >= 16 && n >= N && (k * n * size > unpackedBytes || m * k * size > unpackedBytes) {
+        multipliedInBlocks(a, b, m, k, n, &c, start, zero)
+        return
+    }
+
     let wide = n - n % N
     a.withPointer { left in
         b.withPointer { right in
@@ -306,4 +313,182 @@ fn multipliedByVectors<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _
             }
         }
     }
+}
+
+/// How many bytes either matrix of a product may take, and the product be made
+/// of the two as they lie. Past it a tile's columns are read from afar, a page
+/// a row, again for each four rows.
+const unpackedBytes = 1 << 20
+
+/// The sizes of a block: how many columns of A (rows of B) a tile is added up
+/// over at a time, so that N columns of them stay in the first cache; how many
+/// rows of A, a multiple of a tile's, so that those stay in the second; and how
+/// many columns of B, a multiple of every N, so that those stay in the third.
+const blockDepth = 256
+const blockRows = 132
+const blockColumns = 4096
+
+/// How many rows a tile of a block has: with two registers a row, as many as a
+/// processor of sixteen has room for.
+const tileRows = 6
+
+/// What 'multipliedByVectors' gives, to the bit, a block at a time: the rows of
+/// B in the block packed N columns after N columns, and A's columns six rows
+/// after six rows, so that a tile reads both one after another. Each element
+/// of C is the same sum in the same order: a tile goes on from what the blocks
+/// before gave.
+@inline(always)
+fn multipliedInBlocks<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: T[:], _ b: T[:], _ m: Int, _ k: Int, _ n: Int, _ c: inout T[], _ start: Int, _ _zero: SIMD<T, N>) {
+    let size = MemoryLayout<T>.stride
+    let depth = k < blockDepth ? k : blockDepth
+    let across = n < blockColumns ? (n + N - 1) / N * N : blockColumns
+    let down = m < blockRows ? (m + tileRows - 1) / tileRows * tileRows : blockRows
+    // B's block, A's block, and a tile that is not whole.
+    var packed: T[] = []
+    packed.append(holes: depth * across + depth * down + tileRows * N)
+    a.withPointer { left in
+        b.withPointer { right in
+            c.withMutablePointer { target in
+                packed.withMutablePointer { room in
+                    unsafe {
+                        let right = right.address
+                        let left = left.address
+                        let target = target.address &+ start &* size
+                        let bBlock = room.address
+                        let aBlock = bBlock &+ depth &* across &* size
+                        let edge = aBlock &+ depth &* down &* size
+                        for fromColumn in stride(from: 0, to: n, by: blockColumns) {
+                            let columns = n - fromColumn < blockColumns ? n - fromColumn : blockColumns
+                            for from in stride(from: 0, to: k, by: blockDepth) {
+                                let terms = k - from < blockDepth ? k - from : blockDepth
+                                packColumns(right &+ (from &* n &+ fromColumn) &* size, n, terms, columns, into: bBlock, SIMD<T, N>())
+                                for fromRow in stride(from: 0, to: m, by: blockRows) {
+                                    let rows = m - fromRow < blockRows ? m - fromRow : blockRows
+                                    packRows(left &+ (fromRow &* k &+ from) &* size, k, rows, terms, into: aBlock, T.zero)
+                                    var j = 0
+                                    while j < columns {
+                                        let y = bBlock &+ j &* terms &* size
+                                        var i = 0
+                                        while i < rows {
+                                            let x = aBlock &+ i &* terms &* size
+                                            let to = target &+ ((fromRow &+ i) &* n &+ fromColumn &+ j) &* size
+                                            if i + tileRows <= rows && j + N <= columns {
+                                                addTile(x, y, terms, to, n, SIMD<T, N>())
+                                            } else {
+                                                // Made whole beside C, and what there is of it
+                                                // put back.
+                                                let high = rows - i < tileRows ? rows - i : tileRows
+                                                let wide = columns - j < N ? columns - j : N
+                                                copyTile(to, n, edge, N, high, wide, T.zero)
+                                                addTile(x, y, terms, edge, N, SIMD<T, N>())
+                                                copyTile(edge, N, to, n, high, wide, T.zero)
+                                            }
+
+                                            i = i &+ tileRows
+                                        }
+
+                                        j = j &+ N
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// B's rows at an address, 'step' elements apart, packed N columns after N
+/// columns, each N a row after another; the last N filled up with zeros.
+@inline(always)
+unsafe fn packColumns<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ from: Int, _ step: Int, _ rows: Int, _ columns: Int, into place: Int, _ _zero: SIMD<T, N>) {
+    let size = MemoryLayout<T>.stride
+    var to = place
+    var j = 0
+    while j < columns {
+        let wide = columns - j < N ? columns - j : N
+        var row = from &+ j &* size
+        for _ in 0..<rows {
+            if wide == N {
+                RawPtr<U8>(address: to).storeBytes(of: RawPtr<U8>(address: row).load(as: SIMD<T, N>.self))
+            } else {
+                for column in 0..<N {
+                    RawPtr<T>(address: to &+ column &* size).initialize(to: column < wide ? RawPtr<T>(address: row &+ column &* size).load() : T.zero)
+                }
+            }
+
+            to = to &+ N &* size
+            row = row &+ step &* size
+        }
+
+        j = j &+ N
+    }
+}
+
+/// A's rows at an address, 'step' elements apart, packed six rows after six rows,
+/// each six a column after another; the last six filled up with zeros.
+@inline(always)
+unsafe fn packRows<T: SIMDScalar & BinaryFloatingPoint>(_ from: Int, _ step: Int, _ rows: Int, _ columns: Int, into place: Int, _ zero: T) {
+    let size = MemoryLayout<T>.stride
+    var i = 0
+    while i < rows {
+        for lane in 0..<tileRows {
+            let row = from &+ (i &+ lane) &* step &* size
+            let to = place &+ (i &* columns &+ lane) &* size
+            let isRow = i + lane < rows
+            var p = 0
+            while p < columns {
+                RawPtr<T>(address: to &+ tileRows &* p &* size).initialize(to: isRow ? RawPtr<T>(address: row &+ p &* size).load() : zero)
+                p = p &+ 1
+            }
+        }
+
+        i = i &+ tileRows
+    }
+}
+
+/// A tile's rows, or a part of them, from one place to another.
+@inline(always)
+unsafe fn copyTile<T: SIMDScalar & BinaryFloatingPoint>(_ from: Int, _ fromStep: Int, _ to: Int, _ toStep: Int, _ rows: Int, _ columns: Int, _ _zero: T) {
+    let size = MemoryLayout<T>.stride
+    for i in 0..<rows {
+        for j in 0..<columns {
+            RawPtr<T>(address: to &+ (i &* toStep &+ j) &* size).initialize(to: RawPtr<T>(address: from &+ (i &* fromStep &+ j) &* size).load())
+        }
+    }
+}
+
+/// Six rows by N columns of C, the products of so many terms added to them, of a
+/// packed six rows of A and N columns of B.
+@inline(always)
+unsafe fn addTile<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: Int, _ b: Int, _ terms: Int, _ to: Int, _ step: Int, _ _zero: SIMD<T, N>) {
+    let size = MemoryLayout<T>.stride
+    let apart = step &* size
+    var c0 = RawPtr<U8>(address: to).load(as: SIMD<T, N>.self)
+    var c1 = RawPtr<U8>(address: to &+ apart).load(as: SIMD<T, N>.self)
+    var c2 = RawPtr<U8>(address: to &+ 2 &* apart).load(as: SIMD<T, N>.self)
+    var c3 = RawPtr<U8>(address: to &+ 3 &* apart).load(as: SIMD<T, N>.self)
+    var c4 = RawPtr<U8>(address: to &+ 4 &* apart).load(as: SIMD<T, N>.self)
+    var c5 = RawPtr<U8>(address: to &+ 5 &* apart).load(as: SIMD<T, N>.self)
+    var x = a
+    var y = b
+    for _ in 0..<terms {
+        let row = RawPtr<U8>(address: y).load(as: SIMD<T, N>.self)
+        c0 = SIMD<T, N>(repeating: RawPtr<T>(address: x).load()).fusedMultiplyAdd(row, c0)
+        c1 = SIMD<T, N>(repeating: RawPtr<T>(address: x &+ size).load()).fusedMultiplyAdd(row, c1)
+        c2 = SIMD<T, N>(repeating: RawPtr<T>(address: x &+ 2 &* size).load()).fusedMultiplyAdd(row, c2)
+        c3 = SIMD<T, N>(repeating: RawPtr<T>(address: x &+ 3 &* size).load()).fusedMultiplyAdd(row, c3)
+        c4 = SIMD<T, N>(repeating: RawPtr<T>(address: x &+ 4 &* size).load()).fusedMultiplyAdd(row, c4)
+        c5 = SIMD<T, N>(repeating: RawPtr<T>(address: x &+ 5 &* size).load()).fusedMultiplyAdd(row, c5)
+        x = x &+ tileRows &* size
+        y = y &+ N &* size
+    }
+
+    RawPtr<U8>(address: to).storeBytes(of: c0)
+    RawPtr<U8>(address: to &+ apart).storeBytes(of: c1)
+    RawPtr<U8>(address: to &+ 2 &* apart).storeBytes(of: c2)
+    RawPtr<U8>(address: to &+ 3 &* apart).storeBytes(of: c3)
+    RawPtr<U8>(address: to &+ 4 &* apart).storeBytes(of: c4)
+    RawPtr<U8>(address: to &+ 5 &* apart).storeBytes(of: c5)
 }

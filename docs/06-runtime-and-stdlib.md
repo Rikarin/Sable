@@ -4458,7 +4458,9 @@ A `Tensor` owns its elements and is a value, copied on write.
   (`benchmarks/library/tensor-matmul`, Apple M1 Max); on an Intel Raptor
   Lake (AVX2, Windows) 2.7 ms, the kernel being `@vectorized`: x86-64's
   baseline has no fused multiply-add, and calls libm's `fmaf` a lane at a
-  time (170 to 300 ms, `SABLE_PORTABLE=1`). OpenBLAS is on neither
+  time (170 to 300 ms, `SABLE_PORTABLE=1`). Where either matrix is more than
+  1 MiB the two are packed in blocks the caches hold, for the same bits:
+  2048 x 2048 takes 216 ms there, 74 times 512 x 512, and 730 ms unpacked. OpenBLAS is on neither
   this machine nor CI's image; CI's NumPy job logs NumPy's matmul of the same
   matrices, which is the OpenBLAS its wheel brings. Other number types
   multiply element by element.

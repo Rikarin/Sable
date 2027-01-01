@@ -317,3 +317,89 @@ fn aTokenForSomeoneIsRefusedWhereNoAudienceIsGiven(_ audience: String) throws {
         expectThrows(JoseError.InvalidClaim(name: "aud", reason: "names none of the audiences accepted")) { _ = try validator.validate(one, clock: clock(0)) }
     }
 }
+
+// A token whose time is past, or yet to come, is taken where its times are
+// not checked, and nothing else of it is let by.
+@test
+fn whereItsLifetimeIsNotCheckedAllElseIs() throws {
+    var validator = hmacValidator()
+    validator.checksLifetime = false
+    validator.issuers = ["me"]
+    validator.audiences = ["web"]
+    validator.type = "JWT"
+    validator.requiredClaims = ["sub"]
+    var good = claims(expiring: 1000)
+    good["nbf"] = .integer(9000)
+    good["iat"] = .integer(9000)
+    good.issuer = "me"
+    good.audiences = ["web"]
+    good.subject = "ann"
+    for now in [0, 5000, 1_000_000] {
+        expect(try validator.validate(token(good), clock: clock(now)).claims.subject == "ann")
+    }
+
+    var timed = validator
+    timed.checksLifetime = true
+    expectThrows(JoseError.Expired) { _ = try timed.validate(token(good), clock: clock(5000)) }
+
+    fn refuses(_ name: String, _ reason: String, _ change: (inout JwtClaims) -> Void) {
+        var bad = good
+        change(&bad)
+        expectThrows(JoseError.InvalidClaim(name: name, reason: reason)) { _ = try validator.validate(token(bad), clock: clock(5000)) }
+    }
+
+    refuses("iss", "is 'you', which is not an issuer trusted") { (c: inout JwtClaims) in c.issuer = "you" }
+    refuses("aud", "names none of the audiences accepted") { (c: inout JwtClaims) in c.audiences = ["api"] }
+    refuses("sub", "is missing") { (c: inout JwtClaims) in c.subject = none }
+    refuses("exp", "is missing") { (c: inout JwtClaims) in c.expiration = none }
+    refuses("exp", "is not a number of seconds") { (c: inout JwtClaims) in c["exp"] = .Text(value: "1") }
+    refuses("nbf", "is not a number of seconds") { (c: inout JwtClaims) in c["nbf"] = .Text(value: "1") }
+    expectThrows(JoseError.InvalidClaim(name: "typ", reason: "is 'at+jwt', not 'JWT'")) { _ = try validator.validate(token(good, header: JoseHeader(type: "at+jwt")), clock: clock(5000)) }
+    expectThrows(JoseError.InvalidSignature) { _ = try validator.validate(token(good, JsonWebKey(.random(byteCount: 32))), clock: clock(5000)) }
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "HS512")) { _ = try validator.validate(token(good, try JsonWebKey.parse(rfc7515Key), .Hs512), clock: clock(5000)) }
+}
+
+@test
+fn aClaimAskedForMustBeThereWhateverItsValue() throws {
+    var validator = hmacValidator()
+    validator.requiredClaims = ["sub", "client_id", "jti"]
+    var partial = claims(expiring: 1600)
+    partial.subject = "ann"
+    partial["jti"] = .Null
+    expectThrows(JoseError.InvalidClaim(name: "client_id", reason: "is missing")) { _ = try validator.validate(token(partial), clock: clock(0)) }
+    partial["client_id"] = .integer(0)
+    expect(try validator.validate(token(partial), clock: clock(0)).claims["client_id"] == .integer(0))
+}
+
+@test
+fn anIssuerIsDecidedOnByAFunction() throws {
+    var validator = hmacValidator()
+    validator.issuers = ["me"]
+    validator.acceptIssuers { (issuer) in issuer.hasPrefix("tenant-") || issuer == "" }
+    fn validates(_ issuer: JsonValue?) -> JoseError? {
+        var named = claims(expiring: 1600)
+        named["iss"] = issuer
+        return expectedError { _ = try validator.validate(token(named), clock: clock(0)) }
+    }
+
+    for issuer in ["me", "tenant-7"] {
+        expect(validates(.Text(value: issuer)) == none, issuer)
+    }
+
+    let refused = JoseError.InvalidClaim(name: "iss", reason: "is 'you', which is not an issuer trusted")
+    expect(validates(.Text(value: "you")) == refused)
+    // One that names none is not asked about, and one that is no text is none.
+    expect(validates(none) == .InvalidClaim(name: "iss", reason: "is '', which is not an issuer trusted"))
+    expect(validates(.integer(7)) == .InvalidClaim(name: "iss", reason: "is not text"))
+    validator.issuers = []
+    expect(validates(.Text(value: "me")) != none && validates(.Text(value: "tenant-7")) == none)
+}
+
+fn expectedError(_ body: () throws(JoseError) -> Void) -> JoseError? {
+    do {
+        try body()
+        return none
+    } catch {
+        return error
+    }
+}

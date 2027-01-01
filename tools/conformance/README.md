@@ -29,7 +29,7 @@ python3 -I tools/conformance/xml/xslt-run.py data/xslt [--only id-prefix] [--sho
 python3 -I tools/conformance/json/fetch.py data/JSONTestSuite
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
-python3 -I -X utf8 tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
+python3 -I tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
 python3 -I tools/conformance/compression/throughput.py [--rounds N] [--codec lz4:1,9] corpus file ...
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images

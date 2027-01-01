@@ -13,7 +13,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, require
 
 FILES = ["objectivec/Tests/golden_message", "objectivec/Tests/golden_packed_fields_message"]
 
@@ -44,10 +44,8 @@ def main():
     parser.add_argument("data", type=pathlib.Path)
     arguments = parser.parse_args()
     tally = Tally()
-    paths = [arguments.data / name for name in FILES if (arguments.data / name).exists()]
-    for name in FILES:
-        if arguments.data / name not in paths:
-            tally.absent("golden", f"{name} not there")
+    paths = [arguments.data / name for name in FILES]
+    require(paths)
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), [str(path.resolve()) for path in paths])
     for path, answer in zip(paths, answers):
         passed = answer.startswith("ok ")
@@ -60,4 +58,5 @@ def main():
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

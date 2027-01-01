@@ -18,6 +18,7 @@ fetched by programs (https://sparse.tamu.edu/interfaces), so this says what it
 is, and does not say that it is a browser. Were that refused too, ask the
 collection's authors, and do not try other names."""
 
+import argparse
 import hashlib
 import http.client
 import os
@@ -67,9 +68,9 @@ def fetch(path, base="https://sparse.tamu.edu/MM/", pause=5):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[1])
+    arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments.add_argument("data", type=pathlib.Path, help="the directory the files go into")
+    data = arguments.parse_args().data
     data.mkdir(parents=True, exist_ok=True)
     for path, (digest, *_) in MATRICES.items():
         group, name = path.split("/")

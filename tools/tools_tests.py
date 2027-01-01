@@ -1735,9 +1735,9 @@ class DataThatIsNotThere(unittest.TestCase):
                     f"<test-case id='{name}'><file-path>f</file-path><scenario operation='standard'><output-file compare='manual'>o</output-file></scenario></test-case>"
                     for name in ("sort_sort08", "other")) + "</test-catalog></s>", encoding="utf-8")
             for path, *arguments in (
-                ("ciphers/run.py", empty), ("crypto/run.py", nowhere), ("csv/run.py", nowhere), ("yaml/run.py", nowhere), ("protobuf/run.py", empty),
-                ("publickey/run.py", empty), ("pqc/run.py", empty), ("json/run.py", nowhere), ("jsonschema/run.py", nowhere),
-                ("drawing/font.py", "check"), ("drawing/font.py", "subsets"), ("drawing/svg.py", nowhere), ("drawing/shape.py", nowhere),
+                ("ciphers/run.py", empty), ("crypto/run.py", nowhere), ("csv/run.py", nowhere), ("yaml/run.py", nowhere),
+                ("publickey/run.py", empty), ("json/run.py", nowhere), ("jsonschema/run.py", nowhere),
+                ("drawing/svg.py", nowhere), ("drawing/shape.py", nowhere),
                 ("websocket/report.py", empty), ("xml/run.py", empty), ("xml/xslt-run.py", empty, "--only", "misspelled"),
             ):
                 with self.subTest(script=path):
@@ -1750,6 +1750,20 @@ class DataThatIsNotThere(unittest.TestCase):
             self.assertEqual(self.run_script("xml/xslt-run.py", empty)[0], 0)
             code, _ = self.run_script("drawing/run.py", "--webp", nowhere)
             self.assertEqual(code, f"no WebP in {nowhere}")
+
+    def test_a_file_the_script_needs_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            there = pathlib.Path(directory, "objectivec", "Tests", "golden_message")
+            there.parent.mkdir(parents=True)
+            there.write_bytes(b"")
+            said, _ = self.run_script("protobuf/run.py", directory)
+            self.assertIn("1 files of the suite are not there", said)
+            self.assertIn("golden_packed_fields_message", said)
+            with mock.patch.dict(sys.modules):
+                said, _ = self.run_script("pqc/run.py", directory, "--only", "slhdsa")
+                self.assertEqual(re.findall(r"[\w-]+(?=\.json)", said), ["SLH-DSA-keyGen-FIPS205", "SLH-DSA-sigGen-FIPS205", "SLH-DSA-sigVer-FIPS205"])
+                said, _ = self.run_script("pqc/run.py", directory)
+            self.assertIn("29 files of the suite are not there", said)
 
     # A silent frame of Layer III, MPEG-1, 128 kbit/s at 44100 Hz.
     FRAME = b"\xff\xfb\x90\x00" + bytes(413)
@@ -2637,7 +2651,14 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
     """A misspelled option started the work, or was a file's name."""
 
     SCRIPTS = ["arabic-pua-tables.py", "brotli-dictionary.py", "float-tables.py", "hyphenation-patterns.py", "idna-tables.py", "language-tag-tables.py",
-               "locale-tables.py", "lsp-bench.py", "shaping-tables.py", "unicode-tables.py", "web-encoding-tables.py", "ziggurat-tables.py"]
+               "locale-tables.py", "lsp-bench.py", "shaping-tables.py", "unicode-tables.py", "web-encoding-tables.py", "ziggurat-tables.py",
+               *(f"conformance/{name}.py" for name in (
+                   "audio/opus_excerpts", "audio/run", "compression/run", "compression/throughput", "drawing/canvas", "drawing/font", "drawing/ico-fixtures",
+                   "drawing/jpeg-fixtures", "drawing/process", "drawing/run", "drawing/shape", "drawing/svg", "drawing/tiff-fixtures", "drawing/webp-fixtures",
+                   "hashing/run", "jose/run", "json/fetch", "net/run", "openapi/fetch", "openapi/run", "pqc/fetch", "sparse/fetch", "sparse/run", "text/codepages",
+                   "text/html", "text/run", "text/scripts", "text/vertical", "text/width", "time/fetch", "webauthn/vectors", "xml/run", "xml/xslt-fetch", "yaml/run"))]
+    # Those that take no argument, or none they must be given.
+    NEEDLESS = {"text/width", "drawing/canvas", "drawing/ico-fixtures", "drawing/jpeg-fixtures", "drawing/process", "drawing/tiff-fixtures", "drawing/webp-fixtures"}
 
     def said(self, script, *arguments):
         done = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(HERE, script), *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120)
@@ -2646,7 +2667,7 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
     def test_each_says_its_usage(self):
         # None of them may come to its work: each has a parser, which is asked first.
         for script in self.SCRIPTS:
-            self.assertIn("argparse.ArgumentParser(", pathlib.Path(HERE, script).read_text(encoding="utf-8"), script)
+            self.assertRegex(pathlib.Path(HERE, script).read_text(encoding="utf-8"), r"argparse\.ArgumentParser\(|\bparser\(__doc__\)", script)
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             for script, (status, out, said) in zip(self.SCRIPTS, pool.map(lambda script: self.said(script, "--nonsense"), self.SCRIPTS)):
                 self.assertEqual((status, out), (2, ""), script)
@@ -2655,9 +2676,23 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
                 self.assertEqual((status, said), (0, ""), script)
                 self.assertTrue(out.startswith("usage: "), script)
 
+    def test_one_told_no_data_says_its_usage(self):
+        needy = [script for script in self.SCRIPTS if script.startswith("conformance/") and script.removeprefix("conformance/").removesuffix(".py") not in self.NEEDLESS]
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for script, (status, out, said) in zip(needy, pool.map(self.said, needy)):
+                self.assertEqual((status, out), (2, ""), script)
+                self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
+
+    def test_an_option_without_its_value_says_the_usage(self):
+        for script, *arguments in (("drawing/run", "--gif"), ("audio/run", "--vorbis", "one"), ("drawing/svg", "tests", "--only"), ("drawing/shape", "data", "--pick"), ("drawing/shape", "data", "--pick", "out")):
+            status, _, said = self.said(f"conformance/{script}.py", *arguments)
+            self.assertEqual(status, 2, script)
+            self.assertIn("error: ", said)
+
     def test_one_imported_does_nothing(self):
-        for script in self.SCRIPTS:
-            load(script)
+        with mock.patch.dict(sys.modules):
+            for script in self.SCRIPTS:
+                load(script)
 
     def test_a_plan_of_no_shards_is_bad_usage(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -2670,6 +2705,173 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
             with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as ended, mock.patch.object(lsp_bench, "generate", side_effect=AssertionError):
                 lsp_bench.main(arguments)
             self.assertEqual(ended.exception.code, 2)
+
+
+class AConformanceScriptsReason(unittest.TestCase):
+    """What a conformance script ends with where something is wrong, which was
+    a traceback, half a reason or none."""
+
+    run_script = DataThatIsNotThere.run_script
+
+    def test_what_fails_is_said_whatever_the_code_page(self):
+        code = (f"import sys; sys.path.insert(0, {os.path.join(HERE, 'conformance')!r}); sys.stdout.reconfigure(encoding='ascii'); import common; "
+                "tally = common.Tally(); tally.check('one', False, '\\u263a'); tally.finish()")
+        done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, timeout=120)
+        self.assertIn("FAIL one: \u263a", done.stdout.decode("utf-8"))
+        self.assertIn("1 failed", done.stdout.decode("utf-8"), done.stderr)
+
+    def test_a_server_that_ends_by_itself_is_quoted(self):
+        for stays, expected in (("", "the server ended with 3 by itself: the port is in use"), ("import time; time.sleep(600)", "")):
+            code = f"import sys; print('one', flush=True); print('the port is in use', file=sys.stderr, flush=True); {stays or 'sys.exit(3)'}"
+            said, server = io.StringIO(), []
+            start = common.process_tree.Program
+
+            def program(*arguments, **options):
+                server.append(start(*arguments, **options))
+                return server[0]
+
+            with contextlib.redirect_stderr(said), mock.patch.object(common.process_tree, "Program", program):
+                with common.serving([sys.executable, "-I", "-c", code], [], says_line=True, tells=True) as line:
+                    self.assertEqual(line, "one")
+                    if not stays:
+                        server[0].wait(timeout=60)
+            self.assertEqual(said.getvalue().strip(), expected)
+
+    def test_why_the_events_were_not_sent_is_one_line(self):
+        clef = load("conformance/clef/run.py")
+        code = "import sys; print('[1]'); print('Seq took 0 of 8', file=sys.stderr); sys.exit(1)"
+        with self.assertRaises(SystemExit) as end:
+            clef.written(sys.executable, "-I", "-c", code)
+        self.assertEqual(end.exception.code, "events.sb ended with 1: Seq took 0 of 8")
+        self.assertEqual(clef.written(sys.executable, "-I", "-c", "print('[1]')"), [[1]])
+
+    def test_a_codec_or_a_level_there_is_none_of_is_bad_usage(self):
+        for given, why in (("snappy:1", "no codec 'snappy'; there are lz4, gzip, zstd, brotli, xz, bzip2"), ("gzip:0", "gzip has no level 0"), ("zstd:0", "zstd has no level 0"), ("xz:six", "levels are numbers")):
+            code, said = self.run_script("compression/throughput.py", "--codec", given, "corpus")
+            self.assertEqual(code, 2)
+            self.assertIn(why, said)
+        throughput, run = load("conformance/compression/throughput.py"), load("conformance/compression/run.py")
+        self.assertIs(throughput.WRITERS, run.WRITERS)
+        self.assertEqual(throughput.WRITERS["zstd"](-5), ["zstd", "-cq", "--fast=5"])
+        self.assertTrue(throughput.has("zstd", -5))
+
+    def test_each_case_named_to_pick_has_passed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "in-house" / "tests").mkdir(parents=True)
+            (root / "in-house" / "tests" / "a.tests").write_text("../fonts/none.ttf;;U+0061;[a]\n", encoding="utf-8")
+            out = root / "cases.txt"
+            out.write_text("as it was", encoding="utf-8")
+            code, said = self.run_script("drawing/shape.py", root, "--pick", out, "a.tests:1", "a.tests:3")
+            self.assertEqual(code, 1)
+            self.assertIn("--pick a.tests:1: skipped\n--pick a.tests:3: not found\n", said)
+            self.assertEqual(out.read_text(encoding="utf-8"), "as it was")
+
+            (root / "tests" / "shapes" / "rect").mkdir(parents=True)
+            for name in ("good", "bad", "bare"):
+                (root / "tests" / "shapes" / "rect" / f"{name}.svg").write_text("<svg/>", encoding="utf-8")
+                if name != "bare":
+                    (root / "tests" / "shapes" / "rect" / f"{name}.png").write_bytes(b"")
+            names = [f"shapes/rect/{name}" for name in ("good", "bad", "bare", "none")]
+            answer = lambda line: "400 1 9" if "good" in line else "400 90 9"  # noqa: E731
+            code, said = self.run_script("drawing/svg.py", root, "--pick", root / "picked", *names, answer=answer)
+            self.assertEqual(code, 1)
+            self.assertIn("--pick shapes/rect/bad: failed\n--pick shapes/rect/bare: skipped\n--pick shapes/rect/none: not found\n", said)
+            self.assertEqual(sorted(path.name for path in (root / "picked").iterdir()), ["shapes--rect--good.png", "shapes--rect--good.svg"])
+            (root / "tests" / "shapes" / "rect" / "bad.svg").unlink()
+            self.assertEqual(self.run_script("drawing/svg.py", root, "--pick", root / "picked", names[0], answer=answer)[0], 0)
+
+
+class AWidthWithAReason(unittest.TestCase):
+    """#6108: text/width.py excused a wrong width of a character its reasons
+    do not name."""
+
+    def test_only_the_characters_named_are_excused(self):
+        reason = load("conformance/text/width.py").reason
+        for code, ours, theirs in ((0x5D0, 2, 1), (0x903, 0, 1), (0x915, 2, 1), (0x5D0, 7, -1), (0x5D0, 2, -1), (0x378, 3, -1), (0x41, 0, -1), (0x4E00, 1, -1)):
+            self.assertIsNone(reason(code, ours, theirs), f"U+{code:04X} {ours} {theirs}")
+        for code, ours, theirs in ((0x2630, 2, 1), (0x4DC0, 2, 1), (0x1D360, 2, 1), (0x9BE, 0, 1), (0x903, 1, 0), (0x5D0, 1, -1), (0x378, 1, -1), (0x378, 2, -1), (0, 0, -1)):
+            self.assertIsNotNone(reason(code, ours, theirs), f"U+{code:04X} {ours} {theirs}")
+
+
+class AFontOrACanvasThatIsNotAsItShouldBe(unittest.TestCase):
+    FONT = pathlib.Path(HERE).parent / "tests" / "lib" / "Sable.Drawing" / "fonts" / "SableTestOps.otf"
+    run_script = DataThatIsNotThere.run_script
+
+    def test_an_offset_out_of_the_table_refuses_the_font(self):
+        font = load("conformance/drawing/font.py")
+        data = bytearray(self.FONT.read_bytes())
+        at, length = font.Font(bytes(data)).tables["CFF "][:2]
+        cff = font.cff if hasattr(font, "cff") else sys.modules["cff"]
+        table = bytes(data[at:at + length])
+        # The charset's operator is 15, after an offset of 28 and two bytes.
+        operand = next(k for k in range(len(table)) if table[k] in (28, 29) and table[k + (3 if table[k] == 28 else 5)] == 15)
+        glyphs = font.Font(bytes(data)).glyph_count
+        for offset in (773, 30000, -5):
+            size, form = (2, ">h") if table[operand] == 28 else (4, ">i")
+            bad = bytearray(table)
+            struct.pack_into(form, bad, operand + 1, offset)
+            with self.assertRaises(cff.Bad):
+                cff.Cff(bytes(bad), glyphs)
+            data[at:at + length] = bad
+            with tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory, "bad.otf")
+                path.write_bytes(data)
+                code, said = self.run_script("drawing/font.py", "check", path, path, answer=lambda line: "error refused")
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, r"refused +2 passed")
+        with self.assertRaises(cff.Bad):
+            cff.read_index(table, -5)
+        with self.assertRaises(cff.Bad):
+            cff.read_index(table, len(table) - 1)
+
+    def test_a_malformed_glyph_is_malformed_in_the_subset(self):
+        def subset(line):
+            _, path, out, *_ = line.split("\t")
+            data = pathlib.Path(path).read_bytes()
+            pathlib.Path(out).write_bytes(data)
+            pathlib.Path(out + ".map").write_text(" ".join(map(str, range(count))), encoding="utf-8")
+            return "ok"
+
+        font = load("conformance/drawing/font.py")
+        read = font.Font(self.FONT.read_bytes())
+        count = read.glyph_count
+        self.assertIn("error", [font.outline_text(read, glyph) for glyph in range(count)])
+        _, said = self.run_script("drawing/font.py", "subsets", self.FONT, answer=subset)
+        # The font's own checksums are not what a whole font's are.
+        self.assertRegex(said, rf"glyph +{3 * count} passed +0 failed")
+
+    def test_a_scene_there_is_none_of_is_named(self):
+        for arguments, why in ((["rect-nope"], "no scene 'rect-nope'"), (["--resvg", "rect-nope"], "no scene 'rect-nope'"), (["--chekc"], "--chekc")):
+            code, said = self.run_script("drawing/canvas.py", *arguments)
+            self.assertEqual(code, 2)
+            self.assertIn(why, said)
+
+    def test_an_image_of_another_size_fails(self):
+        canvas = load("conformance/drawing/canvas.py")
+        white = (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as said:
+            golden = pathlib.Path(directory)
+            (golden / "resvg").mkdir()
+            scene = {"name": "one", "width": 4, "height": 2, "background": white, "fills": []}
+
+            def run(*arguments, sizes=((4, 2), (4, 2)), made=(4, 2)):
+                for path, (width, height) in zip((golden / "one.png", golden / "resvg" / "one.png"), sizes):
+                    canvas.write_png(path, width, height, [white] * (width * height))
+                said.truncate(said.seek(0))
+                with (mock.patch.object(canvas, "GOLDEN", golden), mock.patch.object(canvas, "ROOT", golden), mock.patch.object(canvas, "scenes", lambda: [scene]), mock.patch.object(canvas, "text_scenes", lambda: []),
+                      mock.patch.object(canvas, "color_scenes", lambda: []), mock.patch.object(canvas, "render", lambda scene: [white] * 8),
+                      mock.patch.object(canvas, "resvg", lambda scene, scratch: (*made, [white] * (made[0] * made[1])))):
+                    return canvas.main(list(arguments)), said.getvalue()
+
+            self.assertEqual(run("--check"), (0, "one: same\n"))
+            self.assertEqual(run("--resvg", "--check")[0], 0)
+            code, text = run("--check", sizes=((2, 4), (4, 2)))
+            self.assertEqual((code, text), (1, "one: 2 by 4 with 8 pixels, where the scene is 4 by 2\n"))
+            self.assertEqual(run("--resvg", "--check", sizes=((8, 2), (4, 2)))[0], 1)
+            self.assertEqual(run("--resvg", "--check", sizes=((4, 2), (8, 2)))[0], 1)
+            code, text = run("--resvg", made=(5, 2))
+            self.assertEqual((code, text), (1, "one: resvg's render is 5 by 2, where the scene is 4 by 2\n"))
 
 
 if __name__ == "__main__":

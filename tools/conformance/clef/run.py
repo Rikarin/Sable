@@ -48,6 +48,16 @@ def expected(lines):
     return [json.loads(line) for line in lines if line.startswith("[")]
 
 
+def written(*command):
+    """What events.sb, given the arguments, says each event should read as.
+    Where it fails, its reason ends the script."""
+    done = subprocess.run([str(argument) for argument in command], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if done.returncode != 0:
+        said = done.stderr.decode("utf-8", errors="replace").strip().splitlines() or ["it said nothing"]
+        sys.exit(f"events.sb ended with {done.returncode}: {said[0]}")
+    return expected(done.stdout.decode("utf-8").splitlines())
+
+
 def same(want, level, message):
     return level == want[0] and message in want[1:]
 
@@ -63,8 +73,7 @@ def tally(results):
 def run_clef(tool, events):
     with tempfile.TemporaryDirectory(prefix="sable-clef-") as directory:
         path = pathlib.Path(directory) / "events.clef"
-        done = subprocess.run([str(events), "write", str(path)], check=True, stdout=subprocess.PIPE)
-        wants = expected(done.stdout.decode("utf-8").splitlines())
+        wants = written(events, "write", path)
         # Written to a file, which is UTF-8: on Windows its standard output
         # is in the console's code page.
         out = pathlib.Path(directory) / "read.txt"
@@ -88,8 +97,7 @@ def run_clef(tool, events):
 
 def run_seq(url, events):
     url, mark = url.rstrip("/"), uuid.uuid4().hex
-    done = subprocess.run([str(events), "seq", url, mark], check=True, stdout=subprocess.PIPE)
-    wants = expected(done.stdout.decode("utf-8").splitlines())
+    wants = written(events, "seq", url, mark)
     found = []
     query = urllib.parse.urlencode({"count": 100, "render": "true", "filter": f'Application = "clef-conformance" and Run = "{mark}"'})
     for _ in range(60):
@@ -119,7 +127,6 @@ def run_seq(url, events):
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8")
     if len(sys.argv) != 3 or sys.argv[1] not in ("clef", "seq"):
         sys.exit(__doc__)
     events = common.build(HERE / "events.sb")

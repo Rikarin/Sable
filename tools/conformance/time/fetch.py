@@ -9,6 +9,7 @@ territory, and common/bcp47/timezone.xml, each zone's aliases. Each is
 checked against its SHA-256; nothing in them is run. A file already there is
 not fetched again."""
 
+import argparse
 import pathlib
 import sys
 
@@ -23,9 +24,9 @@ FILES = {
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[1])
+    arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments.add_argument("data", type=pathlib.Path, help="the directory the files go into")
+    data = arguments.parse_args().data
     for path, digest in FILES.items():
         fetching.fetch(f"https://raw.githubusercontent.com/unicode-org/cldr/{RELEASE}/{path}", digest, data / path.split("/")[-1])
     print(f"CLDR {RELEASE}'s windowsZones.xml and timezone.xml are in {data}")

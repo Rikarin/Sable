@@ -26,6 +26,7 @@ the transform 2. --samples makes these alone, which needs no cjpeg.
 made at an eighth, a quarter and a half: the CRC-32 of the RGB pixels that
 the libjpeg-turbo in Pillow (as above) makes with scale_denom 8, 4 and 2."""
 
+import argparse
 import pathlib
 import shutil
 import struct
@@ -169,11 +170,16 @@ def reduced():
 
 
 def main():
-    if "--reduced" in sys.argv:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    alone = parser.add_mutually_exclusive_group()
+    alone.add_argument("--samples", action="store_true", help="make the .pam files alone")
+    alone.add_argument("--reduced", action="store_true", help="write no file, and print what JpegTests expects")
+    options = parser.parse_args()
+    if options.reduced:
         reduced()
         return
 
-    if "--samples" in sys.argv[1:]:
+    if options.samples:
         with tempfile.TemporaryDirectory() as scratch:
             make_samples(pathlib.Path(scratch))
         return
@@ -211,4 +217,5 @@ def main():
             make_samples(scratch)
 
 
-main()
+if __name__ == "__main__":
+    main()

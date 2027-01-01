@@ -11,10 +11,10 @@ the vector and is SILK alone, which the reference decodes in fixed point, to
 the reference's output exactly: this prints the MD5 of that output, at 48 kHz
 in stereo, for the tests to hold."""
 
+import argparse
 import hashlib
 import pathlib
 import struct
-import sys
 
 OUT = pathlib.Path(__file__).resolve().parents[3] / "tests/lib/Sable.Audio/opus"
 
@@ -39,7 +39,9 @@ def packets(data):
 
 
 def main():
-    vectors = pathlib.Path(sys.argv[1])
+    arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments.add_argument("vectors", type=pathlib.Path, help="the directory of testvector01.bit to testvector12.bit")
+    vectors = arguments.parse_args().vectors
     OUT.mkdir(parents=True, exist_ok=True)
     for name, vector, first, count in EXCERPTS:
         chosen = list(packets((vectors / f"testvector{vector:02d}.bit").read_bytes()))[first : first + count]

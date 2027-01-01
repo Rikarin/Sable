@@ -36,27 +36,10 @@ import tempfile
 import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from common import Tally, ask, build, parser
+from reference import COMMANDS, LEVELS, READERS, WRITERS
 
-LEVELS = {
-    "gzip": range(0, 10), "zstd": [-5, -1, *range(1, 20)], "brotli": range(0, 12), "lz4": range(1, 13),
-    "xz": range(0, 10), "lzma": range(0, 10), "lzip": range(0, 10), "bzip2": range(1, 10),
-}
-COMMANDS = {"gzip": "gzip", "zstd": "zstd", "brotli": "brotli", "lz4": "lz4", "xz": "xz", "lzma": "xz", "lzip": "lzip", "bzip2": "bzip2"}
-READERS = {
-    "gzip": ["gzip", "-dc"], "zstd": ["zstd", "-dcq"], "brotli": ["brotli", "-dc"], "lz4": ["lz4", "-dcq"],
-    "xz": ["xz", "-dc"], "lzma": ["xz", "-dc", "--format=lzma"], "lzip": ["lzip", "-dc"], "bzip2": ["bzip2", "-dc"],
-}
-WRITERS = {
-    "gzip": lambda level: ["gzip", "-c", f"-{max(level, 1)}"],
-    "zstd": lambda level: ["zstd", "-cq", f"-{level}" if level > 0 else f"--fast={-level}"],
-    "brotli": lambda level: ["brotli", "-c", "-q", str(level)],
-    "lz4": lambda level: ["lz4", "-cq", f"-{level}"],
-    "xz": lambda level: ["xz", "-c", f"-{level}"],
-    "lzma": lambda level: ["xz", "-c", "--format=lzma", f"-{level}"],
-    "lzip": lambda level: ["lzip", "-c", f"-{level}"],
-    "bzip2": lambda level: ["bzip2", "-c", f"-{level}"],
-}
 # 7-Zip's methods, and filters before them.
 SEVEN_ZIP = [["-m0=LZMA"], ["-m0=LZMA2", "-mmt=4"], ["-m0=PPMd"], ["-m0=Deflate"], ["-m0=Deflate64"], ["-m0=BZip2"], ["-m0=Copy"],
              ["-m0=BCJ2", "-m1=LZMA", "-m2=LZMA", "-m3=LZMA", "-mb0s0:1", "-mb0s1:2", "-mb0s2:3"],
@@ -428,7 +411,11 @@ def check_xz(question, scratch, tally, data):
 
 
 def main():
-    data = pathlib.Path(sys.argv[1])
+    arguments = parser(__doc__)
+    arguments.add_argument("data", type=pathlib.Path, help="where the formats' sources and samples are")
+    arguments.add_argument("corpus", nargs="*", help="files to compress besides")
+    options = arguments.parse_args()
+    data = options.data
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()
     with tempfile.TemporaryDirectory(prefix="sable-compression-") as directory:
@@ -488,12 +475,12 @@ def main():
                     reply = question("compress", codec, plain, made, level)
                     tally.check(f"{codec} to zlib", reply.isdigit() and zlib.decompress(made.read_bytes(), window) == content, f"{name} at {level}: {reply}")
 
-        check_snzip(question, scratch, tally, sys.argv[2:])
-        check_encrypted_zips(question, scratch, tally, sys.argv[2:])
-        check_zip_methods(question, scratch, tally, sys.argv[2:])
+        check_snzip(question, scratch, tally, options.corpus)
+        check_encrypted_zips(question, scratch, tally, options.corpus)
+        check_zip_methods(question, scratch, tally, options.corpus)
         check_winzip(question, scratch, tally)
 
-        check_commands(question, scratch, tally, sys.argv[2:])
+        check_commands(question, scratch, tally, options.corpus)
     tally.finish()
 
 

@@ -831,10 +831,12 @@ def run(data):
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("fetch", "tables", "run"):
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[2])
-    {"fetch": fetch, "tables": tables, "run": run}[sys.argv[1]](data)
+    import common
+    arguments = common.parser(__doc__)
+    arguments.add_argument("what", choices=["fetch", "tables", "run"])
+    arguments.add_argument("data", type=pathlib.Path)
+    options = arguments.parse_args()
+    {"fetch": fetch, "tables": tables, "run": run}[options.what](options.data)
 
 
 if __name__ == "__main__":

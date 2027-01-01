@@ -19,7 +19,8 @@ reader refuses too, or one it says is unsupported (CFF2 outlines).
 with its ids retained and numbered anew, with a cmap, of CFF as OpenType),
 and checks each with the reader: its table checksums and checkSumAdjustment,
 and of each glyph kept its advance, side bearing and outline, and of each
-character the cmap maps to one, the glyph, against the original's. It is for
+character the cmap maps to one, the glyph, against the original's; a glyph
+malformed in the original is to be so, or empty, in the subset. It is for
 large fonts, which are not committed: download one (Liberation Sans, Source
 Sans 3, Source Han Sans) into a scratch directory and give its path.
 
@@ -539,6 +540,15 @@ def path_text(path):
     return " ".join(e[0] + "".join(" " + number(v) for v in e[1:]) for e in path)
 
 
+def outline_text(font, glyph):
+    """The glyph's outline as path_text has it, or "error" where the font's
+    bytes give none."""
+    try:
+        return path_text(font.outline(glyph))
+    except Bad:
+        return "error"
+
+
 def describe(font):
     """What Sable must read of the font, a line each."""
     lines = [f"metrics {font.units} {' '.join(str(v) for v in font.metrics())} {font.glyph_count}"]
@@ -549,10 +559,7 @@ def describe(font):
     for c in sorted(font.cmap):
         lines.append(f"cmap {c} {font.cmap[c]}")
     for g in range(font.glyph_count):
-        try:
-            lines.append(f"glyph {g} {font.advances[g]} {font.bearings[g]} {path_text(font.outline(g))}".rstrip())
-        except Bad:
-            lines.append(f"glyph {g} {font.advances[g]} {font.bearings[g]} error")
+        lines.append(f"glyph {g} {font.advances[g]} {font.bearings[g]} {outline_text(font, g)}".rstrip())
     for (l, r), v in sorted(font.kern.items()):
         if v:
             lines.append(f"kern {l} {r} {v}")
@@ -1074,8 +1081,10 @@ def subsets(paths):
             for new, old in enumerate(olds):
                 if old < 0:
                     continue
+                was, now = outline_text(original, old), outline_text(sub, new)
+                # A glyph with no outline to read may be left empty.
                 same_glyph = (sub.advances[new] == original.advances[old] and sub.bearings[new] == original.bearings[old]
-                              and path_text(sub.outline(new)) == path_text(original.outline(old)))
+                              and (now == was or was == "error" and now == ""))
                 tally.check("glyph", same_glyph, f"{name}: glyph {new}, once {old}")
             new_of = {old: new for new, old in enumerate(olds) if old >= 0}
             for c, g in original.cmap.items():
@@ -1113,25 +1122,38 @@ def same(a, b):
 
 
 def main(args):
-    if not args:
-        sys.exit(__doc__)
-    if args[0] == "check":
-        check(args[1:])
-    elif args[0] == "subsets":
-        subsets(args[1:])
-    elif args[0] == "expect":
-        pathlib.Path(args[2]).write_text("\n".join(describe(Font(pathlib.Path(args[1]).read_bytes()))) + "\n", encoding="utf-8", newline="\n")
-    elif args[0] == "subset":
-        family = args[4] if len(args) > 4 else None
-        pathlib.Path(args[2]).write_bytes(subset(Font(pathlib.Path(args[1]).read_bytes()), args[3], family))
-    elif args[0] == "collection":
-        pathlib.Path(args[1]).write_bytes(collection([pathlib.Path(a).read_bytes() for a in args[2:]]))
-    elif args[0] == "ops":
-        pathlib.Path(args[1]).write_bytes(ops_font())
-    elif args[0] == "variable":
-        pathlib.Path(args[1]).write_bytes(variable_font())
+    sys.path.insert(0, str(HERE.parent))
+    from common import parser
+    arguments = parser(__doc__)
+    commands = arguments.add_subparsers(dest="command", required=True, metavar="<command>")
+
+    def command(name, *wanted, **more):
+        made = commands.add_parser(name)
+        for what in wanted:
+            made.add_argument(what, type=str if what in ("text", "family") else pathlib.Path, **(more if what == wanted[-1] else {}))
+
+    command("check", "font", nargs="+")
+    command("subsets", "font", nargs="+")
+    command("expect", "font", "out")
+    command("subset", "font", "out", "text", "family", nargs="?")
+    command("collection", "out", "font", nargs="+")
+    command("ops", "out")
+    command("variable", "out")
+    options = arguments.parse_args(args)
+    if options.command == "check":
+        check(options.font)
+    elif options.command == "subsets":
+        subsets(options.font)
+    elif options.command == "expect":
+        options.out.write_text("\n".join(describe(Font(options.font.read_bytes()))) + "\n", encoding="utf-8", newline="\n")
+    elif options.command == "subset":
+        options.out.write_bytes(subset(Font(options.font.read_bytes()), options.text, options.family))
+    elif options.command == "collection":
+        options.out.write_bytes(collection([font.read_bytes() for font in options.font]))
+    elif options.command == "ops":
+        options.out.write_bytes(ops_font())
     else:
-        sys.exit(__doc__)
+        options.out.write_bytes(variable_font())
     return 0
 
 

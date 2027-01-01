@@ -15,7 +15,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, parser
 
 # The library's classes, by the registries' names for the blocks.
 KINDS = {
@@ -39,7 +39,9 @@ def blocks(path):
 
 
 def main():
-    data = pathlib.Path(sys.argv[1])
+    arguments = parser(__doc__)
+    arguments.add_argument("data", type=pathlib.Path, help="where IANA's registries are")
+    data = arguments.parse_args().data
     tally = Tally()
     asked = []
     for version, space in ((4, ipaddress.ip_network("224.0.0.0/4")), (6, ipaddress.ip_network("ff00::/8"))):
@@ -84,4 +86,5 @@ def main():
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

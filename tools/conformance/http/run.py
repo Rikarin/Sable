@@ -54,7 +54,7 @@ def serving(ports, everywhere=False):
     command = [str(common.build(HERE / "server.sb"))] + [str(port) for port in ports]
     if everywhere:
         command.append("0.0.0.0")
-    return common.serving(command, ports, says_line=True, stderr=subprocess.DEVNULL)
+    return common.serving(command, ports, says_line=True, tells=True)
 
 
 def h2spec(program, ports):

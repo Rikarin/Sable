@@ -19,7 +19,7 @@ import sys
 import xml.etree.ElementTree as ElementTree
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, parser
 
 
 def collections(root):
@@ -46,7 +46,9 @@ def skipped(test):
 
 
 def main():
-    root = pathlib.Path(sys.argv[1]).resolve()
+    arguments = parser(__doc__)
+    arguments.add_argument("xmlconf", type=pathlib.Path, help="the suite's directory")
+    root = arguments.parse_args().xmlconf.resolve()
     cases = []
     tally = Tally()
     for collection in collections(root):

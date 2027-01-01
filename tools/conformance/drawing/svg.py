@@ -25,7 +25,8 @@ names what passes too, `--save` writes each render beside the PNG it is
 compared with (`<part>--<name>.png`, and resvg's as `.resvg.png`), and
 `--pick` copies the
 cases named (`shapes/rect/simple-case`) that pass, with resvg's renders,
-into <directory>, for SvgTests.
+into <directory>, for SvgTests; one that is not there, was skipped or
+failed is said, and ends the script with 1.
 """
 
 import pathlib
@@ -33,7 +34,7 @@ import shutil
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build  # noqa: E402
+from common import Tally, ask, build, missed, parser  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -72,25 +73,22 @@ def cases(tests, only):
 
 
 def main(args):
-    if not args:
-        sys.exit(__doc__)
-    tests = pathlib.Path(args[0]).resolve()
-    program = None
-    only = None
-    pick = None
-    if "--program" in args:
-        program = pathlib.Path(args[args.index("--program") + 1])
-    if "--only" in args:
-        only = args[args.index("--only") + 1]
-    if "--pick" in args:
-        k = args.index("--pick")
-        pick = (pathlib.Path(args[k + 1]), set(a for a in args[k + 2:] if not a.startswith("--")))
-    save = None
-    if "--save" in args:
-        save = pathlib.Path(args[args.index("--save") + 1])
+    arguments = parser(__doc__)
+    arguments.add_argument("tests", type=pathlib.Path, help="the tests directory of resvg's source")
+    arguments.add_argument("--program", metavar="<answer>", type=pathlib.Path, help="svganswer.sb, built")
+    arguments.add_argument("--only", metavar="<part>", help="run one part")
+    arguments.add_argument("--all", action="store_true", help="run what the renderer does not do too")
+    arguments.add_argument("--show", action="store_true", help="name what passes too")
+    arguments.add_argument("--save", metavar="<directory>", type=pathlib.Path, help="write each render there")
+    arguments.add_argument("--pick", nargs="+", metavar=("<directory>", "<part/name>"), help="copy the cases named into the directory")
+    options = arguments.parse_args(args)
+    if options.pick and len(options.pick) < 2:
+        arguments.error("--pick names no case")
+    tests, program, only, save, every, show = options.tests.resolve(), options.program, options.only, options.save, options.all, options.show
+    pick = (pathlib.Path(options.pick[0]), options.pick[1:]) if options.pick else None
+    outcomes = {}
+    if save:
         save.mkdir(parents=True, exist_ok=True)
-    every = "--all" in args
-    show = "--show" in args
     if program is None:
         program = build(HERE / "svganswer.sb")
     tally = Tally()
@@ -98,10 +96,11 @@ def main(args):
     pending = []
     fonts = tests / "fonts"
     for part, svg, png in cases(tests, only):
+        name = f"{part}/{svg.stem}"
+        outcomes[name] = "skipped"
         if part in SKIPPED and not every:
             tally.skip(part, SKIPPED[part])
             continue
-        name = f"{part}/{svg.stem}"
         if name in SKIPPED_CASES and not every:
             tally.skip(part, f"{name}: {SKIPPED_CASES[name]}")
             continue
@@ -125,10 +124,12 @@ def main(args):
         name = f"{part}/{svg.stem}"
         if answer.startswith("error"):
             tally.check(part, False, f"{name}: {answer}")
+            outcomes[name] = "failed"
             continue
         pixels, off, worst = (int(v) for v in answer.split())
         passed = off * SHARE <= pixels
         tally.check(part, passed, f"{name}: {off} pixels off, by {worst} at most")
+        outcomes[name] = "passed" if passed else "failed"
         if show and passed:
             print(f"PASS {name}")
         if pick and name in pick[1] and passed:
@@ -141,7 +142,7 @@ def main(args):
             shutil.copyfile(svg, out / f"{stem}.svg")
             shutil.copyfile(png, out / f"{stem}.png")
         print(f"copied {len(picked)} cases to {out}")
-    tally.finish()
+    tally.finish(otherwise=pick is not None and missed(pick[1], outcomes))
 
 
 if __name__ == "__main__":

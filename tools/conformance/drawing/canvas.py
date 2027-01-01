@@ -73,6 +73,7 @@ so that its edge pixels are up to 54 of 255 from the reference's (the
 others within 3), which DrawingSupport's tolerance for it allows.
 """
 
+import argparse
 import base64
 import math
 import os
@@ -1156,7 +1157,7 @@ def resvg(scene, scratch):
     target = scratch / (scene["name"] + ".png")
     source.write_text(svg(scene), encoding="utf-8", newline="\n")
     subprocess.run([tool, str(source), str(target)], check=True)
-    return read_png(target)[2]
+    return read_png(target)
 
 
 def text_scenes():
@@ -1187,6 +1188,16 @@ def color_scenes():
     return colorlib.scenes(color, outlines)
 
 
+def compared(pixels, other, width, height):
+    """How far the pixels are from another render's, (width, height, pixels):
+    what to say of it, and by how much the worst is off; a size other than
+    the scene's is as far as can be."""
+    if (*other[:2], len(other[2])) != (width, height, width * height):
+        return f"{other[0]} by {other[1]} with {len(other[2])} pixels, where the scene is {width} by {height}", 255
+    d, x, y, p, q = worst(pixels, other[2], width)
+    return f"worst {d} at ({x}, {y}): render {p}, golden {q}" if d else "same", d
+
+
 def worst(a, b, width):
     best = (0, 0, 0, None, None)
     for i, (p, q) in enumerate(zip(a, b)):
@@ -1196,36 +1207,49 @@ def worst(a, b, width):
     return best
 
 
-def main(args):
-    use_resvg = "--resvg" in args
-    check = "--check" in args
-    names = [a for a in args if not a.startswith("--")]
+def main(arguments):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--resvg", action="store_true", help="render with resvg what SVG can say")
+    parser.add_argument("--check", action="store_true", help="write nothing, and fail where an image is not its PNG")
+    parser.add_argument("scene", nargs="*", help="the scenes to render (default: each)")
+    options = parser.parse_args(arguments)
+    use_resvg, check, names = options.resvg, options.check, options.scene
+    chosen = scenes() + text_scenes()
+    colored = color_scenes()
+    there = {scene["name"] for scene in chosen}
+    for name in names:
+        if name not in there and (use_resvg or name not in {scene["name"] for scene in colored}):
+            parser.error(f"no scene '{name}'" + (" for --resvg, which renders no color glyph" if name in {scene["name"] for scene in colored} else ""))
     failed = 0
     with tempfile.TemporaryDirectory(prefix="sable-canvas-") as scratch:
-        for scene in scenes() + text_scenes() + ([] if use_resvg else color_scenes()):
+        for scene in chosen + ([] if use_resvg else colored):
             if names and scene["name"] not in names:
                 continue
             target = GOLDEN / (scene["name"] + ".png")
             if use_resvg:
                 target = GOLDEN / "resvg" / (scene["name"] + ".png")
                 try:
-                    pixels = resvg(scene, pathlib.Path(scratch))
+                    made = resvg(scene, pathlib.Path(scratch))
                 except Unsaid as why:
                     print(f"{scene['name']}: no resvg render: {why}")
                     if target.exists() and not check:
                         target.unlink()
                     continue
+                size, pixels = made[:2], made[2]
+                if size != (scene["width"], scene["height"]):
+                    print(f"{scene['name']}: resvg's render is {size[0]} by {size[1]}, where the scene is {scene['width']} by {scene['height']}")
+                    failed += 1
+                    continue
             else:
                 pixels = render(scene)
             if check:
-                _, _, golden = read_png(target)
-                d, x, y, p, q = worst(pixels, golden, scene["width"])
-                said = f"worst {d} at ({x}, {y}): render {p}, golden {q}" if d else "same"
-                if use_resvg:
-                    _, _, reference = read_png(GOLDEN / (scene["name"] + ".png"))
-                    said += f"; the reference's golden {worst(pixels, reference, scene['width'])[0]} from it at worst"
-                print(f"{scene['name']}: {said}")
+                said, d = compared(pixels, read_png(target), scene["width"], scene["height"])
                 failed += d > 2
+                if use_resvg:
+                    other, far = compared(pixels, read_png(GOLDEN / (scene["name"] + ".png")), scene["width"], scene["height"])
+                    said += f"; the reference's golden {far} from it at worst" if far < 255 or other.startswith("worst") else f"; the reference's golden is {other}"
+                    failed += far == 255 and not other.startswith("worst")
+                print(f"{scene['name']}: {said}")
             else:
                 target.parent.mkdir(exist_ok=True)
                 write_png(target, scene["width"], scene["height"], pixels)

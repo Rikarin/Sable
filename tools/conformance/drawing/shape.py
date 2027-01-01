@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sable.Drawing's OpenTypeShaper against HarfBuzz's shaping tests.
 
-    python3 -I tools/conformance/drawing/shape.py <data> [--program <answer>] [--only <name>] [--show] [--fonts <dir>]
+    python3 -I tools/conformance/drawing/shape.py <data> [--program <answer>] [--only <name>] [--show] [--fonts <dir>] [--disabled]
     python3 -I tools/conformance/drawing/shape.py <data> --pick <out> <test>...
 
 <data> is HarfBuzz's test/shape/data: its in-house, aots and
@@ -36,7 +36,8 @@ font's from VORG or its ascender.
 `--pick` writes the named cases (file:line) that pass, as
 tests/lib/Sable.Drawing/shaping/cases.txt has them for ShapingTests to read
 (a CFF font's by its TrueType copy's name), with where each glyph is drawn
-from the start of the line.
+from the start of the line. Where one named is not there, was skipped or
+failed, that is said, the file is left as it is, and the script ends with 1.
 """
 
 import pathlib
@@ -49,7 +50,7 @@ import unicodedata
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from common import Tally, ask, build  # noqa: E402
+from common import Tally, ask, build, missed, parser  # noqa: E402
 
 MAC_NAMES = """.notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle
 parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon
@@ -492,27 +493,27 @@ def cases(data, only):
 
 
 def main(args):
-    if not args:
-        sys.exit(__doc__)
-    data = pathlib.Path(args[0])
-    program = None
-    only = None
-    show = "--show" in args
-    pick = None
+    arguments = parser(__doc__)
+    arguments.add_argument("data", type=pathlib.Path, help="HarfBuzz's test/shape/data")
+    arguments.add_argument("--program", metavar="<answer>", type=pathlib.Path, help="shapeanswer.sb, built")
+    arguments.add_argument("--only", metavar="<name>", help="run one file of tests")
+    arguments.add_argument("--show", action="store_true", help="name what passes too")
+    arguments.add_argument("--fonts", metavar="<dir>", type=pathlib.Path, help="where the TrueType copies of CFF fonts go")
+    arguments.add_argument("--disabled", action="store_true", help="run what HarfBuzz lists as disabled too")
+    arguments.add_argument("--pick", nargs="+", metavar=("<out>", "<test>"), help="write the cases named (file:line) to the file")
+    options = arguments.parse_args(args)
+    if options.pick and len(options.pick) < 2:
+        arguments.error("--pick names no case")
+    data, program, only, show = options.data, options.program, options.only, options.show
+    pick = (pathlib.Path(options.pick[0]), options.pick[1:]) if options.pick else None
     picked = []
-    if "--program" in args:
-        program = pathlib.Path(args[args.index("--program") + 1])
-    if "--only" in args:
-        only = args[args.index("--only") + 1]
-    if "--pick" in args:
-        k = args.index("--pick")
-        pick = (pathlib.Path(args[k + 1]), set(args[k + 2:]))
+    outcomes = {}
     if program is None:
         program = build(HERE / "shapeanswer.sb")
     tally = Tally()
     fonts = {}
     scratch = tempfile.TemporaryDirectory(prefix="sable-shape-")
-    made = pathlib.Path(args[args.index("--fonts") + 1]) if "--fonts" in args else pathlib.Path(scratch.name)
+    made = options.fonts or pathlib.Path(scratch.name)
     requests = []
     pending = []
     request_features = {}
@@ -520,7 +521,8 @@ def main(args):
     off = disabled(data)
     for suite, path, number, (font_name, options, unicodes, expected) in cases(data, only):
         part = f"{suite}/{path.stem}"
-        if (suite, path.name) in off and "--disabled" not in args:
+        outcomes.setdefault(f"{path.name}:{number}", "skipped")
+        if (suite, path.name) in off and not options.disabled:
             tally.skip(part, f"disabled in HarfBuzz: {off[(suite, path.name)]}")
             continue
         if expected.strip() == "*":
@@ -572,18 +574,23 @@ def main(args):
             continue
         if answer.startswith("error"):
             tally.check(part, False, f"{name}: {answer}")
+            outcomes[name] = "failed"
             continue
         got = written(font, answer, codes, want)
         if any(g.split("=")[0].split("@")[0].split("+")[0] == "?" for g in got.strip("[]").split("|")):
             tally.skip(part, "a glyph of CFF's standard names")
             continue
         tally.check(part, got == expected, f"{name}: HarfBuzz {expected[:300]}, Sable {got[:300]}")
+        outcomes[name] = "passed" if got == expected else "failed"
         if show and got == expected:
             print(f"PASS {name}")
         if pick and name in pick[1] and got == expected:
             picked.append((path, number, font, codes, request_features[name], request_directions[name], expected, want))
     if pick:
-        out, _ = pick
+        out, names = pick
+        if missed(names, outcomes):
+            print(f"{out} is left as it is")
+            tally.finish(otherwise=True)
         lines = []
         for path, number, font, codes, features, direction, expected, want in picked:
             lines.append(case_line(path, number, font, codes, features, direction, expected, want))

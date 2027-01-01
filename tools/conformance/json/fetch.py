@@ -7,6 +7,7 @@ The archive of the pinned commit is checked against its SHA-256 and only the
 documents of test_parsing are taken out, as <data>/test_parsing/<name>.json;
 nothing in it is run. An archive already there is not fetched again."""
 
+import argparse
 import pathlib
 import sys
 import tarfile
@@ -20,9 +21,9 @@ DIGEST = "32ab2fb37cc26679dbd9164dbb7053bcef10134643d53cb0cef45de7680dcdcc"
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[1])
+    arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments.add_argument("data", type=pathlib.Path, help="the directory the files go into")
+    data = arguments.parse_args().data
     archive = data / f"JSONTestSuite-{COMMIT}.tar.gz"
     fetching.fetch(SOURCE, DIGEST, archive, timeout=300)
     out = data / "test_parsing"
@@ -37,4 +38,5 @@ def main():
     print(f"{count} documents in {out}")
 
 
-main()
+if __name__ == "__main__":
+    main()

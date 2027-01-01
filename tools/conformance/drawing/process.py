@@ -22,6 +22,7 @@ Each pixel is premultiplied in linear light (sRGB's exact transfer function)
 or in its sRGB encoding, filtered across and then down, and written back
 straight, rounded to 8 bits. Only the standard library is used."""
 
+import argparse
 import math
 import pathlib
 import struct
@@ -243,8 +244,10 @@ def png(width, height, pixels):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
 
 
-def main(args):
-    check = "--check" in args
+def main(arguments):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="write nothing, and fail where an image differs")
+    check = parser.parse_args(arguments).check
     source = test_image()
     outputs = {"input": (WIDTH, HEIGHT, source)}
     for name, op in OPERATIONS.items():

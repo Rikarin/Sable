@@ -7,6 +7,7 @@ against, and the JSON Schema meta-schemas they refer to, into a directory.
 Each file is checked against its SHA-256 and kept as <data>/<name>.json; a
 file already there is checked, not fetched again. Nothing is run."""
 
+import argparse
 import pathlib
 import sys
 
@@ -31,12 +32,13 @@ FILES = {
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[1])
+    arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments.add_argument("data", type=pathlib.Path, help="the directory the files go into")
+    data = arguments.parse_args().data
     for name, (url, digest) in FILES.items():
         fetching.fetch(url, digest, data / f"{name}.json")
         print(f"{name}: ok")
 
 
-main()
+if __name__ == "__main__":
+    main()

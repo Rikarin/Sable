@@ -2,6 +2,7 @@
 for the library, and asking it; and a server of a suite's, run while its
 clients are."""
 
+import argparse
 import contextlib
 import pathlib
 import re
@@ -16,6 +17,23 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tools"))
 import process_tree  # noqa: E402
 import sable_executable  # noqa: E402
+
+
+def write_utf8():
+    """A failed case has letters that Windows' code page, which a pipe is
+    given, has not: what does not fit would end the script at the first."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
+write_utf8()
+
+
+def parser(documentation):
+    """A script's arguments, of which --help shows the script's documentation:
+    what it does not know, or is not given, ends it with its usage and 2."""
+    return argparse.ArgumentParser(description=documentation, formatter_class=argparse.RawDescriptionHelpFormatter)
 
 
 def sable():
@@ -101,11 +119,15 @@ def stop(process):
 
 
 @contextlib.contextmanager
-def serving(command, ports, what="the server", seconds=60, says_line=False, **options):
+def serving(command, ports, what="the server", seconds=60, says_line=False, tells=False, **options):
     """The program run, from when it listens on each port to the end of the
     `with`, which is given the first line it writes where it says one. It ends
     the script if it does not in so many seconds, and is stopped however that
-    goes."""
+    goes. Where it `tells`, what it writes to its standard error is shown if
+    it ends before it is stopped, and else left out."""
+    errors = tempfile.TemporaryFile() if tells else None
+    if tells:
+        options["stderr"] = errors
     if says_line:
         options["stdout"] = subprocess.PIPE
     process = process_tree.Program(command, **options)
@@ -118,7 +140,13 @@ def serving(command, ports, what="the server", seconds=60, says_line=False, **op
             wait_until_listening(port, process, deadline, what)
         yield line
     finally:
+        ended = process.poll()
         stop(process)
+        if errors is not None:
+            with errors:
+                errors.seek(0)
+                if ended is not None:
+                    print(f"{what} ended with {ended} by itself: " + (errors.read().decode(errors="replace").strip() or "it said nothing"), file=sys.stderr, flush=True)
 
 
 # Whose NIST's files are, by the names CAVP's archives and ACVP's directories
@@ -149,11 +177,29 @@ def nist_files(tally, suite, script, paths):
     return own
 
 
+def require(files):
+    """Ends the script where a file it needs is not there, naming each: a run
+    of the others alone would pass."""
+    gone = [str(file) for file in files if not file.exists()]
+    if gone:
+        sys.exit("\n".join([f"{len(gone)} files of the suite are not there, and nothing was run:", *(f"    {file}" for file in gone)]))
+
+
+def missed(names, outcomes):
+    """Says of each case `--pick` named and `outcomes` has not as "passed"
+    what became of it, and whether there is one."""
+    gone = [name for name in names if outcomes.get(name) != "passed"]
+    for name in gone:
+        print(f"--pick {name}: {outcomes.get(name, 'not found')}")
+    return bool(gone)
+
+
 class Tally:
     """Counts what passed, failed, failed as it is known to and was skipped,
     by the part of a suite."""
 
     def __init__(self):
+        write_utf8()
         self.parts = {}
         self.expected = {}
         self.shown = 0
@@ -202,9 +248,10 @@ class Tally:
     def count(self):
         return sum(passed + failed + sum(skipped.values()) for passed, failed, skipped in self.parts.values()) + sum(sum(reasons.values()) for reasons in self.expected.values())
 
-    def finish(self):
-        """Says the counts, and ends the script: with 1 if a case failed, or
-        if none was found, as where the data is at another path."""
+    def finish(self, otherwise=False):
+        """Says the counts, and ends the script: with 1 if a case failed, if
+        none was found, as where the data is at another path, or if what else
+        the script was to do did not work (`otherwise`)."""
         width = max((len(name) for name in self.parts), default=0)
         total = [0, 0, 0, 0]
 
@@ -222,4 +269,4 @@ class Tally:
         nothing = self.count() == self.not_there
         if nothing:
             print("no case was found: is the data where the script was told, and is what it was asked for there?")
-        sys.exit(1 if total[1] or nothing else 0)
+        sys.exit(1 if total[1] or nothing or otherwise else 0)

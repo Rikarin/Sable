@@ -5,11 +5,13 @@ import Sable.Text
 /// A pattern of paths, as shells have them:
 ///
 /// - `*` any run of characters in a name, `?` any one;
-/// - `[abc]`, `[a-z]` one of those, `[!a-z]` one that is not;
+/// - `[abc]`, `[a-z]` one of those, `[!a-z]` one that is not, with no `/`
+///   written in it, as no name has one;
 /// - `{md,txt}` either, and one may be inside another;
 /// - `**`, as a whole part, any number of directories, none too; at the
 ///   end, everything inside;
-/// - `\` before a character, the character itself.
+/// - `\` before a character, the character itself: `\/` separates two parts
+///   as `/` does.
 ///
 /// A `..` in a path goes out of a directory and is no name in it, so only a
 /// `..` written in the pattern matches it, as in a shell: `public/**` does not
@@ -36,12 +38,18 @@ public struct Glob {
     let matchesHidden: Bool
     let alternatives: GlobAlternative[]
 
-    /// The pattern; an error for a '[' or '{' that is not closed, and for
-    /// more than 1000 ways through its braces.
+    /// The pattern; an error that says what is wrong and where
+    /// (`.InvalidData`) for a '[' or '{' that is not closed, for a '/' in a
+    /// '[...]', and for more than 1000 ways through its braces.
     ///
     /// ```sable
     /// let shown = try! Glob("**/*.md", matchesHidden: false)
     /// assert(shown.matches("docs/a.md") && !shown.matches(".cache/a.md"))
+    /// do {
+    ///     _ = try Glob("src/[ab")
+    /// } catch {
+    ///     assert(error.description() == "the '[' at character 5 of the glob 'src/[ab' is not closed")
+    /// }
     /// ```
     public init(_ pattern: String, caseSensitive: Bool = true, matchesHidden: Bool = true) throws(IoError) {
         self.pattern = pattern
@@ -133,7 +141,7 @@ fn expandBraces(_ pattern: String) throws(IoError) -> Char[][] {
 
     let braces = try GlobBraces(chars, of: pattern)
     if braces.ways > GlobBraces.mostWays {
-        throw .InvalidInput(path: pattern)
+        throw .InvalidData(what: "the glob '\(pattern)' has more than \(GlobBraces.mostWays) ways through its braces")
     }
 
     var done: Char[][] = []
@@ -219,8 +227,8 @@ struct GlobBraces {
             i += 1
         }
 
-        if !open.isEmpty {
-            throw .InvalidInput(path: pattern)
+        if let group = open.first {
+            throw .InvalidData(what: "the '{' at character \(group.start + 1) of the glob '\(pattern)' is not closed")
         }
 
         self.next = next
@@ -256,6 +264,29 @@ struct GlobBraces {
     }
 }
 
+// The pattern with each '\/' as the '/' it is, for what looks for the '/'
+// between its parts.
+fn plainSeparators(_ pattern: String) -> Char[] {
+    let chars = pattern.toArray()
+    var plain: Char[] = []
+    plain.reserveCapacity(chars.count)
+    var i = 0
+    while i < chars.count {
+        if chars[i] == '\\' && i + 1 < chars.count {
+            if chars[i + 1] != '/' {
+                plain.append(chars[i])
+            }
+
+            i += 1
+        }
+
+        plain.append(chars[i])
+        i += 1
+    }
+
+    return plain
+}
+
 // The ']' that closes the class: one that comes first is in it.
 fn classEnd(_ chars: Char[], _ start: Int, _ pattern: String) throws(IoError) -> Int {
     var i = start + 1
@@ -272,7 +303,11 @@ fn classEnd(_ chars: Char[], _ start: Int, _ pattern: String) throws(IoError) ->
     }
 
     if i >= chars.count {
-        throw .InvalidInput(path: pattern)
+        throw .InvalidData(what: "the '[' at character \(start + 1) of the glob '\(pattern)' is not closed")
+    }
+
+    if let slash = chars[start..<i].firstIndex(of: '/') {
+        throw .InvalidData(what: "the '/' at character \(start + slash + 1) of the glob '\(pattern)' is in a '[...]', and no name has one")
     }
 
     return i
@@ -284,12 +319,14 @@ struct GlobAlternative {
     let parts: GlobPart[]
 
     init(_ chars: Char[], of pattern: String) throws(IoError) {
-        rooted = !chars.isEmpty && chars[0] == '/'
+        rooted = !chars.isEmpty && (chars[0] == '/' || chars[0] == '\\' && chars.count > 1 && chars[1] == '/')
         var read: GlobPart[] = []
         var from = 0
         var i = 0
         while i <= chars.count {
-            if i < chars.count && chars[i] == '\\' && i + 1 < chars.count {
+            // A '\/' is a '/'.
+            let isEscaped = i + 1 < chars.count && chars[i] == '\\'
+            if isEscaped && chars[i + 1] != '/' {
                 i += 2
                 continue
             }
@@ -299,7 +336,7 @@ struct GlobAlternative {
                 continue
             }
 
-            if i == chars.count || chars[i] == '/' {
+            if i == chars.count || chars[i] == '/' || isEscaped {
                 let part = chars[from..<i].toArray()
                 if !part.isEmpty && part != ['.'] {
                     let deep = part == ['*', '*']
@@ -308,6 +345,7 @@ struct GlobAlternative {
                     }
                 }
 
+                i += isEscaped ? 1 : 0
                 from = i + 1
             }
 

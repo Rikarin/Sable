@@ -199,9 +199,9 @@ public final class Host: AsyncDisposable {
         let late = await stop(started, current, deadline, failure)
         timer.cancel()
         _ = await timer.value
-        if !late.isEmpty {
-            failure.set(.ShutdownTimedOut(services: late))
-            log(.Error, "not stopped in time", [field("services", late.joined(separator: ", "))])
+        failure.add(late: late)
+        if !failure.late.isEmpty {
+            log(.Error, "not stopped in time", [field("services", failure.late.joined(separator: ", "))])
         }
 
         await context.container.disposeAsync()
@@ -252,7 +252,8 @@ public final class Host: AsyncDisposable {
                     failure.set(.StartTimedOut(service: one.name))
                     log(.Error, "a service did not start in time", [field("service", one.name)])
                 } else {
-                    failure.set(.ShutdownTimedOut(services: [one.name]))
+                    // Logged with the others that do not stop in time.
+                    failure.add(late: [one.name])
                 }
 
                 return false
@@ -501,21 +502,42 @@ public final class Host: AsyncDisposable {
     }
 }
 
-// What went wrong first.
+// What went wrong first, and what had not ended in time.
 @immutable
 final class FirstFailure {
-    let held: Mutex<HostError?>
+    let held: Mutex<(first: HostError?, late: String[])>
 
     init() {
-        held = Mutex(none)
+        held = Mutex((first: none, late: []))
     }
 
-    var value: HostError? => held.withLock { (error: inout HostError?) in error }
+    var value: HostError? => held.withLock { (all: inout (first: HostError?, late: String[])) in all.first }
+
+    var late: String[] => held.withLock { (all: inout (first: HostError?, late: String[])) in all.late }
 
     fn set(_ error: HostError) {
-        held.withLock { (first: inout HostError?) in
-            if first == none {
-                first = error
+        held.withLock { (all: inout (first: HostError?, late: String[])) in
+            if all.first == none {
+                all.first = error
+            }
+        }
+    }
+
+    // More that did not end in time: the error of those before names them too.
+    fn add(late names: String[]) {
+        if names.isEmpty {
+            return
+        }
+
+        held.withLock { (all: inout (first: HostError?, late: String[])) in
+            all.late.append(contentsOf: names)
+            var isLate = all.first == none
+            if case .Some(.ShutdownTimedOut(_)) = all.first {
+                isLate = true
+            }
+
+            if isLate {
+                all.first = .ShutdownTimedOut(services: all.late)
             }
         }
     }

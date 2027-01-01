@@ -2928,6 +2928,12 @@ the runtime's metadata does (docs/06 §6.2): `name`, `kind`, `size`,
 `alignment`, `stride`, its fields and its type arguments. A name a type has
 no static member of reaches the `Type`'s, so `Int?.self.name` is `"Int?"`.
 
+A type given as an `any Any` is asked for as any value is: `a as? Int.Type`,
+`a is Int.Type` and `case let t as Int.Type` find `Int` and no other type, of
+whichever metatype it was given, a `Type` too; `a as? any Named.Type` finds a
+type that conforms to `Named`, and `a as? Type` any type. Metatypes are types of
+their own: `Int.Type.self` is not `String.Type.self`, nor `Type.self`.
+
 ```sable whole
 protocol Named { }
 open class Animal { }

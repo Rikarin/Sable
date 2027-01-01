@@ -357,7 +357,12 @@ own image that jumps to it (`sable.through.<name>`).
 existential metatype (SYNTAX.md "Metatypes"): a pointer at the type's
 metadata. `T.self` is one — `metadata $T`, a constant, as each instance of
 generic code is compiled for its types — and every `T.Type` lowers to the
-same pointer, so it converts to a `Type` as it is. `type(of: x)` reads a
+same pointer, so it converts to a `Type` as it is. The metadata of `T.Type`
+itself, which a box of a `T.self` and an instance of generic code for it have,
+is of kind `Metatype` with `T` as its one argument, and `Type`'s has none
+(`SilGen.describedMetatype`): a cast of a box to a metatype compares the type
+the box holds, and not the box's class, as a `Type` given holds any.
+`type(of: x)` reads a
 value's dynamic type: an object's own class from its header (its object
 metadata's `type`, the builtin `object_metadata`), what an existential's box
 holds (`sable_box_dynamic_type`, which an `any Error`'s object answers too,

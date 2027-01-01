@@ -673,6 +673,12 @@ extension SilGen {
 
         let joined = cast.addBlock()
         _ = joined.append(ReturnInst(joined.addArgument(type.result)))
+        if wanted == .metadata {
+            metatypeCast(cast, entry, box, joined, metadataType(target, wanted), testing ? none : optional)
+            madeBoxCast(cast, target, at)
+            return (name: name, type: type)
+        }
+
         let someIndex = optional.caseIndex("Some")
         let noneIndex = optional.caseIndex("None")
 
@@ -997,6 +1003,44 @@ extension SilGen {
         }
 
         return (name: name, type: type)
+    }
+
+    /// 'x as? Int.Type' of an existential's box: the type it holds, in the box
+    /// of whichever metatype it was given as, if that is Int (#6794); of 'x
+    /// as? any Named.Type', if it conforms; and of 'x as? Type', any. Whether
+    /// it holds one, for a test, which has no optional (existentialCast,
+    /// testing).
+    fn metatypeCast(_ cast: SilFunction, _ entry: SilBlock, _ box: SilValue, _ joined: SilBlock, _ wanted: SilType, _ optional: EnumType?) {
+        fn answered(_ block: SilBlock, _ type: SilValue?) {
+            if let given = optional {
+                _ = block.append(BranchInst(joined, [block.append(EnumInst(given, given.caseIndex(type == none ? "None" : "Some"), type))]))
+            } else {
+                _ = block.append(BranchInst(joined, [block.append(IntegerLiteralInst(.bool, type == none ? 0 : 1))]))
+            }
+        }
+
+        let kind = entry.append(BuiltinInst("metadata_kind", .int, [entry.append(BuiltinInst("box_metadata", .metadata, [box]))]))
+        let holds = entry.append(BuiltinInst("cmp_eq_Int", .bool, [kind, entry.append(IntegerLiteralInst(.int, MetadataKind.Metatype.value))]))
+        let yes = cast.addBlock()
+        let no = cast.addBlock()
+        _ = entry.append(CondBranchInst(holds, yes, [], no, []))
+        answered(no, none)
+
+        let held = yes.append(LoadInst(yes.append(RefElementAddrInst(yes.append(UncheckedRefCastInst(box, existentialBox(.metadata))), 0))))
+        let one = cast.addBlock()
+        _ = yes.append(CondBranchInst(SilGen.isValue(held, of: wanted, { yes.append($0) }), one, [], no, []))
+        answered(one, held)
+    }
+
+    /// Whether a type is a value of a metatype, as its metadata is described:
+    /// of 'Int.Type', Int alone; of 'any Named.Type', a type that conforms;
+    /// of 'Type', any.
+    static fn isValue(_ type: SilValue, of metatype: SilType, _ emit: (SilInstruction) -> SilValue) -> SilValue {
+        guard let wanted = metatype as? FlagsType, let of = wanted.parts.first else {
+            return emit(IntegerLiteralInst(.bool, 1))
+        }
+
+        return emit(BuiltinInst(TypeMetadata.isMetatypeOfAny(wanted) ? "metadata_is_subtype" : "metadata_equal", .bool, [type, emit(MetadataInst(of))]))
     }
 
     /// A cast function made, which looks in an 'any Error' the box holds

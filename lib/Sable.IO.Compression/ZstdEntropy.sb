@@ -18,6 +18,10 @@ final class ZstdEntropy {
     var huffmanLog: Int
     var logs: (Int, Int, Int)
 
+    /// Which tables are no longer those of the dictionary the memory was last
+    /// given: a bit for each of the three codes', and 8 for the Huffman one.
+    var changed: Int
+
     /// How many symbols the last table read has.
     var lastSymbols: Int
     var offset1: Int
@@ -29,6 +33,7 @@ final class ZstdEntropy {
         hasHuffman = false
         huffmanLog = 11
         logs = (-1, -1, -1)
+        changed = 15
         lastSymbols = 0
         offset1 = 1
         offset2 = 4
@@ -50,6 +55,7 @@ final class ZstdEntropy {
     }
 
     fn setLog(_ code: ZstdCode, _ log: Int) {
+        changed = changed | 1 << code.index
         match code {
             case .LiteralLength => { logs.0 = log }
             case .Offset        => { logs.1 = log }
@@ -61,7 +67,9 @@ final class ZstdEntropy {
         return code == .LiteralLength ? logs.0 : (code == .Offset ? logs.1 : logs.2)
     }
 
-    /// Nothing known, as a frame begins; or what a dictionary says.
+    /// Nothing known, as a frame begins; or what a dictionary says, which is
+    /// always the same one: a table that no frame has changed since is not
+    /// copied again.
     fn reset(_ dictionary: ZstdDictionary?) {
         hasHuffman = false
         logs = (-1, -1, -1)
@@ -69,8 +77,21 @@ final class ZstdEntropy {
         offset2 = 4
         offset3 = 8
         if let known = dictionary, let tables = known.tables {
-            unsafe {
-                copyBytes(from: tables.address, to: memory.address, 8192 + 10240)
+            if changed != 0 {
+                unsafe {
+                    for code in [.LiteralLength, .Offset, .MatchLength] as ZstdCode[3] {
+                        if (changed >> code.index & 1) != 0 {
+                            let at = self.table(code) - memory.address
+                            copyBytes(from: tables.address + at, to: memory.address + at, code == .Offset ? 2048 : 4096)
+                        }
+                    }
+
+                    if changed >= 8 {
+                        copyBytes(from: tables.address, to: memory.address, 8192)
+                    }
+                }
+
+                changed = 0
             }
 
             hasHuffman = true
@@ -112,6 +133,7 @@ final class ZstdEntropy {
     /// The Huffman table read from a block or a dictionary: how many bytes it
     /// takes, or 0 where it is none.
     unsafe fn readHuffman(_ source: Int, count: Int) -> Int {
+        changed = changed | 8
         if count < 1 {
             return 0
         }

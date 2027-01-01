@@ -7,12 +7,37 @@ using System.Text;
 [Benchmark("library/zstd-messages", "alone", 19)]
 [Benchmark("library/zstd-messages", "dictionary", 3)]
 [Benchmark("library/zstd-messages", "dictionary", 19)]
+[Benchmark("library/zstd-messages", "read alone", 3)]
+[Benchmark("library/zstd-messages", "read dictionary", 3)]
 static class LibraryZstdMessages {
     public static Func<string> Setup(string kind, int level) {
         var messages = Enumerable.Range(0, 1000).Select(Message).ToArray();
         var known = Enumerable.Range(1000, 1300).SelectMany(Message).ToArray();
-        var dictionary = kind == "dictionary" ? ZstandardDictionary.Create(known, level) : null;
+        var dictionary = kind.EndsWith("dictionary") ? ZstandardDictionary.Create(known, level) : null;
+        if (kind.StartsWith("read")) {
+            var frames = messages.SelectMany(message => Packed(message, level, dictionary)).ToArray();
+            return () => Read(frames, dictionary);
+        }
+
         return () => Run(messages, level, dictionary);
+    }
+
+    static byte[] Packed(byte[] message, int level, ZstandardDictionary? dictionary) {
+        var room = new byte[ZstandardEncoder.GetMaxCompressedLength(message.Length)];
+        int written;
+        _ = dictionary == null
+            ? ZstandardEncoder.TryCompress(message, room, out written, level, 0)
+            : ZstandardEncoder.TryCompress(message, room, out written, dictionary, 0);
+        return room.AsSpan(0, written).ToArray();
+    }
+
+    static string Read(byte[] frames, ZstandardDictionary? dictionary) {
+        using var stream = dictionary == null
+            ? new ZstandardStream(new MemoryStream(frames), CompressionMode.Decompress)
+            : new ZstandardStream(new MemoryStream(frames), CompressionMode.Decompress, dictionary);
+        using var output = new MemoryStream();
+        stream.CopyTo(output);
+        return $"{output.Length}";
     }
 
     static byte[] Message(int number) {

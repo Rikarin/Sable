@@ -71,6 +71,7 @@ fn aMethodOfItsOwnIsOtherAndAnErrorStatusAnError() async throws {
     let found = spans(exporter, host: "other.telemetry")
     require(found.count == 1)
     expect(found[0].name == "HTTP" && attribute(found[0], "http.request.method") == .Text("_OTHER"))
+    expect(attribute(found[0], "http.request.method_original") == .Text("PURGE"))
     expect(attribute(found[0], "error.type") == .Text("404") && found[0].status != .Unset)
     expect(attribute(found[0], "network.protocol.version") == .Text("2") && attribute(found[0], "server.port") == .Integer(8443))
     let durations = data.filter { $0.name == "http.client.request.duration" }
@@ -100,6 +101,17 @@ fn aMethodOfItsOwnIsOtherAndAnErrorStatusAnError() async throws {
     (HttpError.Status(.notFound, headers: HttpHeaders()), "status", "h"),
     (HttpError.Decode("x"), "decode_error", "i"),
     (HttpError.VersionUnavailable(.Http3), "version_unavailable", "j"),
+    (HttpError.MalformedRequest("x"), "malformed_request", "k"),
+    (HttpError.InvalidField("x"), "invalid_request", "l"),
+    (HttpError.Tls(.Closed), "secure_connection_error", "m"),
+    (HttpError.Protocol(.internalError, "x"), "http_protocol_error", "n"),
+    (HttpError.Timeout(.seconds(1)), "timeout", "o"),
+    (HttpError.WebSocket(.protocolError, "x"), "websocket_error", "p"),
+    (HttpError.Rejected(IoError.TimedOut), "rejected", "q"),
+    (HttpError.Http3(.internalError, "x"), "http_protocol_error", "r"),
+    (HttpError.Quic(.IdleTimeout), "connection_error", "s"),
+    (HttpError.Proxy("x"), "proxy_error", "t"),
+    (HttpError.AddressRefused("x"), "address_refused", "u"),
 ])
 fn aFailedRequestHasItsErrorType(_ error: HttpError, _ type: String, _ host: String) async {
     let exporter = InMemorySpanExporter()
@@ -151,4 +163,47 @@ fn aSpanHasTheQueryOnlyWhereItIsAskedFor() async throws {
     expect(urls == [.Text("https://query.telemetry/a?*"), .Text("https://query.telemetry/a?b=1")])
     // What is sent has it all the same.
     expect(fake.requests[0].url.query == "access_token=s3cret&b=?")
+}
+
+/// How many requests to the host are under way, as the reader has it; none
+/// if none was ever counted.
+fn underWay(_ reader: MetricReader, host: String) -> F64? {
+    return reader.collect().first { $0.name == "http.client.active_requests" }?.point([
+        KeyValue("http.request.method", "GET"), KeyValue("server.address", host), KeyValue("server.port", 80), KeyValue("url.scheme", "http"),
+    ])?.number
+}
+
+// #5038: a request is taken off the count exactly if it was put on it.
+@test
+fn aReaderMadeDuringARequestDoesNotCountItsEnd() async throws {
+    let listening = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter()))
+    let made: Mutex<MetricReader?> = Mutex(none)
+    let fake = FakeHttpHandler()
+    fake.respond { _ in
+        made.withLock { $0 = MetricReader() }
+        return HttpResponse(.ok)
+    }
+
+    _ = try await HttpClient(fake).get("http://during.telemetry/")
+    listening.cancel()
+    let reader = require(made.withLock { $0 })
+    expect((underWay(reader, host: "during.telemetry") ?? 0.0) == 0.0)
+    reader.shutdown()
+}
+
+@test
+fn aReaderShutDownDuringARequestLeavesItNotUnderWay() async throws {
+    let first = MetricReader()
+    let fake = FakeHttpHandler()
+    fake.respond { _ in
+        first.shutdown()
+        return HttpResponse(.ok)
+    }
+
+    fake.respond(.ok)
+    _ = try await HttpClient(fake).get("http://after.telemetry/")
+    let reader = MetricReader()
+    _ = try await HttpClient(fake).get("http://after.telemetry/")
+    expect(underWay(reader, host: "after.telemetry") == 0.0)
+    reader.shutdown()
 }

@@ -573,3 +573,28 @@ fn aSwitchOfProtocolsOverOneThatHasNoneFailsItsSpan(_ version: HttpVersion, _ up
     expect(attribute(spans[0], "http.response.status_code") == (upgrades ? none : .Integer(500)))
     expect(attribute(spans[0], "error.type") == .Text(upgrades ? "stream_reset" : "500"))
 }
+
+// #5038: a request is taken off the count exactly if it was put on it,
+// though no reader collects as it ends.
+@test
+fn aReaderShutDownDuringARequestLeavesItNotUnderWay() async throws {
+    let first = MetricReader()
+    let running = await start { request in
+        first.shutdown()
+        return text("one", .ok)
+    }
+
+    let connections = directHandler()
+    _ = try await HttpClient(connections).getText(running.base + "/")
+    connections.closeConnections()
+    await running.stop()
+    let reader = MetricReader()
+    let again = await routed()
+    let others = directHandler()
+    _ = try await HttpClient(others).getText(again.base + "/orders/1")
+    others.closeConnections()
+    await again.stop()
+    let active = reader.collect().first { $0.name == "http.server.active_requests" }
+    expect(active?.point([KeyValue("http.request.method", "GET"), KeyValue("url.scheme", "http")])?.number == 0.0)
+    reader.shutdown()
+}

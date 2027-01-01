@@ -824,6 +824,9 @@ final class Http3Sizes {
     let all: Mutex<(Int[], Int[])> = Mutex((Int[](), Int[]()))
     let sections: Mutex<U8[][]> = Mutex(U8[][]())
 
+    /// The code the client closed the connection with, once it has.
+    let endedWith: Atomic<Int> = Atomic(-1)
+
     init() { }
 }
 
@@ -1055,6 +1058,10 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
     }
 
     await taker.value
+    if case .Application(let code, reason: _, byPeer: true)? = connection.error {
+        script.sizes.endedWith.store(code)
+    }
+
     _ = control.id
     _ = others.count
     return answered
@@ -1893,10 +1900,6 @@ fn aStatusOrALengthThatIsNoneIsRefusedOverHttp3(_ status: String, _ length: Stri
 @test
 fn brokenResponsesThrow() async {
     var script = Http3Script()
-
-    // DATA before the head.
-    script.raw = frames([Http3Frame(Http3Frame.data, payload: [1])])
-    expect(await failure(script) != none)
 
     // No :status.
     script.raw = frames([Http3Frame(Http3Frame.headers, payload: statusSection(""))])
@@ -3602,4 +3605,101 @@ fn aFrameAfterTheTrailersEndsTheConnection(_ after: (Int, Bool), hasTrailers: Bo
     script.raw = frames(all)
     let error = await failure(script)
     expect(isAllowed ? error == none : (error?.description() ?? "").contains("H3_FRAME_UNEXPECTED"), "\(type): \(error:?)")
+}
+
+/// What on a request's stream ends the connection and not the request alone,
+/// each with its code: DATA before the response's header section (RFC 9114
+/// §4.1), and a section QPACK cannot decode, the response's or its trailers
+/// (RFC 9204 §2.2).
+@test(arguments: [
+    ("DATA first", Http3ErrorCode.frameUnexpected),
+    ("a broken head", .qpackDecompressionFailed),
+    ("broken trailers", .qpackDecompressionFailed),
+], timeout: .seconds(60))
+fn aFaultOfAResponsesStreamEndsTheConnection(_ what: String, _ expected: Http3ErrorCode) async {
+    var script = Http3Script()
+    let head = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
+    let broken = Http3Frame(Http3Frame.headers, payload: [0x00, 0x00, 0x80])
+    script.raw = match what {
+        case "DATA first"    => frames([Http3Frame(Http3Frame.data, payload: [1]), head])
+        case "a broken head" => frames([broken])
+        default              => frames([head, broken])
+    }
+
+    let error = await failure(script)
+    expect((error?.description() ?? "").contains("\(expected)"), "\(error:?)")
+    expect(script.sizes.endedWith.load() == expected.code, "closed with \(script.sizes.endedWith.load())")
+}
+
+/// In the tunnel of an extended CONNECT only DATA and the frames of extensions
+/// may come (RFC 9114 §4.4), and no DATA before its answer.
+@test(arguments: ["a section", "DATA first"], timeout: .seconds(60))
+fn aFrameThatMayNotBeInATunnelEndsTheConnection(_ what: String) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let server = Task.spawn { () -> QuicError? in
+        guard let connection = try? await listener.accept(), let control = try? await connection.openStream(bidirectional: false) else {
+            return none
+        }
+
+        var settings = Http3Settings()
+        settings.enableConnectProtocol = true
+        var first: U8[] = [0x00]
+        first.append(contentsOf: settings.frame().encoded())
+        try? await control.write(first)
+        guard let (stream, others) = await nextRequest(connection) else {
+            return none
+        }
+
+        let unknown = Http3Frame(0x21, payload: [1])
+        let answer = Http3Frame(Http3Frame.headers, payload: statusSection("200", ["sec-websocket-version", "13"]))
+        // A text message of "a", the server's: not masked.
+        let text = Http3Frame(Http3Frame.data, payload: [0x81, 1, 0x61])
+        let more = Http3Frame(Http3Frame.headers, payload: statusSection("", ["x-more", "1"]))
+        try? await stream.write(frames(what == "DATA first" ? [unknown, text, answer] : [answer, unknown, text, more]))
+        while (try? await connection.acceptStream()) != none { }
+        _ = (control.id, others.count)
+        return connection.error
+    }
+
+    var thrown: HttpError? = none
+    do {
+        let socket = try await WebSocket.connect("wss://localhost:\(listener.localAddress.port)/", options: http3WebSocket(pki))
+        expect(try await socket.receive() == .Text("a"))
+        _ = try await socket.receive()
+    } catch {
+        thrown = error
+    }
+
+    expect((thrown?.description() ?? "").contains("H3_FRAME_UNEXPECTED"), "\(thrown:?)")
+    let ended = await server.value
+    expect(ended?.code == Http3ErrorCode.frameUnexpected.code, "\(ended:?)")
+    await listener.close()
+}
+
+// RFC 9114 §9: a frame of an extension is passed over, whatever its length,
+// before a response's head and on the control stream as in a body; the limit
+// is that of the frames that are read.
+@test(timeout: .seconds(60))
+fn aLongFrameOfAnExtensionIsPassedOver() async throws {
+    let long = Http3Frame(0x21, payload: U8[](repeating: 0, count: 100_000))
+    var script = Http3Script()
+    script.control = frames([Http3Settings().frame(), long, .goaway(id: 400)])
+    script.raw = frames([long, Http3Frame(Http3Frame.headers, payload: statusSection("200")), long])
+    expect(await failure(script) == none)
+
+    // What follows it on the control stream is read.
+    script = Http3Script()
+    script.hold = true
+    script.control = frames([Http3Settings().frame(), long, .goaway(id: 401)])
+    expect(code(await failure(script, method: .post)) == .idError)
+
+    let reader = Http3FrameReader(HttpBody(bytes: frames([long, .goaway(id: 4), Http3Frame(0x06, payload: [1, 2]), long])))
+    reader.maxFrameSize = 16
+    let first = require(try await reader.next())
+    expect(first.type == 0x21 && first.payload.isEmpty && reader.remaining == 100_000)
+    expect((try await reader.next())?.payload == [4])
+    expect((try await reader.next())?.payload == [1, 2], "one of HTTP/2's is not an extension's")
+    expect((try await reader.next())?.type == 0x21)
+    expect(try await reader.next() == none)
 }

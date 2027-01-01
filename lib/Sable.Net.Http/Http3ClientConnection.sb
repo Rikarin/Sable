@@ -378,6 +378,13 @@ final class Http3ClientConnection {
         await quic.close(errorCode: code.code, reason: why)
     }
 
+    /// The connection ended for a fault of the server's, and that as the
+    /// error of the request that met it.
+    fn broken(_ code: Http3ErrorCode, _ why: String) async -> HttpError {
+        await fail(code, why)
+        return .Http3(code, why)
+    }
+
     /// The instructions sent on one of this end's streams, after those before
     /// them. It is called with QPACK's lock held, under which they were
     /// taken: written after, an entry could come before another task's, or
@@ -980,14 +987,13 @@ final class Http3ClientConnection {
                 throw .Http3(.requestIncomplete, "the stream ended before a response came")
             }
 
+            // RFC 9114 §4.1.
             if got.type == Http3Frame.data {
-                requestStream.abortRead(errorCode: Http3ErrorCode.frameUnexpected.code)
-                throw .InvalidResponse("DATA came before the response's header fields")
+                throw await broken(.frameUnexpected, "DATA came before the response's header fields")
             }
 
             if !Http3Frame.isAllowedOnRequest(got.type) || (pushed && got.type == Http3Frame.pushPromise) {
-                await fail(.frameUnexpected, "frame \(got.type) on a request's stream")
-                throw .Http3(.frameUnexpected, "frame \(got.type) on a request's stream")
+                throw await broken(.frameUnexpected, "frame \(got.type) on a request's stream")
             }
 
             if got.type == Http3Frame.pushPromise {
@@ -1269,8 +1275,7 @@ final class Http3ClientConnection {
 
             if got.type != Http3Frame.headers {
                 if !Http3Frame.isAllowedOnRequest(got.type) || got.type == Http3Frame.data {
-                    abandon(tunnelStream)
-                    throw .InvalidResponse("frame \(got.type) before the answer's header fields")
+                    throw await broken(.frameUnexpected, "frame \(got.type) before the answer's header fields")
                 }
 
                 continue
@@ -1293,7 +1298,9 @@ final class Http3ClientConnection {
                 return (HttpStatus(code: status), kept, none)
             }
 
-            return (HttpStatus(code: status), kept, Http3Tunnel(Http3BodyStream(self, tunnelStream, reader)))
+            let bytes = Http3BodyStream(self, tunnelStream, reader)
+            bytes.isTunnel = true
+            return (HttpStatus(code: status), kept, Http3Tunnel(bytes))
         }
     }
 
@@ -1419,6 +1426,10 @@ final class Http3BodyStream: AsyncReader {
 
     /// Whether it is a push's stream, on which no push may be promised.
     var pushed: Bool = false
+
+    /// Whether it is a tunnel, in which only DATA and the frames of
+    /// extensions may come (RFC 9114 §4.4).
+    var isTunnel: Bool = false
 
     /// The request's body, where it is still being sent.
     var sending: HttpBodySending? = none
@@ -1550,6 +1561,10 @@ final class Http3BodyStream: AsyncReader {
                     throw await unexpected(type)
                 }
 
+                if isTunnel && (type == Http3Frame.headers || type == Http3Frame.pushPromise) {
+                    throw await unexpected(type)
+                }
+
                 if type == Http3Frame.data {
                     received += length
                     try checkLength(false)
@@ -1615,9 +1630,7 @@ final class Http3BodyStream: AsyncReader {
     /// The connection ended for a frame that may not be where it came (RFC
     /// 9114 §4.1, §7.2): the error of the read that met it.
     fn unexpected(_ type: Int) async -> HttpError {
-        let why = "frame \(type) on a request's stream"
-        await connection.fail(.frameUnexpected, why)
-        return .Http3(.frameUnexpected, why)
+        return await connection.broken(.frameUnexpected, "frame \(type) on a request's stream")
     }
 
     /// Throws where the body, at its end or not, is not as long as the

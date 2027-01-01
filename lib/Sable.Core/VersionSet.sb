@@ -109,14 +109,29 @@ public struct VersionSet {
         }
     }
 
-    /// The lowest bound it has: `none` when it is empty or has no lower
-    /// bound. The bound itself may be left out (`>1.0.0`).
+    /// The lowest bound it has, as it was given: `none` when it is empty or
+    /// has no lower bound. The bound itself may be in the set (`>=1.0.0`) or
+    /// left out (`>1.0.0`), as `contains` says of it.
     ///
     /// ```sable
     /// assert((try! VersionRequirement.parse("~1.2 || >=3")).versions.lowerBound == Version(1, 2, 0))
     /// assert(VersionSet.below(Version(1, 0, 0)).lowerBound == none)
     /// ```
     public var lowerBound: Version? => intervals.isEmpty ? none : intervals[0].lower
+
+    /// The highest bound it has, as it was given: `none` when it is empty or
+    /// has no upper bound. The bound itself may be in the set (`<=2.0.0`) or
+    /// left out, as `contains` says of it: that of a requirement such as
+    /// `<2.0.0` or `^1.2`, which refuses 2.0.0's pre-releases, is the first
+    /// of them, 2.0.0-0, left out.
+    ///
+    /// ```sable
+    /// let set = (try! VersionRequirement.parse("~1.2 || <=3.0.0")).versions
+    /// assert(set.upperBound == Version(3, 0, 0) && set.contains(Version(3, 0, 0)))
+    /// assert((try! VersionRequirement.parse("^1.2")).versions.upperBound == Version(2, 0, 0).firstPreRelease)
+    /// assert(VersionSet.atLeast(Version(1, 0, 0)).upperBound == none && VersionSet.noVersion.upperBound == none)
+    /// ```
+    public var upperBound: Version? => intervals.isEmpty ? none : intervals[intervals.count - 1].upper
 
     /// The unbroken ranges of versions it is made of, from the lowest, each a
     /// set of its own; none of an empty set.
@@ -157,13 +172,15 @@ public struct VersionSet {
         var result: VersionInterval[] = []
         var lower: Version? = none
         var lowerInclusive = false
+        // Between two of the intervals there is a version, so only what is
+        // below the first or above the last may be empty.
         for interval in intervals {
-            if interval.lower != none {
+            if !interval.start.isLowest {
                 result.append(VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: interval.lower, upperInclusive: !interval.lowerInclusive))
             }
 
-            guard let upper = interval.upper else {
-                return .normalized(result)
+            guard let upper = interval.upper, !interval.end.isHighest else {
+                return VersionSet(intervals: result)
             }
 
             lower = upper
@@ -171,12 +188,34 @@ public struct VersionSet {
         }
 
         result.append(VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: none, upperInclusive: false))
-        return .normalized(result)
+        return VersionSet(intervals: result)
     }
 
     /// The versions in both.
     public fn intersection(_ other: VersionSet) -> VersionSet {
-        return complement().union(other.complement()).complement()
+        // Both are in order, each of intervals apart, and so is what they
+        // share: through the two at once, past the one that ends first.
+        var result: VersionInterval[] = []
+        var i = 0
+        var j = 0
+        while i < intervals.count && j < other.intervals.count {
+            let ours = intervals[i]
+            let theirs = other.intervals[j]
+            let first = ours.start.compare(theirs.start) == .Less ? theirs : ours
+            let endsFirst = ours.end.compare(theirs.end) != .Greater
+            let last = endsFirst ? ours : theirs
+            if first.start.compare(last.end) == .Less {
+                result.append(VersionInterval(lower: first.lower, lowerInclusive: first.lowerInclusive, upper: last.upper, upperInclusive: last.upperInclusive))
+            }
+
+            if endsFirst {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+
+        return VersionSet(intervals: result)
     }
 
     /// The versions it holds and the other does not.
@@ -186,12 +225,38 @@ public struct VersionSet {
 
     /// Whether every version it holds the other holds too.
     public fn isSubset(of other: VersionSet) -> Bool {
-        return subtracting(other).isEmpty
+        // Each interval lies in the first of the other's that ends after its
+        // start.
+        var j = 0
+        for interval in intervals {
+            let start = interval.start
+            while j < other.intervals.count && other.intervals[j].end.compare(start) != .Greater {
+                j += 1
+            }
+
+            if j == other.intervals.count || other.intervals[j].start.compare(start) == .Greater || interval.end.compare(other.intervals[j].end) == .Greater {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// Whether no version is in both.
     public fn isDisjoint(with other: VersionSet) -> Bool {
-        return intersection(other).isEmpty
+        var i = 0
+        var j = 0
+        while i < intervals.count && j < other.intervals.count {
+            if intervals[i].end.compare(other.intervals[j].start) != .Greater {
+                i += 1
+            } else if other.intervals[j].end.compare(intervals[i].start) != .Greater {
+                j += 1
+            } else {
+                return false
+            }
+        }
+
+        return true
     }
 
     // The intervals sorted by lower bound, the empty ones dropped and those
@@ -252,6 +317,23 @@ extension VersionSet: Equatable {
         }
 
         return true
+    }
+}
+
+extension VersionSet: Hashable {
+    /// The versions it holds, as `==` compares them: 1.2.4-0 is the first
+    /// past 1.2.3, so `<1.2.4` and `<=1.2.3` hash equal.
+    ///
+    /// ```sable
+    /// let one = (try! VersionRequirement.parse("<1.2.4")).versions
+    /// let other = (try! VersionRequirement.parse("<=1.2.3")).versions
+    /// assert(one.hashValue == other.hashValue)
+    /// ```
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(intervals.count)
+        for interval in intervals {
+            interval.hashVersions(into: &hasher)
+        }
     }
 }
 
@@ -368,6 +450,31 @@ struct VersionCut {
         }
     }
 
+    // The first version above it, which equal cuts share, fed to the hasher
+    // without being made: as 'next' gives it.
+    fn hash(into hasher: inout Hasher) {
+        guard let version = version else {
+            hasher.combine(isAbove ? 1 : 0)
+            return
+        }
+
+        hasher.combine(2)
+        if isAbove && !version.isPreRelease {
+            let carriesMinor = version.patch == .max
+            let carriesMajor = carriesMinor && version.minor == .max
+            hasher.combine(carriesMajor ? version.major + 1 : version.major)
+            hasher.combine(carriesMajor ? 0 : carriesMinor ? version.minor + 1 : version.minor)
+            hasher.combine(carriesMinor ? 0 : version.patch + 1)
+            hasher.combine("0")
+            return
+        }
+
+        hasher.combine(version)
+        if isAbove {
+            hasher.combine("0")
+        }
+    }
+
     fn compare(_ other: VersionCut) -> Ordering {
         guard let ours = version else {
             return isAbove == other.isAbove && other.version == none ? .Equal : isAbove ? .Greater : .Less
@@ -465,6 +572,12 @@ struct VersionInterval {
     // The same versions.
     fn same(_ other: VersionInterval) -> Bool {
         return start.compare(other.start) == .Equal && end.compare(other.end) == .Equal
+    }
+
+    // Feeds what 'same' compares to the hasher.
+    fn hashVersions(into hasher: inout Hasher) {
+        start.hash(into: &hasher)
+        end.hash(into: &hasher)
     }
 
     // Whether the version is x.y.z-0, the lowest of x.y.z's pre-releases.

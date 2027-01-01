@@ -234,3 +234,83 @@ fn theRunsOfASetAreItsParts() {
     // Runs that touch are one.
     expect(versions("^1.0.0 || >=2.0.0-0, <3.0.0-0").parts.count == 1)
 }
+
+// ---- Two sets gone through at once, and hashed (#4643, #4644) ---------------
+
+// The intersection by its definition: what neither's complement holds.
+fn sharedByDefinition(_ a: VersionSet, _ b: VersionSet) -> VersionSet => a.complement().union(b.complement()).complement()
+
+// Bounds that often meet, some of them one cut written two ways.
+let ends: Gen<Version> = .element(of: [
+    version("0.0.0-0"), version("1.2.3-a"), version("1.2.3-a.0"), version("1.2.3-a.0.0"), version("1.2.3"), version("1.2.4-0"), version("1.2.4-0.0"), version("1.2.4"),
+    Version(1, 2, .max), version("1.3.0-0"), version("1.3.0"), Version(1, .max, .max), version("2.0.0-0"), Version(.max, .max, .max),
+])
+
+let kinds: Gen<Int> = .element(of: [0, 1, 2, 3, 4, 5, 6, 7])
+
+let intervals: Gen<VersionSet> = ends.zip(ends).zip(kinds).map { (bounds, kind) in
+    VersionSet.between(kind == 4 ? none : bounds.0, lowerInclusive: kind % 2 == 1, kind == 5 ? none : bounds.1, upperInclusive: kind % 4 > 1)
+}
+
+let unions: Gen<VersionSet> = intervals.array(count: 0...4).map { $0.reduce(VersionSet.noVersion) { $0.union($1) } }
+
+@test
+fn whatTwoSetsShareIsAsTheComplementsHaveIt() {
+    forAll(unions, unions, ends) { a, b, v in
+        let shared = a.intersection(b)
+        expect(shared == sharedByDefinition(a, b) && shared == b.intersection(a))
+        expect(shared.contains(v) == (a.contains(v) && b.contains(v)))
+        expect(shared.complement().complement() == shared)
+        expect(a.complement().contains(v) != a.contains(v))
+        expect(a.subtracting(b) == sharedByDefinition(a, b.complement()))
+        expect(a.isDisjoint(with: b) == sharedByDefinition(a, b).isEmpty)
+        expect(a.isSubset(of: b) == sharedByDefinition(a, b.complement()).isEmpty)
+        expect(shared.isSubset(of: a) && a.isSubset(of: a) && a.isDisjoint(with: a.complement()))
+    }
+}
+
+@test
+fn setsThatAreEqualHashEqual() {
+    forAll(unions, unions) { a, b in
+        // The same versions, of bounds that came another way.
+        let again = a.complement().complement()
+        expect(again == a && again.hashValue == a.hashValue)
+        let whole = a.intersection(b).union(a.subtracting(b))
+        expect(whole == a && whole.hashValue == a.hashValue)
+        expect(a != b || a.hashValue == b.hashValue)
+        expect(a == b || a.hashValue != b.hashValue)
+    }
+}
+
+@test
+fn aSetOfVersionsIsAMemberOfASet() {
+    var seen: [VersionSet: Int] = [:]
+    for text in ["<1.2.4", "<=1.2.3", "^1.2", ">=1.2.0, <2.0.0", ">2, <1", ">1.2.3-a", ">=1.2.3-a.0", "<=1.2.9223372036854775807", "<1.3.0"] {
+        seen[versions(text), default: 0] += 1
+    }
+
+    expect(seen.count == 5 && seen[versions("<1.2.4")] == 2 && seen[.noVersion] == 1 && seen[.anyVersion] == none)
+}
+
+@test
+fn aSetGivesItsHighestBound() {
+    expect(VersionSet.noVersion.upperBound == none && VersionSet.anyVersion.upperBound == none)
+    expect(versions("<=1.2.3 || =4.0.0").upperBound == Version(4, 0, 0) && versions("^1 || >=3").upperBound == none)
+    let below = VersionSet.below(Version(2, 0, 0))
+    expect(below.upperBound == Version(2, 0, 0) && !below.contains(Version(2, 0, 0)))
+    expect(versions("<2.0.0").upperBound == version("2.0.0-0"))
+}
+
+@test
+fn comparingTwoSetsAllocatesNothing() {
+    var a = versions("^1.2")
+    var b = versions(">=1.5, <3")
+    for i in 0..<10 {
+        a = a.subtracting(.exactly(Version(1, 6, 2 * i)))
+        b = b.subtracting(.exactly(Version(1, 6, 2 * i + 1)))
+    }
+
+    var isRight = false
+    expect(allocations { isRight = !a.isDisjoint(with: b) && !a.isSubset(of: b) && a.isSubset(of: a) && !a.isDisjoint(with: a) } == 0)
+    expect(isRight)
+}

@@ -5190,7 +5190,8 @@ a reference-counted runtime (#244):
   (`runtime/diagnostics.c`) as lines of the Chrome trace format. With neither,
   a write costs two loads. Unlike a log or a span, an event is for tools.
   `@events("Shop.Checkout")` on a protocol of methods has Sable.Diagnostics'
-  generator write `<Name>Source`, which writes each call as an event — the
+  generator write `<Name>Source`, in the type the protocol is in where it is
+  in one, which writes each call as an event — the
   method's name, or its `@event("Name")`, and each parameter (Int, F64,
   String, Bool) an attribute by its label — making the attributes only when
   something listens: .NET's `[Event]` methods and `LoggerMessage`.

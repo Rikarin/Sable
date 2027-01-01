@@ -3,6 +3,7 @@ module SharedMemoryTests
 // SharedMemory and NamedSemaphore across processes (Sable.IO.Ipc): run with
 //     tools/stdlib-coverage.sh Sable.IO.Ipc
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.IO.Ipc
 import Sable.Process
@@ -287,5 +288,76 @@ fn moreThanTheSystemHasIsRefusedAsItIsMade() throws {
     expectThrows(saying: IoError.NotFound(path: name).description()) {
         _ = try SharedMemory.open(name: name)
     }
+}
+#endif
+
+#if os(linux)
+// The name as its maker has it between its two calls: there, and empty.
+fn makeEmpty(_ name: String) throws -> Int {
+    try File.write("/dev/shm/\(name)", "")
+    return 0
+}
+
+fn resize(_: Int, _ name: String) throws => try File.writeBytes("/dev/shm/\(name)", U8[](repeating: 0, count: 64))
+#elseif os(macos)
+@extern("c", "sable_ipc_shared_open")
+unsafe fn sharedOpen(_ name: Int, _ length: Int, _ size: Int, _ create: Bool, _ actual: Int) -> Int
+
+@extern("c", "ftruncate")
+fn truncateFile(_ descriptor: I32, _ length: Int) -> I32
+
+fn makeEmpty(_ name: String) throws -> Int {
+    let bytes = name.utf8.toArray()
+    var actual = [0]
+    let descriptor = bytes.withPointer { at in
+        return actual.withMutablePointer { into in
+            unsafe {
+                return sharedOpen(at.address, bytes.count, 0, true, into.address)
+            }
+        }
+    }
+
+    require(descriptor >= 0)
+    return descriptor
+}
+
+fn resize(_ descriptor: Int, _: String) throws {
+    assertEqual(truncateFile(I32(descriptor), 64), 0)
+}
+#endif
+
+#if os(linux) || os(macos)
+// A name that is there and has no size yet is its maker's to size still: who
+// opens it meanwhile waits for that, and is told of one that stays empty
+// (#5778).
+@test
+fn aNameIsOpenedOnceItsMakerHasSizedIt() async throws {
+    for i in 0..<20 {
+        let name = unique("z\(i)")
+        let descriptor = try makeEmpty(name)
+        let opening = Atomic(false)
+        let opener = Thread.spawn {
+            opening.store(true)
+            return try? SharedMemory.open(name: name).count
+        }
+
+        while !opening.load() {
+            Thread.yield()
+        }
+
+        try resize(descriptor, name)
+        let count = opener.join()
+        expect((count ?? 0) >= 64, "\(i): \(count:?)")
+        try SharedMemory.remove(name: name)
+    }
+
+    let name = unique("z")
+    _ = try makeEmpty(name)
+    for open in [{ () throws -> Void in _ = try SharedMemory.open(name: name) }, { () throws -> Void in _ = try NamedEvent.openOrCreate(name: name, manualReset: true) }] {
+        let error = expectThrows(IoError.self, "", open)
+        expect("\(error:?)".contains("InvalidData"), "\(error:?)")
+    }
+
+    try SharedMemory.remove(name: name)
 }
 #endif

@@ -109,7 +109,11 @@ public struct RelyingParty: Sendable {
     /// "attca" for a certificate's, "basic_surrogate" for the credential's
     /// own, "anonca" for Apple's), whose certificates chain to one of its
     /// roots without including one (but for a lone certificate that is one
-    /// of them), and of no status that says it is not to be trusted.
+    /// of them), and of no status that says it is not to be trusted
+    /// (`AuthenticatorMetadata.untrustedStatuses`). An
+    /// `ATTESTATION_KEY_COMPROMISE` that names a certificate refuses only an
+    /// attestation whose chain has that certificate's key, from its own to
+    /// the root.
     public var metadata: AuthenticatorMetadata? = none
 
     /// Whether a passkey of no attestation ("none") is refused where
@@ -363,9 +367,11 @@ public struct RelyingParty: Sendable {
                 }
 
                 // What it says it is may be made up, but is not taken where
-                // even that is not to be trusted.
-                if let status = known.statement(aaguid: credential.aaguid)?.untrustedStatus ?? known.skipped(aaguid: credential.aaguid)?.untrustedStatus {
-                    throw rejected("the authenticator's metadata reports \(status)")
+                // even that is not to be trusted. Which certificate would
+                // attest it, it does not say.
+                let reports = known.statement(aaguid: credential.aaguid)?.statusReports ?? known.skipped(aaguid: credential.aaguid)?.statusReports ?? []
+                if let report = MetadataStatement.untrustedModel(reports, known.untrustedStatuses) {
+                    throw rejected("the authenticator's metadata reports \(report.status)")
                 }
 
                 return
@@ -387,15 +393,15 @@ public struct RelyingParty: Sendable {
             guard let statement = identifier.map({ known.statement(keyIdentifier: $0) }) ?? known.statement(aaguid: credential.aaguid) else {
                 // One that could not be read may have been reported.
                 let skipped = identifier.map({ known.skipped(keyIdentifier: $0) }) ?? known.skipped(aaguid: credential.aaguid)
-                if let status = skipped?.untrustedStatus {
-                    throw rejected("the authenticator's metadata reports \(status)")
+                if let report = skipped?.untrustedStatus(among: known.untrustedStatuses) {
+                    throw rejected("the authenticator's metadata reports \(report.status)")
                 }
 
                 throw rejected("no metadata statement names the authenticator")
             }
 
-            if let status = statement.untrustedStatus {
-                throw rejected("the authenticator's metadata reports \(status)")
+            if let report = MetadataStatement.untrustedModel(statement.statusReports, known.untrustedStatuses) {
+                throw rejected("the authenticator's metadata reports \(report.status)")
             }
 
             if !attested.kind.allowed(by: statement) {
@@ -403,7 +409,12 @@ public struct RelyingParty: Sendable {
             }
 
             if attested.kind != .Own {
-                try checkMetadataChain(attested.certificates, TrustStore(statement.attestationRoots), time)
+                // The root is of the chain too: an authority's key may be
+                // what was compromised.
+                let path = try checkMetadataChain(attested.certificates, TrustStore(statement.attestationRoots), time)
+                if let report = MetadataStatement.untrustedCertificate(statement.statusReports, known.untrustedStatuses, path) {
+                    throw rejected("the authenticator's metadata reports \(report.status) of a certificate of its attestation")
+                }
             }
 
             return
@@ -425,20 +436,21 @@ public struct RelyingParty: Sendable {
             throw rejected("the credential's attestation is its own")
         }
 
-        try checkChain(attested.certificates, roots, time)
+        _ = try checkChain(attested.certificates, roots, time)
     }
 
     // A chain held to a metadata statement's roots: a lone certificate that
     // is one of them, in its time, or else certificates none of which is a
-    // root (one of the roots, or of itself) that chain to one of them.
-    fn checkMetadataChain(_ certificates: Certificate[], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) {
+    // root (one of the roots, or of itself) that chain to one of them. Gives
+    // the chain, its root with it.
+    fn checkMetadataChain(_ certificates: Certificate[], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) -> Certificate[] {
         let leaf = certificates[0]
         if certificates.count == 1 && roots.contains(leaf) {
             if time < leaf.notBefore || time > leaf.notAfter {
                 throw rejected("the attestation certificate is not of this time")
             }
 
-            return
+            return certificates
         }
 
         for certificate in certificates {
@@ -447,7 +459,7 @@ public struct RelyingParty: Sendable {
             }
         }
 
-        try checkChain(certificates, roots, time)
+        return try checkChain(certificates, roots, time)
     }
 
     // §8.2: a signature of the signed data by the credential's own key (self
@@ -766,10 +778,11 @@ public struct RelyingParty: Sendable {
         return certificates
     }
 
-    // The leaf and the rest chain to one of the roots.
-    fn checkChain(_ certificates: Certificate[], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) {
+    // The leaf and the rest chain to one of the roots: the chain, from the
+    // leaf to the root.
+    fn checkChain(_ certificates: Certificate[], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) -> Certificate[] {
         do {
-            _ = try CertificateVerifier(roots: roots).verify(certificates[0], intermediates: certificates[1...], purpose: none, at: time)
+            return try CertificateVerifier(roots: roots).verify(certificates[0], intermediates: certificates[1...], purpose: none, at: time)
         } catch {
             throw rejected("the attestation certificate does not chain to a root trusted: \(error.description())")
         }

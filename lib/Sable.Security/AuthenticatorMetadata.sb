@@ -8,6 +8,75 @@ import Sable.Serialize.Asn1
 import Sable.Text
 import Sable.Time
 
+/// One report of a model's status, as the Metadata Service gives it (MDS3's
+/// `StatusReport`): what is so, since when, of which firmware and which
+/// attestation certificate.
+///
+/// ```sable
+/// let json = "{\"metadataStatement\":{},\"statusReports\":[{\"status\":\"REVOKED\",\"effectiveDate\":\"2026-12-01\",\"url\":\"https://example.com/advisory\"}]}"
+/// let report = try! MetadataStatement.parse(json: json).statusReports[0]
+/// assert(report.status == "REVOKED" && report.effectiveDate == Date.of(year: 2026, month: 12, day: 1))
+/// assert(report.url == "https://example.com/advisory" && report.certificate == none)
+/// ```
+@derive(Equatable, Debug)
+public struct StatusReport: Sendable {
+    /// The status, as the Metadata Service names it: "FIDO_CERTIFIED",
+    /// "REVOKED"…
+    public let status: String
+
+    /// The day it is so since; none, where the report does not say.
+    public let effectiveDate: Date?
+
+    /// The least `authenticatorVersion` it is of; none, where the report does
+    /// not say.
+    public let authenticatorVersion: Int?
+
+    /// The certificate it is of: of `ATTESTATION_KEY_COMPROMISE`, that whose
+    /// key is compromised, a batch's or an authority's. None where the
+    /// report names none, or one that cannot be read: a compromise is then
+    /// of every authenticator of the model.
+    public let certificate: Certificate?
+
+    /// Where more is said of it.
+    public let url: String?
+
+    public init(_ status: String, effectiveDate: Date? = none, authenticatorVersion: Int? = none, certificate: Certificate? = none, url: String? = none) {
+        self.status = status
+        self.effectiveDate = effectiveDate
+        self.authenticatorVersion = authenticatorVersion
+        self.certificate = certificate
+        self.url = url
+    }
+
+    // Whether it is of the authenticators its certificate attests alone. A
+    // certificate named beside another status does not say so.
+    var isOfCertificate: Bool => status == "ATTESTATION_KEY_COMPROMISE" && certificate != none
+
+    // Whether a certificate of the chain has the compromised key: that
+    // certificate, or another made for its key.
+    fn concerns(_ chain: Certificate[]) -> Bool {
+        guard let named = certificate else {
+            return true
+        }
+
+        return chain.contains { $0.spki == named.spki }
+    }
+
+    // The reports of a BLOB's entry, but one of no status.
+    static fn all(of entry: JsonValue) -> StatusReport[] {
+        var reports: StatusReport[] = []
+        for report in entry["statusReports"]?.items ?? [] {
+            if let status = report["status"]?.string {
+                let day = report["effectiveDate"]?.string.flatMap { try? Date.parse($0) }
+                let named = report["certificate"]?.string.flatMap { certificateOf($0) }
+                reports.append(StatusReport(status, effectiveDate: day, authenticatorVersion: report["authenticatorVersion"]?.int, certificate: named, url: report["url"]?.string))
+            }
+        }
+
+        return reports
+    }
+}
+
 /// What the FIDO Alliance's Metadata Service (MDS3) says of a model of
 /// authenticator: the AAGUID it names itself by (a FIDO2 authenticator's),
 /// or the key identifiers of its attestation certificates (a U2F one's),
@@ -40,9 +109,8 @@ public struct MetadataStatement: Sendable {
     /// The roots its attestation certificates chain to.
     public let attestationRoots: Certificate[]
 
-    /// The statuses reported of it, as the Metadata Service names them
-    /// ("FIDO_CERTIFIED", "REVOKED"…), in the order given.
-    public let statusReports: String[]
+    /// What has been reported of its status, in the order given.
+    public let statusReports: StatusReport[]
 
     public init(
         description: String,
@@ -50,7 +118,7 @@ public struct MetadataStatement: Sendable {
         attestationCertificateKeyIdentifiers: String[] = [],
         attestationTypes: String[],
         attestationRoots: Certificate[],
-        statusReports: String[] = []
+        statusReports: StatusReport[] = []
     ) {
         self.description = description
         self.aaguid = aaguid
@@ -62,7 +130,8 @@ public struct MetadataStatement: Sendable {
 
     /// The statuses that say an authenticator of the model is not to be
     /// trusted: a way past its user verification, its attestation or a
-    /// user's key compromised, or its certification revoked.
+    /// user's key compromised, or its certification revoked. What
+    /// `AuthenticatorMetadata.untrustedStatuses` is unless told.
     public static let untrustedStatuses: String[] = [
         "USER_VERIFICATION_BYPASS",
         "ATTESTATION_KEY_COMPROMISE",
@@ -71,13 +140,36 @@ public struct MetadataStatement: Sendable {
         "REVOKED",
     ]
 
-    /// Whether nothing reported of it says it is not to be trusted.
-    public var isTrusted: Bool => untrustedStatus == none
+    /// Whether nothing reported of it is one of `untrustedStatuses`.
+    public var isTrusted: Bool => untrustedStatus() == none
 
-    /// The first status reported of it that says it is not to be trusted.
-    public var untrustedStatus: String? => MetadataStatement.firstUntrusted(statusReports)
+    /// The first report of it that says it is not to be trusted: of one of
+    /// the statuses. An `ATTESTATION_KEY_COMPROMISE` that names a certificate
+    /// says so only of the authenticators that certificate attests, and is
+    /// given only where no other report says so of the whole model.
+    ///
+    /// ```sable
+    /// let statement = MetadataStatement(description: "Key", attestationTypes: [], attestationRoots: [], statusReports: [StatusReport("USER_KEY_PHYSICAL_COMPROMISE")])
+    /// assert(statement.untrustedStatus()?.status == "USER_KEY_PHYSICAL_COMPROMISE" && !statement.isTrusted)
+    /// assert(statement.untrustedStatus(among: ["REVOKED"]) == none)
+    /// ```
+    public fn untrustedStatus(among statuses: String[] = MetadataStatement.untrustedStatuses) -> StatusReport? {
+        return MetadataStatement.firstUntrusted(statusReports, statuses)
+    }
 
-    static fn firstUntrusted(_ statuses: String[]) -> String? => statuses.first { untrustedStatuses.contains($0) }
+    static fn firstUntrusted(_ reports: StatusReport[], _ statuses: String[]) -> StatusReport? {
+        return untrustedModel(reports, statuses) ?? reports.first { statuses.contains($0.status) }
+    }
+
+    // The first that says so of every authenticator of the model.
+    static fn untrustedModel(_ reports: StatusReport[], _ statuses: String[]) -> StatusReport? {
+        return reports.first { !$0.isOfCertificate && statuses.contains($0.status) }
+    }
+
+    // The first that says so of a certificate of the chain.
+    static fn untrustedCertificate(_ reports: StatusReport[], _ statuses: String[], _ chain: Certificate[]) -> StatusReport? {
+        return reports.first { $0.isOfCertificate && statuses.contains($0.status) && $0.concerns(chain) }
+    }
 
     /// Whether it makes attestation of the type, as the statement names it.
     public fn allows(_ attestationType: String) -> Bool => attestationTypes.contains(attestationType)
@@ -117,11 +209,11 @@ public struct MetadataStatement: Sendable {
                 throw .InvalidMetadata(reason: "an attestation root of the metadata statement is not text")
             }
 
-            do {
-                roots.append(try Certificate.parse(der: try Base64.decode(encoded.replacing(where: { $0.isWhitespace }, with: ""), padding: .Either)))
-            } catch {
+            guard let root = certificateOf(encoded) else {
                 throw .InvalidMetadata(reason: "an attestation root of the metadata statement is not a certificate")
             }
+
+            roots.append(root)
         }
 
         return MetadataStatement(
@@ -130,7 +222,7 @@ public struct MetadataStatement: Sendable {
             attestationCertificateKeyIdentifiers: jsonTexts(statement["attestationCertificateKeyIdentifiers"]),
             attestationTypes: jsonTexts(statement["attestationTypes"]),
             attestationRoots: roots,
-            statusReports: statusesOf(value)
+            statusReports: StatusReport.all(of: value)
         )
     }
 }
@@ -142,8 +234,8 @@ public struct MetadataStatement: Sendable {
 /// for what was reported where that says it is not to be trusted.
 ///
 /// ```sable
-/// let skipped = SkippedMetadata(description: "Odd Key", reason: "the entry has no metadata statement", statusReports: ["REVOKED"])
-/// assert(skipped.untrustedStatus == "REVOKED" && skipped.aaguid == none)
+/// let skipped = SkippedMetadata(description: "Odd Key", reason: "the entry has no metadata statement", statusReports: [StatusReport("REVOKED")])
+/// assert(skipped.untrustedStatus()?.status == "REVOKED" && skipped.aaguid == none)
 /// ```
 @derive(Equatable, Debug)
 public struct SkippedMetadata: Sendable {
@@ -161,10 +253,10 @@ public struct SkippedMetadata: Sendable {
     /// lower-case hexadecimal.
     public let attestationCertificateKeyIdentifiers: String[]
 
-    /// The statuses reported of it, in the order given.
-    public let statusReports: String[]
+    /// What has been reported of its status, in the order given.
+    public let statusReports: StatusReport[]
 
-    public init(description: String, reason: String, aaguid: U8[]? = none, attestationCertificateKeyIdentifiers: String[] = [], statusReports: String[] = []) {
+    public init(description: String, reason: String, aaguid: U8[]? = none, attestationCertificateKeyIdentifiers: String[] = [], statusReports: StatusReport[] = []) {
         self.description = description
         self.reason = reason
         self.aaguid = aaguid
@@ -172,8 +264,11 @@ public struct SkippedMetadata: Sendable {
         self.statusReports = statusReports
     }
 
-    /// The first status reported of it that says it is not to be trusted.
-    public var untrustedStatus: String? => MetadataStatement.firstUntrusted(statusReports)
+    /// The first report of it that says it is not to be trusted, as
+    /// `MetadataStatement.untrustedStatus(among:)` has it.
+    public fn untrustedStatus(among statuses: String[] = MetadataStatement.untrustedStatuses) -> StatusReport? {
+        return MetadataStatement.firstUntrusted(statusReports, statuses)
+    }
 
     // Of the BLOB's entry, which names its model itself, beside what it has
     // of a statement.
@@ -187,7 +282,7 @@ public struct SkippedMetadata: Sendable {
             reason: reason,
             aaguid: named[0] ?? named[1],
             attestationCertificateKeyIdentifiers: identifiers,
-            statusReports: statusesOf(entry)
+            statusReports: StatusReport.all(of: entry)
         )
     }
 }
@@ -261,6 +356,18 @@ public struct MetadataBlob: Sendable {
 public struct AuthenticatorMetadata: Sendable {
     // The statements added one at a time.
     var added: MetadataStatement[]
+
+    /// The statuses for which an authenticator is refused, by the Metadata
+    /// Service's names: `MetadataStatement.untrustedStatuses` unless told,
+    /// and none for a relying party that takes any model it knows.
+    ///
+    /// ```sable
+    /// var metadata = AuthenticatorMetadata()
+    /// metadata.untrustedStatuses.removeAll(where: { $0 == "USER_KEY_PHYSICAL_COMPROMISE" })
+    /// metadata.untrustedStatuses.append("UPDATE_AVAILABLE")
+    /// assert(metadata.untrustedStatuses.contains("REVOKED"))
+    /// ```
+    public var untrustedStatuses: String[] = MetadataStatement.untrustedStatuses
 
     /// The last Metadata Service BLOB added, if one was: whether it is
     /// stale says whether to fetch another.
@@ -518,16 +625,14 @@ fn aaguidOf(_ text: String) -> U8[]? {
 // Whether the AAGUID is of zeros, which names no model.
 fn isZero(_ aaguid: U8[:]) -> Bool => !aaguid.contains { $0 != 0 }
 
-// The statuses a BLOB's entry reports.
-fn statusesOf(_ entry: JsonValue) -> String[] {
-    var statuses: String[] = []
-    for report in entry["statusReports"]?.items ?? [] {
-        if let status = report["status"]?.string {
-            statuses.append(status)
-        }
+// The certificate of the text, its DER in Base64, in which white space is
+// taken; none if it is not one.
+fn certificateOf(_ text: String) -> Certificate? {
+    do {
+        return try .parse(der: try Base64.decode(text.replacing(where: { $0.isWhitespace }, with: ""), padding: .Either))
+    } catch {
+        return none
     }
-
-    return statuses
 }
 
 // The texts of a JSON array; none of another value.

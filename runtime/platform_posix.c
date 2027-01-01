@@ -1375,13 +1375,19 @@ static int64_t hardware_counter(bool cycles) {
 
 // ---- Time (Sable.Time's floor) ------------------------------------------
 
+// macOS has CLOCK_MONOTONIC in whole microseconds, and CLOCK_MONOTONIC_RAW,
+// which counts through a sleep as it does, as fine as the processor's counter.
 int64_t sable_time_monotonic(void) {
+#if defined(__APPLE__)
+    return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+#else
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+#endif
 }
 
-// macOS counts CLOCK_MONOTONIC through a sleep, and CLOCK_UPTIME_RAW not;
+// macOS counts CLOCK_MONOTONIC_RAW through a sleep, and CLOCK_UPTIME_RAW not;
 // Linux's CLOCK_MONOTONIC already stops while the machine is suspended (its
 // CLOCK_BOOTTIME is the one that does not).
 int64_t sable_time_suspending(void) {

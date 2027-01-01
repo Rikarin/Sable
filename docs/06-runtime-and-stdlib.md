@@ -4620,7 +4620,7 @@ the machine sleeps:
 
 | Clock | macOS | Linux | Windows | WASI |
 |---|---|---|---|---|
-| `MonotonicClock` | `CLOCK_MONOTONIC`: counts | `CLOCK_MONOTONIC`: does not | `QueryPerformanceCounter`: counts | `CLOCK_MONOTONIC`: not said |
+| `MonotonicClock` | `CLOCK_MONOTONIC_RAW`: counts | `CLOCK_MONOTONIC`: does not | `QueryPerformanceCounter`: counts | `CLOCK_MONOTONIC`: not said |
 | `SuspendingClock` | `CLOCK_UPTIME_RAW` | `CLOCK_MONOTONIC` | `QueryUnbiasedInterruptTime`, to the tick | `CLOCK_MONOTONIC` |
 | `SystemClock` | `CLOCK_REALTIME` | `CLOCK_REALTIME` | `GetSystemTimePreciseAsFileTime` | `CLOCK_REALTIME` |
 

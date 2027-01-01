@@ -4303,7 +4303,8 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   (`DeterminismTests.sb` has the bits). So is `slerp`, which has a sine and
   an arc cosine of its own for that. The exceptions are what takes the
   platform's sine, cosine or tangent: rotations and quaternions of an angle,
-  a quaternion's `angle`, skews, and the perspective of a field of view.
+  the angle of a quaternion or between two vectors, skews, and the perspective
+  of a field of view.
   A simulation that must agree across machines makes those once, or not.
 - **Equality** is exact and IEEE's (`-0 == 0`, a NaN equals nothing), hashes
   agree with it, and what is near is `nearEqual(_:tolerance:)`: relative above
@@ -4319,7 +4320,8 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   `F32`s and Sable.Core's `bytes` as bytes, the same buffer with no copy, and
   `withMutableComponents` lends the `F32`s to change in place, all safe code
   (`reinterpreted(as:)`, docs/02 §2.5); `simd` and `init(_: SIMD)` go to and
-  from a register.
+  from a register. An array of `Vector3D`, which is no `FloatComponents`, has
+  both of the same names, of `F64`s.
 - **Scalars, and F64.** The types are of `F32`, not generic: generics cost
   nothing specialized, but code compiled once for every type (an opened
   call's) would call an addition through a witness,

@@ -1,22 +1,195 @@
 module Sable.IO.Archives
 
+import Sable.Collections
 import Sable.IO
 
 /// What is changed in a zip archive: entries put in, in place of those of
-/// their names, and others taken out. `Zip.update` does it.
+/// their names, and others given another name or taken out. `Zip.update` does
+/// it, once all of them are said.
 public struct ZipChanges {
-    var removed: [String: Bool] = [:]
-    var added: (String, U8[], ZipOptions)[] = []
+    /// The entries the archive has before any of the changes.
+    public let entries: ZipEntry[]
+
+    /// What is said of the archive.
+    public var comment: String
+
+    /// The names of the archive's entries that are no more under them, and, by
+    /// their new names, what those were that have another.
+    var gone: Set<String> = Set()
+    var renamed: [String: String] = [:]
+
+    /// The names there are in the archive, once one was asked for.
+    var names: Set<String>? = none
+
+    /// What is put in, in its order, and where each name's is there: nothing
+    /// where it was taken out again.
+    var added: ZipAdded?[] = []
+    var places: [String: Int] = [:]
+
+    init(_ entries: ZipEntry[] = [], comment: String = "") {
+        self.entries = entries
+        self.comment = comment
+    }
 
     /// No entry of the name.
     public mutating fn remove(_ name: String) {
-        removed[name] = true
-        added = added.filter { $0.0 != name }
+        gone.insert(name)
+        renamed.remove(name)
+        if let place = places.remove(name) {
+            added[place] = none
+        }
     }
 
     /// An entry of the bytes, and no other of its name.
     public mutating fn set(_ name: String, _ bytes: U8[], options: ZipOptions = ZipOptions()) {
-        self.remove(name)
-        added.append((name, bytes, options))
+        self.put(name, .Bytes(bytes), options)
     }
+
+    /// An entry of what a file has, with its permissions, and its time unless
+    /// the options have one, and no other of its name. The file is read as the
+    /// archive is written, a large one a part at a time.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// try! File.write(temp.path.appending("a.txt"), "hello")
+    /// try! Zip.update(temp.path.appending("a.zip")) { changes in
+    ///     changes.set("docs/a.txt", from: temp.path.appending("a.txt"))
+    /// }
+    /// assert(try! ZipArchive.open(temp.path.appending("a.zip")).entries[0].size == 5)
+    /// ```
+    public mutating fn set(_ name: String, from file: some PathLike, options: ZipOptions = ZipOptions()) {
+        self.put(name, .File(file.filePath), options)
+    }
+
+    /// A directory, whose name ends with "/", or is made to, and no other of
+    /// its name.
+    public mutating fn setDirectory(_ name: String, options: ZipOptions = ZipOptions()) {
+        self.put(name.hasSuffix("/") ? name : name + "/", .Directory, options)
+    }
+
+    /// A symbolic link to a path, and no other entry of its name.
+    public mutating fn setSymlink(_ name: String, to target: String, options: ZipOptions = ZipOptions()) {
+        self.put(name, .Symlink(target: target), options)
+    }
+
+    /// The entry of a name given another, in place of any that has it: its
+    /// bytes are copied as they are, not compressed again. Of a directory it is
+    /// its own entry alone, not what is in it, and its name ends with "/"
+    /// before and after. `.NotFound` where there is none of the name.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let path = temp.path.appending("a.zip")
+    /// try! Zip.update(path) { $0.set("a.txt", [1, 2, 3]) }
+    /// try! Zip.update(path) { changes throws(IoError) in
+    ///     for entry in changes.entries {
+    ///         try changes.rename(entry.name, to: "old/\(entry.name)")
+    ///     }
+    /// }
+    /// assert(try! ZipArchive.open(path).entries[0].name == "old/a.txt")
+    /// ```
+    public mutating fn rename(_ name: String, to other: String) throws(IoError) {
+        try ZipBuilder.check(other)
+        if name.hasSuffix("/") != other.hasSuffix("/") {
+            throw .InvalidInput(path: other)
+        }
+
+        if let place = places[name], let change = added[place] {
+            if other != name {
+                self.remove(other)
+                places.remove(name)
+                places[other] = place
+                added[place] = ZipAdded(name: other, content: change.content, options: change.options)
+            }
+
+            return
+        }
+
+        guard let original = renamed[name] ?? (self.has(name) ? name : none) else {
+            throw .NotFound(path: name)
+        }
+
+        if other != name {
+            self.remove(other)
+            self.remove(name)
+            renamed[other] = original
+        }
+    }
+
+    /// Whether an entry of the archive has the name still.
+    mutating fn has(_ name: String) -> Bool {
+        if gone.contains(name) {
+            return false
+        }
+
+        if names == none {
+            var all = Set<String>()
+            for entry in entries {
+                all.insert(entry.name)
+            }
+
+            names = all
+        }
+
+        return names!.contains(name)
+    }
+
+    mutating fn put(_ name: String, _ content: ZipContent, _ options: ZipOptions) {
+        self.remove(name)
+        places[name] = added.count
+        added.append(ZipAdded(name: name, content: content, options: options))
+    }
+
+    /// Everything as it is after the changes, written: the entries there were,
+    /// copied from their archive, and those put in.
+    fn write<Inner: Writer>(to writer: ZipWriter<Inner>, from archive: ZipArchive?) throws(IoError) {
+        if let old = archive {
+            var given: [String: String] = [:]
+            for (name, original) in renamed {
+                given[original] = name
+            }
+
+            let central = try old.keptCentral()
+            var i = 0
+            for entry in old.entries {
+                let name = given[entry.name]
+                if name != none || !gone.contains(entry.name) {
+                    try writer.copy(entry, as: name, central: central[i], from: old)
+                }
+
+                i += 1
+            }
+        }
+
+        for change in added {
+            guard let one = change else {
+                continue
+            }
+
+            match one.content {
+                case .Bytes(let bytes)    => { try writer.add(one.name, bytes, options: one.options) }
+                case .File(let path)      => { try writer.add(one.name, file: path, try File.metadata(path), one.options) }
+                case .Directory           => { try writer.addDirectory(one.name, options: one.options) }
+                case .Symlink(let target) => { try writer.addSymlink(one.name, to: target, options: one.options) }
+            }
+        }
+
+        try writer.finish(comment: comment)
+    }
+}
+
+/// An entry put in.
+struct ZipAdded {
+    let name: String
+    let content: ZipContent
+    let options: ZipOptions
+}
+
+/// What an entry put in has: bytes, what a file has, nothing, or where a link
+/// leads.
+union ZipContent {
+    Bytes(bytes: U8[])
+    File(path: FilePath)
+    Directory
+    Symlink(target: String)
 }

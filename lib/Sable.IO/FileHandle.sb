@@ -1,5 +1,7 @@
 module Sable.IO
 
+import Sable.Time
+
 /// How a file is opened: Rust's `OpenOptions`, .NET's `FileMode` and
 /// `FileAccess` together. Start from one of the common ones and change what
 /// differs.
@@ -35,9 +37,52 @@ public struct OpenOptions {
     /// Emptied as it is opened: with `write` or `append`.
     public var truncate: Bool = false
 
-    /// The permissions a file made gets, POSIX's mode bits (Windows takes
-    /// none), less the process's umask.
-    public var permissions: Int = 0o644
+    /// The permissions a file made gets, less the process's umask; Windows
+    /// takes none.
+    public var permissions: FilePermissions = FilePermissions(mode: 0o644)
+
+    /// Whether a link at the path is gone through. Unless it is, one there
+    /// is `.InvalidInput`, whatever it leads to, found as the file is opened
+    /// and not before, so that nobody puts one there in between: for a file
+    /// in a directory that others may write in. Links in the directories
+    /// above it are gone through.
+    ///
+    /// ```sable
+    /// var options = OpenOptions.reading
+    /// options.followLinks = false
+    /// let temp = try! Temp.directory()
+    /// try! File.write(temp.path.appending("a"), "a")
+    /// assert(try! File.open(temp.path.appending("a"), options: options).read(upTo: 1) == [0x61])
+    /// ```
+    public var followLinks: Bool = true
+
+    /// Whether each write returns only once it is on the disk, as if
+    /// `sync()` followed it: .NET's `FileOptions.WriteThrough`, `O_SYNC`. On
+    /// macOS what the drive keeps in its own cache may still be lost, as
+    /// `sync()` there asks for more.
+    public var writeThrough: Bool = false
+
+    /// Whether the file is removed as the handle closes, or goes. Windows
+    /// does so itself, also where the program is ended; elsewhere it is the
+    /// handle that does, if the file is still at its path (`path` is then
+    /// absolute), and one whose system handle is given away
+    /// (`releaseHandle`) leaves it.
+    ///
+    /// ```sable
+    /// var options = OpenOptions.writing
+    /// options.deleteOnClose = true
+    /// let temp = try! Temp.directory()
+    /// let file = try! File.open(temp.path.appending("a"), options: options)
+    /// assert(File.exists(file.path))
+    /// file.close()
+    /// assert(!File.exists(file.path))
+    /// ```
+    public var deleteOnClose: Bool = false
+
+    /// What others may do with the file while it is open: on Windows, where
+    /// what is not shared is `.PermissionDenied` to them, and to this one
+    /// where they do it already. It has no effect elsewhere.
+    public var sharing: FileSharing = .All
 
     public init() { }
 
@@ -104,6 +149,30 @@ public struct OpenOptions {
                 flags = flags | 32
             }
 
+            if !followLinks {
+                flags = flags | 128
+            }
+
+            if writeThrough {
+                flags = flags | 256
+            }
+
+            if deleteOnClose {
+                flags = flags | 512
+            }
+
+            if !sharing.contains(.Read) {
+                flags = flags | 1024
+            }
+
+            if !sharing.contains(.Write) {
+                flags = flags | 2048
+            }
+
+            if !sharing.contains(.Remove) {
+                flags = flags | 4096
+            }
+
             return flags
         }
     }
@@ -142,16 +211,18 @@ public final class FileHandle: Reader, Writer, Seekable {
     // A standard stream's handle is the process's, never closed here.
     let owned: Bool
 
-    init(handle: Int, path given: String, owned: Bool) {
+    // Whether it removes the file as it closes, as the system does not.
+    let removes: Bool
+
+    init(handle: Int, path given: String, owned: Bool, removes: Bool = false) {
         self.handle = handle
         self.given = given
         self.owned = owned
+        self.removes = removes
     }
 
     deinit {
-        if owned && handle != -1 {
-            Runtime.fileClose(handle)
-        }
+        close()
     }
 
     /// Whether it is still open.
@@ -309,6 +380,43 @@ public final class FileHandle: Reader, Writer, Seekable {
         }
     }
 
+    /// Who may read, write and execute the file, set, as
+    /// `File.setPermissions` sets it: of the file that is open, whatever is
+    /// at its path by now. Its umask takes nothing from them.
+    /// `.Unsupported` on WASI.
+    ///
+    /// ```sable !os(wasi)
+    /// let temp = try! Temp.file()
+    /// try! temp.file.setPermissions(FilePermissions(mode: 0o444))
+    /// assert((try! temp.file.metadata()).permissions.isReadOnly)
+    /// ```
+    public fn setPermissions(_ permissions: FilePermissions) throws(IoError) {
+        if !fileSetPermissions(try live(), permissions.mode) {
+            throw failure()
+        }
+    }
+
+    /// When the file was last written, set, as `File.setModified` sets it:
+    /// of the file that is open. What is written after sets it again.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.file()
+    /// try! temp.file.setModified(.fromUnix(1000000000))
+    /// assert((try! temp.file.metadata()).modified == .fromUnix(1000000000))
+    /// ```
+    public fn setModified(_ time: UtcDateTime) throws(IoError) {
+        if !fileSetTime(try live(), 0, time.secondsSinceEpoch, time.nanosecond) {
+            throw failure()
+        }
+    }
+
+    /// When the file was last read, set: of the file that is open.
+    public fn setAccessed(_ time: UtcDateTime) throws(IoError) {
+        if !fileSetTime(try live(), 1, time.secondsSinceEpoch, time.nanosecond) {
+            throw failure()
+        }
+    }
+
     /// What it is, its length, its times, its permissions and attributes.
     public fn metadata() throws(IoError) -> FileMetadata {
         let parts = Runtime.fileMetadata(try live())
@@ -380,13 +488,13 @@ public final class FileHandle: Reader, Writer, Seekable {
     /// try! File.remove(path)
     /// ```
     public fn lock(_ kind: FileLockKind = .Exclusive, range: Range<Int>? = none) throws(IoError) {
-        _ = try locking(kind == .Shared ? 1 : 2, range, wait: true)
+        _ = try FileHandle.locking(try live(), shownPath, kind == .Shared ? 1 : 2, range, wait: true)
     }
 
     /// The file locked, or the bytes of the range, as `lock` does, if no
     /// other handle holds a lock in the way: whether it is now held.
     public fn tryLock(_ kind: FileLockKind = .Exclusive, range: Range<Int>? = none) throws(IoError) -> Bool {
-        return try locking(kind == .Shared ? 1 : 2, range, wait: false)
+        return try FileHandle.locking(try live(), shownPath, kind == .Shared ? 1 : 2, range, wait: false)
     }
 
     /// The lock on the file, or on the range, let go: the range as it was
@@ -407,11 +515,11 @@ public final class FileHandle: Reader, Writer, Seekable {
     /// try! File.remove(path)
     /// ```
     public fn unlock(range: Range<Int>? = none) throws(IoError) {
-        _ = try locking(0, range, wait: false)
+        _ = try FileHandle.locking(try live(), shownPath, 0, range, wait: false)
     }
 
     // platform.h's file_lock: the whole file is a length of 0 from 0.
-    fn locking(_ how: Int, _ range: Range<Int>?, wait: Bool) throws(IoError) -> Bool {
+    static fn locking(_ handle: Int, _ shownPath: String, _ how: Int, _ range: Range<Int>?, wait: Bool) throws(IoError) -> Bool {
         var start = 0
         var length = 0
         if let bytes = range {
@@ -423,9 +531,9 @@ public final class FileHandle: Reader, Writer, Seekable {
             length = bytes.upperBound - bytes.lowerBound
         }
 
-        let done = fileLock(try live(), start, length, wait ? how + 4 : how)
+        let done = fileLock(handle, start, length, wait ? how + 4 : how)
         if done < 0 {
-            throw failure()
+            throw .lastFileError(shownPath)
         }
 
         return done == 1
@@ -436,13 +544,44 @@ public final class FileHandle: Reader, Writer, Seekable {
     public fn close() {
         if handle != -1 {
             if owned {
+                if removes {
+                    FileHandle.remove(handle, at: given)
+                }
+
                 Runtime.fileClose(handle)
             }
 
             handle = -1
         }
     }
+
+    // The open file removed, where it is still what its path leads to.
+    @inline(never)
+    static fn remove(_ handle: Int, at given: String) {
+        let parts = Runtime.fileMetadata(handle)
+        if parts.isEmpty {
+            return
+        }
+
+        let path = FilePath(given)
+        guard let place = try? path.canonical(), let there = try? File.metadata(place, followLinks: false) else {
+            return
+        }
+
+        if there.isSameFile(as: FileMetadata(parts: parts, dotNamed: false)) {
+            try? File.remove(place)
+        }
+    }
 }
+
+@builtin("file_set_permissions")
+fn fileSetPermissions(_ file: Int, _ permissions: Int) -> Bool
+
+@builtin("file_set_time")
+fn fileSetTime(_ file: Int, _ which: Int, _ seconds: Int, _ nanoseconds: Int) -> Bool
+
+@builtin("file_set_group")
+fn fileSetGroup(_ file: Int, _ group: Int) -> Bool
 
 @builtin("file_lock")
 fn fileLock(_ file: Int, _ start: Int, _ length: Int, _ how: Int) -> Int

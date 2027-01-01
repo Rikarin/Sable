@@ -1404,6 +1404,14 @@ static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64
     return socket_unsupported();
 }
 
+static int64_t socket_send_memory(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    (void)address;
+    return socket_unsupported();
+}
+
 static int interfaces_list(PlatformInterface **interfaces) {
     *interfaces = NULL;
     return socket_unsupported();
@@ -1438,43 +1446,6 @@ static bool append_file(const char *name, const char *bytes, size_t length) {
     return fclose(file) == 0 && written == length;
 }
 
-static bool file_exists(const char *name) {
-    struct stat info;
-    return stat(name, &info) == 0;
-}
-
-static bool is_directory(const char *name) {
-    struct stat info;
-    return stat(name, &info) == 0 && S_ISDIR(info.st_mode);
-}
-
-static bool remove_file(const char *name) {
-    return remove(name) == 0;
-}
-
-static bool make_directory(const char *name) {
-    return mkdir(name, 0777) == 0;
-}
-
-static bool list_directory(const char *name, NameList *list) {
-    DIR *directory = opendir(name);
-    if (directory == NULL) {
-        return false;
-    }
-
-    struct dirent *entry;
-    while ((entry = readdir(directory)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-            continue;
-        }
-
-        name_list_add(list, strdup(entry->d_name));
-    }
-
-    closedir(directory);
-    return true;
-}
-
 static char *environment_variable(const char *name) {
     const char *value = getenv(name);
     return value == NULL ? NULL : copy_text(value);
@@ -1485,10 +1456,6 @@ static char *environment_variable(const char *name) {
 static char *current_directory(void) {
     char path[4096];
     return getcwd(path, sizeof path) == NULL ? NULL : copy_text(path);
-}
-
-static bool change_directory(const char *name) {
-    return chdir(name) == 0;
 }
 
 // A module is no process of the system's, and has no id: 1, as the only one.
@@ -1740,6 +1707,48 @@ __attribute__((unused)) static void terminal_watch(void) {
 static int terminal_read(int64_t milliseconds) {
     (void)milliseconds;
     return TERMINAL_ENDED;
+}
+
+// Input is not waited for beside anything else: it is read where it is asked
+// for.
+struct InputWait {
+    int unused;
+};
+
+static InputWait *input_wait_open(void) {
+    return NULL;
+}
+
+static bool input_wait(InputWait *wait, int64_t milliseconds) {
+    (void)wait;
+    (void)milliseconds;
+    return true;
+}
+
+static bool input_wait_begin(InputWait *wait) {
+    (void)wait;
+    return true;
+}
+
+static void input_wait_end(InputWait *wait) {
+    (void)wait;
+}
+
+static void input_wait_stop(InputWait *wait) {
+    (void)wait;
+}
+
+static bool input_wait_stopped(const InputWait *wait) {
+    (void)wait;
+    return false;
+}
+
+static void input_wait_close(InputWait *wait) {
+    (void)wait;
+}
+
+static bool input_is_ready(void) {
+    return true;
 }
 
 // Nor has it pseudoterminals.

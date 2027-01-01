@@ -13,12 +13,12 @@ import Sable.Serialize.Asn1
 /// assert(read.isSigned && read.alternativeNames == [.Dns("test.example")])
 /// assert(try! read.publicKey() == key.publicKey)
 /// ```
-public struct CertificateRequest: Debug, Sendable {
+///
+/// An authority answers it with a certificate by
+/// `CertificateBuilder(request:)` and `issued(for:by:signingKey:)`.
+public struct CertificateRequest: Hashable, Debug, Sendable {
     /// Whose the certificate is to be.
     public let subject: DistinguishedName
-
-    /// The key, as a SubjectPublicKeyInfo in DER.
-    public let spki: U8[]
 
     /// The extensions asked for.
     public let extensions: CertificateExtension[]
@@ -26,19 +26,43 @@ public struct CertificateRequest: Debug, Sendable {
     /// The names asked for.
     public let alternativeNames: GeneralName[]
 
-    /// The request in DER.
-    public let der: U8[]
+    /// What the key is to be for, if it says.
+    public let keyUsage: KeyUsage?
 
-    let signed: U8[]
-    let signatureAlgorithm: SignatureAlgorithm
-    let signature: U8[]
+    /// What the certificate is to be for, if it says.
+    public let purposes: KeyPurpose[]?
 
-    /// A request for a certificate of the key's public one.
-    public static fn make(subject: DistinguishedName, names: GeneralName[:], key: PrivateKey, extensions: CertificateExtension[:] = [], algorithm given: SignatureAlgorithm? = none) throws(CertificateError) -> CertificateRequest {
+    // The DER, and where in it the signed part, the signature and the key
+    // are.
+    let envelope: SignedDer
+    let spkiRange: Range<Int>
+
+    /// A request for a certificate of the key's public one: of the names, and
+    /// for what the key and the certificate are to be used, if that is said.
+    /// The other extensions asked for are not of those kinds again.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let request = try! CertificateRequest.make(subject: DistinguishedName([]), names: [.Dns("a.example")], key: key, keyUsage: .DigitalSignature, purposes: [.serverAuth])
+    /// assert(request.keyUsage == .DigitalSignature && request.purposes! == [.serverAuth])
+    /// ```
+    public static fn make(
+        subject: DistinguishedName,
+        names: GeneralName[:],
+        key: PrivateKey,
+        keyUsage: KeyUsage? = none,
+        purposes: KeyPurpose[:] = [],
+        extensions: CertificateExtension[:] = [],
+        algorithm given: SignatureAlgorithm? = none
+    ) throws(CertificateError) -> CertificateRequest {
         let algorithm = try SignatureAlgorithm.chosen(given, for: key)
         var signed: U8[] = []
         do {
-            signed = try body(subject, names, key.publicKey.spki, extensions)
+            var all = try CertificateBuilder.named(names, isCritical: subject.isEmpty)
+            all.append(contentsOf: try CertificateBuilder.used(keyUsage ?? .None))
+            all.append(contentsOf: try CertificateBuilder.purposed(purposes))
+            all.append(contentsOf: extensions)
+            signed = try body(subject, key.publicKey.spki, all)
         } catch {
             throw .Invalid(reason: error.description())
         }
@@ -46,21 +70,19 @@ public struct CertificateRequest: Debug, Sendable {
         return try .parse(der: try SignedDer.write(signed, algorithm, key))
     }
 
-    static fn body(_ subject: DistinguishedName, _ names: GeneralName[:], _ spki: U8[:], _ extensions: CertificateExtension[:]) throws(AsnError) -> U8[] {
-        var all = try CertificateBuilder.named(names, isCritical: subject.isEmpty)
-        all.append(contentsOf: extensions)
+    static fn body(_ subject: DistinguishedName, _ spki: U8[:], _ extensions: CertificateExtension[:]) throws(AsnError) -> U8[] {
         let writer = AsnWriter(rules: .Der)
         try writer.beginSequence()
         try writer.writeInt(0)
         try writer.writeEncoded(subject.der)
         try writer.writeEncoded(spki)
         try writer.beginSetOf(tag: .context(0))
-        if !all.isEmpty {
+        if !extensions.isEmpty {
             try writer.beginSequence()
             try writer.writeObjectIdentifier(extensionRequest)
             try writer.beginSetOf()
             try writer.beginSequence()
-            for each in all {
+            for each in extensions {
                 try each.write(writer)
             }
 
@@ -93,21 +115,21 @@ public struct CertificateRequest: Debug, Sendable {
     }
 
     init(reading encoded: U8[:]) throws(AsnError) {
-        var reader = AsnReader(encoded, rules: .Der)
+        let der = encoded.toArray()
+        var reader = AsnReader(der, rules: .Der)
         var outer = try reader.readSequence()
         try reader.finish()
-        let signed = try outer.peekEncoded()
-        var body = try outer.readSequence()
-        signatureAlgorithm = try SignatureAlgorithm(reading: &outer)
-        signature = try outer.readBitString().bytes.toArray()
+        var (signed, body) = try SignedDer.read(der, &outer)
+        envelope = signed
         try outer.finish()
         if try body.readInt() != 0 {
             throw .OutOfRange(at: body.position, reason: "another version")
         }
 
         subject = try DistinguishedName(read: try body.readEncoded())
-        spki = try body.peekEncoded().toArray()
+        let spkiAt = body.position
         try CertificateContents.checkKey(&body)
+        spkiRange = spkiAt..<body.position
         var extensions: CertificateExtension[] = []
         if body.isNext(.context(0)) {
             var attributes = try body.readSetOf(tag: .context(0))
@@ -125,19 +147,34 @@ public struct CertificateRequest: Debug, Sendable {
 
         try body.finish()
         var names: GeneralName[] = []
+        var keyUsage: KeyUsage? = none
+        var purposes: KeyPurpose[]? = none
         for each in extensions {
+            var value = AsnReader(each.value, rules: .Der)
             if each.identifier == KnownExtensions.subjectAlternativeName {
-                var value = AsnReader(each.value, rules: .Der)
                 names = try GeneralName.readAll(&value)
-                try value.finish()
+            } else if each.identifier == KnownExtensions.keyUsage {
+                keyUsage = try CertificateContents.readKeyUsage(&value)
+            } else if each.identifier == KnownExtensions.extendedKeyUsage {
+                purposes = try CertificateContents.readPurposes(&value)
+            } else {
+                continue
             }
+
+            try value.finish()
         }
 
         self.extensions = extensions
         alternativeNames = names
-        der = encoded.toArray()
-        self.signed = signed.toArray()
+        self.keyUsage = keyUsage
+        self.purposes = purposes
     }
+
+    /// The request in DER.
+    public var der: U8[] => envelope.der
+
+    /// The key, as a SubjectPublicKeyInfo in DER.
+    public var spki: U8[:] => envelope.der[spkiRange]
 
     /// The request in PEM.
     public var pem: String => PemBlock(label: "CERTIFICATE REQUEST", bytes: der).text
@@ -159,8 +196,17 @@ public struct CertificateRequest: Debug, Sendable {
                 return false
             }
 
-            return signatureAlgorithm.isValid(signature, for: signed, key: key)
+            return envelope.isSigned(by: key)
         }
+    }
+
+    /// Whether the two are the same bytes.
+    public operator == (lhs: CertificateRequest, rhs: CertificateRequest) -> Bool {
+        return lhs.der == rhs.der
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.write(der)
     }
 
     /// The type and the subject.

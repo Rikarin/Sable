@@ -1,0 +1,100 @@
+module Sable.Audio
+
+import Sable.Math
+
+/// An Ogg Opus file's audio a block at a time, at 48 kHz (`OggOpusFile.reader`):
+/// an `AudioReader`.
+///
+/// What an Opus packet decodes to depends on every one before it, ever less.
+/// A seek first decodes the half second before the frame it goes to, where
+/// RFC 7845 §4.6 asks for 80 ms: what is read is mostly to the bit what
+/// `decode()` gives there, and else within what can be heard; in the file's
+/// first half second it is the same.
+///
+/// ```sable
+/// fn fromTheMiddle(_ file: OggOpusFile, _ block: inout F32[]) throws(AudioError) -> Int {
+///     var reader = try file.reader()
+///     try reader.seek(toFrame: 30 * 48000)
+///     return try reader.read(into: &block[0..<block.count])
+/// }
+/// ```
+public struct OggOpusReader: AudioReader, BlockReader {
+    let file: OggOpusFile
+    let gain: F32
+    var decoder: OpusDecoder
+
+    // The next packet, and how many frames are decoded of those before it,
+    // the pre-skip's included.
+    var index: Int
+    var decoded: Int
+    var held: HeldBlock<F32>
+
+    init(_ file: OggOpusFile) throws(AudioError) {
+        self.file = file
+        gain = file.outputGain == 0 ? 1 : F32(F64.pow(10, F64(file.outputGain) / (20 * 256)))
+        decoder = try OpusDecoder(sampleRate: 48000, channels: file.channels)
+        index = 0
+        decoded = 0
+        held = HeldBlock()
+    }
+
+    public var sampleRate: Int => 48000
+    public var channels: Int => file.channels
+    public var position: Int => held.position
+
+    public mutating fn read(into samples: inout F32[:]) throws(AudioError) -> Int {
+        return try readBlocks(room: samples.count) { block, at in
+            for i in 0..<block.count {
+                samples[samples.startIndex + at + i] = block[block.startIndex + i]
+            }
+        }
+    }
+
+    // How much is decoded before the frame a seek goes to: after 80 ms
+    // what is read of the test vectors is off by a fiftieth at some places,
+    // after this by less than a thousandth at any.
+    static let preRoll: Int = 24000
+
+    public mutating fn seek(toFrame frame: Int) throws(AudioError) {
+        precondition(frame >= 0, "OggOpusReader.seek: frame \(frame)")
+        let wanted = frame.min(other: file.end - file.preSkip.min(other: file.end)) + file.preSkip
+        index = 0
+        decoded = 0
+        var start = 0
+        var size = OggOpusFile.leastFrame
+        for (i, packet) in file.packets.enumerated() {
+            if start > wanted - OggOpusReader.preRoll {
+                break
+            }
+
+            index = i
+            decoded = start
+            start += OggOpusFile.frames(of: packet, &size)
+        }
+
+        decoder.reset()
+        restart(at: (decoded - file.preSkip).max(other: 0))
+        try passOver(to: frame)
+    }
+
+    mutating fn next(into samples: inout F32[]) throws(AudioError) -> Bool {
+        if index == file.packets.count || decoded >= file.end {
+            return false
+        }
+
+        let first = samples.count
+        let start = decoded
+        let frames = try decoder.decode(file.packets[index], into: &samples)
+        index += 1
+        decoded += frames
+        // What is past the end, and then what is before the pre-skip's.
+        let kept = frames.min(other: file.end - start)
+        let early = (file.preSkip - start).max(other: 0).min(other: kept)
+        for i in first..<first + (kept - early) * channels {
+            samples[i] = samples[early * channels + i] * gain
+        }
+
+        samples.removeLast((frames - kept + early) * channels)
+        return true
+    }
+}

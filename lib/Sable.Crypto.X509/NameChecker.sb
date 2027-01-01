@@ -1,9 +1,127 @@
 module Sable.Crypto.X509
 
+/// The names of one authority's constraints as they are compared, those of
+/// each kind together: what each is compared by is made once, and not again
+/// for each name.
+struct PreparedConstraints {
+    var permitted: PreparedConstraint[][]
+    var excluded: PreparedConstraint[][]
+}
+
+/// A constraint of domains, mailboxes or hosts, taken apart; another is its
+/// name alone.
+struct PreparedConstraint {
+    let name: GeneralName
+
+    /// The domain or the host, in lower case, without the dot before it that
+    /// says that it is the names below it alone.
+    var host: String = ""
+
+    /// What the names below it end with: a dot, and it.
+    var below: String = ""
+
+    /// Whether it had that dot.
+    var isBelowAlone: Bool = false
+
+    /// A mailbox's part before the '@', where it is of one alone.
+    var local: String? = none
+
+    /// The domain the domain is of.
+    var parent: String? = none
+
+    init(_ name: GeneralName) {
+        self.name = name
+    }
+
+    init(_ name: GeneralName, host given: String, local: String? = none) {
+        self.name = name
+        self.local = local
+        let lower = given.lowercased()
+        isBelowAlone = lower.hasPrefix(".")
+        host = isBelowAlone ? "\(lower.trimmingPrefix("."))" : lower
+        below = "." + host
+        parent = HostName.parent(host)
+    }
+
+    /// Whether the domain is the one given or under it. Every one is under
+    /// no domain at all. A name with a '*' stands for those one below it: it
+    /// is excluded if one of them is, and permitted if each is.
+    fn hasDomain(_ name: PreparedName, excluding: Bool) -> Bool {
+        if isBelowAlone {
+            return name.host.hasSuffix(below) || (name.isWild && name.host == host)
+        }
+
+        if host.isEmpty || name.host == host || name.host.hasSuffix(below) {
+            return true
+        }
+
+        return excluding && name.isWild && parent == name.host
+    }
+
+    /// Whether the host of a mailbox or a URI is the one given, or, given one
+    /// with a dot before it, is under that.
+    fn hasHost(_ name: String) -> Bool {
+        return isBelowAlone ? name.hasSuffix(below) : name == host
+    }
+}
+
+/// A certificate's name as it is compared with constraints of its kind.
+struct PreparedName {
+    let name: GeneralName
+
+    /// A domain, without the "*." before it, a mailbox's or a URI's, in lower
+    /// case.
+    var host: String = ""
+    var isWild: Bool = false
+    var local: String = ""
+
+    /// A name that is none of its kind is not to be taken where that kind is
+    /// constrained.
+    init(_ name: GeneralName) throws(CertificateError) {
+        self.name = name
+        match name {
+            case .Dns(let written) => {
+                let text = written.lowercased()
+                isWild = text.hasPrefix("*.")
+                host = isWild ? "\(text.trimmingPrefix("*."))" : text
+                if !HostName.isName(host) {
+                    throw .NameNotPermitted(reason: "'\(written)' is no domain, and domains are constrained")
+                }
+            }
+            case .Email(let written) => {
+                guard let (local, domain) = NameChecker.mailbox(written) else {
+                    throw .NameNotPermitted(reason: "'\(written)' is no mailbox, and mailboxes are constrained")
+                }
+
+                self.local = local
+                host = domain.lowercased()
+                if !HostName.isName(host) {
+                    throw .NameNotPermitted(reason: "'\(written)' is no mailbox, and mailboxes are constrained")
+                }
+            }
+            case .Uri(let written) => {
+                guard let found = NameChecker.host(written) else {
+                    throw .NameNotPermitted(reason: "'\(written)' has no host, and those of URIs are constrained")
+                }
+
+                host = found
+            }
+            default => { }
+        }
+    }
+}
+
 /// Whether a path's names are within what its authorities may issue
 /// certificates for (RFC 5280 §6.1.3 b and c). How much there is to compare
-/// is limited, as it grows with the one times the other.
+/// is limited, as it grows with the one times the other, and a comparison
+/// takes no longer for a longer name.
 struct NameChecker {
+    /// Whether a domain is taken with a dot before it, which stands for the
+    /// names below it alone. RFC 5280 has the dot for mailboxes and URIs
+    /// only; private authorities are made with it for domains too, and
+    /// OpenSSL and Go take it.
+    let allowsDomainsBelow: Bool
+
     /// How many comparisons of two names there may be.
     var left: Int = 250_000
 
@@ -13,13 +131,13 @@ struct NameChecker {
         var i = path.count - 1
         while i > 0 {
             if let constraints = path[i].nameConstraints {
-                try self.checkConstraints(constraints)
+                let prepared = PreparedConstraints(permitted: try self.prepare(constraints.permitted), excluded: try self.prepare(constraints.excluded))
                 var k = i - 1
                 while k >= 0 {
                     // One that an authority has issued itself, on the way,
                     // has its own name.
                     if k == 0 || !path[k].isSelfIssued {
-                        try self.check(path[k], constraints)
+                        try self.check(path[k], prepared)
                     }
 
                     k -= 1
@@ -30,34 +148,72 @@ struct NameChecker {
         }
     }
 
-    /// That the constraints are ones.
-    mutating fn checkConstraints(_ constraints: NameConstraints) throws(CertificateError) {
-        for list in [constraints.permitted, constraints.excluded] {
-            for constraint in list {
-                left -= 1
-                if left < 0 {
-                    throw .LimitExceeded(reason: "too many names to compare")
+    /// The constraints, each in the place of its kind, which are to be ones.
+    mutating fn prepare(_ constraints: GeneralName[]) throws(CertificateError) -> PreparedConstraint[][] {
+        var all = PreparedConstraint[][](repeating: [], count: 9)
+        for constraint in constraints {
+            left -= 1
+            if left < 0 {
+                throw .LimitExceeded(reason: "too many names to compare")
+            }
+
+            all[NameChecker.kind(constraint, isConstraint: true)].append(try self.prepare(constraint))
+        }
+
+        return all
+    }
+
+    fn prepare(_ constraint: GeneralName) throws(CertificateError) -> PreparedConstraint {
+        match constraint {
+            case .Dns(let name) => {
+                let prepared = PreparedConstraint(constraint, host: name)
+                if !name.isEmpty && (!HostName.isName(prepared.host) || (prepared.isBelowAlone && !allowsDomainsBelow)) {
+                    throw .Invalid(reason: "a name constraint that is no domain: '\(name)'")
                 }
 
-                match constraint {
-                    case .Dns(let name) => {
-                        if !name.isEmpty && !HostName.isName(name.lowercased()) {
-                            throw .Invalid(reason: "a name constraint that is no domain: '\(name)'")
-                        }
-                    }
-                    case .Ip(let bytes) => {
-                        if !NameChecker.isMask(bytes[bytes.count / 2...]) {
-                            throw .Invalid(reason: "a name constraint whose mask is not one")
-                        }
-                    }
-                    case .Email(let name) => {
-                        if !NameChecker.isMailConstraint(name) {
-                            throw .Invalid(reason: "a name constraint that is no mailbox or host: '\(name)'")
-                        }
-                    }
-                    default => { }
-                }
+                return prepared
             }
+            case .Ip(let bytes) => {
+                if !NameChecker.isMask(bytes[bytes.count / 2...]) {
+                    throw .Invalid(reason: "a name constraint whose mask is not one")
+                }
+
+                return PreparedConstraint(constraint)
+            }
+            case .Email(let name) => {
+                var prepared = PreparedConstraint(constraint, host: name)
+                let isMailbox: Bool
+                if let (local, host) = NameChecker.mailbox(name) {
+                    prepared = PreparedConstraint(constraint, host: host, local: local)
+                    isMailbox = true
+                } else {
+                    isMailbox = false
+                }
+
+                if !HostName.isName(prepared.host) || (isMailbox && prepared.isBelowAlone) {
+                    throw .Invalid(reason: "a name constraint that is no mailbox or host: '\(name)'")
+                }
+
+                return prepared
+            }
+            case .Uri(let name) => { return PreparedConstraint(constraint, host: name) }
+            default             => { return PreparedConstraint(constraint) }
+        }
+    }
+
+    /// The place of a name's kind. An address family is one each (RFC 5280
+    /// §4.2.1.10): IPv4's ranges say nothing of IPv6's addresses, nor IPv6's
+    /// of IPv4's. A constraint's address has its mask after it.
+    static fn kind(_ name: GeneralName, isConstraint: Bool) -> Int {
+        return match name {
+            case .Dns(_)          => 0
+            case .Ip(let bytes)   => bytes.count == (isConstraint ? 8 : 4) ? 1 : 2
+            case .Email(_)        => 3
+            case .Uri(_)          => 4
+            case .Directory(_)    => 5
+            case .Other(_, _)     => 6
+            case .RegisteredId(_) => 7
+            case .Unknown(_)      => 8
         }
     }
 
@@ -79,19 +235,6 @@ struct NameChecker {
         return true
     }
 
-    static fn isMailConstraint(_ name: String) -> Bool {
-        let lower = name.lowercased()
-        if let (_, host) = mailbox(lower) {
-            return HostName.isName(host)
-        }
-
-        if lower.contains('@') {
-            return false
-        }
-
-        return HostName.isName(lower.hasPrefix(".") ? "\(lower.trimmingPrefix("."))" : lower)
-    }
-
     /// A mailbox's two parts, if it is one.
     static fn mailbox(_ text: String) -> (String, String)? {
         guard let at = text.lastIndex(of: '@') else {
@@ -107,7 +250,7 @@ struct NameChecker {
         return (local, host)
     }
 
-    mutating fn check(_ certificate: Certificate, _ constraints: NameConstraints) throws(CertificateError) {
+    mutating fn check(_ certificate: Certificate, _ constraints: PreparedConstraints) throws(CertificateError) {
         var hasMail = false
         for name in certificate.alternativeNames {
             if case .Email(_) = name {
@@ -128,18 +271,24 @@ struct NameChecker {
         }
     }
 
-    mutating fn check(_ name: GeneralName, _ constraints: NameConstraints) throws(CertificateError) {
-        for constraint in constraints.excluded {
-            if try self.isWithin(name, constraint, excluding: true) {
-                throw .NameNotPermitted(reason: "\(name) is in what an issuer excludes, \(constraint)")
+    mutating fn check(_ name: GeneralName, _ constraints: PreparedConstraints) throws(CertificateError) {
+        let kind = NameChecker.kind(name, isConstraint: false)
+        if constraints.excluded[kind].isEmpty && constraints.permitted[kind].isEmpty {
+            return
+        }
+
+        let prepared = try PreparedName(name)
+        for constraint in constraints.excluded[kind] {
+            if try self.isWithin(prepared, constraint, excluding: true) {
+                throw .NameNotPermitted(reason: "\(name) is in what an issuer excludes, \(constraint.name)")
             }
         }
 
         var isConstrained = false
-        for constraint in constraints.permitted {
-            if NameChecker.sameKind(name, constraint) {
+        for constraint in constraints.permitted[kind] {
+            if NameChecker.sameType(name, constraint.name) {
                 isConstrained = true
-                if try self.isWithin(name, constraint, excluding: false) {
+                if try self.isWithin(prepared, constraint, excluding: false) {
                     return
                 }
             }
@@ -150,46 +299,26 @@ struct NameChecker {
         }
     }
 
-    // An address family each (RFC 5280 §4.2.1.10): IPv4's ranges say
-    // nothing of IPv6's addresses, nor IPv6's of IPv4's.
-    static fn sameKind(_ a: GeneralName, _ b: GeneralName) -> Bool {
-        return match (a, b) {
-            case (.Dns(_), .Dns(_))                   => true
-            case (.Ip(let x), .Ip(let y))             => y.count == 2 * x.count
-            case (.Email(_), .Email(_))               => true
-            case (.Uri(_), .Uri(_))                   => true
-            case (.Directory(_), .Directory(_))       => true
-            case (.Other(let x, _), .Other(let y, _)) => x == y
-            case (.RegisteredId(_), .RegisteredId(_)) => true
-            case (.Unknown(_), .Unknown(_))           => true
-            default                                   => false
+    /// Whether names of one kind are of one type, which those of a kind of
+    /// their own have.
+    static fn sameType(_ a: GeneralName, _ b: GeneralName) -> Bool {
+        if case .Other(let x, _) = a, case .Other(let y, _) = b {
+            return x == y
         }
+
+        return true
     }
 
-    /// Whether the name is within the constraint. A name that is none of its
-    /// kind is not to be taken where that kind is constrained.
-    mutating fn isWithin(_ name: GeneralName, _ constraint: GeneralName, excluding: Bool) throws(CertificateError) -> Bool {
+    /// Whether the name is within the constraint, which is of its kind.
+    mutating fn isWithin(_ name: PreparedName, _ constraint: PreparedConstraint, excluding: Bool) throws(CertificateError) -> Bool {
         left -= 1
         if left < 0 {
             throw .LimitExceeded(reason: "too many names to compare")
         }
 
-        match (name, constraint) {
-            case (.Dns(let written), .Dns(let given)) => {
-                let text = written.lowercased()
-                let domain = given.lowercased()
-                let isWild = text.hasPrefix("*.")
-                let host = isWild ? "\(text.trimmingPrefix("*."))" : text
-                if !HostName.isName(host) {
-                    throw .NameNotPermitted(reason: "'\(written)' is no domain, and domains are constrained")
-                }
-
-                if NameChecker.isUnder(host, domain) {
-                    return true
-                }
-
-                // Some name it stands for is.
-                return excluding && isWild && HostName.parent(domain) == host
+        match (name.name, constraint.name) {
+            case (.Dns(_), .Dns(_)) => {
+                return constraint.hasDomain(name, excluding: excluding)
             }
             case (.Ip(let address), .Ip(let range)) => {
                 if range.count != 2 * address.count {
@@ -208,23 +337,15 @@ struct NameChecker {
 
                 return true
             }
-            case (.Email(let written), .Email(let given)) => {
-                guard let (local, host) = NameChecker.mailbox(written), HostName.isName(host.lowercased()) else {
-                    throw .NameNotPermitted(reason: "'\(written)' is no mailbox, and mailboxes are constrained")
+            case (.Email(_), .Email(_)) => {
+                if let local = constraint.local {
+                    return name.local == local && name.host == constraint.host
                 }
 
-                if let (wantedLocal, wantedHost) = NameChecker.mailbox(given) {
-                    return local == wantedLocal && host.lowercased() == wantedHost.lowercased()
-                }
-
-                return NameChecker.isHost(host.lowercased(), given.lowercased())
+                return constraint.hasHost(name.host)
             }
-            case (.Uri(let written), .Uri(let given)) => {
-                guard let host = NameChecker.host(written) else {
-                    throw .NameNotPermitted(reason: "'\(written)' has no host, and those of URIs are constrained")
-                }
-
-                return NameChecker.isHost(host, given.lowercased())
+            case (.Uri(_), .Uri(_)) => {
+                return constraint.hasHost(name.host)
             }
             case (.Directory(let own), .Directory(let other)) => {
                 return own.isWithin(other)
@@ -243,18 +364,6 @@ struct NameChecker {
                 return false
             }
         }
-    }
-
-    /// Whether the name is the domain or one under it. Every name is under
-    /// no domain at all.
-    static fn isUnder(_ name: String, _ domain: String) -> Bool {
-        return domain.isEmpty || name == domain || name.hasSuffix("." + domain)
-    }
-
-    /// Whether the host is the one given, or, given one with a dot before
-    /// it, is under that.
-    static fn isHost(_ host: String, _ given: String) -> Bool {
-        return given.hasPrefix(".") ? host.hasSuffix(given) && host.utf8.count > given.utf8.count : host == given
     }
 
     /// A URI's host, in lower case, if it has one and that is a name.

@@ -702,11 +702,7 @@ static FILE *open_file(const char *name, const char *mode);
 // seeks to the end and then writes, so two processes can write over each
 // other). False if the file could not be opened or the write fell short.
 static bool append_file(const char *name, const char *bytes, size_t length);
-static bool file_exists(const char *name);
 static bool is_directory(const char *name);
-// A file, or an empty directory.
-static bool remove_file(const char *name);
-static bool make_directory(const char *name);
 // A copy of the text, in memory the caller frees.
 static inline char *copy_text(const char *text) {
     char *copy = strdup(text);
@@ -717,29 +713,6 @@ static inline char *copy_text(const char *text) {
     return copy;
 }
 
-// Names as they are found, each in memory of its own: what is added is the
-// list's, and the caller of what filled it frees them and the array.
-typedef struct NameList {
-    char **names;
-    size_t count, capacity;
-} NameList;
-
-static inline void name_list_add(NameList *list, char *name) {
-    if (list->count == list->capacity) {
-        list->capacity = list->capacity == 0 ? 16 : list->capacity * 2;
-        list->names = realloc(list->names, list->capacity * sizeof *list->names);
-    }
-
-    if (list->names == NULL || name == NULL) {
-        sable_trap("out of memory");
-    }
-
-    list->names[list->count++] = name;
-}
-
-// The names in a directory, but '.' and '..', added to the list in no order:
-// false when it cannot be read.
-static bool list_directory(const char *name, NameList *list);
 static char *environment_variable(const char *name);
 // The variable set to the value, or removed when the value is NULL: false
 // when the system refused (a name it does not take).
@@ -785,6 +758,9 @@ static char *user_region(void);
 // music, 5 videos, 6 the roaming application data, 7 the local. NULL
 // elsewhere, for any other number, or where Windows does not say.
 static char *known_folder(int64_t which);
+// What the system says of one of its error codes, errno's or GetLastError's,
+// with no full stop after it; NULL where it has no text. The caller frees it.
+static char *error_text(int64_t code);
 static int64_t page_size(void);
 // The machine's physical memory in bytes; 0 when it is not known.
 static int64_t physical_memory(void);
@@ -808,6 +784,17 @@ enum {
     FILE_TRUNCATE = 32,
     // A directory, opened for its names to be synced and nothing else.
     FILE_DIRECTORY = 64,
+    // Not where a link leads: one at the path is FILE_ERROR_INVALID.
+    FILE_NO_LINK = 128,
+    // What is written on the disk as each write returns (O_SYNC).
+    FILE_THROUGH = 256,
+    // Gone as its last handle closes: Windows only, as other systems have no
+    // such thing and the library removes it.
+    FILE_DOOMED = 512,
+    // What no other handle of it may do meanwhile: Windows only.
+    FILE_DENY_READ = 1024,
+    FILE_DENY_WRITE = 2048,
+    FILE_DENY_REMOVE = 4096,
 };
 
 // Why a file call failed: IoError's cases, by number.
@@ -946,6 +933,11 @@ static PlatformSocket socket_adopt(int descriptor, int kind);
 enum { NET_DESCRIPTORS_MOST = 253, NET_DESCRIPTORS_ROOM = 512 };
 static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count);
 static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost);
+// The bytes put in a file of memory that no one can change any more, and that
+// file's descriptor sent to the address in a datagram with no bytes, which is
+// how systemd's journal is sent what no datagram holds: how many bytes the file
+// has. Linux alone; NET_ERROR_UNSUPPORTED elsewhere.
+static int64_t socket_send_memory(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address);
 // A descriptor of the C library's closed, or made another of; -1 for failure.
 static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);
@@ -994,6 +986,12 @@ static bool fs_metadata(const char *name, bool follow, FileMetadata *metadata, F
 // The mode bits; on Windows a file no one may write is made read-only.
 static bool fs_set_permissions(const char *name, int permissions, FileError *error);
 static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t nanoseconds, FileError *error);
+// The same of an open file, whatever its path leads to by now.
+static bool file_set_permissions(PlatformFile file, int permissions, FileError *error);
+static bool file_set_time(PlatformFile file, int which, int64_t seconds, int64_t nanoseconds, FileError *error);
+// The file's group, which its owner may make another he is in; unsupported
+// where a file has none.
+static bool file_set_group(PlatformFile file, int64_t group, FileError *error);
 // The attributes set, those of FILE_ATTRIBUTES_SETTABLE: on Windows any;
 // elsewhere read-only, which is the write bits, and on macOS hidden; the
 // others are not kept there (as .NET has it). Of what a link leads to.
@@ -1039,10 +1037,10 @@ static bool fs_space(const char *name, DriveSpace *space, FileError *error);
 static char *fs_drives(size_t *length, FileError *error);
 
 // A directory's entries, one at a time and in no order, '.' and '..' left
-// out: the next one's name, which the caller frees, and its kind, -1 where
+// out: the next one's name, good until the next call, and its kind, -1 where
 // the directory does not say; NULL at the end, or with why.
 static void *directory_open(const char *name, FileError *error);
-static char *directory_next(void *directory, int *kind, FileError *error);
+static const char *directory_next(void *directory, int *kind, FileError *error);
 static void directory_close(void *directory);
 
 // ---- Watching ----------------------------------------------------------------
@@ -1391,8 +1389,12 @@ static bool serial_drain(PlatformHandle port);
 // port's events are then told of (Windows' ClearCommError says both at once;
 // elsewhere nothing is cleared).
 static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared);
-// The ports there are, '\n' after each, in memory the caller frees (Windows;
-// elsewhere the library lists /dev).
+// The ports the system tells of, in memory the caller frees: a line of each,
+// '\n' after it, of its name and, a '\t' before each, the vendor's and the
+// product's number of the USB device it is, in hexadecimal, and that one's
+// serial number, manufacturer and product; those empty that are not known. All
+// there are on Windows; on macOS, those of USB, beside /dev, which the library
+// lists; NULL elsewhere, where the library reads them itself.
 static char *serial_names(void);
 
 // What happens on a serial port, as Sable.IO.Ports' SerialPinChange and
@@ -1544,6 +1546,25 @@ static void terminal_watch(void);
 enum { TERMINAL_ENDED = -1, TERMINAL_NOTHING = -2 };
 static int terminal_read(int64_t milliseconds);
 
+// Standard input waited for by a thread, which another can end: NULL where
+// there is none to wait for.
+typedef struct InputWait InputWait;
+static InputWait *input_wait_open(void);
+// Waits until something may have been typed or the input ended, within so many
+// milliseconds (however long for less than none), or the wait was ended. False
+// for the time passed; what came may be nothing terminal_read gives.
+static bool input_wait(InputWait *wait, int64_t milliseconds);
+// Before input_read on the thread that waits: false where it was ended. On
+// Windows the read itself waits, and is ended too; then it gives -1.
+static bool input_wait_begin(InputWait *wait);
+static void input_wait_end(InputWait *wait);
+// The wait ended, called by any thread; and whether it was.
+static void input_wait_stop(InputWait *wait);
+static bool input_wait_stopped(const InputWait *wait);
+static void input_wait_close(InputWait *wait);
+// Whether input_read would give something, or the input's end, at once.
+static bool input_is_ready(void);
+
 // A pseudoterminal: a terminal whose other end is this program's, which
 // types at it and reads what is written to it. NULL where there is none.
 typedef struct Pty Pty;
@@ -1561,7 +1582,7 @@ static intptr_t pty_terminal(const Pty *pty);
 static bool pty_attach(const char *name, bool controlling);
 
 static char *current_directory(void);
-static bool change_directory(const char *name);
+static bool change_directory(const char *name, FileError *error);
 static int64_t process_id(void);
 // The path the program can be started by again, from its arguments or the system.
 static char *executable_path(int argc, char **argv);

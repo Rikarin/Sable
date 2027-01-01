@@ -11,6 +11,9 @@ import Sable.Concurrency
 import Sable.Interop
 import Sable.IO
 import Sable.IO.Ports
+#if os(linux)
+import Sable.Process
+#endif
 import Sable.Testing
 import Sable.Time
 
@@ -66,54 +69,46 @@ fn aPortThatIsNotThereIsNotFound() {
 @test
 fn theMachinesPortsAreListedSorted() {
     let ports = SerialPort.available()
-    expect(ports == ports.sorted())
+    let names = ports.map { $0.name }
+    expect(names == names.sorted())
 }
 
 @test
 fn pinChangesAreNamedByDotNetsNumbers() {
     // The numbers the runtime gives, Windows' EV_ bits, as .NET's SerialPinChange has them.
-    let all = SerialPinChange(bits: 0x8 | 0x10 | 0x20 | 0x40 | 0x100)
-    for (pin, bits) in [(SerialPinChange.clearToSend, 0x8), (.dataSetReady, 0x10), (.carrierDetect, 0x20), (.breakReceived, 0x40), (.ring, 0x100)] {
-        assertEqual(pin.bits, bits)
-        expect(all.contains(pin) && !pin.isEmpty)
+    for (pin, bits) in [(SerialPinChange.ClearToSend, 0x8), (.DataSetReady, 0x10), (.CarrierDetect, 0x20), (.BreakReceived, 0x40), (.Ring, 0x100)] {
+        assertEqual(pin as Int, bits)
     }
 
-    assertEqual("\(all:?)", "SerialPinChange(clearToSend, dataSetReady, carrierDetect, breakReceived, ring)")
-    let odd = SerialPinChange(bits: 0x10002)
-    assertEqual(odd.bits, 2)
-    assertEqual("\(odd:?)", "SerialPinChange(0x2)")
-    expect(SerialPinChange(bits: 0).isEmpty)
-    expect(!SerialPinChange.ring.contains(SerialPinChange.ring | .clearToSend))
-    expect((SerialPinChange.ring | SerialPinChange.ring) == SerialPinChange.ring)
-    assertEqual(SerialPinChange.ring.hashValue, SerialPinChange(bits: 0x100).hashValue)
+    let two: SerialPinChange = [.Ring, .ClearToSend]
+    assertEqual("\(two)", "ClearToSend | Ring")
+    expect(two.contains(.Ring) && !SerialPinChange.Ring.contains(two))
+    expect((two & ~.Ring) == .ClearToSend)
 }
 
 @test
 fn errorsAreNamedByDotNetsNumbers() {
     // Windows' CE_ bits, as .NET's SerialError has them.
-    let all = SerialError(bits: 0x1 | 0x2 | 0x4 | 0x8 | 0x100)
-    for (error, bits) in [(SerialError.receiveOverflow, 0x1), (.overrun, 0x2), (.parity, 0x4), (.frame, 0x8), (.transmitFull, 0x100)] {
-        assertEqual(error.bits, bits)
-        expect(all.contains(error) && !error.isEmpty)
+    for (error, bits) in [(SerialError.ReceiveOverflow, 0x1), (.Overrun, 0x2), (.Parity, 0x4), (.Frame, 0x8), (.TransmitFull, 0x100)] {
+        assertEqual(error as Int, bits)
     }
 
-    assertEqual("\(all:?)", "SerialError(receiveOverflow, overrun, parity, frame, transmitFull)")
-    assertEqual("\(SerialError(bits: 0x10):?)", "SerialError(0x10)")
-    expect(SerialError(bits: 0x10000).isEmpty)
-    expect((SerialError.frame | SerialError.parity) != SerialError.frame)
+    let two: SerialError = [.Frame, .Parity]
+    assertEqual("\(two)", "Parity | Frame")
+    expect(two != .Frame)
 }
 
 @test
 fn anEventSaysWhatHappened() {
-    let changed = SerialEvent.PinChanged(pins: SerialPinChange.carrierDetect | .ring)
+    let changed = SerialEvent.PinChanged(pins: SerialPinChange.CarrierDetect | .Ring)
     if case .PinChanged(let pins) = changed {
-        expect(pins.contains(.ring) && !pins.contains(.dataSetReady))
+        expect(pins.contains(.Ring) && !pins.contains(.DataSetReady))
     } else {
         fail("\(changed:?)")
     }
 
-    let damaged = SerialEvent.ErrorReceived(errors: .overrun)
-    expect(changed != damaged && damaged == .ErrorReceived(errors: .overrun))
+    let damaged = SerialEvent.ErrorReceived(errors: .Overrun)
+    expect(changed != damaged && damaged == .ErrorReceived(errors: .Overrun))
     expect("\(damaged:?)".contains("ErrorReceived"))
 }
 
@@ -447,20 +442,23 @@ fn errorsTheAskingClearsAreKeptForTheEvents(terminal: PseudoTerminal) async thro
     // it asks, before the events' thread clears them for EV_ERR: they are
     // kept for each of the port's events held, not lost. A pseudo-terminal
     // makes no errors; the runtime is told the asking cleared some.
-    takeAsClearedByTheNextAsking(SerialError.frame.bits | SerialError.parity.bits)
+    takeAsClearedByTheNextAsking((SerialError.Frame as Int) | (SerialError.Parity as Int))
     assertEqual(try port.bytesToRead(), 0)
-    let damaged = SerialEvent.ErrorReceived(errors: SerialError.frame | .parity)
+    let damaged = SerialEvent.ErrorReceived(errors: SerialError.Frame | .Parity)
     expect(await firstEventThere(events) == damaged)
     expect(await firstEventThere(others) == damaged)
+    // A bit with no name is no event: CE_BREAK, which a break's event says.
+    takeAsClearedByTheNextAsking(0x10)
+    _ = try port.bytesToRead()
     // Taken once; and events held after the asking were not there for it.
     expect(await firstEventThere(events) == none)
-    takeAsClearedByTheNextAsking(SerialError.overrun.bits)
+    takeAsClearedByTheNextAsking((SerialError.Overrun as Int))
     assertEqual(try port.bytesToWrite(), 0)
     let later = try port.events()
-    takeAsClearedByTheNextAsking(SerialError.receiveOverflow.bits)
+    takeAsClearedByTheNextAsking((SerialError.ReceiveOverflow as Int))
     _ = try port.bytesToRead()
-    expect(await firstEventThere(later) == .ErrorReceived(errors: .receiveOverflow))
-    expect(await firstEventThere(others) == .ErrorReceived(errors: SerialError.overrun | .receiveOverflow))
+    expect(await firstEventThere(later) == .ErrorReceived(errors: .ReceiveOverflow))
+    expect(await firstEventThere(others) == .ErrorReceived(errors: SerialError.Overrun | .ReceiveOverflow))
     port.close()
 }
 
@@ -500,4 +498,75 @@ fn aPortAnotherHasIsRefused(terminal: PseudoTerminal) throws {
     port.close()
 }
 
+#endif
+
+// ---- Which device a port is -----------------------------------------------------
+
+#if os(windows) || os(macos)
+// What the system tells the next time its ports are asked for: the runtime's
+// (runtime/ipc.c).
+@extern("c", "sable_ipc_serial_names_for_tests")
+unsafe fn tellNextAsking(_ lines: Int, _ length: Int)
+
+@test
+fn aPortIsReadWithItsDevice() {
+    #if os(windows)
+    var told = "COM7\t2341\t0043\t7583\tArduino LLC\tUno R3\nCOM12\t1A86\t7523\t\t\t\nCOM1\nCOM2\tx\ty\t\t\t\n".utf8.toArray()
+    let count = told.count
+    told.withMutablePointer { at in
+        unsafe {
+            tellNextAsking(at.address, count)
+        }
+    }
+
+    assertEqual(SerialPort.available(), [
+        SerialPortInfo(name: "COM1"), SerialPortInfo(name: "COM12", usb: SerialUsbDevice(vendorId: 0x1A86, productId: 0x7523)), SerialPortInfo(name: "COM2"),
+        SerialPortInfo(name: "COM7", usb: SerialUsbDevice(vendorId: 0x2341, productId: 0x43, serialNumber: "7583", manufacturer: "Arduino LLC", product: "Uno R3")),
+    ])
+    #endif
+}
+#endif
+
+#if os(linux)
+// A directory laid out as Linux's /sys is: a USB adapter with a converter's
+// directory between, a USB modem's interface, the machine's own port, and a
+// terminal that is no device's.
+@test
+fn linuxsPortsAreReadWithTheirDevices() async throws {
+    if Environment.variable("SABLE_SYSFS") != none {
+        print("ports \(SerialPort.available():?)")
+        return
+    }
+
+    let program = Environment.executablePath
+    try skip(if: program == none, "this program's path is not known")
+    let system = try Temp.directory()
+    let usb = system.path.appending("devices/pci0/usb1")
+    try Directory.create(usb.appending("1-2/1-2:1.0/ttyUSB0/tty/ttyUSB0"), recursive: true)
+    for (name, text) in [("idVendor", "0403\n"), ("idProduct", "6001\n"), ("serial", "A50285BI\n"), ("manufacturer", "FTDI\n"), ("product", "FT232R USB UART\n")] {
+        try File.write(usb.appending("1-2").appending(name), text)
+    }
+
+    try Directory.create(usb.appending("1-3/1-3:1.0/tty/ttyACM0"), recursive: true)
+    try File.write(usb.appending("1-3/idVendor"), "2341\n")
+    try File.write(usb.appending("1-3/idProduct"), "0043\n")
+    try Directory.create(system.path.appending("devices/platform/serial8250/tty/ttyS0"), recursive: true)
+    try Directory.create(system.path.appending("class/tty/tty0"), recursive: true)
+    for (name, device) in [("ttyUSB0", "devices/pci0/usb1/1-2/1-2:1.0/ttyUSB0"), ("ttyACM0", "devices/pci0/usb1/1-3/1-3:1.0"), ("ttyS0", "devices/platform/serial8250")] {
+        let port = system.path.appending("class/tty").appending(name)
+        try Directory.create(port)
+        try File.createSymlink(at: port.appending("device"), to: system.path.appending(device))
+    }
+
+    let ports = [
+        SerialPortInfo(name: "/dev/ttyACM0", usb: SerialUsbDevice(vendorId: 0x2341, productId: 0x43)),
+        SerialPortInfo(name: "/dev/ttyS0"),
+        SerialPortInfo(name: "/dev/ttyUSB0", usb: SerialUsbDevice(vendorId: 0x403, productId: 0x6001, serialNumber: "A50285BI", manufacturer: "FTDI", product: "FT232R USB UART")),
+    ]
+    // The variable is the whole process's: asked in one of its own.
+    for (root, expected) in [(system.path, ports), (system.path.appending("none"), [])] {
+        let done = try await Command("\(program!)").arguments(["--run-test", "SerialPortTests.linuxsPortsAreReadWithTheirDevices"]).environment("SABLE_SYSFS", "\(root)").output()
+        expect(done.succeeded && done.output.contains("ports \(expected:?)\n"), "\(done.output)\(done.errors)")
+    }
+}
 #endif

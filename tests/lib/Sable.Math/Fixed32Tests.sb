@@ -363,3 +363,78 @@ fn aFixed32ReadsWhatTheStylesAllow() {
     expectThrows(ParseError.InvalidDigit(at: 2)) { _ = try Fixed32.parse(" 1e2", styles: .Any) }
     expectThrows(ParseError.Overflow) { _ = try Fixed32.parse("32,768", styles: .Any) }
 }
+
+@test
+fn theSignTheFractionAndTheRemainderAreAsked() {
+    let half = Fixed32(-5) / Fixed32(2)
+    expect(!half.isInteger && half.truncated().isInteger && Fixed32.zero.isInteger && Fixed32.min.isInteger && !Fixed32.max.isInteger)
+    expect(half.signum() == Fixed32(-1) && Fixed32.zero.signum() == .zero && Fixed32.ulp.signum() == .one && Fixed32.min.signum() == Fixed32(-1))
+    expect(half.checkedRem(Fixed32(2)) == Fixed32(-1) / Fixed32(2) && Fixed32.min.checkedRem(-Fixed32.ulp) == .zero)
+    expect(half.checkedRem(.zero) == none)
+}
+
+// The same bits on every target and in every release: what the series came to
+// when each divided by its integers, as a number made of 10,000 results.
+@test
+fn sineAndCosineKeepTheirBits() {
+    var generator = SeededRandomNumberGenerator(seed: 4707)
+    var hash: U64 = 0
+    for i in 0..<5000 {
+        let x = i == 0 ? .min : i == 1 ? .max : Fixed32(bits: I32.truncating(generator.next()) >> I32(i % 30))
+        let (sine, cosine) = Fixed32.sinCos(x)
+        expect(sine == .sin(x) && cosine == .cos(x))
+        hash = hash &* 31 &+ U64.truncating(sine.bits) &* 7 &+ U64.truncating(cosine.bits)
+    }
+
+    expect(hash == 14486025690728490132)
+}
+
+// Every kind of spec, of values with every count of places, against the exact
+// value's digits, which a BigInt has.
+@test
+fn aPrecisionRoundsTheExactValueToEven() throws {
+    var generator = SeededRandomNumberGenerator(seed: 4708)
+    for round in 0..<600 {
+        let x = Fixed32(bits: I32.truncating(generator.next()) >> I32(round % 30))
+        for places in [0, 1, 2, 9, 15, 16, 18, 19, 20, 31, 32, 33, 40] {
+            let scale = BigInt(10).pow(places)
+            let (quotient, rest) = (BigInt(x.bits).magnitude * scale).divRem(BigInt(1) << 16)
+            let half = BigInt(1) << 15
+            let isUp = rest > half || rest == half && quotient % BigInt(2) == BigInt(1)
+            let (whole, fraction) = (isUp ? quotient + BigInt(1) : quotient).divRem(scale)
+            let sign = x.isNegative ? "-" : ""
+            let digits = places == 0 ? "" : "." + "\(fraction + scale)".dropFirst(1)
+            expect(x.format(try FormatSpec.parse(".\(places)")) == sign + "\(whole)" + digits)
+        }
+    }
+
+    expect("\(Fixed32(-3) / Fixed32(2):.0)" == "-2" && "\(Fixed32(-5) / Fixed32(2):.0)" == "-2" && "\(Fixed32(19) / Fixed32(2):.0)" == "10")
+}
+
+@test
+fn theFewestDigitsParseBack() {
+    var generator = SeededRandomNumberGenerator(seed: 4709)
+    for round in 0..<3000 {
+        let x = Fixed32(bits: I32.truncating(generator.next()) >> I32(round % 30))
+        let text = "\(x)"
+        expect(try! Fixed32.parse(text) == x)
+        // With a digit less there is none that does: not the nearest.
+        let point = text.contains(".") ? text.split(separator: '.').toArray()[1].count : 0
+        if point > 0 {
+            expect(try! Fixed32.parse("\(Decimal(x).rounded(scale: point - 1))") != x)
+        }
+    }
+}
+
+@test
+fn writingIntoABufferMakesNoString() throws {
+    let x = -Fixed32.pi
+    for spec in ["", ".2", ".0", "020,.3", "*^40", ".40"] {
+        let spec = try FormatSpec.parse(spec)
+        unsafe {
+            var writer = StringWriter.allocate(capacity: 200)
+            assertNoAllocations({ x.format(spec, into: &writer) })
+            expect(writer.finish() == x.format(spec))
+        }
+    }
+}

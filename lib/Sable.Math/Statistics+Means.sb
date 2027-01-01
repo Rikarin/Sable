@@ -1,0 +1,177 @@
+module Sable.Math
+
+// The weighted, geometric and harmonic means, as an F64 of any number
+// statistics take (Statistics.sb). Each is scaled by a power of two where the
+// numbers are large or small, so that nothing overflows on the way, and its sum
+// is compensated. None is below the least of the values or above the greatest,
+// as rounding might make it. A NaN in, a NaN out.
+
+/// A sum of F64s with what each addition rounds away added up apart
+/// (Neumaier).
+struct CompensatedSum {
+    var total = 0.0
+    var lost = 0.0
+
+    @inline(always)
+    mutating fn add(_ x: F64) {
+        let next = total + x
+        // From whichever was smaller.
+        lost += total.abs() >= x.abs() ? (total - next) + x : (x - next) + total
+        total = next
+    }
+
+    var value: F64 => total + lost
+}
+
+// The power of two that brings a positive number to about 1, as far as an F64
+// holds it.
+fn factorToOne(_ x: F64) -> F64 => (1.0).scaled(byPowerOfTwo: (0 - x.exponent).clamped(to: -1022...1023))
+
+/// The mean of the values, each counted as often as its weight says: the
+/// sum of each times its weight, over the sum of the weights. NaN for a
+/// number of weights that is not that of the values, for a weight that is
+/// negative, infinite or NaN, and where no weight is above zero. A value of
+/// the weight zero counts for nothing, but a NaN is NaN still.
+///
+/// ```sable
+/// assert(mean([1.0, 2.0, 4.0], weights: [1.0, 1.0, 2.0]) == 2.75)
+/// assert(mean([90, 60], weights: [2.0, 1.0]) == 80.0)
+/// ```
+public fn mean<T: Measurable>(_ values: T[:], weights: F64[:]) -> F64 {
+    if values.count != weights.count {
+        return .nan
+    }
+
+    var least = F64.infinity
+    var greatest = -F64.infinity
+    var heaviest = 0.0
+    for i in 0..<values.count {
+        let x = values[i].measure
+        let weight = weights[i]
+        if x.isNaN || !(weight >= 0.0 && weight.isFinite) {
+            return .nan
+        }
+
+        if weight > 0.0 {
+            least = least.minimum(x)
+            greatest = greatest.maximum(x)
+            heaviest = heaviest.maximum(weight)
+        }
+    }
+
+    if heaviest == 0.0 {
+        return .nan
+    }
+
+    if !least.isFinite || !greatest.isFinite || least == greatest {
+        // That infinity, or NaN between the two; or all are the one number.
+        return least == greatest ? least : least.isFinite ? greatest : greatest.isFinite ? least : .nan
+    }
+
+    let scale = factorToOne(least.abs().maximum(greatest.abs()))
+    let weightScale = factorToOne(heaviest)
+    var sum = CompensatedSum { }
+    var count = CompensatedSum { }
+    for i in 0..<values.count {
+        let weight = weights[i] * weightScale
+        if weight > 0.0 {
+            let x = values[i].measure * scale
+            let product = weight * x
+            sum.add(product)
+            sum.lost += weight.fusedMultiplyAdd(x, -product)
+            count.add(weight)
+        }
+    }
+
+    return (sum.value / count.value / scale).clamped(to: least...greatest)
+}
+
+/// The geometric mean: the nth root of the product of n numbers, the mean
+/// of ratios and of rates of growth. NaN for no values and for a negative
+/// one; 0 where one is zero, and infinite where one is infinite, but NaN for
+/// both.
+///
+/// ```sable
+/// assert(geometricMean([2.0, 8.0]) == 4.0)
+/// assert((geometricMean([1.1, 1.2, 0.9]) - 1.0591).abs() < 1e-5)
+/// assert(geometricMean([1e300, 1e308, 1e-308]).isFinite)
+/// ```
+public fn geometricMean<T: Measurable>(_ values: T[:]) -> F64 {
+    guard let (least, greatest) = positiveRange(values) else {
+        return .nan
+    }
+
+    if least == 0.0 || greatest.isInfinite {
+        return least == 0.0 && greatest.isInfinite ? .nan : least == 0.0 ? 0.0 : greatest
+    }
+
+    // The logarithms of the significands, and the exponents, which are exact.
+    var logs = CompensatedSum { }
+    var exponents = 0
+    for value in values {
+        let x = value.measure
+        let exponent = x.exponent
+        logs.add(.log(x.scaled(byPowerOfTwo: 0 - exponent)))
+        exponents += exponent
+    }
+
+    let whole = exponents / values.count
+    let rest = F64(exponents - whole * values.count)
+    return F64.exp((logs.value + rest * F64.ln2) / F64(values.count)).scaled(byPowerOfTwo: whole).clamped(to: least...greatest)
+}
+
+/// The harmonic mean: the count over the sum of the reciprocals, the mean of
+/// speeds over equal ways. NaN for no values and for a negative one; 0 where
+/// one is zero.
+///
+/// ```sable
+/// assert(harmonicMean([40.0, 60.0]) == 48.0)
+/// assert(harmonicMean([1, 4, 4]) == 2.0)
+/// ```
+public fn harmonicMean<T: Measurable>(_ values: T[:]) -> F64 {
+    guard let (least, greatest) = positiveRange(values) else {
+        return .nan
+    }
+
+    if least == 0.0 || least.isInfinite {
+        return least
+    }
+
+    // The least is brought to about 1, which has the greatest reciprocal.
+    let scale = factorToOne(least)
+    var sum = CompensatedSum { }
+    for value in values {
+        let x = value.measure * scale
+        // The reciprocal of an infinity, or of a number so much greater than
+        // the least, is nothing.
+        if x.isFinite {
+            let reciprocal = 1.0 / x
+            sum.add(reciprocal)
+            sum.lost -= reciprocal.fusedMultiplyAdd(x, -1.0) * reciprocal
+        }
+    }
+
+    return (F64(values.count) / sum.value / scale).clamped(to: least...greatest)
+}
+
+// The least and the greatest of the values; none for no values, a NaN or a
+// negative one.
+fn positiveRange<T: Measurable>(_ values: T[:]) -> (least: F64, greatest: F64)? {
+    if values.isEmpty {
+        return none
+    }
+
+    var least = F64.infinity
+    var greatest = 0.0
+    for value in values {
+        let x = value.measure
+        if !(x >= 0.0) {
+            return none
+        }
+
+        least = x < least ? x : least
+        greatest = x > greatest ? x : greatest
+    }
+
+    return (least: least, greatest: greatest)
+}

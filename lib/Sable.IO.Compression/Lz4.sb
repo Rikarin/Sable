@@ -16,24 +16,52 @@ public struct Lz4 {
     /// The bytes compressed to a frame: at a level from 1 to 12, the smallest,
     /// in blocks of at most 64 KiB, 256 KiB, 1 MiB or 4 MiB, each matching
     /// those before it or not; with each block's checksum and the content's,
-    /// or not.
-    public static fn compress(_ source: U8[:], level: Int = 1, blockSize: Int = 65536, independentBlocks: Bool = false, blockChecksum: Bool = false, contentChecksum: Bool = true) -> U8[] {
+    /// or not; and with a dictionary that `decompress` is given too, if with
+    /// one. The rest is as `Lz4Encoder` has it, which is given the length, so
+    /// that the frame says it.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// let known = "what every message says".utf8Bytes()
+    /// let packed = Lz4.compress("what every message says: hello".utf8Bytes(), dictionary: known)
+    /// assert(try! Lz4.decompress(packed, dictionary: known) == "what every message says: hello".utf8Bytes())
+    /// ```
+    public static fn compress(_ source: U8[:], level: Int = 1, acceleration: Int = 1, blockSize: Int = 65536, independentBlocks: Bool = false,
+        blockChecksum: Bool = false, contentChecksum: Bool = true, dictionary: U8[:]? = none, dictionaryId: U32? = none) -> U8[] {
         var output = ByteBuffer()
-        let encoder = Lz4Encoder(level: level, acceleration: 1, blockSize: blockSize, independentBlocks: independentBlocks,
-            blockChecksum: blockChecksum, contentChecksum: contentChecksum, dictionary: none, dictionaryId: none, contentSize: source.count)
+        compress(source, into: &output, level: level, acceleration: acceleration, blockSize: blockSize, independentBlocks: independentBlocks,
+            blockChecksum: blockChecksum, contentChecksum: contentChecksum, dictionary: dictionary, dictionaryId: dictionaryId)
+        return output.takeBytes()
+    }
+
+    /// The bytes compressed at the buffer's end: to how many.
+    @discardable
+    public static fn compress(_ source: U8[:], into output: inout ByteBuffer, level: Int = 1, acceleration: Int = 1, blockSize: Int = 65536,
+        independentBlocks: Bool = false, blockChecksum: Bool = false, contentChecksum: Bool = true, dictionary: U8[:]? = none, dictionaryId: U32? = none) -> Int {
+        let before = output.count
+        let encoder = Lz4Encoder(level: level, acceleration: acceleration, blockSize: blockSize, independentBlocks: independentBlocks,
+            blockChecksum: blockChecksum, contentChecksum: contentChecksum, dictionary: dictionary, dictionaryId: dictionaryId, contentSize: source.count)
         encoder.compress(source, into: &output)
         encoder.finish(into: &output)
-        return output.takeBytes()
+        return output.count - before
     }
 
     /// The bytes decompressed, every frame of them, legacy ones too:
     /// `.Truncated` where the last does not end.
     public static fn decompress(_ source: U8[:], limits: DecompressionLimits = DecompressionLimits(), dictionary: U8[:]? = none) throws(CompressionError) -> U8[] {
-        if dictionary == none, let bytes = Lz4.direct(source, limits) {
-            return bytes
+        var output = ByteBuffer()
+        try decompress(source, into: &output, limits: limits, dictionary: dictionary)
+        return output.takeBytes()
+    }
+
+    /// The bytes decompressed at the buffer's end: to how many.
+    @discardable
+    public static fn decompress(_ source: U8[:], into output: inout ByteBuffer, limits: DecompressionLimits = DecompressionLimits(), dictionary: U8[:]? = none) throws(CompressionError) -> Int {
+        if dictionary == none, let count = Lz4.direct(source, into: &output, limits) {
+            return count
         }
 
-        var output = ByteBuffer()
         // As much room as a first frame says it holds, where that is allowed
         // and can be so.
         if source.count >= 14 && source[0] == 0x04 && source[1] == 0x22 && source[2] == 0x4D && source[3] == 0x18 && (source[4] & 8) != 0
@@ -46,13 +74,20 @@ public struct Lz4 {
             }
 
             if said > 0 && Lz4.isCredible(said, source.count, limits) {
-                output.reserveCapacity(said)
+                output.reserveCapacity(output.count + said)
             }
         }
 
         var decoder = Lz4Decoder(limits: limits, dictionary: dictionary)
-        _ = try decompressWhole(&decoder, source, into: &output)
-        return output.takeBytes()
+        return try decompressWhole(&decoder, source, into: &output)
+    }
+
+    /// The most bytes so many can be compressed to, at any level and with any
+    /// of the options.
+    public static fn maxCompressedLength(_ count: Int) -> Int {
+        // A block that gets no smaller is stored, with its size before it and
+        // its checksum after; the header is 19 bytes at most, and the end 8.
+        return count + (count / 65536 + 1) * 8 + 27
     }
 
     /// Whether so many bytes may be what so many decompress to, and room is
@@ -63,10 +98,10 @@ public struct Lz4 {
     }
 
     /// One frame, the whole of the bytes, that says how long it is, decoded
-    /// from them straight into what is returned, block by block; none where
-    /// it is anything else, or anything is wrong, for the decoder to say
-    /// what.
-    static fn direct(_ source: U8[:], _ limits: DecompressionLimits) -> U8[]? {
+    /// from them straight into the buffer, block by block, to how many bytes;
+    /// none where it is anything else, or anything is wrong, for the decoder
+    /// to say what.
+    static fn direct(_ source: U8[:], into output: inout ByteBuffer, _ limits: DecompressionLimits) -> Int? {
         if source.count < 19 || source[0] != 0x04 || source[1] != 0x22 || source[2] != 0x4D || source[3] != 0x18 {
             return none
         }
@@ -89,25 +124,21 @@ public struct Lz4 {
         }
 
         // The room is not cleared: every byte of it is written where the
-        // frame is right, and none of it seen where it is not.
-        var bytes: U8[] = []
+        // frame is right, and none of it kept where it is not.
         var isRight = false
-        bytes.reserveCapacity(size + 32)
-        bytes.append(holes: size + 32)
-        bytes.withMutablePointer { target in
-            source.withPointer { from in
-                unsafe {
-                    isRight = Lz4.decodeFrame(from.address, source.count, into: target.address, size, code)
+        output.write(uncleared: size + 32) { (bytes: inout U8[], start: Int) in
+            bytes.withMutablePointer { target in
+                source.withPointer { from in
+                    unsafe {
+                        isRight = Lz4.decodeFrame(from.address, source.count, into: target.address &+ start, size, code)
+                    }
                 }
             }
+
+            return isRight ? size : 0
         }
 
-        if !isRight {
-            return none
-        }
-
-        bytes.removeLast(32)
-        return bytes
+        return isRight ? size : none
     }
 
     /// The frame at an address, of so many bytes, decoded to 'size' bytes at

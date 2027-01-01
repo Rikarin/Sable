@@ -107,6 +107,7 @@ def main():
         ("aes256-sha512", ["-v2", "aes-256-cbc", "-v2prf", "hmacWithSHA512"]),
         ("aes128-sha1", ["-v2", "aes-128-cbc", "-v2prf", "hmacWithSHA1"]),
         ("des3", ["-v2", "des3"]),
+        ("scrypt", ["-scrypt"]),
         ("pbe-sha1-3des", ["-v1", "PBE-SHA1-3DES"]),
         ("pbe-sha1-rc2-128", ["-v1", "PBE-SHA1-RC2-128", "-provider", "legacy", "-provider", "default"]),
     ):

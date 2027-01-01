@@ -30,8 +30,18 @@ public union XzFilter: Sendable {
     /// SPARC's CALL.
     Sparc,
 
+    /// IA-64's branches, in bundles of sixteen bytes.
+    Ia64,
+
+    /// RISC-V's JAL, and AUIPC with the instruction after it: xz's from 5.6
+    /// on.
+    RiscV,
+
     /// Each byte less the one 'distance' bytes before it, 1 to 256.
     Delta(distance: Int),
+
+    /// Whether an ID is of no filter that may come before LZMA2.
+    static fn isUnknown(_ id: Int) -> Bool => id < 0x03 || id > 0x0B
 
     /// Its ID in the block header.
     var id: Int => match self {
@@ -41,6 +51,8 @@ public union XzFilter: Sendable {
         case .ArmThumb => 0x08
         case .PowerPc  => 0x05
         case .Sparc    => 0x09
+        case .Ia64     => 0x06
+        case .RiscV    => 0x0B
         case .Delta(_) => 0x03
     }
 }
@@ -97,6 +109,8 @@ package final class XzFilterState {
             case .ArmThumb     => self.armThumb(address, count)
             case .PowerPc      => self.powerPc(address, count)
             case .Sparc        => self.sparc(address, count)
+            case .Ia64         => self.ia64(address, count)
+            case .RiscV        => isEncoding ? self.riscVEncoded(address, count) : self.riscVDecoded(address, count)
             case .Delta(let d) => self.delta(address, count, d)
         }
 
@@ -284,6 +298,160 @@ package final class XzFilterState {
         return i
     }
 
+    /// Bundles of three instructions of 41 bits, after five that say which of
+    /// them are for the branch unit.
+    unsafe fn ia64(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 16 <= count {
+            let units = ia64Branches(load8(address &+ i) & 0x1F)
+            var slot = 0
+            while slot < 3 {
+                if (units >> slot & 1) != 0 {
+                    // The instruction, of up to seven bits past a byte's start.
+                    let bit = 5 &+ 41 &* slot
+                    let at = address &+ i &+ (bit >> 3)
+                    let shift = (bit & 7) unchecked as U64
+                    let bytes = (load32(at) unchecked as U64) | (load16(at &+ 4) unchecked as U64) << 32
+                    var instruction = bytes >> shift
+                    if (instruction >> 37 & 0xF) == 5 && (instruction >> 9 & 7) == 0 {
+                        // Its distance, in bundles: 20 bits, and the sign's.
+                        let words = (instruction >> 13 & 0xF_FFFF) | (instruction >> 36 & 1) << 20
+                        let source = (words unchecked as U32) << 4
+                        let here = position &+ (i unchecked as U32)
+                        let target = ((isEncoding ? here &+ source : source &- here) >> 4) unchecked as U64
+                        instruction = instruction & ~(0x8F_FFFF << 13)
+                        instruction = instruction | (target & 0xF_FFFF) << 13 | (target & 0x10_0000) << 16
+                        let changed = (bytes & ((1 << shift) &- 1)) | instruction << shift
+                        store32(changed unchecked as U32, at)
+                        store16((changed >> 32 & 0xFFFF) unchecked as Int, at &+ 4)
+                    }
+                }
+
+                slot = slot &+ 1
+            }
+
+            i = i &+ 16
+        }
+
+        return i
+    }
+
+    /// RISC-V's two conversions, each turned back by the other on any bytes.
+    /// A JAL that links has its distance, whose bits lie apart, put together
+    /// and made an address, the most significant byte first. An AUIPC and the
+    /// instruction that takes its register become an AUIPC of x2 with the
+    /// second instruction's low 20 bits in it, and the address both make, big
+    /// endian; as x2 is the stack's, no program has that one, and bytes that
+    /// look like it are turned into a pair, so that decoding finds it.
+    unsafe fn riscVEncoded(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 8 <= count {
+            let at = address &+ i
+            let here = position &+ (i unchecked as U32)
+            let first = load8(at)
+            if first == 0xEF {
+                // JAL, of x1 or x5.
+                let b1 = load8(at &+ 1)
+                if (b1 & 0x0D) != 0 {
+                    i = i &+ 2
+                    continue
+                }
+
+                let b2 = load8(at &+ 2)
+                let b3 = load8(at &+ 3)
+                let low = (b1 & 0xF0) << 8 | (b2 & 0x0F) << 16 | (b2 & 0x10) << 7 | (b2 & 0xE0) >> 4
+                let distance = low | (b3 & 0x7F) << 4 | (b3 & 0x80) << 13
+                let target = (((distance unchecked as U32) &+ here) unchecked as Int)
+                store8((b1 & 0x0F) | (target >> 13 & 0xF0), at &+ 1)
+                store8(target >> 9 & 0xFF, at &+ 2)
+                store8(target >> 1 & 0xFF, at &+ 3)
+                i = i &+ 4
+            } else if (first & 0x7F) == 0x17 {
+                // AUIPC.
+                let instruction = load32(at)
+                if (instruction & 0xE80) != 0 {
+                    let second = load32(at &+ 4)
+                    if riscVIsNoPair(instruction, second) {
+                        i = i &+ 6
+                        continue
+                    }
+
+                    // The second's distance is signed.
+                    let distance = (instruction & 0xFFFF_F000) &+ (second >> 20) &- (second >> 19 & 0x1000)
+                    store32(0x117 | second << 12, at)
+                    storeBig32(distance &+ here, at &+ 4)
+                } else {
+                    let register = instruction >> 27
+                    if riscVIsNotSpecial(instruction, register) {
+                        i = i &+ 4
+                        continue
+                    }
+
+                    let second = load32(at &+ 4)
+                    store32(0x17 | register << 7 | (second & 0xFFFF_F000), at)
+                    store32(instruction >> 12 | second << 20, at &+ 4)
+                }
+
+                i = i &+ 8
+            } else {
+                i = i &+ 2
+            }
+        }
+
+        return i
+    }
+
+    unsafe fn riscVDecoded(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 8 <= count {
+            let at = address &+ i
+            let here = position &+ (i unchecked as U32)
+            let first = load8(at)
+            if first == 0xEF {
+                let b1 = load8(at &+ 1)
+                if (b1 & 0x0D) != 0 {
+                    i = i &+ 2
+                    continue
+                }
+
+                let target = (b1 & 0xF0) << 13 | load8(at &+ 2) << 9 | load8(at &+ 3) << 1
+                let distance = ((target unchecked as U32) &- here) unchecked as Int
+                store8((b1 & 0x0F) | (distance >> 8 & 0xF0), at &+ 1)
+                store8((distance >> 16 & 0x0F) | (distance >> 7 & 0x10) | (distance << 4 & 0xE0), at &+ 2)
+                store8((distance >> 4 & 0x7F) | (distance >> 13 & 0x80), at &+ 3)
+                i = i &+ 4
+            } else if (first & 0x7F) == 0x17 {
+                let instruction = load32(at)
+                if (instruction & 0xE80) != 0 {
+                    let second = load32(at &+ 4)
+                    if riscVIsNoPair(instruction, second) {
+                        i = i &+ 6
+                        continue
+                    }
+
+                    store32(0x117 | second << 12, at)
+                    store32((instruction & 0xFFFF_F000) &+ (second >> 20), at &+ 4)
+                } else {
+                    let register = instruction >> 27
+                    if riscVIsNotSpecial(instruction, register) {
+                        i = i &+ 4
+                        continue
+                    }
+
+                    let distance = loadBig32(at &+ 4) &- here
+                    store32(0x17 | register << 7 | ((distance &+ 0x800) & 0xFFFF_F000), at)
+                    store32(instruction >> 12 | distance << 20, at &+ 4)
+                }
+
+                i = i &+ 8
+            } else {
+                i = i &+ 2
+            }
+        }
+
+        return i
+    }
+
     unsafe fn delta(_ address: Int, _ count: Int, _ distance: Int) -> Int {
         let h = history.address
         var i = 0
@@ -319,6 +487,29 @@ fn x86Allowed(_ mask: U32) -> Bool {
 fn x86BitNumber(_ mask: U32) -> U32 {
     return mask == 0 ? 0 : (mask == 1 ? 1 : (mask < 4 ? 2 : 3))
 }
+
+/// Which of a bundle's three instructions are for IA-64's branch unit, a bit
+/// each, by its template.
+@inline(always)
+fn ia64Branches(_ template: Int) -> Int {
+    return match template {
+        case 16 | 17 | 24 | 25 | 28 | 29 => 4
+        case 18 | 19                     => 6
+        case 22 | 23                     => 7
+        case _                           => 0
+    }
+}
+
+/// Whether what follows an AUIPC is no instruction of 32 bits that takes the
+/// register it sets.
+@inline(always)
+fn riscVIsNoPair(_ auipc: U32, _ second: U32) -> Bool => ((auipc << 8 ^ (second &- 3)) & 0xF_8003) != 0
+
+/// Whether an AUIPC of x0 or x2 is not what a pair is encoded as: of x2, the
+/// second's low bits those of an instruction of 32 bits, and its register
+/// neither x0 nor x2.
+@inline(always)
+fn riscVIsNotSpecial(_ auipc: U32, _ register: U32) -> Bool => (auipc & 0x3FFF) != 0x3117 || (register & 0x1D) == 0
 
 /// Four bytes at an address, the first the most significant.
 unsafe fn loadBig32(_ address: Int) -> U32 {

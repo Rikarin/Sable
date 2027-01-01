@@ -204,6 +204,49 @@ static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t na
     return true;
 }
 
+static bool file_set_permissions(PlatformFile file, int permissions, FileError *error) {
+#if defined(__wasi__)
+    (void)file;
+    (void)permissions;
+    errno = ENOTSUP;
+#else
+    if (fchmod((int)file, (mode_t)(permissions & 07777)) == 0) {
+        return true;
+    }
+#endif
+
+    file_failed(error);
+    return false;
+}
+
+static bool file_set_time(PlatformFile file, int which, int64_t seconds, int64_t nanoseconds, FileError *error) {
+    struct timespec times[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
+    struct timespec *set = &times[which == FILE_TIME_ACCESSED ? 0 : 1];
+    set->tv_sec = (time_t)seconds;
+    set->tv_nsec = (long)nanoseconds;
+    if (futimens((int)file, times) != 0) {
+        file_failed(error);
+        return false;
+    }
+
+    return true;
+}
+
+static bool file_set_group(PlatformFile file, int64_t group, FileError *error) {
+#if defined(__wasi__)
+    (void)file;
+    (void)group;
+    errno = ENOTSUP;
+#else
+    if (fchown((int)file, (uid_t)-1, (gid_t)group) == 0) {
+        return true;
+    }
+#endif
+
+    file_failed(error);
+    return false;
+}
+
 static bool fs_set_attributes(const char *name, int64_t attributes, FileError *error) {
 #if defined(__wasi__)
     (void)name, (void)attributes;
@@ -933,20 +976,35 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
 
 // ---- Directories, an entry at a time --------------------------------------------
 
+// What errno says of a path that should have been a directory's: another
+// kind than that nothing is there, where something else is.
+static void directory_failed(const char *name, FileError *error) {
+    file_failed(error);
+    struct stat info;
+    if (error->code == ENOTDIR && stat(name, &info) == 0) {
+        error->kind = FILE_ERROR_NOT_DIRECTORY;
+    }
+}
+
+static bool change_directory(const char *name, FileError *error) {
+    if (chdir(name) != 0) {
+        directory_failed(name, error);
+        return false;
+    }
+
+    return true;
+}
+
 static void *directory_open(const char *name, FileError *error) {
     DIR *entries = opendir(name);
     if (entries == NULL) {
-        file_failed(error);
-        struct stat info;
-        if (error->code == ENOTDIR && stat(name, &info) == 0) {
-            error->kind = FILE_ERROR_NOT_DIRECTORY;
-        }
+        directory_failed(name, error);
     }
 
     return entries;
 }
 
-static char *directory_next(void *directory, int *kind, FileError *error) {
+static const char *directory_next(void *directory, int *kind, FileError *error) {
     for (;;) {
         errno = 0;
         struct dirent *entry = readdir(directory);
@@ -974,11 +1032,7 @@ static char *directory_next(void *directory, int *kind, FileError *error) {
             default: *kind = -1; break;
         }
 
-        char *name = strdup(entry->d_name);
-        if (name == NULL) {
-            sable_trap("out of memory");
-        }
-        return name;
+        return entry->d_name;
     }
 }
 

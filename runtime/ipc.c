@@ -683,10 +683,28 @@ void sable_ipc_serial_events_close(int64_t handle) {
     serial_watch_let_go(watch);
 }
 
-// The system's serial ports, '\n' after each, written into 'into' if it has
-// room: their length; 0 where the library lists them itself.
+// The ports the system tells of (platform.h's serial_names), written into
+// 'into' if it has room: their length; 0 where the library reads them itself.
+// What the system is taken to tell, for Sable.IO.Ports' tests, where no
+// machine has a USB device they know.
+static char *serial_names_told;
+
+void sable_ipc_serial_names_for_tests(const char *names, int64_t length) {
+    char *copy = calloc(1, (size_t)length + 1);
+    if (copy == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(copy, names, (size_t)length);
+    free(__atomic_exchange_n(&serial_names_told, copy, __ATOMIC_SEQ_CST));
+}
+
 int64_t sable_ipc_serial_names(uint8_t *into, int64_t room) {
-    char *names = serial_names();
+    char *names = __atomic_exchange_n(&serial_names_told, NULL, __ATOMIC_SEQ_CST);
+    if (names == NULL) {
+        names = serial_names();
+    }
+
     if (names == NULL) {
         return 0;
     }

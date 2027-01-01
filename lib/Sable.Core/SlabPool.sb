@@ -56,6 +56,19 @@ public struct SlabPool<T>: Sequence {
         generations.reserveCapacity(capacity)
     }
 
+    /// Makes room for at least this many values, so that the pool does not
+    /// grow until it holds more.
+    ///
+    /// ```sable
+    /// var pool = SlabPool<Int>()
+    /// pool.reserveCapacity(100)
+    /// assert(pool.isEmpty)
+    /// ```
+    public mutating fn reserveCapacity(_ minimumCapacity: Int) {
+        slots.reserveCapacity(minimumCapacity)
+        generations.reserveCapacity(minimumCapacity)
+    }
+
     /// Whether the pool holds nothing.
     public var isEmpty: Bool => count == 0
 
@@ -108,6 +121,41 @@ public struct SlabPool<T>: Sequence {
         }
     }
 
+    /// The value the handle names; none for a stale handle, for which the
+    /// subscript traps.
+    ///
+    /// ```sable
+    /// var pool = SlabPool<Int>()
+    /// let four = pool.insert(4)
+    /// assert(pool.value(for: four) == 4)
+    /// pool.remove(four)
+    /// assert(pool.value(for: four) == none)
+    /// ```
+    public fn value(for handle: SlabHandle<T>) -> T? {
+        return contains(handle) ? slots[handle.index] : none
+    }
+
+    /// The handles of the values held, in slot order.
+    ///
+    /// ```sable
+    /// var pool = SlabPool<Int>()
+    /// let (a, b) = (pool.insert(1), pool.insert(2))
+    /// assert(pool.handles == [a, b])
+    /// ```
+    public var handles: SlabHandle<T>[] {
+        get {
+            var held: SlabHandle<T>[] = []
+            held.reserveCapacity(count)
+            for (index, generation) in generations.enumerated() {
+                if (generation & 1) == 1 {
+                    held.append(SlabHandle<T> { slot: index, filling: generation })
+                }
+            }
+
+            return held
+        }
+    }
+
     /// The value the handle names, taken out and its slot emptied for reuse;
     /// none for a stale handle.
     @discardable
@@ -140,10 +188,35 @@ public struct SlabPool<T>: Sequence {
         count = 0
     }
 
+    /// Removes the values the closure says to, in slot order, as 'remove'
+    /// does each. Where the closure throws, those before are gone and the
+    /// others are there.
+    ///
+    /// ```sable
+    /// var pool = SlabPool<Int>()
+    /// let (a, b) = (pool.insert(1), pool.insert(2))
+    /// pool.removeAll(where: { _, value in value > 1 })
+    /// assert(pool.contains(a) && !pool.contains(b))
+    /// ```
+    public mutating fn removeAll(where shouldRemove: (SlabHandle<T>, T) throws -> Bool) rethrows {
+        for index in 0..<slots.count {
+            let generation = generations[index]
+            if (generation & 1) == 1 {
+                let handle = SlabHandle<T> { slot: index, filling: generation }
+                if try shouldRemove(handle, slots[index]) {
+                    remove(handle)
+                }
+            }
+        }
+    }
+
     /// An iterator over each value held with its handle, in slot order.
     public fn makeIterator() -> SlabPoolIterator<T> {
         return SlabPoolIterator(slots: slots, generations: generations, position: 0)
     }
+
+    /// How many values the pool holds.
+    public var underestimatedCount: Int => count
 
     // A check that is a comparison and a branch never taken, the trap out
     // of line.
@@ -171,6 +244,33 @@ public struct SlabPool<T>: Sequence {
         }
 
         fatalError("a stale handle: the value of slot \(handle.index), generation \(handle.generation), was removed; the slot is in generation \(generation)")
+    }
+}
+
+extension SlabPool: Debug where T: Debug {
+    /// The values held, each after its handle, in slot order, as a
+    /// dictionary's entries are written: `[0#1: "a"]`, or `[:]`.
+    ///
+    /// ```sable
+    /// var pool = SlabPool<String>()
+    /// pool.insert("a")
+    /// assert("\(pool)" == "[0#1: \"a\"]")
+    /// ```
+    public fn debugDescription() -> String {
+        if isEmpty {
+            return "[:]"
+        }
+
+        var text = "["
+        for (handle, value) in self {
+            if text.utf8Count > 1 {
+                text += ", "
+            }
+
+            text += handle.debugDescription() + ": " + value.debugDescription()
+        }
+
+        return text + "]"
     }
 }
 

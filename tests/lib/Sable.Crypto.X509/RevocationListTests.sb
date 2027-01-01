@@ -63,7 +63,7 @@ fn aListSaysWhatWasPutInIt() throws {
     let list = try issuer.list { (b: inout CertificateRevocationListBuilder) in
         b.revoke(one, reason: .KeyCompromise, at: made)
         b.revoke(two, reason: .Unspecified, at: made)
-        b.revoked.append(RevokedCertificate(serialNumber: [9], date: made, reason: .CertificateHold, invalidityDate: made.adding(.days(-3))))
+        b.revoke(RevokedCertificate(serialNumber: [9], date: made, reason: .CertificateHold, invalidityDate: made.adding(.days(-3))))
     }
 
     expect(try list.number == BigInt(7) && list.issuer == issuer.certificate.subject && list.isSigned(by: issuer.certificate.publicKey()))
@@ -122,10 +122,8 @@ fn whatIsNoListIsNotMade() throws {
     expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.number = BigInt(1) << 160 } }
     expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.nextUpdate = b.thisUpdate } }
     expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.revoke(certificate, reason: .RemoveFromList) } }
-    // An entry of no number, and one twice.
-    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.revoked = [RevokedCertificate(serialNumber: [], date: made)] } }
-    let entry = RevokedCertificate(serialNumber: [1], date: made)
-    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.revoked = [entry, entry] } }
+    // An entry of no number.
+    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.revoke(RevokedCertificate(serialNumber: [], date: made)) } }
 }
 
 // A list of a part of the certificates is asked about those alone.
@@ -195,7 +193,7 @@ fn opensslVerifiesAList() throws {
     let certificate = issuer.issued([0x91, 2])
     let list = try issuer.list { (b: inout CertificateRevocationListBuilder) in
         b.issuingDistributionPoint = IssuingDistributionPoint(uri: "http://crl.example/1.crl", scope: .UserCertificates, reasons: [.KeyCompromise, .Superseded])
-        b.revoked = [RevokedCertificate(serialNumber: certificate.serialNumber, date: made, reason: .KeyCompromise, invalidityDate: made.adding(.days(-3)))]
+        b.revoke(RevokedCertificate(serialNumber: certificate.serialNumber, date: made, reason: .KeyCompromise, invalidityDate: made.adding(.days(-3))))
     }
 
     let (roots, file) = ("\(directory.path)/root.pem", "\(directory.path)/list.pem")
@@ -216,7 +214,7 @@ fn damagedListsAreReadOrRefused() throws {
     let issuer = Issuer()
     let whole = try issuer.list { (b: inout CertificateRevocationListBuilder) in
         b.issuingDistributionPoint = IssuingDistributionPoint(uri: "http://a", reasons: .KeyCompromise)
-        b.revoked = [RevokedCertificate(serialNumber: [1], date: made, reason: .KeyCompromise, invalidityDate: made)]
+        b.revoke(RevokedCertificate(serialNumber: [1], date: made, reason: .KeyCompromise, invalidityDate: made))
     }.der
 
     for count in 0..<whole.count {
@@ -232,4 +230,57 @@ fn damagedListsAreReadOrRefused() throws {
             _ = list.covers(certificate)
         }
     }
+}
+
+// What is put in and taken out again, against a list kept by hand, whatever
+// the order.
+@test
+fn aListIsKeptAsItIsPutTogether() {
+    let issuer = Issuer(Ed25519PrivateKey.generate().anyKey)
+    var certificates: Certificate[] = []
+    for i in 0..<12 {
+        certificates.append(issuer.issued([U8(i + 1)]))
+    }
+
+    forAll { (steps: U8[]) in
+        var builder = CertificateRevocationListBuilder(number: 1)
+        var wanted: [U8[]: Int] = [:]
+        for (at, step) in steps.enumerated() {
+            let certificate = certificates[Int(step) % 12]
+            let serial = certificate.serialNumber.toArray()
+            if step < 160 {
+                builder.revoke(certificate, at: .fromUnix(at))
+                wanted[serial] = at
+            } else {
+                builder.restore(certificate)
+                wanted.remove(serial)
+            }
+        }
+
+        var found: [U8[]: Int] = [:]
+        for each in builder.revoked {
+            found[each.serialNumber] = each.date.secondsSinceEpoch
+        }
+
+        expect(found == wanted && builder.revoked.count == wanted.count)
+    }
+}
+
+// The whole list is not copied for an entry: 10,000 take the few
+// allocations of an array and a dictionary that grow.
+@test
+fn revokingDoesNotCopyTheList() {
+    var entries: RevokedCertificate[] = []
+    for i in 0..<10_000 {
+        entries.append(RevokedCertificate(serialNumber: [U8(i / 256), U8(i % 256)], date: made))
+    }
+
+    var builder = CertificateRevocationListBuilder(number: 1)
+    let before = Runtime.allocationCount()
+    for entry in entries {
+        builder.revoke(entry)
+    }
+
+    let count = Runtime.allocationCount() - before
+    expect(builder.revoked == entries && count < 200, "\(count)")
 }

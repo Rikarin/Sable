@@ -95,73 +95,105 @@ struct Q60 {
 /// a × b in Q60, toward minus infinity.
 fn q60Product(_ a: I64, _ b: I64) -> I64 => .truncating((I128(a) * I128(b)) >> 60)
 
-/// sin r of an r in [0, pi/4], in Q60.
+/// sin r of an r in [0, pi/4], in Q60: each term the last one's times r² over
+/// the next two integers, a constant, so that no division is made. The one
+/// after the last here, of r^19, is less than a count.
 fn q60SinKernel(_ r: I64) -> I64 {
     let square = q60Product(r, r)
     var term = r
     var sum = r
-    var k: I64 = 1
-    while term != 0 {
-        term = q60Product(term, square) / ((2 * k) * (2 * k + 1))
-        sum = k % 2 == 1 ? sum - term : sum + term
-        k += 1
-    }
-
+    term = q60Product(term, square) / 6
+    sum = sum - term
+    term = q60Product(term, square) / 20
+    sum = sum + term
+    term = q60Product(term, square) / 42
+    sum = sum - term
+    term = q60Product(term, square) / 72
+    sum = sum + term
+    term = q60Product(term, square) / 110
+    sum = sum - term
+    term = q60Product(term, square) / 156
+    sum = sum + term
+    term = q60Product(term, square) / 210
+    sum = sum - term
+    term = q60Product(term, square) / 272
+    sum = sum + term
     return sum
 }
 
-/// cos r of an r in [0, pi/4], in Q60.
+/// cos r of an r in [0, pi/4], in Q60, as q60SinKernel: up to r^18.
 fn q60CosKernel(_ r: I64) -> I64 {
     let square = q60Product(r, r)
     var term = Q60.one
     var sum = Q60.one
-    var k: I64 = 1
-    while term != 0 {
-        term = q60Product(term, square) / ((2 * k - 1) * (2 * k))
-        sum = k % 2 == 1 ? sum - term : sum + term
-        k += 1
-    }
-
+    term = q60Product(term, square) / 2
+    sum = sum - term
+    term = q60Product(term, square) / 12
+    sum = sum + term
+    term = q60Product(term, square) / 30
+    sum = sum - term
+    term = q60Product(term, square) / 56
+    sum = sum + term
+    term = q60Product(term, square) / 90
+    sum = sum - term
+    term = q60Product(term, square) / 132
+    sum = sum + term
+    term = q60Product(term, square) / 182
+    sum = sum - term
+    term = q60Product(term, square) / 240
+    sum = sum + term
+    term = q60Product(term, square) / 306
+    sum = sum - term
     return sum
 }
 
-/// The sine and the cosine of the angle x / 2^bits radians, in Q60: x is
-/// reduced by pi/2 in Q94, which holds any |x| below 2^63 at 32 places.
-fn q60SinCos(_ x: I128, _ bits: Int) -> (sin: I64, cos: I64) {
-    let negative = x < 0
-    let magnitude = negative ? 0 - x : x
-    let wide = magnitude << I128(94 - bits)
-    let k = wide / Q60.halfPiQ94
-    let rest = wide - k * Q60.halfPiQ94
-    // The angle in the quadrant, [0, pi/2), and what it lacks of pi/2:
-    // whichever is the smaller is given to the kernels.
-    let r = I64.truncating(rest >> 34)
-    let complement = I64.truncating((Q60.halfPiQ94 - rest) >> 34)
-    var s: I64 = 0
-    var c: I64 = 0
-    if r <= Q60.quarterPi {
-        s = q60SinKernel(r)
-        c = q60CosKernel(r)
-    } else {
-        s = q60CosKernel(complement)
-        c = q60SinKernel(complement)
+/// Where the angle x / 2^bits radians is, x not negative: the quadrant, the
+/// angle in it or what that lacks of pi/2, in [0, pi/4], and which of the two
+/// it is. x is reduced by pi/2 in Q94, which holds any x up to 2^63 at 32
+/// places.
+@inline(always)
+fn q60Reduced(_ x: U64, _ bits: Int) -> (quadrant: Int, angle: I64, isComplement: Bool) {
+    // x times 2/pi, which is held to 64 places, and so the quadrants or one
+    // less.
+    var k = I128((U128(x) * 11743562013128004905) >> U128(64 + bits))
+    var rest = (I128(x) << I128(94 - bits)) - k * Q60.halfPiQ94
+    if rest >= Q60.halfPiQ94 {
+        rest -= Q60.halfPiQ94
+        k += 1
     }
 
     let quadrant = Int.truncating(k & 3)
-    var sine = s
-    var cosine = c
-    if quadrant == 1 {
-        sine = c
-        cosine = 0 - s
-    } else if quadrant == 2 {
-        sine = 0 - s
-        cosine = 0 - c
-    } else if quadrant == 3 {
-        sine = 0 - c
-        cosine = s
+    let angle = I64.truncating(rest >> 34)
+    if angle <= Q60.quarterPi {
+        return (quadrant: quadrant, angle: angle, isComplement: false)
     }
 
-    return (sin: negative ? 0 - sine : sine, cos: cosine)
+    return (quadrant: quadrant, angle: .truncating((Q60.halfPiQ94 - rest) >> 34), isComplement: true)
+}
+
+/// The sine of the angle x / 2^bits radians, in Q60.
+fn q60Sin(_ x: I64, _ bits: Int) -> I64 {
+    let (quadrant, angle, isComplement) = q60Reduced(x.magnitude, bits)
+    let sine = ((quadrant & 1) == 1) != isComplement ? q60CosKernel(angle) : q60SinKernel(angle)
+    return (x < 0) != (quadrant >= 2) ? 0 - sine : sine
+}
+
+/// The cosine of the angle x / 2^bits radians, in Q60.
+fn q60Cos(_ x: I64, _ bits: Int) -> I64 {
+    let (quadrant, angle, isComplement) = q60Reduced(x.magnitude, bits)
+    let cosine = ((quadrant & 1) == 1) != isComplement ? q60SinKernel(angle) : q60CosKernel(angle)
+    return quadrant == 1 || quadrant == 2 ? 0 - cosine : cosine
+}
+
+/// The sine and the cosine of the angle x / 2^bits radians, in Q60.
+fn q60SinCos(_ x: I64, _ bits: Int) -> (sin: I64, cos: I64) {
+    let (quadrant, angle, isComplement) = q60Reduced(x.magnitude, bits)
+    let s = q60SinKernel(angle)
+    let c = q60CosKernel(angle)
+    let isSwapped = ((quadrant & 1) == 1) != isComplement
+    let sine = isSwapped ? c : s
+    let cosine = isSwapped ? s : c
+    return (sin: (x < 0) != (quadrant >= 2) ? 0 - sine : sine, cos: quadrant == 1 || quadrant == 2 ? 0 - cosine : cosine)
 }
 
 /// atan u of a u in [-1/2, 1/2], in Q60.
@@ -216,58 +248,134 @@ fn q60Atan2(_ y: I128, _ x: I128) -> I64 {
     return y < 0 ? 0 - angle : angle
 }
 
+// ---- Decimals ------------------------------------------------------------------
+
+/// A decimal in counts of 2^-bits, 'bits' 32 at most, to nearest with ties to
+/// even, and whether it is that exactly; none where its whole part is past 32
+/// bits, and so past either type.
+fn fixedOfDecimal(_ value: Decimal, _ bits: Int) -> (I128, Bool)? {
+    let scale = powerOfTen(value.scale)
+    let (whole, fraction) = divRem(value.magnitude, scale)
+    if whole >> 32 != 0 {
+        return none
+    }
+
+    // The fraction is below 10^28, so there is room to move it up and for
+    // twice the remainder.
+    var (count, rest) = divRem(fraction << U128(bits), scale)
+    let isExact = rest == 0
+    rest = rest * 2
+    if rest > scale || rest == scale && (count & 1) == 1 {
+        count += 1
+    }
+
+    let magnitude = I128((whole << U128(bits)) + count)
+    return (value.isNegative ? 0 - magnitude : magnitude, isExact)
+}
+
+/// The decimal raw / 2^bits is, 'bits' 32 at most, or none where it needs more
+/// than 28 places or 96 bits.
+fn decimalOfFixed(_ raw: I64, _ bits: Int) -> Decimal? {
+    // An odd number over 2^places is as many times 5 to that over 10 to it,
+    // which has no zero at its end.
+    let twos = raw == 0 ? bits : raw.trailingZeroCount.min(other: bits)
+    let places = bits - twos
+    if places > 28 {
+        return none
+    }
+
+    let coefficient = U128(raw.magnitude >> U64(twos)) * (powerOfTen(places) >> U128(places))
+    return coefficient > Decimal.limit ? none : .make(coefficient, places, raw < 0)
+}
+
 // ---- Text ----------------------------------------------------------------------
 
-/// The text of magnitude / 2^bits, with the sign, under the spec: with a
-/// precision, from the value's exact digits (it has `bits` places at
-/// most); without one, from the fewest digits that parse back to it.
-fn fixedText(_ negative: Bool, _ magnitude: U128, _ bits: Int, _ spec: FormatSpec) -> String {
+/// The text of magnitude / 2^bits, with the sign, under the spec, at the end
+/// of the buffer: with a precision, from the value's exact digits (it has
+/// `bits` places at most); without one, from the fewest digits that parse
+/// back to it.
+fn fixedText(_ negative: Bool, _ magnitude: U128, _ bits: Int, _ spec: FormatSpec, into buffer: inout StringWriter) {
     let shift = U128(bits)
-    let whole = magnitude >> shift
+    var whole = (magnitude >> shift) unchecked as U64
     let fraction = magnitude & ((1 << shift) - 1)
     let sign = negative && magnitude != 0
-    if spec.precision != none {
-        // fraction / 2^bits is fraction × 5^bits / 10^bits exactly.
-        var five: U128 = 1
-        var i = 0
-        while i < bits {
-            five = five * 5
-            i += 1
-        }
+    let kind = spec.kind
+    let isPlain = !(kind == .Exponent || kind == .UpperExponent || kind == .General || kind == .UpperGeneral || kind == .Percent)
+    var digits: U128 = 0
+    var places = 0
+    if let precision = spec.precision {
+        // fraction / 2^bits is fraction × 5^bits / 10^bits exactly, in 107
+        // bits at most.
+        digits = fraction * (powerOfTen(bits) >> shift)
+        places = bits
+        if isPlain {
+            places = precision.min(other: bits)
+            // The whole part's last digit goes along: of no places, it is the
+            // one that a tie makes even.
+            let last = whole % 10
+            digits = dropDigits(U128(last) * powerOfTen(bits) + digits, bits - places, .ToNearestOrEven, sign, false)
+            whole = whole - last + U64(digits / powerOfTen(places))
+            digits = digits % powerOfTen(places)
 
-        var digits = "\(fraction * five)"
-        while digits.utf8Count < bits {
-            digits = "0" + digits
+            formatPlaces(negative: sign, whole: whole, fraction: digits, places: places, zeros: precision - places, spec, into: &buffer)
+            return
         }
-
-        return spec.formatDecimal(negative: sign, digits: "\(whole)" + digits, scale: bits)
+    } else if fraction != 0 {
+        (digits, places) = shortestPlaces(fraction, bits)
     }
 
-    if fraction == 0 {
-        return spec.formatDecimal(negative: sign, digits: "\(whole)", scale: 0)
+    if isPlain {
+        formatPlaces(negative: sign, whole: whole, fraction: digits, places: places, zeros: 0, spec, into: &buffer)
+        return
     }
 
-    // The nearest number of each count of places, until one parses back.
+    unsafe {
+        var writer = StringWriter.allocate(capacity: places + 20)
+        writer.append(decimal: whole)
+        appendPlaces(digits, places, 0, to: &writer)
+        let text = spec.formatDecimal(negative: sign, digits: writer.finish(), scale: places)
+        buffer.append(utf8: text, from: 0, to: text.utf8Count)
+    }
+}
+
+/// The same as a string.
+fn fixedText(_ negative: Bool, _ magnitude: U128, _ bits: Int, _ spec: FormatSpec) -> String {
+    unsafe {
+        var writer = StringWriter.allocate(capacity: spec.width.max(other: (spec.precision ?? 11) + 14) + 8)
+        fixedText(negative, magnitude, bits, spec, into: &writer)
+        return writer.finish()
+    }
+}
+
+/// The digits of fraction / 2^bits, which is not 0, with the fewest places
+/// that parse back to it, and how many those are: the nearest number of each
+/// count of places, until one is within half a count of the fraction. 11
+/// places do for 32 bits.
+fn shortestPlaces(_ fraction: U128, _ bits: Int) -> (U128, Int) {
+    let shift = U128(bits)
+    let half: U128 = 1 << (shift - 1)
+    var scale: U128 = 10
     var places = 1
-    while places <= bits {
-        let scale = powerOfTen(places)
-        let nearest = U128.truncating(dividedNearest(I128.truncating(fraction * scale), .truncating(1 << shift)))
-        if nearest < scale && .truncating(dividedNearest(I128.truncating(nearest << shift), .truncating(scale))) == fraction {
-            var digits = "\(nearest)"
-            while digits.utf8Count < places {
-                digits = "0" + digits
-            }
-
-            return spec.formatDecimal(negative: sign, digits: "\(whole)" + digits, scale: places)
+    while true {
+        // fraction × 10^places over 2^bits, rounded: ties to even.
+        let product = fraction * scale
+        var nearest = product >> shift
+        let rest = product - (nearest << shift)
+        if rest > half || rest == half && (nearest & 1) == 1 {
+            nearest += 1
         }
 
+        // How far that is from the fraction, over 10^places · 2^bits, twice,
+        // against a count: halfway, parsing goes to the even one.
+        let back = nearest << shift
+        let twice = 2 * (back > product ? back - product : product - back)
+        if nearest < scale && (twice < scale || twice == scale && (fraction & 1) == 0) {
+            return (nearest, places)
+        }
+
+        scale *= 10
         places += 1
     }
-
-    // Never reached: at `bits` places the number is the value exactly.
-    var exact = spec
-    exact.precision = bits
-    return fixedText(negative, magnitude, bits, exact)
 }
 
 /// The magnitude of the number the text writes, in counts of 2^-bits to

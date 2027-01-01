@@ -89,6 +89,40 @@ public struct CertificateBuilder {
         purposes = [.serverAuth]
     }
 
+    /// The certificate a request asks for: of its subject and its names, and
+    /// for what it asks to be used for. An authority is never made of one
+    /// unasked, so what makes one is left out: basic constraints, and the
+    /// usages of signing certificates and revocation lists. So is every
+    /// other extension asked for (`request.extensions`), to be put in by who
+    /// knows it. What is there is what the request says, and for its issuer
+    /// to look at before it signs: the names above all, and the purposes, as
+    /// one with `.ocspSigning` answers for its issuer. `issued(for:by:signingKey:)`
+    /// issues it.
+    ///
+    /// ```sable
+    /// let rootKey = Ed25519PrivateKey.generate().anyKey
+    /// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let request = try! CertificateRequest.make(subject: DistinguishedName([]), names: [.Dns("a.example")], key: key, purposes: [.serverAuth])
+    ///
+    /// var builder = CertificateBuilder(request: request)
+    /// assert(builder.alternativeNames == [.Dns("a.example")] && builder.purposes == [.serverAuth])
+    /// builder.notAfter = builder.notBefore.adding(.days(7))
+    /// let certificate = try! builder.issued(for: request, by: root, signingKey: rootKey)
+    /// assert(certificate.isFor(host: "a.example") && (try! certificate.publicKey()) == key.publicKey)
+    /// ```
+    public init(request: CertificateRequest) {
+        self.init(subject: request.subject)
+        alternativeNames = request.alternativeNames
+        purposes = request.purposes ?? []
+        if let asked = request.keyUsage {
+            // A certificate that says nothing of its key's use lets it be used
+            // for anything, so what is left of none is the usual one.
+            let usage = asked & ~(KeyUsage.KeyCertSign | .CrlSign)
+            keyUsage = usage == .None ? .DigitalSignature : usage
+        }
+    }
+
     /// The certificate of the key, signed with it: its own issuer. `Invalid`
     /// where RFC 5280 does not allow what it is to say.
     public fn selfSigned(with key: PrivateKey, algorithm: SignatureAlgorithm? = none) throws(CertificateError) -> Certificate {
@@ -113,6 +147,18 @@ public struct CertificateBuilder {
         // key's name, which says it signed itself.
         let authority = issuer.subjectKeyIdentifier ?? CertificateBuilder.identifier(try issuer.publicKey().spki)
         return try self.make(key, issuer.subject, authority, signingKey, algorithm)
+    }
+
+    /// The certificate of the key a request is of, as `issued(to:by:signingKey:)`
+    /// issues it. `Invalid` where the request is not signed with that key:
+    /// who sent it has not shown to have it.
+    public fn issued(for request: CertificateRequest, by issuer: Certificate, signingKey: PrivateKey, algorithm: SignatureAlgorithm? = none) throws(CertificateError) -> Certificate {
+        let key = try request.publicKey()
+        if !request.isSigned {
+            throw .Invalid(reason: "the request of \(request.subject) is not signed with its key")
+        }
+
+        return try self.issued(to: key, by: issuer, signingKey: signingKey, algorithm: algorithm)
     }
 
     /// That certificates may be issued with the certificate's key (RFC 5280
@@ -239,26 +285,9 @@ public struct CertificateBuilder {
             try writer.endSequence()
         })
 
-        if keyUsage != .None {
-            all.append(try CertificateBuilder.value(KnownExtensions.keyUsage, isCritical: true) { (writer) throws(AsnError) in
-                try writer.writeNamedBits(flags: keyUsage as U64)
-            })
-        }
-
+        all.append(contentsOf: try CertificateBuilder.used(keyUsage))
         all.append(contentsOf: try CertificateBuilder.named(alternativeNames, isCritical: subject.isEmpty))
-        if !purposes.isEmpty {
-            // A timestamping authority's alone is critical, as RFC 3161 asks.
-            let isCritical = purposes == [.timeStamping]
-            all.append(try CertificateBuilder.value(KnownExtensions.extendedKeyUsage, isCritical: isCritical) { (writer) throws(AsnError) in
-                try writer.beginSequence()
-                for purpose in purposes {
-                    try writer.writeObjectIdentifier(purpose.identifier)
-                }
-
-                try writer.endSequence()
-            })
-        }
-
+        all.append(contentsOf: try CertificateBuilder.purposed(purposes))
         if let nameConstraints {
             all.append(try CertificateBuilder.value(KnownExtensions.nameConstraints, isCritical: true) { (writer) throws(AsnError) in
                 try nameConstraints.write(writer)
@@ -305,6 +334,34 @@ public struct CertificateBuilder {
 
         return [try value(KnownExtensions.subjectAlternativeName, isCritical: isCritical) { (writer) throws(AsnError) in
             try GeneralName.writeAll(names, writer)
+        }]
+    }
+
+    /// The extension of what a key is for, if that is said.
+    static fn used(_ usage: KeyUsage) throws(AsnError) -> CertificateExtension[] {
+        if usage == .None {
+            return []
+        }
+
+        return [try value(KnownExtensions.keyUsage, isCritical: true) { (writer) throws(AsnError) in
+            try writer.writeNamedBits(flags: usage as U64)
+        }]
+    }
+
+    /// The extension of what a certificate is for, if that is said. A
+    /// timestamping authority's alone is critical, as RFC 3161 asks.
+    static fn purposed(_ purposes: KeyPurpose[:]) throws(AsnError) -> CertificateExtension[] {
+        if purposes.isEmpty {
+            return []
+        }
+
+        return [try value(KnownExtensions.extendedKeyUsage, isCritical: purposes == [.timeStamping]) { (writer) throws(AsnError) in
+            try writer.beginSequence()
+            for purpose in purposes {
+                try writer.writeObjectIdentifier(purpose.identifier)
+            }
+
+            try writer.endSequence()
         }]
     }
 

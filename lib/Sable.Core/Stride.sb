@@ -14,6 +14,51 @@ public fn stride(from start: Int, through end: Int, by step: Int) -> StrideThrou
     return StrideThrough { start: start, end: end, step: step }
 }
 
+/// The same through integers of any width: the step is an Int, so that it can
+/// count down through unsigned ones too. A step that would pass the type's
+/// greatest or least value ends the sequence.
+///
+/// ```sable
+/// assert(stride(from: 250 as U8, to: 255, by: 2).toArray() == [250, 252, 254])
+/// assert(stride(from: 5 as U8, to: 0, by: -3).toArray() == [5, 2])
+/// ```
+public fn stride<Bound: FixedWidthInteger>(from start: Bound, to end: Bound, by step: Int) -> IntegerStride<Bound> {
+    return IntegerStride { start: start, end: end, step: step, includesEnd: false }
+}
+
+/// The same through integers of any width, 'end' itself included when a step
+/// lands on it.
+///
+/// ```sable
+/// assert(stride(from: 0 as U8, through: 255, by: 85).toArray() == [0, 85, 170, 255])
+/// ```
+public fn stride<Bound: FixedWidthInteger>(from start: Bound, through end: Bound, by step: Int) -> IntegerStride<Bound> {
+    return IntegerStride { start: start, end: end, step: step, includesEnd: true }
+}
+
+/// The floats from 'start' towards 'end', 'step' apart, 'end' itself left
+/// out. Each is 'start + i * step', worked out in F64s, and not the one before
+/// with the step added, so that no error adds up. A negative step counts down; a
+/// step of zero gives nothing, and neither does a NaN for any of the three.
+///
+/// ```sable
+/// assert(stride(from: 0.0, to: 1, by: 0.25).toArray() == [0, 0.25, 0.5, 0.75])
+/// ```
+public fn stride<Bound: BinaryFloatingPoint>(from start: Bound, to end: Bound, by step: Bound) -> FloatStride<Bound> {
+    return FloatStride { start: start, end: end, step: step, includesEnd: false }
+}
+
+/// The floats from 'start' towards 'end', 'step' apart, 'end' itself included
+/// when 'start + i * step' is it.
+///
+/// ```sable
+/// let tenths = stride(from: 0.0, through: 1, by: 0.1).toArray()
+/// assert(tenths.count == 11 && tenths[7] == 7 * 0.1 && tenths[10] == 1)
+/// ```
+public fn stride<Bound: BinaryFloatingPoint>(from start: Bound, through end: Bound, by step: Bound) -> FloatStride<Bound> {
+    return FloatStride { start: start, end: end, step: step, includesEnd: true }
+}
+
 /// What 'stride(from:to:by:)' makes.
 public struct StrideTo: Sequence {
     public alias Iter = StrideIterator
@@ -25,6 +70,9 @@ public struct StrideTo: Sequence {
     public fn makeIterator() -> StrideIterator {
         return StrideIterator { upcoming: start, end: end, step: step, through: false, done: step == 0 }
     }
+
+    /// How many values it gives, or 'Int.max' where they are more.
+    public var underestimatedCount: Int => strideCount(start, end, step, includesEnd: false)
 }
 
 /// What 'stride(from:through:by:)' makes.
@@ -38,6 +86,9 @@ public struct StrideThrough: Sequence {
     public fn makeIterator() -> StrideIterator {
         return StrideIterator { upcoming: start, end: end, step: step, through: true, done: step == 0 }
     }
+
+    /// How many values it gives, or 'Int.max' where they are more.
+    public var underestimatedCount: Int => strideCount(start, end, step, includesEnd: true)
 }
 
 /// Gives a stride's values. It stops before a step would pass the end, so
@@ -76,4 +127,125 @@ public struct StrideIterator: Iterator {
 
         return value
     }
+}
+
+/// What 'stride' makes of integers that are not Ints, and 'step(by:)' of a
+/// range of them.
+public struct IntegerStride<Bound: FixedWidthInteger>: Sequence {
+    public let start: Bound
+    public let end: Bound
+    public let step: Int
+
+    /// Whether 'end' is given too when a step lands on it.
+    public let includesEnd: Bool
+
+    /// An iterator from 'start'.
+    public fn makeIterator() -> IntegerStrideIterator<Bound> {
+        return IntegerStrideIterator { upcoming: start, end: end, step: step, includesEnd: includesEnd, done: step == 0 }
+    }
+
+    /// How many values it gives, or 'Int.max' where they are more.
+    public var underestimatedCount: Int => strideCount(start, end, step, includesEnd: includesEnd)
+}
+
+/// Gives the values of a stride through integers of any width. It stops
+/// before a step would pass the end, so that none passes the type's bounds.
+public struct IntegerStrideIterator<Bound: FixedWidthInteger>: Iterator {
+    var upcoming: Bound
+    let end: Bound
+    let step: Int
+    let includesEnd: Bool
+    var done: Bool
+
+    /// The next value, or none once the end is reached.
+    public mutating fn next() -> Bound? {
+        if done {
+            return none
+        }
+
+        let value = upcoming
+        if !strideHolds(value, end, up: step > 0, includesEnd: includesEnd) {
+            done = true
+            return none
+        }
+
+        // Asked without the addition that could pass the type's bounds.
+        let left = strideDistance(value, end, up: step > 0)
+        let size = step.magnitude.wideBitPattern
+        if includesEnd ? left < size : left <= size {
+            done = true
+        } else {
+            upcoming = .fromWideBitPattern(value.wideBitPattern &+ step.wideBitPattern)
+        }
+
+        return value
+    }
+}
+
+/// What 'stride' makes of floats.
+public struct FloatStride<Bound: BinaryFloatingPoint>: Sequence {
+    public let start: Bound
+    public let end: Bound
+    public let step: Bound
+
+    /// Whether 'end' is given too when a step lands on it.
+    public let includesEnd: Bool
+
+    /// An iterator from 'start'.
+    public fn makeIterator() -> FloatStrideIterator<Bound> {
+        return FloatStrideIterator { start: start, end: end, step: step, includesEnd: includesEnd, given: 0, done: step == .zero }
+    }
+}
+
+/// Gives the values of a stride through floats, each made from the first.
+public struct FloatStrideIterator<Bound: BinaryFloatingPoint>: Iterator {
+    let start: Bound
+    let end: Bound
+    let step: Bound
+    let includesEnd: Bool
+    var given: Int
+    var done: Bool
+
+    /// The next value, or none once the end is reached.
+    public mutating fn next() -> Bound? {
+        if done {
+            return none
+        }
+
+        // In F64s, which hold every narrower float: rounded to one once. The
+        // first is the start itself, also where the step is infinite.
+        let value = given == 0 ? start : Bound.rounding(wideValue: start.wideValue + F64.converting(given) * step.wideValue)
+        if !strideHolds(value, end, up: step > .zero, includesEnd: includesEnd) {
+            done = true
+            return none
+        }
+
+        given += 1
+        return value
+    }
+}
+
+// Whether the value is short of a stride's end, or on it where that is given
+// too: never of a NaN.
+fn strideHolds<Bound: Comparable>(_ value: Bound, _ end: Bound, up: Bool, includesEnd: Bool) -> Bool {
+    return up ? (includesEnd ? value <= end : value < end) : (includesEnd ? value >= end : value > end)
+}
+
+// How far a stride's end is from a value it holds.
+fn strideDistance<Bound: FixedWidthInteger>(_ value: Bound, _ end: Bound, up: Bool) -> U128 {
+    return up ? end.wideBitPattern &- value.wideBitPattern : value.wideBitPattern &- end.wideBitPattern
+}
+
+// How many values a stride through integers gives, or 'Int.max' where they
+// are more.
+fn strideCount<Bound: FixedWidthInteger>(_ start: Bound, _ end: Bound, _ step: Int, includesEnd: Bool) -> Int {
+    if step == 0 || !strideHolds(start, end, up: step > 0, includesEnd: includesEnd) {
+        return 0
+    }
+
+    // The last value's distance at most: one less where the end is left out,
+    // which is then past the start.
+    let left = strideDistance(start, end, up: step > 0) &- (includesEnd ? 0 : 1)
+    let steps = left / step.magnitude.wideBitPattern
+    return steps >= Int.max.wideBitPattern ? .max : .truncating(steps) + 1
 }

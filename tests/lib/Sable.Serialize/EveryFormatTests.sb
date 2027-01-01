@@ -1521,3 +1521,108 @@ struct Nested: Serializable {
         return Nested { text: try decoder.decodeString() }
     }
 }
+
+/// A number of more digits than an F64 keeps, and no integer, is the nearest
+/// F64 in the three formats' own values, and itself in a Decimal and in JSON's
+/// value, whatever it came from.
+@test(arguments: ["1234567890123456789.12", "3.14159265358979323846", "-0.1234567890123456789"])
+fn aFormatsValueHoldsALongDecimalAsTheNearestF64(_ digits: String) throws {
+    let near = try F64.parse(digits)
+    expect("\(near)" != digits)
+    assertEqual(try Json.decode(TomlValue.self, from: digits), .Float(value: near))
+    assertEqual(try Json.decode(CborValue.self, from: digits), .Float(value: near))
+    assertEqual(try Json.decode(MessagePackValue.self, from: digits), .Float(value: near))
+    assertEqual(try Yaml.decode(TomlValue.self, from: digits), .Float(value: near))
+    assertEqual("\(try Json.decode(Decimal.self, from: digits))", digits)
+    assertEqual("\(try Cbor.decode(Decimal.self, from: try Cbor.encode(try JsonValue.parse(digits))))", digits)
+    assertEqual("\(try Toml.decode([String: Decimal].self, from: "v = \(digits)")["v"]!)", digits)
+}
+
+/// Past a Decimal's 28 places its digits are rounded, ties to even; past its
+/// range it is refused.
+@test
+fn aDecimalsDigitsPastItsPlacesAreRounded() throws {
+    for (text, value) in [
+        ("0.12345678901234567890123456785", "0.1234567890123456789012345678"),
+        ("0.12345678901234567890123456775", "0.1234567890123456789012345678"),
+        ("1e-29", "0.0000000000000000000000000000"),
+    ] {
+        assertEqual("\(try Json.decode(Decimal.self, from: text))", value)
+        assertEqual("\(try Yaml.decode(Decimal.self, from: text))", value)
+    }
+
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "1e+29 is not a Decimal")) { _ = try Json.decode(Decimal.self, from: "1e+29") }
+}
+
+/// TOML has an error for an integer that 64 bits with a sign do not hold.
+@test(arguments: ["9223372036854775808", "-9223372036854775809", "0x8000000000000000", "1_000_000_000_000_000_000_000"])
+fn aTomlDocumentsIntegerPast64BitsIsRefused(_ digits: String) {
+    expect("\(expectThrows(TomlError.self) { _ = try Toml.parse("v = \(digits)") }!)".contains("does not fit 64 bits"))
+}
+
+// ---- BigInts (#3292) ----------------------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Count {
+    var total: BigInt
+}
+
+@test(arguments: ["0", "-7", "9223372036854775807", "-9223372036854775809", "18446744073709551616", "-340282366920938463463374607431768211457", "123456789012345678901234567890123456789012345678901234567890"])
+fn aBigIntGoesThroughEveryFormatWhole(_ digits: String) throws {
+    let value = try BigInt.parse(digits)
+    let count = Count { total: value }
+    assertEqual(try Json.encode(value), digits)
+    for (name, _, _) in priceFormats {
+        let text = match name {
+            case "JSON" => try Json.encode(count)
+            case "TOML" => try Toml.encode(count)
+            case "YAML" => try Yaml.encode(count)
+            case "XML"  => try Xml.encode(count, root: "r")
+            case _      => try Csv.encode([count])
+        }
+
+        expect(text.contains(digits), "\(name): \(text)")
+        assertEqual(try read(Count.self, text, name), count)
+    }
+
+    assertEqual(try Cbor.decode(Count.self, from: try Cbor.encode(count)), count)
+    assertEqual(try MessagePack.decode(Count.self, from: try MessagePack.encode(count)), count)
+}
+
+@test
+fn aBigIntIsReadFromAnyIntegerAndFromNothingElse() throws {
+    assertEqual(try Json.decode(BigInt.self, from: "1.20e3"), BigInt(1200))
+    assertEqual(try Json.decode(BigInt.self, from: "-5.0"), BigInt(-5))
+    for text in ["1.5", "1e400", "\"a\"", "true"] {
+        expectThrows { _ = try Json.decode(BigInt.self, from: text) }
+    }
+}
+
+// ---- Complex numbers (#4722) --------------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Signal {
+    var name: String
+    var at: Complex<F64>
+}
+
+@test
+fn aComplexNumberIsItsTwoParts() throws {
+    assertEqual(try Json.encode([Complex(1.5, -2.25), .zero]), "[[1.5,-2.25],[0.0,0.0]]")
+    assertEqual(try Json.decode(Complex<F32>[].self, from: "[[1, -2.5]]"), [Complex(1, -2.5)])
+    let negative = try Json.decode(Complex<F64>.self, from: try Json.encode(Complex(-0.0, -0.0)))
+    expect(negative.real.isSignMinus && negative.imaginary.isSignMinus)
+
+    let signal = Signal { name: "a", at: Complex(0.1, -1e-300) }
+    assertEqual(try Json.decode(Signal.self, from: try Json.encode(signal)), signal)
+    assertEqual(try Toml.decode(Signal.self, from: try Toml.encode(signal)), signal)
+    assertEqual(try Yaml.decode(Signal.self, from: try Yaml.encode(signal)), signal)
+    assertEqual(try Cbor.decode(Signal.self, from: try Cbor.encode(signal)), signal)
+    assertEqual(try MessagePack.decode(Signal.self, from: try MessagePack.encode(signal)), signal)
+
+    expect(try Cbor.decode(Complex<F64>.self, from: try Cbor.encode(Complex<F64>.infinity)) == .infinity)
+    expectThrows { _ = try Json.encode(Complex<F64>.infinity) }
+    for text in ["[1]", "[1, 2, 3]", "[]", "1", "[1, \"a\"]"] {
+        expectThrows { _ = try Json.decode(Complex<F64>.self, from: text) }
+    }
+}

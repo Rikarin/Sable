@@ -128,6 +128,49 @@ static bool fs_metadata(const char *name, bool follow, FileMetadata *metadata, F
     return found;
 }
 
+static bool link_at(const wchar_t *name) {
+    HANDLE handle = fs_open(name, FILE_READ_ATTRIBUTES, SHARE_ALL, false);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool link = is_link(handle, FILE_ATTRIBUTE_REPARSE_POINT);
+    CloseHandle(handle);
+    return link;
+}
+
+// What may be written sets or clears the read-only attribute.
+static bool handle_set_permissions(HANDLE handle, int permissions) {
+    FILE_BASIC_INFO info;
+    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &info, sizeof info)) {
+        return false;
+    }
+
+    DWORD attributes = info.FileAttributes & ~(DWORD)FILE_ATTRIBUTE_READONLY;
+    // A directory's says nothing of what may be written in it.
+    if (!(permissions & 0222) && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        attributes |= FILE_ATTRIBUTE_READONLY;
+    }
+
+    // Times of zero are left as they are.
+    FILE_BASIC_INFO changed = { 0 };
+    changed.FileAttributes = attributes == 0 ? FILE_ATTRIBUTE_NORMAL : attributes;
+    return SetFileInformationByHandle(handle, FileBasicInfo, &changed, sizeof changed) != FALSE;
+}
+
+// (A time of 0, the first hundred nanoseconds of 1601, is to SetFileTime no
+// time: it would leave the file's as it is.)
+static bool handle_set_time(HANDLE handle, int which, int64_t seconds, int64_t nanoseconds) {
+    if (seconds < -11644473600LL || seconds > 900000000000LL || (seconds == -11644473600LL && nanoseconds < 100)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+
+    uint64_t ticks = (uint64_t)(seconds * 10000000 + nanoseconds / 100 + FILETIME_EPOCH);
+    FILETIME time = { (DWORD)(ticks & 0xFFFFFFFF), (DWORD)(ticks >> 32) };
+    return SetFileTime(handle, which == FILE_TIME_CREATED ? &time : NULL, which == FILE_TIME_ACCESSED ? &time : NULL, which == FILE_TIME_MODIFIED ? &time : NULL) != FALSE;
+}
+
 static bool fs_set_permissions(const char *name, int permissions, FileError *error) {
     wchar_t *wide = to_wide_path(name);
     HANDLE handle = fs_open(wide, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, SHARE_ALL, true);
@@ -137,21 +180,7 @@ static bool fs_set_permissions(const char *name, int permissions, FileError *err
         return false;
     }
 
-    FILE_BASIC_INFO info;
-    bool set = GetFileInformationByHandleEx(handle, FileBasicInfo, &info, sizeof info) != FALSE;
-    if (set) {
-        DWORD attributes = info.FileAttributes & ~(DWORD)FILE_ATTRIBUTE_READONLY;
-        // A directory's says nothing of what may be written in it.
-        if (!(permissions & 0222) && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            attributes |= FILE_ATTRIBUTE_READONLY;
-        }
-
-        // Times of zero are left as they are.
-        FILE_BASIC_INFO changed = { 0 };
-        changed.FileAttributes = attributes == 0 ? FILE_ATTRIBUTE_NORMAL : attributes;
-        set = SetFileInformationByHandle(handle, FileBasicInfo, &changed, sizeof changed) != FALSE;
-    }
-
+    bool set = handle_set_permissions(handle, permissions);
     if (!set) {
         file_failed(error);
     }
@@ -161,14 +190,6 @@ static bool fs_set_permissions(const char *name, int permissions, FileError *err
 }
 
 static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t nanoseconds, FileError *error) {
-    // (A time of 0, the first hundred nanoseconds of 1601, is to SetFileTime
-    // no time: it would leave the file's as it is.)
-    if (seconds < -11644473600LL || seconds > 900000000000LL || (seconds == -11644473600LL && nanoseconds < 100)) {
-        error->kind = FILE_ERROR_INVALID;
-        error->code = ERROR_INVALID_PARAMETER;
-        return false;
-    }
-
     wchar_t *wide = to_wide_path(name);
     HANDLE handle = fs_open(wide, FILE_WRITE_ATTRIBUTES, SHARE_ALL, true);
     free(wide);
@@ -177,15 +198,63 @@ static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t na
         return false;
     }
 
-    uint64_t ticks = (uint64_t)(seconds * 10000000 + nanoseconds / 100 + FILETIME_EPOCH);
-    FILETIME time = { (DWORD)(ticks & 0xFFFFFFFF), (DWORD)(ticks >> 32) };
-    bool set = SetFileTime(handle, which == FILE_TIME_CREATED ? &time : NULL, which == FILE_TIME_ACCESSED ? &time : NULL, which == FILE_TIME_MODIFIED ? &time : NULL) != FALSE;
+    bool set = handle_set_time(handle, which, seconds, nanoseconds);
     if (!set) {
         file_failed(error);
     }
 
     CloseHandle(handle);
     return set;
+}
+
+// Another handle of the open file that may change its attributes, as one
+// opened only to read, or to append, may not. What others share of it does
+// not matter to such a one.
+static HANDLE file_for_attributes(PlatformFile file, FileError *error) {
+    HANDLE handle = ReOpenFile(handle_of(file), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, SHARE_ALL, 0);
+    if (handle == INVALID_HANDLE_VALUE) {
+        file_failed(error);
+    }
+
+    return handle;
+}
+
+static bool file_set_permissions(PlatformFile file, int permissions, FileError *error) {
+    HANDLE handle = file_for_attributes(file, error);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool set = handle_set_permissions(handle, permissions);
+    if (!set) {
+        file_failed(error);
+    }
+
+    CloseHandle(handle);
+    return set;
+}
+
+static bool file_set_time(PlatformFile file, int which, int64_t seconds, int64_t nanoseconds, FileError *error) {
+    HANDLE handle = file_for_attributes(file, error);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool set = handle_set_time(handle, which, seconds, nanoseconds);
+    if (!set) {
+        file_failed(error);
+    }
+
+    CloseHandle(handle);
+    return set;
+}
+
+static bool file_set_group(PlatformFile file, int64_t group, FileError *error) {
+    (void)file;
+    (void)group;
+    error->kind = FILE_ERROR_UNSUPPORTED;
+    error->code = ERROR_NOT_SUPPORTED;
+    return false;
 }
 
 static bool fs_set_attributes(const char *name, int64_t attributes, FileError *error) {
@@ -1095,7 +1164,21 @@ typedef struct DirectoryReader {
     HANDLE find;
     WIN32_FIND_DATAW entry;
     bool first; // 'entry' is still to be given
+    char name[MAX_PATH * 3]; // the last one's, no unit of which is more than three bytes
 } DirectoryReader;
+
+static bool change_directory(const char *name, FileError *error) {
+    wchar_t *wide = to_wide(name);
+    // (The system calls an empty one a name that can never be.)
+    SetLastError(ERROR_PATH_NOT_FOUND);
+    bool changed = *wide != L'\0' && SetCurrentDirectoryW(wide) != FALSE;
+    if (!changed) {
+        file_failed(error);
+    }
+
+    free(wide);
+    return changed;
+}
 
 static void *directory_open(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);
@@ -1133,7 +1216,7 @@ static void *directory_open(const char *name, FileError *error) {
     return reader;
 }
 
-static char *directory_next(void *directory, int *kind, FileError *error) {
+static const char *directory_next(void *directory, int *kind, FileError *error) {
     DirectoryReader *reader = directory;
     for (;;) {
         if (reader->find == INVALID_HANDLE_VALUE) {
@@ -1156,7 +1239,8 @@ static char *directory_next(void *directory, int *kind, FileError *error) {
         bool link = (entry->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_link_tag(entry->dwReserved0);
         bool socket = (entry->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_socket_tag(entry->dwReserved0);
         *kind = link ? FILE_KIND_LINK : socket ? FILE_KIND_SOCKET : entry->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? FILE_KIND_DIRECTORY : FILE_KIND_FILE;
-        return from_wide(entry->cFileName);
+        wide_to_wtf8((const uint16_t *)entry->cFileName, reader->name);
+        return reader->name;
     }
 }
 

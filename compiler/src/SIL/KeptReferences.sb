@@ -10,11 +10,19 @@ module Compiler.SIL
 // A function is known by what declares it and its name with its parameters'
 // types; a closure and a local function, which have no name of their own, are
 // kept with the function whose body has them, and stood in for by one made
-// here. What names something else a body declares is not kept.
+// here. What names something else a body declares is not kept. A type that a
+// body declares, and that inherits or conforms, may be what a call goes to:
+// what was kept with some of those known is asked once the same are, which
+// following the functions that declare them gives (followKeptLocals).
+//
+// The order itself is kept too, and is what it was where every function read
+// from an edited file reads and calls what it did, which following those
+// alone tells (keptOrder).
 
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Crypto
 import Sable.Text
 
 /// What was kept of a program's functions by a build before, and is to be by
@@ -23,8 +31,20 @@ public final class KeptReferences {
     /// What the program's globals were that have a place in the order.
     let state: String
 
+    /// The types that bodies declare and a call may go to (localState), and
+    /// the functions that declare them, by name's number.
+    let locals: String
+    let declaring: Int[]
+
+    /// The order, as numbers of the names and of the files; "" where it is
+    /// not kept.
+    let order: String
+
     /// The files edited since.
     let changed: Set<String>
+
+    /// All of it as it was read, a line each.
+    let lines: String[]
 
     /// The names of what the functions refer to, and the files they were read
     /// from, by number; and of each function by its name's number, a line.
@@ -35,6 +55,14 @@ public final class KeptReferences {
     /// What is to be kept, once the globals are ordered; none where it cannot be.
     public var said: String? = none
 
+    /// Whether an order taken as it was kept is worked out too, and has to be
+    /// the same.
+    public var isChecked: Bool = false
+    var expected: FieldSymbol[][] = []
+
+    /// How the globals end, where the order holds as it was kept.
+    var ends: (destroyed: FieldSymbol[], first: Int, kept: FieldSymbol[])? = none
+
     /// How many functions were as they were kept, and how many were followed.
     public var known: Int = 0
     public var followed: Int = 0
@@ -42,13 +70,21 @@ public final class KeptReferences {
     /// Of a program nothing is kept of yet.
     public init() {
         state = ""
+        locals = ""
+        declaring = []
+        order = ""
+        lines = []
         changed = Set()
         names = []
         files = []
     }
 
-    private init(state: String, changed: Set<String>, names: String[], files: String[]) {
+    private init(_ lines: String[], state: String, locals: String, declaring: Int[], order: String, changed: Set<String>, names: String[], files: String[]) {
         self.state = state
+        self.locals = locals
+        self.declaring = declaring
+        self.order = order
+        self.lines = lines
         self.changed = changed
         self.names = names
         self.files = files
@@ -56,13 +92,23 @@ public final class KeptReferences {
 
     /// Of what was 'said', the lines from 'start' on.
     public static fn read(_ lines: String[], from start: Int, changed: Set<String>) -> KeptReferences? {
-        guard lines.count > start + 1, let counts = KeptReferences.numbers(lines[start], ' '), counts.count == 2, lines.count >= start + 2 + counts[0] + counts[1] else {
+        guard lines.count > start + 4, let counts = KeptReferences.numbers(lines[start], ' '), counts.count == 2, lines.count >= start + 5 + counts[0] + counts[1],
+            let declaring = KeptReferences.numbers(lines[start + 3], ','), declaring.allSatisfy({ $0 < counts[0] }) else {
             return none
         }
 
-        let firstFile = start + 2 + counts[0]
+        let firstFile = start + 5 + counts[0]
         let first = firstFile + counts[1]
-        let kept = KeptReferences(state: lines[start + 1], changed: changed, names: lines[(start + 2)..<firstFile].toArray(), files: lines[firstFile..<first].toArray())
+        let kept = KeptReferences(
+            lines[start...].toArray(),
+            state: lines[start + 1],
+            locals: lines[start + 2],
+            declaring: declaring,
+            order: lines[start + 4],
+            changed: changed,
+            names: lines[(start + 5)..<firstFile].toArray(),
+            files: lines[firstFile..<first].toArray()
+        )
         for line in lines[first...] {
             if let tab = line.firstIndex(of: '\t'), let number = try? Int.parse(line[..<tab]), number < counts[0] {
                 kept.functions[kept.names[number]] = line
@@ -114,6 +160,219 @@ extension SilGen {
         return "\(orderedTypes.hasDeinits ? "deinits" : "none") \(names.sorted().joined(separator: ","))"
     }
 
+    /// The types declared in the bodies followed so far that a call may go
+    /// to, each by its function and as that writes its types; "" for none,
+    /// and none where one is in no function that has a name to be kept by.
+    private fn localState() -> (text: String, declaring: FunctionSymbol[])? {
+        let local = orderedTypes.local
+        if let known = localsForOrder, known.types == local.count {
+            return known.state
+        }
+
+        var declaring: FunctionSymbol[] = []
+        var texts: String[] = []
+        var isNamed = true
+        for type in local {
+            var outermost: FunctionSymbol? = none
+            var at = type.containingSymbol
+            while let outer = at {
+                outermost = (outer as? FunctionSymbol) ?? outermost
+                at = outer.containingSymbol
+            }
+
+            guard let function = outermost, let name = keptName(function), let within = type.containingSymbol as? FunctionSymbol else {
+                isNamed = false
+                break
+            }
+
+            if !declaring.contains(where: { $0 === function }) {
+                declaring.append(function)
+            }
+
+            let written = within.localTypes.map { $0.declarations.first?.text ?? "" }
+            texts.append("\(name)\t\(type.name)\t\(written.joined(separator: "\n"))")
+        }
+
+        texts.sort()
+        let text = texts.isEmpty ? "" : "\(HashAlgorithm.Sha256.digest(of: texts.joined(separator: "\n\n").utf8.toArray()))"
+        let state = isNamed ? (text: text, declaring: declaring) : none
+        localsForOrder = (types: local.count, state: state)
+        return state
+    }
+
+    /// Whether what was kept holds of the types known now: what a call goes
+    /// to may go by them all.
+    var goesByKept: Bool {
+        get {
+            guard holdsKept, let kept = unit?.references, let state = localState() else {
+                return false
+            }
+
+            return state.text == kept.locals
+        }
+    }
+
+    /// Follows the functions that were kept to declare types a call may go
+    /// to, so that those are known as they were: where every body is about to
+    /// be followed, 'own' those of the package the program starts in.
+    fn followKeptLocals(own: Bool) {
+        guard let kept = keptReferences, !kept.declaring.isEmpty else {
+            return
+        }
+
+        for number in kept.declaring {
+            if let function = keptSymbol(kept.names[number]) as? FunctionSymbol, !own || isOfEntryPackage(function) {
+                // And the closures in it, whose bodies may declare some.
+                var pending = [referencesOf(function)]
+                var seen = Set<BoundNode>()
+                while let references = pending.popLast() {
+                    for made in [references.called, references.closures] {
+                        for closure in made where seen.insert(closure) {
+                            pending.append(referencesOf(closure))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // The order as it was kept
+    // =========================================================================
+
+    /// The globals in the order they were kept to start in, which then is how
+    /// they end too ('ends'): none where it may be another. What a function
+    /// reads and calls goes by the files it is read from, and by what the
+    /// program declares, which is as it was; so where each function of an
+    /// edited file still does what it did, the order is the same.
+    fn keptOrder() -> (field: FieldSymbol, name: String, model: SemanticModel)[]? {
+        guard let kept = keptReferences, evaluation == none, turn == none, !kept.order.isEmpty else {
+            return none
+        }
+
+        askState(kept)
+        guard holdsKept else {
+            return none
+        }
+
+        let parts = kept.order.split(separator: ';')
+        guard parts.count == 6, let loose = KeptReferences.numbers(parts[5], ','), loose.allSatisfy({ $0 < kept.files.count && !kept.changed.contains(kept.files[$0]) }),
+            let ordered = keptFields(parts[0], kept), let destroyed = keptFields(parts[1], kept), let first = try? Int.parse(parts[2]), first <= destroyed.count, let left = keptFields(parts[3], kept),
+            let read = KeptReferences.numbers(parts[4], ','), Set(ordered) == Set(globalFields.map { $0.field }) else {
+            return none
+        }
+
+        followKeptLocals(own: false)
+        guard goesByKept, holdsOfEdited(kept), goesByKept else {
+            return none
+        }
+
+        // The unit goes by the files all of them were read from.
+        if let compiled = unit {
+            noteFilesByPath()
+            for number in read {
+                if let tree = filesByPath[kept.files[number]], !compiled.owns(tree) {
+                    compiled.readForOrder.insert(tree)
+                }
+            }
+        }
+
+        var byField: Dictionary<FieldSymbol, (field: FieldSymbol, name: String, model: SemanticModel)> = [:]
+        for global in globalFields {
+            byField[global.field] = global
+        }
+
+        if kept.isChecked {
+            kept.expected = [ordered, destroyed[..<first].toArray(), destroyed, left]
+            return none
+        }
+
+        kept.ends = (destroyed: destroyed, first: first, kept: left)
+        kept.known = kept.functions.count
+        kept.said = kept.lines.joined(separator: "\n")
+        return ordered.map { byField[$0]! }
+    }
+
+    private fn keptFields(_ text: String, _ kept: KeptReferences) -> FieldSymbol[]? {
+        guard let numbers = KeptReferences.numbers(text, ',') else {
+            return none
+        }
+
+        var found: FieldSymbol[] = []
+        for number in numbers {
+            guard number < kept.names.count, let field = keptSymbol(kept.names[number]) as? FieldSymbol else {
+                return none
+            }
+
+            found.append(field)
+        }
+
+        return found
+    }
+
+    /// Whether every function that was read from an edited file says what it
+    /// was kept to say.
+    private fn holdsOfEdited(_ kept: KeptReferences) -> Bool {
+        var edited = Set<String>()
+        for (i, file) in kept.files.enumerated() where kept.changed.contains(file) {
+            edited.insert("\(i)")
+        }
+
+        if edited.isEmpty {
+            return true
+        }
+
+        var numbers: Dictionary<String, Int> = [:]
+        for (i, name) in kept.names.enumerated() {
+            numbers[name] = i
+        }
+
+        // One that was not named says another thing than it did.
+        let number = { (symbol: Symbol) in
+            self.keptName(symbol).map({ numbers[$0] ?? -1 })
+        }
+
+        for (name, line) in kept.functions {
+            guard let first = line.firstIndex(of: '\t') else {
+                return false
+            }
+
+            let said = String(line[first...].dropFirst(1))
+            guard let second = said.firstIndex(of: '\t') else {
+                return false
+            }
+
+            let files = String(said[..<second]).split(separator: ',')
+            if !files.contains(where: { edited.contains($0) }) {
+                continue
+            }
+
+            guard let function = keptSymbol(name) as? FunctionSymbol, let now = keptLine(function, referencesOf(function), number), now.text == said[second...].dropFirst(1),
+                Set(now.read.map { $0.path }) == Set(files.compactMap({ (try? Int.parse($0)).map({ kept.files[$0] }) })) else {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// What the globals that have a place are, and whether they are those
+    /// that what was kept goes by.
+    private fn askState(_ kept: KeptReferences) {
+        if stateForOrder == none {
+            stateForOrder = orderedState()
+            holdsKept = stateForOrder! == kept.state
+        }
+    }
+
+    private fn noteFilesByPath() {
+        if filesByPath.isEmpty {
+            for tree in compilation.syntaxTrees {
+                filesByPath[tree.path] = tree
+            }
+        }
+    }
+
     /// What a function runs, as it was kept; none where it was not, or a file
     /// it was read from is edited.
     fn keptReferences(of function: FunctionSymbol) -> GlobalReferences? {
@@ -121,13 +380,8 @@ extension SilGen {
             return none
         }
 
-        if stateForOrder == none {
-            stateForOrder = orderedState()
-            holdsKept = stateForOrder! == kept.state
-        }
-
-        // A type a body declares may be what a call goes to.
-        guard holdsKept && orderedTypes.local.isEmpty, let name = keptName(function), let line = kept.functions[name] else {
+        askState(kept)
+        guard goesByKept, let name = keptName(function), let line = kept.functions[name] else {
             return none
         }
 
@@ -166,12 +420,7 @@ extension SilGen {
         }
 
         if let compiled = unit {
-            if filesByPath.isEmpty {
-                for tree in compilation.syntaxTrees {
-                    filesByPath[tree.path] = tree
-                }
-            }
-
+            noteFilesByPath()
             for number in read {
                 if let tree = filesByPath[kept.files[number]] {
                     notedForOrder.insert(tree)
@@ -276,10 +525,14 @@ extension SilGen {
 
     /// Says what the functions followed read, for the next build to keep:
     /// where it took every body of the program or of its package, and where
-    /// the globals that have a place are those they were to begin with, and no
-    /// body declares a type that a call may go to.
-    fn keepReferences() {
-        guard let kept = keptReferences, let state = stateForOrder, followsEveryBody, orderedTypes.local.isEmpty, state == orderedState() else {
+    /// the globals that have a place are those they were to begin with. And
+    /// the order, 'ordered' as they start and 'ends' as they end.
+    fn keepReferences(_ ordered: FieldSymbol[], _ ends: (destroyed: FieldSymbol[], first: Int, kept: FieldSymbol[])) {
+        if let expected = keptReferences?.expected, !expected.isEmpty && expected != [ordered, ends.destroyed[..<ends.first].toArray(), ends.destroyed, ends.kept] {
+            fatalError("the order of the globals is not what it was kept to be")
+        }
+
+        guard let kept = keptReferences, let state = stateForOrder, followsEveryBody, state == orderedState(), let locals = localState() else {
             return
         }
 
@@ -301,27 +554,53 @@ extension SilGen {
             return names.count - 1
         }
 
+        let place = { (tree: SourceFile) in
+            if let known = files[tree.path] {
+                return known
+            }
+
+            files[tree.path] = paths.count
+            paths.append(tree.path)
+            return paths.count - 1
+        }
+
+        let listed = { (numbers: Int[]) in
+            numbers.map({ "\($0)" }).joined(separator: ",")
+        }
+
+        let declaring = locals.declaring.compactMap { number($0) }
         let body = TextBuilder()
-        for (function, references) in referencesForOrder {
-            guard localsKept[function] == none, let own = number(function), let line = keptLine(function, references, number) else {
+
+        // The files of those that are not kept by themselves, which the order
+        // holds while they are as they were.
+        var loose = Set<Int>()
+        for (function, references) in referencesForOrder where localsKept[function] == none {
+            guard let own = number(function), let line = keptLine(function, references, number) else {
+                for tree in filesForOrder[function] ?? Set() {
+                    loose.insert(place(tree))
+                }
+
                 continue
             }
 
-            var read: Int[] = []
-            for tree in line.read {
-                if files[tree.path] == none {
-                    files[tree.path] = paths.count
-                    paths.append(tree.path)
-                }
+            body.append("\(own)\t\(listed(line.read.map { place($0) }.toArray()))\t\(line.text)\n")
+        }
 
-                read.append(files[tree.path]!)
+        // A 'deinit' that a body declares is known once the body is followed.
+        var order = ""
+        if localDeinits.isEmpty && cyclicGlobals.isEmpty && diagnosticBag.items.isEmpty {
+            let lists = [ordered, ends.destroyed, ends.kept].map { all in
+                all.compactMap({ number($0) }).toArray()
             }
 
-            body.append("\(own)\t\(read.map({ "\($0)" }).joined(separator: ","))\t\(line.text)\n")
+            if lists[0].count == ordered.count && lists[1].count == ends.destroyed.count && lists[2].count == ends.kept.count {
+                let read = (unit?.readForOrder ?? Set()).map { place($0) }.toArray()
+                order = "\(listed(lists[0]));\(listed(lists[1]));\(ends.first);\(listed(lists[2]));\(listed(read));\(listed(loose.toArray()))"
+            }
         }
 
         let text = TextBuilder()
-        text.append("\(names.count) \(paths.count)\n\(state)\n")
+        text.append("\(names.count) \(paths.count)\n\(state)\n\(locals.text)\n\(listed(declaring))\n\(order)\n")
         for name in names {
             text.append(name + "\n")
         }

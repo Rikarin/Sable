@@ -28,7 +28,7 @@ let segmentLengths: ClosedRange<Int> = 64...(1 << 30)
 /// What both directions have: the stream's own key and its next nonce.
 struct SegmentCipher {
     let cipher: AesGcm
-    var nonce: U8[]
+    var nonce: U8[..12]
 
     /// The number of the next segment.
     var number: Int = 0
@@ -37,8 +37,9 @@ struct SegmentCipher {
     init(_ key: SymmetricKey, header: U8[:], associatedData: U8[:]) throws(CryptoError) {
         let salt = header[1..<1 + key.byteCount]
         cipher = try AesGcm(key: try Hkdf<Sha256>.deriveKey(from: key, salt: salt, info: associatedData, byteCount: key.byteCount))
-        nonce = header[(1 + key.byteCount)...].toArray()
-        nonce.append(repeating: 0, count: 5)
+        nonce = []
+        nonce.append(repeating: 0, count: 12)
+        nonce[..<segmentNoncePrefix].copy(from: header[(1 + key.byteCount)...])
     }
 
     /// The nonce of the next segment, which no other has.
@@ -47,7 +48,7 @@ struct SegmentCipher {
             throw .LimitExceeded(reason: "a stream has at most 4294967296 segments")
         }
 
-        nonce.writeU32(U32(number), at: segmentNoncePrefix, endian: .Big)
+        nonce[0...].writeU32(U32(number), at: segmentNoncePrefix, endian: .Big)
         nonce[segmentNoncePrefix + 4] = isLast ? 1 : 0
         number += 1
     }
@@ -102,8 +103,9 @@ struct SegmentSealer {
     /// before anything else is taken.
     mutating fn seal(isLast: Bool) throws(CryptoError) -> Int {
         try cipher.advance(isLast: isLast)
-        var tag = U8[](repeating: 0, count: 16)
-        try cipher.cipher.seal(inPlace: &buffer[start..<filled], nonce: cipher.nonce, associatedData: [], tag: &tag)
+        var tag: U8[..16] = []
+        tag.append(repeating: 0, count: 16)
+        try cipher.cipher.seal(inPlace: &buffer[start..<filled], nonce: cipher.nonce, tag: &tag, associatedData: [])
         let end = filled + 16
         buffer[filled..<end].copy(from: tag)
         start = 0
@@ -183,8 +185,10 @@ struct SegmentOpener {
         do {
             var own = try cipher ?? SegmentCipher(key, header: buffer[..<headerByteCount], associatedData: associatedData)
             try own.advance(isLast: hasEnded)
-            let tag = buffer[segmentEnd - 16..<segmentEnd].toArray()
-            try own.cipher.open(inPlace: &buffer[start..<segmentEnd - 16], nonce: own.nonce, associatedData: [], tag: tag)
+            var tag: U8[..16] = []
+            tag.append(repeating: 0, count: 16)
+            tag[0...].copy(from: buffer[segmentEnd - 16..<segmentEnd])
+            try own.cipher.open(inPlace: &buffer[start..<segmentEnd - 16], nonce: own.nonce, tag: tag, associatedData: [])
             cipher = own
         } catch {
             throw SegmentOpener.failure

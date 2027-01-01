@@ -18,3 +18,64 @@ fn noDebugTextHasAKeyOrAToken() throws {
     expect(!text.contains("\(read.signature.signatures[0].signature:?)"), text)
     expect(!"\(key:?)".contains("48, 49, 50") && !"\(key:?)".contains("0123"))
 }
+
+// A message is what is read from its bytes, and another is not it (#5174).
+@test
+fn aMessageIsWhatIsReadFromIt() throws {
+    let key = JsonWebKey(.random(byteCount: 32))
+    var signed = JsonWebSignature(payload: [1, 2, 3])
+    try signed.sign(with: key, algorithm: .Hs256)
+    expect(try JsonWebSignature.parse(compact: try signed.compact()) == signed)
+    try signed.sign(with: key, algorithm: .Hs256, unprotectedHeader: JoseHeader(keyId: "a"))
+    let read = try JsonWebSignature.parse(json: try signed.json())
+    expect(read == signed && read.signatures[0] != read.signatures[1])
+    let sealed = try JsonWebEncryption.encrypt([1, 2, 3], for: key, algorithm: .A256Kw, encryption: .A256Gcm)
+    expect(try JsonWebEncryption.parse(compact: try sealed.compact()) == sealed)
+    expect(try JsonWebEncryption.encrypt([1, 2, 3], for: key, algorithm: .A256Kw, encryption: .A256Gcm) != sealed)
+    let many = try JsonWebEncryption.encrypt([1, 2, 3], for: [(key, .A256Kw), (key, .A256GcmKw)], encryption: .A256Gcm)
+    let manyRead = try JsonWebEncryption.parse(json: try many.json())
+    expect(manyRead == many && manyRead.recipients[0] != manyRead.recipients[1])
+    expect(JoseHeader(algorithm: "a") == JoseHeader(algorithm: "a") && JoseHeader(algorithm: "a") != JoseHeader(algorithm: "b"))
+
+    let signer = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey), keyId: [1])
+    let secret = CoseKey(.Symmetric(.random(byteCount: 32)), keyId: [2])
+    let header = CoseHeader(keyId: [1])
+    let one = try CoseSign1.sign([1, 2], with: signer, algorithm: .EdDsa)
+    expect(try CoseSign1.parse(one.bytes) == one)
+    expect(try CoseSign1.sign([1, 2], with: signer, algorithm: .EdDsa, unprotectedHeader: header) != one)
+    var several = try CoseSign.sign([1, 2], with: [(signer, .EdDsa)], unprotectedHeader: header)
+    expect(try CoseSign.parse(several.bytes) == several)
+    let before = several
+    try several.sign(with: signer, algorithm: .Ed25519)
+    expect(try CoseSign.parse(several.bytes) == several && several != before && several.signatures[0] == before.signatures[0])
+    let mac0 = try CoseMac0.authenticate([1], with: secret, algorithm: .Hmac256, detached: true)
+    expect(try CoseMac0.parse(mac0.bytes) == mac0 && CoseMac0.authenticate([2], with: secret, algorithm: .Hmac256, detached: true) != mac0)
+    let mac = try CoseMac.authenticate([1], for: [(secret, .A256Kw)], algorithm: .Hmac256)
+    expect(try CoseMac.parse(mac.bytes) == mac)
+    let encrypted0 = try CoseEncrypt0.encrypt([1], with: secret, algorithm: .A256Gcm)
+    expect(try CoseEncrypt0.parse(encrypted0.bytes) == encrypted0)
+    let encrypted = try CoseEncrypt.encrypt([1], for: [(secret, .A256Kw)], algorithm: .A256Gcm)
+    expect(try CoseEncrypt.parse(encrypted.bytes) == encrypted && encrypted.recipients[0] != mac.recipients[0])
+    expect(CoseHeader(keyId: [1]) == header && CoseHeader(keyId: [2]) != header && CoseHeader() != header)
+}
+
+// It prints as its headers and its lengths, with nothing that makes a token
+// of the text.
+@test
+fn aMessagePrintsWithoutWhatMakesItAToken() throws {
+    let key = JsonWebKey(SymmetricKey(U8[](repeating: 7, count: 32)))
+    var signed = JsonWebSignature(payload: [1, 2, 3])
+    try signed.sign(with: key, algorithm: .Hs256)
+    assertEqual("\(signed:?)", #"JsonWebSignature(payload: 3 bytes, signatures: [JwsSignature(protectedHeader: JoseHeader({"alg":"HS256"}), unprotectedHeader: none, signature: ***)])"#)
+    let sealed = try JsonWebEncryption.encrypt([1, 2, 3], for: key, algorithm: .Direct, encryption: .A256Gcm)
+    assertEqual("\(sealed:?)", #"JsonWebEncryption(protectedHeader: JoseHeader({"alg":"dir","enc":"A256GCM"}), unprotectedHeader: none, recipients: [JweRecipient(header: none, encryptedKey: 0 bytes)], ciphertext: 3 bytes)"#)
+    let secret = CoseKey(key.material)
+    assertEqual("\(try CoseMac0.authenticate([1], with: secret, algorithm: .Hmac256):?)", "CoseMac0(protectedHeader: CoseHeader({1: 5}), unprotectedHeader: CoseHeader({}), payload: 1 byte, tag: ***)")
+    assertEqual("\(try CoseMac.authenticate([1], for: [(secret, .Direct)], algorithm: .Hmac256, detached: true):?)", "CoseMac(protectedHeader: CoseHeader({1: 5}), unprotectedHeader: CoseHeader({}), payload: detached, tag: ***, recipients: [CoseRecipient(protectedHeader: CoseHeader({}), unprotectedHeader: CoseHeader({1: -6}), encryptedKey: 0 bytes)])")
+    let signer = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))
+    assertEqual("\(try CoseSign1.sign([1, 2], with: signer, algorithm: .EdDsa):?)", "CoseSign1(protectedHeader: CoseHeader({1: -8}), unprotectedHeader: CoseHeader({}), payload: 2 bytes, signature: ***)")
+    assertEqual("\(try CoseSign.sign([1, 2], with: [(signer, .EdDsa)]):?)", "CoseSign(protectedHeader: CoseHeader({}), unprotectedHeader: CoseHeader({}), payload: 2 bytes, signatures: [CoseSignature(protectedHeader: CoseHeader({1: -8}), unprotectedHeader: CoseHeader({}), signature: ***)])")
+    let iv = CoseHeader(iv: U8[](repeating: 0, count: 12))
+    assertEqual("\(try CoseEncrypt0.encrypt([1, 2], with: secret, algorithm: .A256Gcm, unprotectedHeader: iv):?)", "CoseEncrypt0(protectedHeader: CoseHeader({1: 3}), unprotectedHeader: CoseHeader({5: h'000000000000000000000000'}), ciphertext: 18 bytes)")
+    assertEqual("\(try CoseEncrypt.encrypt([1, 2], for: [(secret, .A256Kw)], algorithm: .A256Gcm, unprotectedHeader: iv):?)", "CoseEncrypt(protectedHeader: CoseHeader({1: 3}), unprotectedHeader: CoseHeader({5: h'000000000000000000000000'}), ciphertext: 18 bytes, recipients: [CoseRecipient(protectedHeader: CoseHeader({}), unprotectedHeader: CoseHeader({1: -5}), encryptedKey: 40 bytes)])")
+}

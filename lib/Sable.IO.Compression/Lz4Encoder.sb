@@ -42,7 +42,7 @@ public final class Lz4Encoder: Compressor {
 
     /// At level 1, in linked blocks of 64 KiB, with the content's checksum.
     public convenience init() {
-        self.init(level: 1, acceleration: 1, blockSize: 65536, independentBlocks: false, blockChecksum: false, contentChecksum: true, dictionary: none, dictionaryId: none, contentSize: -1)
+        self.init(level: 1)
     }
 
     /// At a level from 1 to 12, the smallest, and at levels 1 and 2 faster
@@ -51,27 +51,33 @@ public final class Lz4Encoder: Compressor {
     /// each block's checksum and the content's, or not; matching the last 64
     /// KiB of a dictionary that the decoder is given too, if with one, which
     /// the frame names by an id if with one: blocks that match none before
-    /// them each match the dictionary.
-    public convenience init(level: Int, acceleration: Int = 1, blockSize: Int = 65536, independentBlocks: Bool = false, blockChecksum: Bool = false,
-        contentChecksum: Bool = true, dictionary: U8[:]? = none, dictionaryId: U32? = none) {
-        self.init(level: level, acceleration: acceleration, blockSize: blockSize, independentBlocks: independentBlocks, blockChecksum: blockChecksum,
-            contentChecksum: contentChecksum, dictionary: dictionary, dictionaryId: dictionaryId, contentSize: -1)
-    }
-
-    init(level: Int, acceleration: Int, blockSize: Int, independentBlocks: Bool, blockChecksum: Bool, contentChecksum: Bool, dictionary: U8[:]?,
-        dictionaryId: U32?, contentSize: Int) {
+    /// them each match the dictionary. With 'contentSize', how many bytes will
+    /// be given in all, which the frame then says, for readers to make room
+    /// by and check; `finish` stops the program where it was another number.
+    ///
+    /// ```sable
+    /// let encoder = Lz4Encoder(level: 1, contentSize: 3)
+    /// var packed = ByteBuffer()
+    /// encoder.compress([1, 2, 3], into: &packed)
+    /// encoder.finish(into: &packed)
+    /// assert(packed.bytes == Lz4.compress([1, 2, 3]))
+    /// ```
+    public init(level: Int, acceleration: Int = 1, blockSize: Int = 65536, independentBlocks: Bool = false, blockChecksum: Bool = false,
+        contentChecksum: Bool = true, dictionary: U8[:]? = none, dictionaryId: U32? = none, contentSize: Int? = none) {
+        precondition(contentSize == none || contentSize! >= 0, "a frame of \(contentSize ?? 0) bytes")
         precondition(blockSize == 65536 || blockSize == 262144 || blockSize == 1 << 20 || blockSize == 1 << 22, "an LZ4 block of \(blockSize) bytes")
-        matcher = Lz4Matcher(level: level, acceleration: acceleration)
+        let known = dictionary?.count ?? 0
+        matcher = Lz4Matcher(level: level, acceleration: acceleration, count: contentSize == none || contentSize! > 1 << 20 ? .max : contentSize! + known)
         self.blockSize = blockSize
         isIndependent = independentBlocks
         hasBlockChecksum = blockChecksum
         hasContentChecksum = contentChecksum
         self.dictionaryId = dictionaryId
-        self.contentSize = contentSize
+        self.contentSize = contentSize ?? -1
         // Room for the history and a few blocks, so that it is not moved
         // often, or for the whole of a frame whose length is known and less.
         let span = blockSize < 262144 ? 262144 : blockSize
-        let whole = contentSize >= 0 && contentSize < span ? contentSize : span
+        let whole = (contentSize ?? span) < span ? contentSize! : span
         window = Block(count: 65536 + whole + 64)
         next = window.address
         end = next
@@ -81,7 +87,6 @@ public final class Lz4Encoder: Compressor {
         hasBegun = false
         isFinished = false
         length = 0
-        let known = dictionary?.count ?? 0
         shared = isIndependent ? (known < 65536 ? known : 65536) : 0
         if let given = dictionary {
             let kept = given.count < 65536 ? given : given[given.count - 65536...]
@@ -143,7 +148,7 @@ public final class Lz4Encoder: Compressor {
 
     public fn finish<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "the stream is finished already")
-        precondition(contentSize < 0 || length == contentSize, "a frame of another length than was said")
+        precondition(contentSize < 0 || length == contentSize, "a frame of \(length) bytes, which was said to have \(contentSize)")
         if end > next || !hasBegun {
             self.writeBlock(into: &output)
         }
@@ -204,10 +209,10 @@ public final class Lz4Encoder: Compressor {
 
         unsafe {
             let low = isIndependent ? next - shared : (next - 65536 > window.address ? next - 65536 : window.address)
+            // What is remembered of blocks before an independent one is lower
+            // than it may match.
             if shared > 0 {
                 matcher.restore()
-            } else if isIndependent {
-                matcher.reset()
             }
 
             let packed = matcher.compress(from: next, to: end, low: low, base: base, into: room.address)

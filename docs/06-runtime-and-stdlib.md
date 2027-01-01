@@ -1724,7 +1724,8 @@ Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
                     by its CRCs and MD5), OpusDecoder (RFC 6716 and
                     8251), OggOpusFile (RFC 7845), VorbisDecoder and
                     OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
-                    Mp3FrameHeader (MPEG audio Layer III), SampleBuffer
+                    Mp3FrameHeader (MPEG audio Layer III), AudioReader
+                    (each file a block at a time), SampleBuffer
                     AudioBuffer, AudioResampler, AudioMixer, AudioOutput
                     and AudioInput (WASAPI, Audio Queue Services, ALSA)
 Sable.Drawing       2D drawing: Canvas (paths filled and stroked,
@@ -1808,9 +1809,11 @@ Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     isqrt, gcd and modInverse by Lehmer's steps, log,
                     two's-complement bits, bytes into a buffer),
                     statistics generic over every number type (mean,
-                    median, mode, quantiles, variance, covariance,
-                    correlation, histogram; compensated and two-pass;
-                    RunningStatistics by Welford, mergeable),
+                    weighted, geometric and harmonic too, median, mode,
+                    quantiles, variance, covariance, correlation, linearFit,
+                    histogram; compensated and two-pass; decimals' sum, mean
+                    and quantiles exact; RunningStatistics by Welford,
+                    mergeable),
                     and distributions over any generator (uniform, normal,
                     exponential, Bernoulli, weighted index, gamma, beta,
                     log-normal, binomial, Poisson; the same draws on every
@@ -1879,8 +1882,8 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     for tests and of what a program embeds, CompositeFileSystem of layers;
                     watch(filter), a CancellationToken canceled as what the
                     filter matches changes: .NET's IFileProvider.Watch), FileWatcher (below; renames, filters),
-                    PathLike (a String or a
-                    FilePath), FilePath (platform bytes, POSIX and Windows rules:
+                    PathLike (a String, a FilePath, an
+                    OsString or an OsStr), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical
                     normalization, relative paths, canonical) and Path
                     over it, MappedFile (read-only, read-write and
@@ -1899,8 +1902,9 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     Stdio.Pipe), Fifo (mkfifo; below), Console (whether a
                     stream is a terminal, size, Style TerminalColor
                     ColorSupport, cursor, clear, alternate screen,
-                    withRawMode, readLine(echo:), readKey KeyEvent Key
-                    KeyModifiers; below)
+                    withRawMode, readLine(echo:), readKey, and nextLine
+                    nextKey keyEvents for a task that waits; KeyEvent Key
+                    KeyModifiers KeyEventKind; below)
 Sable.IO.Ipc        LocalListener LocalStream (a Unix domain socket, or a
                     Windows named pipe, by name; LocalAccess, peer
                     credentials, Windows' messages), SharedMemory
@@ -1909,16 +1913,18 @@ Sable.IO.Ipc        LocalListener LocalStream (a Unix domain socket, or a
                     auto reset: below)
 Sable.IO.Ports      SerialPort (termios, a COM port's DCB: rate, frames,
                     flow control, control lines, break, queues, the ports
-                    there are), SerialOptions Parity StopBits FlowControl
+                    there are, each a SerialPortInfo with its SerialUsbDevice),
+                    SerialOptions Parity StopBits FlowControl
                     SerialLines
 Sable.IO.Compression Deflate Zlib Gzip Zstd Brotli Lz4 Snappy Bzip2 Lzma
                     (lzip's too) Xz (below), all at once, as they come
                     (Compressor, Decompressor) and as readers and writers
                     that compress, async ones too, with limits on what is
-                    decompressed; Lz4Block, LZ4's blocks with no frame, and
+                    decompressed; Lz4Block and
+                    Lz4BlockEncoder, LZ4's blocks with no frame, and
                     PDF's and TIFF's Lzw and RunLength, all at once
 Sable.IO.Hashing    the non-cryptographic hashes, System.IO.Hashing's: Crc32
-                    (IEEE 802.3 and Castagnoli), Crc64 (ECMA-182, NVMe and xz),
+                    (IEEE 802.3, Castagnoli, bzip2), Crc64 (ECMA-182, NVMe and xz),
                     Adler32, XxHash32, XxHash64, XxHash3 and XxHash128, at
                     once and as they come (NonCryptographicHash; below)
 Sable.IO.Archives   ZipArchive (random access by the central directory,
@@ -1942,7 +1948,7 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     EcnCodepoint),
                     UnixListener UnixStream UnixDatagramSocket
                     (PeerCredentials; a stream's descriptors sent and
-                    received); Dns, HappyEyeballs (RFC 8305),
+                    received, a datagram's received); Dns, HappyEyeballs (RFC 8305),
                     NetworkInterface (below); Ping (PingOptions PingReply
                     PingStatus), RawSocket (IpProtocol), IcmpMessage
                     Ipv4Header Ipv6Header InternetChecksum, NetworkChange
@@ -1956,7 +1962,8 @@ Sable.Net.Tls       TLS 1.3 (RFC 8446) and 1.2 (RFC 5246, ECDHE and AEAD
                     TlsServerConnection with no I/O, which QUIC drives too;
                     TlsClientOptions and TlsServerOptions (versions,
                     TlsCipherSuite, TlsGroup: X25519MLKEM768, X25519,
-                    P-256, P-384; ALPN; certificates by name, SNI; a
+                    P-256, P-384, and where asked for SecP256r1MLKEM768 and
+                    SecP384r1MLKEM1024; ALPN; certificates by name, SNI; a
                     client's certificate asked for or sent;
                     TlsServerTrust, whom a client believes); sessions
                     resumed (TlsSessionCache) and early data, taken once
@@ -2081,8 +2088,8 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     bytes), Range and ClosedRange; Set, OrderedSet,
                     SortedSet, FrozenSet, Deque and SmallVec; Dictionary,
                     OrderedDictionary, SortedDictionary and FrozenDictionary
-                    of any key that is a SerializableKey; Decimal, Fixed64
-                    and Fixed32; Sable.Time's types; Url and the addresses
+                    of any key that is a SerializableKey; Decimal, BigInt,
+                    Fixed64, Fixed32 and Complex; Sable.Time's types; Url and the addresses
                     of Sable.Net; and Sable.Math.Geometry's, Viewport too.
                     Not, on purpose: a slice, which borrows its elements
                     (write its array); a BitSet, whose members and whose
@@ -2536,6 +2543,9 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     (RFC 9881) keys as a seed, expanded, or both read,
                     and written as the seed where there is one, SLH-DSA's
                     (RFC 9909) as its bytes; the hybrids' as raw bytes;
+                    HpkeSender and HpkeRecipient (HPKE, RFC 9180, its base
+                    and pre-shared key modes: X25519, P-256, P-384, P-521
+                    and X-Wing, with AES-GCM or ChaCha20-Poly1305);
                     PasswordEncryption (PBES2); SecretStore (the system's
                     store of secrets)
 Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
@@ -2552,7 +2562,7 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     a 'kid' it has not, at most once an interval, a stale
                     set served while a new one is fetched, for an hour at
                     most (maximumStaleAge); over
-                    Sable.Net.Http, core as this is); CoseKey,
+                    Sable.Net.Http, core as this is); CoseKey, CoseKeySet,
                     CoseSign1, CoseSign, CoseMac0, CoseMac, CoseEncrypt0
                     and CoseEncrypt (RFC 9052, RFC 9053, RFC 8230: ECDSA,
                     EdDSA, both by RFC 9864's names too, as in JWS, a key
@@ -2565,8 +2575,9 @@ Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     (the system's stores), CertificateBuilder,
                     CertificateRequest, CertificateRevocationListBuilder,
                     Pkcs12 (and PEM bundles),
-                    CmsSignedData, CmsEnvelopedData, TimestampRequest and
-                    TimestampToken (RFC 3161), OcspRequest and
+                    CmsSignedData, CmsEnvelopedData, TimestampRequest,
+                    TimestampResponse and TimestampToken (RFC 3161), both
+                    sides of it, OcspRequest and
                     OcspResponse (RFC 6960), a responder's side with them
 Sable.Crypto.Revocation
                     RevocationChecker (responders, revocation lists and
@@ -3078,7 +3089,7 @@ it moves to the heap. Inline arrays' elements are where the value is (docs/02
 `Sable.Core` reaches the runtime through `@builtin("name")`: a bodiless
 declaration, allowed only in the standard library (`Sable.Core` and the
 other `Sable.*` modules), whose calls are the named SIL builtin applied in
-place — `String.count`, `print`, `Runtime.readFile`'s floor — so the
+place — `String.count`, `print`, `Runtime.readLine`'s floor — so the
 library is Sable down to the operations only the runtime can perform, at no
 cost over the compiler doing it by special case (docs/04, "Sable.Core in
 Sable"). Outside the core, `Sable.Math` declares the elementary functions
@@ -3282,7 +3293,9 @@ bound.
   recorder leaves it) cut to what is there. `samples()` gives the integers
   exactly, `floats()` any of them as floats; `WavFile.encode` writes either,
   samples of other bits (12, 20) in the high bits of whole bytes, the count
-  that is valid written and read back.
+  that is valid written and read back. Past two channels, or with fewer bits
+  than bytes, the file is WAVE_FORMAT_EXTENSIBLE and names the usual speakers
+  of up to eight channels; `channelMask` is what a file names.
 - **FLAC.** `FlacFile(parsing:)` reads STREAMINFO and `decode()` every frame:
   constant, verbatim, fixed and LPC subframes, Rice and Rice2 partitions with
   escapes, the three stereo decorrelations, wasted bits, fixed and variable
@@ -3295,6 +3308,17 @@ bound.
   of FLAC, Opus, Vorbis or MP3 may be gigabytes decoded. `decode(limit:)` of
   each file takes the most frames there may be, and throws
   `AudioError.LimitExceeded` before it has made more.
+- **A block at a time.** `reader()` of each compressed file gives an
+  `AudioReader` (`FlacReader`, `OggOpusReader`, `OggVorbisReader`,
+  `Mp3Reader`): `read(into:)` fills a slice of floats with the next frames,
+  `position` is where it is and `seek(toFrame:)` goes anywhere, in memory of
+  a packet or two whatever the file's length; `FlacReader` reads the integers
+  too. Blocks of any size are what `decode()` gives at once, which is a loop
+  over the reader. A seek decodes what the frame it goes to takes from those
+  before: of MP3 the bit reservoir's and two frames, of Vorbis a packet, and
+  both, as FLAC, are then exact; of Opus half a second, and what is read is
+  within what can be heard. FLAC's is found by halving the file by its
+  blocks' numbers, and its MD5 is checked by `decode()` alone.
 - **Opus.** `OpusDecoder` decodes packets (RFC 6716 with RFC 8251's
   corrections) into floats at 8, 12, 16, 24 or 48 kHz, in one channel or
   two whatever the packets were coded in: every framing code, SILK (in the
@@ -3304,8 +3328,8 @@ bound.
   hybrid, the moves between them with redundant frames, and packets lost,
   concealed by pitch or noise. `OggOpusFile(parsing:)` reads Ogg pages
   (RFC 3533, each CRC checked, and none missing by their numbers) and OpusHead (RFC 7845), and decodes at
-  48 kHz less the pre-skip, cut at the last granule position, at the output
-  gain; one or two channels, the first logical stream. RFC 6716's twelve
+  48 kHz less the pre-skip, cut at the last granule position, counted from
+  where the positions begin, at the output gain; one or two channels, the first logical stream. RFC 6716's twelve
   test vectors (tools/conformance/audio) decode with every packet's final
   range the encoder's, in stereo and in mono, and pass `opus_compare`
   against RFC 8251's outputs; SILK alone matches them exactly. Nothing is
@@ -3328,16 +3352,24 @@ bound.
   at half its rates and MPEG-2.5 at a quarter; one channel, stereo, dual
   channel and joint stereo (middle and side, intensity, MPEG-2's intensity
   scales); long, short, mixed, start and stop blocks; the bit reservoir;
-  each frame's CRC where it has one. It follows ISO's reference decoder
-  (dist10) in double precision, but takes the standard, not dist10, where
-  dist10 is known to be wrong for MPEG-2 (mixed blocks' long bands,
+  each frame's CRC where it has one. Its filter bank is in fast forms, four
+  subbands or sets of samples at a time (a DCT-IV of 18 points by a complex
+  DFT of nine, a DCT-II of 32 by halves), in single precision, and a steady
+  stream of frames allocates nothing: `benchmarks/library/mp3-decode`. It
+  follows ISO's reference decoder (dist10), but takes the standard, not
+  dist10, where dist10 is known to be wrong for MPEG-2 (mixed blocks' long bands,
   intensity stereo's illegal positions). Its tables are generated by
   tools/conformance/audio/mp3_tables.py from dist10 and checked there
   against minimp3's, every Huffman codeword decoded both ways; dist10 has
   one band edge for MPEG-2 at 24 kHz that minimp3 has not (330 for 332),
-  taken as dist10's error. `Mp3File(parsing:)` passes over ID3v2 and ID3v1
-  tags, finds free format's frames by the next header, and refuses Layer I
-  and II. Its tests hold it to the filter bank's behavior for frames
+  taken as dist10's error. `Mp3File(parsing:)` finds free format's frames
+  by the next header, and refuses Layer I and II and a stream that changes
+  its rate or channels. It passes over what is not a frame: ID3v2, ID3v1 and
+  APEv2 tags, a last frame cut short, whatever follows the last frame
+  (Lyrics3, zeros), bytes between two frames, up to the next header of the
+  stream that another follows, and up to 64 KiB before the first, such as
+  the rest of a frame whose front was cut off. Only a file without one whole
+  frame is refused. Its tests hold it to the filter bank's behavior for frames
   written by a small encoder in the tests (a line is a tone at its
   frequency, gains and scale factors exact powers of two, joint stereo
   its sums, the reservoir the same as data in place). It has not been
@@ -3347,7 +3379,10 @@ bound.
 - **Buffers.** `SampleBuffer` is integer PCM as a lossless file holds it,
   `AudioBuffer` floats from -1 to 1, both interleaved; `toFloats()` and
   `toSamples(bitsPerSample:)` convert, rounding to even and holding to the
-  range. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
+  range. The channels are in a WAV's order, which is FLAC's too
+  (left, right, center, LFE, back left, back right for six; `AudioBuffer`'s
+  doc comment has all): `OggVorbisFile` brings Vorbis's into it, and
+  `VorbisDecoder` leaves them as the packet has them. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
   joins, and `converted(toChannels:)` goes from a file's channels to
   another number of them by the speaker each is for.
 - **Resampling.** `resampled(to:quality:)` filters by a Blackman-windowed
@@ -3845,12 +3880,17 @@ busy machine, Sable's over .NET's; "before" is the same without these):
 changes and spread keys, none of them for what an adversary chooses (that is
 Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
 `update(_:)`, `reset()`, `hashBytes()` in its format's byte order, as .NET's
-`GetCurrentHash` writes it — with its result as a number, `value`, and a static
-`hash(_:)` of bytes at once; a copy goes on from where it was made.
+`GetCurrentHash` writes it, or `hashBytes(into:)` memory of the caller's — with
+its result as a number, `value`, and a static
+`hash(_:)` of bytes at once; a copy goes on from where it was made, in another
+task too. The protocol's static `hashBytes` takes bytes, a text or a reader, a
+task's too. A CRC or an Adler-32 goes on from a value that was kept
+(`init(continuing:)`), and those of two parts are joined into the whole's by
+`combined(with:count:)`, as zlib's `crc32_combine` does.
 
 | | | bytes |
 |:--|:--|:--|
-| `Crc32` | `.Ieee` (gzip, zip, PNG; the default) or `.Castagnoli` (CRC-32C) | little-endian |
+| `Crc32` | `.Ieee` (gzip, zip, PNG; the default), `.Castagnoli` (CRC-32C) or `.Bzip2` | little-endian, `.Bzip2` big-endian |
 | `Crc64` | `.Ecma182` (.NET's `Crc64`; the default), `.Nvme` or `.Xz` (CRC-64/XZ, the check of xz's files) | big-endian |
 | `Adler32` | zlib's | big-endian |
 | `XxHash32`, `XxHash64` | a seed | big-endian |
@@ -3865,7 +3905,7 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   Barrett reduction (two products more). Where the polynomial has CRC
   instructions (AArch64's CRC-32 and CRC-32C, SSE4.2's CRC-32C), they do the
   sixteen and what is short of sixty-four instead; tables eight bytes a step
-  do what is short of sixteen of the others.
+  do what is short of sixteen of the others, and all of bzip2's.
   Elsewhere, and under `SABLE_PORTABLE=1`, the same tables alone; the
   interpreter folds as the processor it runs on can, and code run while
   compiling as one that has none of these instructions (#2272).
@@ -3879,8 +3919,8 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   shorter chain than a vector's widening and horizontal sums.
 - **XXH3** accumulates eight 64-bit lanes as one `SIMD<U64, 8>`, 64 bytes a
   stripe: on NEON, four `umlal`s and an `ext` a stripe. A seed other than zero
-  makes a secret of 192 bytes for an input past 240 (allocated, where .NET
-  keeps it on the stack).
+  makes a secret of 192 bytes for an input past 240, in the frame for a hash
+  at once and kept by one given its bytes in parts.
 
 Against .NET 11's System.IO.Hashing 11.0 (`benchmarks/library/hashing`, Apple
 M1 Max): a megabyte is hashed in 0.50 (Adler-32) to 1.0 (XXH32, XXH64) of
@@ -3929,16 +3969,26 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   whole run of commands. The static dictionary, its transforms and its context
   tables are RFC 7932's, made into a source file by
   `tools/brotli-dictionary.py`, packed, and unpacked when first needed. The
-  encoder has qualities 0 to 11 over the zstd encoder's match finders (at 10
-  and 11 its parse of least bits, by zstd's costs rather than brotli's), and
-  codes of its own: a literal's chosen by the bytes before it, contexts alike
-  sharing one (from 5), by the best of up to four modes; a distance's by the
-  copy's length. A meta-block all of the byte before it is one copy, with
-  nothing looked for. It does not split meta-blocks into block types, and uses two
-  of the dictionary's transforms.
+  encoder has qualities 0 to 11 over the zstd encoder's match finders. From 5
+  on it also tries the last four distances at each place, and from 7 those near
+  the last two, which have codes with no more bits, for copies of three bytes
+  too: in records of numbers most are there. At 10 and 11 it finds the least
+  bits to each place by what brotli's own codes take, the dictionary's words
+  through any transform but those that leave out a word's start among the
+  choices; the costs of the first bytes are the better of two guesses. Its
+  codes are a literal's chosen by the bytes before it, contexts alike sharing
+  one (from 5), by the best of up to four modes; and a distance's by the copy's
+  length. A meta-block all of the byte before it is one copy, with nothing
+  looked for. It does not split meta-blocks into block types, and below 10 it
+  uses two of the dictionary's transforms.
 - **LZ4** has its frames (`Lz4`), what the `lz4` command writes, their blocks'
   and their content's checksums checked, and its blocks alone (`Lz4Block`),
-  which say nothing of their length; levels 1 to 12, and dictionaries.
+  which say nothing of their length; levels 1 to 12, and dictionaries. Each
+  level searches as `lz4`'s does (one look; chains, and up to three matches
+  that overlap weighed, from 3; the cheapest way through the bytes, from 10)
+  and its output is as small, within a few thousandths. Its
+  tables are as large as the bytes need, and a `Lz4BlockEncoder` keeps them
+  from one block to the next, uncleared, for many small ones.
 - **Snappy** has its raw format, a length and then the elements, which
   databases hold, and its framed one (`framed: true`, `.sz`), of checksummed
   chunks of 64 KiB. It has no levels.
@@ -3947,19 +3997,29 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
 - **LZMA** is `.lzma` or lzip's `.lz` (`LzmaFormat`), at levels 0 to 9; an
   archive's, with its properties kept beside it, is read by an `LzmaDecoder`.
 - **Xz** has the `xz` command's levels, 0 to 9, over LZMA2, with its checks
-  (`XzCheck`: CRC-32, CRC-64, SHA-256 or none) and filters (`XzFilter`: delta,
-  and the branch filters), and reads every stream of a file. Its encoder
-  compresses blocks at once where it is given `threads`. A decoder of either
-  holds the window a file asks for to a limit.
+  (`XzCheck`: CRC-32, CRC-64, SHA-256 or none; `XzDecoder.check` tells which a
+  stream has) and filters (`XzFilter`: delta, and the branch filters, IA-64's
+  and RISC-V's too), and reads every stream of a file. A filter of another ID
+  is `CompressionError.Unsupported`, as the file is not damaged. Its encoder
+  compresses blocks at once where it is given `threads`, and writes those
+  before it takes more.
+- **Lzw** and **RunLength** are what PDF and TIFF have, all at once: each says
+  where the data ended (`CompressionProgress.consumed`), and `packBits: true`
+  is TIFF's kind of run-length, with no end of its own.
 - A program that chooses the format as it runs goes through `Compression`:
   `compress`, `decompress`, `detect`, and `reader`, `writer`, `asyncReader`
   and `asyncWriter`, which give existentials (a writer is a
   `FinishableWriter`); `reader(detecting:)` takes the format the bytes begin
-  as. Its `CompressionLevel` is `Fastest`, `Default` or `Smallest`, as the
+  as, after zstd's and LZ4's skippable frames if it begins with those. Its
+  `CompressionLevel` is `Fastest`, `Default` or `Smallest`, as the
   formats' numbers differ.
 - A decoder says how much it consumed, exactly, so what follows a stream can
   be read; a gzip decoder reads every member. `DecompressionLimits` bound
-  the length and the ratio.
+  the length, the ratio, and the window that a stream of brotli, LZMA, xz or
+  zstd may ask for, 128 MiB unless told otherwise.
+- Every format is compressed and decompressed at once into an array or at a
+  `ByteBuffer`'s end, and says how long the result may be
+  (`maxCompressedLength`).
 - Their checksums, CRC-32, Adler-32 and XXH64, are Sable.IO.Hashing's (below),
   given the codecs' memory by address (`update(at:count:)`, `package`).
 
@@ -3978,9 +4038,24 @@ Apple M1 Max that was busy (the best of three runs; MB/s, and the ratio):
 
 Of the rest: zstd's levels 5 to 12 are at two thirds of its speed for the same
 ratios, 14 to 19 at about its own, within 1.5 % of its ratio; gzip 9 is 4.6 %
-smaller than .NET's and a third as fast; brotli 11 is 2.6 % (dickens) and
-6.5 % (xml) larger than the reference's, and slower. Dictionaries trained are
-as good as `zstd --train`'s.
+smaller than .NET's and a third as fast. Dictionaries trained are as good as
+`zstd --train`'s.
+
+Brotli's bytes beside those of the reference encoder, 1.2.0 (window 22):
+
+| | bytes | Sable 5 | reference 5 | Sable 9 | reference 9 | Sable 11 | reference 11 |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| a page of HTML | 431 | 243 | 221 | 243 | 224 | 183 | 171 |
+| Markdown | 8,000 | 3,522 | 3,547 | 3,507 | 3,538 | 3,114 | 3,095 |
+| Markdown | 486,081 | 165,340 | 170,285 | 162,271 | 164,505 | 151,923 | 150,818 |
+| Sable source | 1,736,381 | 363,918 | 368,967 | 350,087 | 349,172 | 320,229 | 311,882 |
+| a library's machine code | 2,000,000 | 369,242 | 365,129 | 355,665 | 360,564 | 334,198 | 326,774 |
+| rising numbers of 32 bits | 400,000 | 122,558 | 117,856 | 120,525 | 117,848 | 120,503 | 149,300 |
+| vertices (F32, F32, I32) | 240,000 | 88,023 | 90,998 | 79,635 | 88,563 | 78,846 | 74,598 |
+| a smooth RGB image | 300,000 | 258,712 | 240,154 | 250,626 | 232,999 | 208,408 | 176,292 |
+| indices of a mesh, 32 bits | 240,000 | 35,151 | 36,494 | 34,785 | 36,479 | 38,222 | 30,442 |
+
+Quality 11 takes as long as the reference's, 10 two thirds.
 
 ### Archives
 
@@ -4027,21 +4102,31 @@ as good as `zstd --train`'s.
   or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
   `Zip.update` keeps the fields of the entries it leaves alone, whichever
   program's they are, their internal attributes and the version they need,
-  but for Zip64's field, which it makes anew.
+  but for Zip64's field, which it makes anew. Its closure sees the entries
+  there are (`ZipChanges`) and puts in bytes, files, directories and links,
+  takes entries out, gives them other names with no bytes compressed again,
+  and has the archive's comment; where it throws, nothing is changed.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte, as it does all that its global headers say. Those give each entry
   after them the fields it has none of its own for (a time, a user); the rest
-  is the reader's, once (`globalAttributes`). What ustar has no room for is
-  written as pax's records, or as GNU tar's, as the format asks. Nothing is
-  said of owners as files are made.
+  is the reader's, once (`globalAttributes`). What no field is for is kept as
+  the bytes it is (`attributes`), a file's extended attributes too
+  (`extendedAttributes`), and is written again so. What ustar has no room for is
+  written as pax's records, or as GNU tar's, as the format asks. `Tar.create`
+  gives each entry the numbers of its file's owner and group, unless
+  `owners: false` leaves them out; nothing is done about owners as files are
+  extracted.
 - **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and
   written, and PKWARE's ZipCrypto, read only (`ZipEncryption`). AES's
   authentication code is checked over all of an entry's encrypted bytes, those
   its decompressor ends before too; AE-1's CRC is checked, AE-2's is none.
 - **7z** is read: LZMA, LZMA2, PPMd, deflate, Deflate64, bzip2 and stored, after the
-  branch filters (x86's BCJ and BCJ2, ARM's, ARM Thumb's, ARM64's, PowerPC's,
-  SPARC's) and delta, headers so too. An archive encrypted with a password is
-  refused (`IoError.Unsupported`), and 7z is not written.
+  branch filters (x86's BCJ and BCJ2, ARM's, ARM Thumb's, ARM64's, IA-64's,
+  PowerPC's, RISC-V's, SPARC's) and delta, headers so too. One encrypted with a
+  password (AES-256, the key made by 2^24 rounds of SHA-256 at most) is opened
+  with it, as its names may be encrypted too. Nothing but a checksum says that
+  it is right: what cannot be read is `.PermissionDenied` until something has
+  been, and then damaged. 7z is not written.
 - Not there: archives in parts, zip's PPMd and older methods, and zlib-wrapped or
   brotli tars known by their bytes.
 
@@ -4289,8 +4374,9 @@ nothing an iteration, and a V-cycle allocates nothing. On several, what each
 loop that is shared out needs is allocated: an object for each run of rows
 handed out (at a `grain` of 0 at most four a thread and four more) and about
 eight besides, all small and given back as the loop ends. A
-conjugate-gradient iteration has one such loop, its product; a color of a
-multicolor sweep also makes its new values apart before it stores them.
+conjugate-gradient iteration has one such loop, its product, and a multicolor
+sweep one for each color, whose threads store the new values where the
+solution is.
 
 The direct factorizations keep the analysis of a pattern apart from the
 arithmetic, so that one pattern is factored many times. `SparseCholesky` is
@@ -4801,13 +4887,30 @@ as `ColorSupport` says (NO_COLOR, CLICOLOR_FORCE, TERM, COLORTERM), the rest
 where it is a terminal, whatever CLICOLOR_FORCE says. Windows' console
 is asked to read them (virtual terminal processing) and to send keys as a
 terminal does (virtual terminal input); its keys are read as events, UTF-16
-made UTF-8. `KeyEvent.decode` reads what terminals send, xterm's, the Linux
-console's and the kitty protocol's.
+made UTF-8. `KeyEvent.decode` reads what terminals send: xterm's sequences, its
+`modifyOtherKeys` (`ESC[27;5;13~`), the Linux console's, and the kitty
+protocol's `CSI u`. Of that protocol, the keypad's keys are the digits, signs
+and keys they type, F13 to F35 are `.Function`, a key that has no `Key` (Caps
+Lock, a media key, a modifier alone) is `.Unrecognized`, the second number of
+`97:65` is the character with Shift held, and the `:2` and `:3` of a key that
+comes again or is let go are the event's `kind`. `KeyEvent.parse` reads what
+`description()` writes, for the bindings of a settings file.
 
 - **A line that is not shown** as it is typed, a password's or a token's, is
   `Console.readLine(echo: false)`: raw mode for as long as it is read, with
   Backspace, Ctrl+U and Ctrl+D as a terminal has them, and Ctrl+C still the
   program's interrupt. From a file or a pipe it is `readLine()`.
+- **A task that waits for a key or a line** (`Console.nextKey`, `keyEvents`,
+  `nextLine`) is suspended, its worker free, until the runtime's event for the
+  wait is told (`sable_input_watch`): by a thread of the wait's own, in `poll`
+  beside a pipe that ends it on macOS and Linux, and on Windows in
+  `WaitForMultipleObjects` for a key and in the read itself for a line, which
+  `CancelSynchronousIo` ends for a pipe and a control character for a console:
+  the console goes on with a read that was canceled, and gives its line to
+  nobody. No thread is started for what is there already.
+  A task canceled ends its wait; what was read of a line stays in the runtime's
+  buffer for the next one, `readLine` or `nextLine`. `readKey` and `readLine`
+  hold the thread that calls them, for a program with no tasks.
 - **Raw mode** leaves output as it was (a line feed still starts a line) and
   the interrupt's keys signals unless asked for as keys.
 - **Undone however the program ends.** The runtime notes the mode it found,
@@ -5415,8 +5518,13 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   Windows opens `\\.\COMn` overlapped, sets its DCB, and has a read return as
   soon as a byte has come (ReadIntervalTimeout and the multiplier MAXDWORD);
   like a pipe, a source reads and another writes. A read's limit is
-  `withTimeout`. The ports are /dev's tty and cu devices on macOS, the ttys
-  of Linux that have a device, and the registry's SERIALCOMM on Windows.
+  `withTimeout`. The ports (`available()`) are /dev's tty and cu devices on
+  macOS, the ttys of Linux that have a device, and the registry's SERIALCOMM on
+  Windows, each with the USB device it is: on Linux from the files of the first
+  directory above the port's that has an `idVendor`, on macOS from IOKit's
+  properties and on Windows from SetupAPI and the device's identifier
+  (`USB\VID_2341&PID_0043\…`), both libraries found as they are first asked.
+  `SABLE_SYSFS` names a tree that is read in place of /sys, for tests.
   Tests use a pseudo-terminal, which has no control lines.
 
 ### Transactions
@@ -6576,7 +6684,8 @@ What `Sable.Net` has besides (#226):
   is read. The wait is `Task.limited`: `.TimedOut` is a reply, not a throw.
 - *RawSocket* is SOCK_RAW (or the ICMP datagram socket): what an IPv4 one
   receives begins with the IP header, an IPv6 one's never; IP_HDRINCL sends
-  one's own, its length and offset turned to the host's order on macOS.
+  one's own, its length and offset turned to the host's order on macOS, and
+  a received one's turned back from it.
   IcmpMessage, Ipv4Header, Ipv6Header and InternetChecksum (RFC 1071, and
   ICMPv6's pseudo-header) build and read what goes over it.
 - *NetworkChange* is told that something changed by a routing socket (macOS),
@@ -7709,9 +7818,12 @@ table is indexed by a secret anywhere.
 - **Key formats.** `PublicKey` and `PrivateKey` are keys of any algorithm, and
   `AsymmetricPublicKey`'s and `AsymmetricPrivateKey`'s conformers those of
   one. DER is read by its own rules alone. Encrypted PKCS #8 is PBES2's
-  (PBKDF2 and AES) when written, and when read PBES2 with Triple DES and
-  PKCS #12's own schemes too, deciphered by `LegacyCiphers`, with a limit
-  on the iterations a file may ask for. Curves by their parameters are not
+  (PBKDF2, or scrypt by `PasswordEncryption(scrypt:)`, and AES) when written,
+  and when read PBES2 with Triple DES and PKCS #12's own schemes too,
+  deciphered by `LegacyCiphers`, with a limit on the iterations a file may
+  ask for, which bounds scrypt's work and memory too. PBKDF2 of HMAC-SHA-224
+  or HMAC-SHA-512/256, which OpenSSL writes only when told to, is not read,
+  as the library has neither hash. Curves by their parameters are not
   read, nor RSA keys without their primes, with ones that are none (Miller and
   Rabin's test of sixteen bases as a key is read, a few milliseconds of 2048
   bits), or with a private exponent not under the modulus. An RSA key of three to five primes
@@ -7730,10 +7842,17 @@ table is indexed by a secret anywhere.
   each mebibyte and in a child after a fork (pthread_atfork, and a page
   MADV_WIPEONFORK wipes). Without AES in the processor, getrandom each time
   (again on EINTR). When the system's source fails the program traps.
+- **`isValid` answers, `verify` throws.** A check whose wrong input is an
+  ordinary answer gives a Bool and is called `isValid`: of a code, a
+  signature, a password (`PasswordHash`). One that throws when what it
+  checks is wrong is called `verify`, and gives nothing or what it found: of
+  a certificate, a CMS message, a JWS, a COSE one.
 - **Verifying** a code (`isValid` of `Hmac` and the KMACs) takes the bytes,
   what was given to `update` so far, or a reader's bytes to its end, where
   the task may suspend; `.NET`'s `...AndReset` is a copy kept of the value.
-- **Passwords.** Argon2id fills its lanes one after another. Verifying reads
+- **Passwords.** Argon2id fills its lanes one after another, and takes a
+  secret kept apart from the hashes (a pepper, `hash(password:secret:)`),
+  which the text does not say; scrypt and PBKDF2 refuse one. Checking reads
   a PHC string strictly — one spelling of each number, the parameters in
   their order, a salt of at least 8 bytes and a hash of at least 16 — and
   refuses one that asks for more memory or work than the caller's limits.
@@ -7872,8 +7991,8 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   the store says why (`TrustStore.whyEmpty`), and so does what a verifier
   then throws (`CertificateError.NoRoots`, in a TLS client's error);
   `TrustStore.parse(contentsOf:)` throws it for a file of one's own.
-- **The system's other stores** (`TrustStore.system(_:)`, read, never
-  changed): Personal, Intermediate, Root and Distrusted are Windows' MY, CA,
+- **The system's other stores** (`SystemCertificateStore.certificates()`,
+  read, never changed, and no `TrustStore`, which trusts what is in it): Personal, Intermediate, Root and Distrusted are Windows' MY, CA,
   ROOT and Disallowed, and on macOS the keychains' identities, every
   certificate of the keychains, the anchors, and what the trust settings
   distrust
@@ -7970,6 +8089,11 @@ purposes over the same `KeyRing`.
   derived by HKDF-SHA256 from the ring's key, the salt and a SHA-256 of the
   purposes (each length-prefixed), the first 36 bytes its associated data.
   A key of its own for each payload keeps a key's nonces from ever meeting.
+- **Protecting anew.** `open` gives with the plaintext the key it was under,
+  whether that is no longer the default (`needsProtecting`) and, of a
+  time-limited one, when it expires (`Unprotected`). It opens what was under
+  a revoked key only with `allowRevoked`: data that nobody else can have
+  written, to be protected anew, as who has that key can forge any payload.
 - **The ring** makes its keys as needed: one active now where none is, and
   the default's successor once the default is within `renewalWindow` (two
   days) of its expiration, active from that expiration, so that every
@@ -7977,7 +8101,10 @@ purposes over the same `KeyRing`.
   unprotects for as long as it is in the ring and not revoked. Revocations
   (`revoke`, `revokeAll(createdBefore:)`) are documents too; a key names
   those of all it was made after whose instant is ahead of its maker's clock,
-  which do not revoke it. The ring reads
+  which do not revoke it; a key says when and why it was revoked
+  (`DataProtectionKey.revocation`). `removeKeys(expiredBefore:)` takes expired
+  keys out of the repository, each before the revocations that name it, and
+  none that has not expired. The ring reads
   its repository again after `refreshInterval` (a day) and when a
   payload names a key it does not have. Its time is a `Clock`'s, a
   `TestClock` in tests.

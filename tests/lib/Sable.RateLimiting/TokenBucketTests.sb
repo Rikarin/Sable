@@ -103,3 +103,27 @@ fn aBucketOfEveryIntFillsByOne() async {
     await clock.advance(by: .hours(1))
     expect(limiter.tryAcquire().isAcquired)
 }
+
+// A period that never ends, and one whose second end is past all a Duration
+// has: what is longer than can be said is the longest that can.
+@test(arguments: [Duration.max, .days(100_000)])
+fn aRefillPastAllTimeIsAtItsEnd(_ period: Duration) async {
+    let clock = TestClock()
+    let bucket = TokenBucketRateLimiter(tokenLimit: 2, tokensPerPeriod: 1, replenishmentPeriod: period, queueLimit: 4, clock: clock)
+    let fixed = FixedWindowRateLimiter(permitLimit: 2, window: period, queueLimit: 4, clock: clock)
+    let sliding = SlidingWindowRateLimiter(permitLimit: 2, window: period, segmentsPerWindow: 2, queueLimit: 4, clock: clock)
+    // The window in two halves ends with the second of them.
+    let half = period / 2 * 2
+    for (limiter, first, second) in [(bucket, period, .max), (fixed, period, .max), (sliding, half, .max)] as (any RateLimiter, Duration, Duration)[] {
+        expect(limiter.tryAcquire(permits: 2).isAcquired)
+        assertEqual(limiter.tryAcquire(permits: 1).retryAfter, first)
+        // Two of them wait, and the next is for after the second refill.
+        let source = CancellationTokenSource()
+        let waiting = Task.spawn { try? await limiter.acquire(permits: 2, cancellation: source.token) }
+        await Task.settle()
+        assertEqual(limiter.statistics.queuedPermits, 2)
+        assertEqual(limiter.tryAcquire(permits: 2).retryAfter, second)
+        source.cancel()
+        _ = await waiting.value
+    }
+}

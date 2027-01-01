@@ -1,0 +1,110 @@
+module Sable.IO.Archives
+
+import Sable.IO
+
+/// What a tar archive's readers find in it. It reads nothing itself: it says
+/// which bytes it wants next, and is given them.
+struct TarParser {
+    var records: TarRecords = TarRecords()
+
+    /// How much of the last entry is left, and of what pads it.
+    var left: Int = 0
+    var padding: Int = 0
+
+    /// What comes after them.
+    var part: TarPart = .Header
+
+    /// What is wanted next; none at the archive's end.
+    fn wanted() -> TarWanted? {
+        if left > 0 || padding > 0 {
+            return .Skipped(count: TarRecords.rest(left, padding))
+        }
+
+        return match part {
+            case .Header | .Zeros       => .Taken(count: TarHeader.size)
+            case .Records(_, let count) => .Taken(count: count)
+            case .End                   => none
+        }
+    }
+
+    /// So many bytes of the last entry, or of what pads it, were read.
+    mutating fn read(_ count: Int) {
+        let ofEntry = count < left ? count : left
+        left -= ofEntry
+        padding -= count - ofEntry
+    }
+
+    /// The bytes wanted, or how many of them there were before the end: the
+    /// entry they are the header of, if they are one's.
+    mutating fn take(_ bytes: U8[], _ got: Int) throws(IoError) -> TarEntry? {
+        let taken = part
+        part = .Header
+        match taken {
+            case .Records(let flag, let count) => {
+                if got < count {
+                    throw .UnexpectedEof
+                }
+
+                padding = TarRecords.padding(count)
+                try records.read(bytes, flag)
+                return none
+            }
+            case .Header => { }
+            case _ => {
+                // What is after the two blocks of zeros is none of it.
+                part = .End
+            }
+        }
+
+        if got > 0 && got < TarHeader.size {
+            throw .UnexpectedEof
+        }
+
+        if got == 0 || part == .End {
+            part = .End
+            return none
+        }
+
+        if TarHeader.isZero(bytes) {
+            part = .Zeros
+            return none
+        }
+
+        var entry = try TarHeader.read(bytes)
+        if case .Other(let flag) = entry.kind, flag == 0x78 || flag == 0x67 || flag == 0x4C || flag == 0x4B {
+            if entry.size > TarRecords.most {
+                throw TarHeader.corrupt("a header of more than a megabyte")
+            }
+
+            part = .Records(flag: flag, count: entry.size)
+            return none
+        }
+
+        try records.apply(to: &entry)
+        if TarHeader.hasBytes(entry.kind) {
+            left = entry.size
+            padding = TarRecords.padding(entry.size)
+        } else {
+            entry.size = 0
+        }
+
+        return entry
+    }
+}
+
+/// What a tar archive's reader is to do: pass over so many bytes, or read them,
+/// fewer only where there are no more.
+union TarWanted {
+    Skipped(count: Int)
+    Taken(count: Int)
+}
+
+/// What is next in a tar archive: a header; what one of records, or of a long
+/// name, has, by its flag; the second block of zeros; or nothing.
+@derive(Equatable)
+union TarPart {
+    Header
+    Records(flag: U8, count: Int)
+    Zeros
+    End
+}

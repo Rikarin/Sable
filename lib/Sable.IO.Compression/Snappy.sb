@@ -36,13 +36,27 @@ public struct Snappy {
         precondition(source.count <= 0xFFFF_FFFF, "\(source.count) bytes, more than Snappy holds")
         output.writeVarUInt(U64(source.count))
         let matcher = SnappyMatcher()
-        let input = Block(count: source.count + 64)
-        let room = Block(count: snappyBound(source.count) + 64)
-        unsafe {
-            NativeMemory.copy(from: source, to: RawPtr(address: input.address))
-            clearAfter(input.address &+ source.count)
-            let end = matcher.compress(from: input.address, to: input.address &+ source.count, into: room.address)
-            output.write(from: RawPtr(address: room.address), byteCount: end &- room.address)
+        // A fragment at a time, which share nothing: copied, as the matcher reads
+        // a little past the end.
+        let first = source.count.min(other: SnappyMatcher.fragment)
+        let input = Block(count: first + 64)
+        let room = Block(count: snappyBound(first) + 64)
+        var at = 0
+        while at < source.count {
+            let count = (source.count - at).min(other: SnappyMatcher.fragment)
+            unsafe {
+                NativeMemory.copy(from: source[at..<at + count], to: RawPtr(address: input.address))
+                clearAfter(input.address &+ count)
+                let made = matcher.compress(from: input.address, to: input.address &+ count, into: room.address) &- room.address
+                if at == 0 && source.count > count {
+                    // As much as if the others get as small as the first.
+                    output.reserveCapacity(output.count + (source.count / count + 1) * (made + made / 64))
+                }
+
+                output.write(from: RawPtr(address: room.address), byteCount: made)
+            }
+
+            at += count
         }
 
         return output.count - before

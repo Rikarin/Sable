@@ -24,23 +24,8 @@ public struct Lz4Block {
     /// The bytes compressed at the buffer's end: to how many.
     @discardable
     public static fn compress(_ source: U8[:], into output: inout ByteBuffer, level: Int = 1, acceleration: Int = 1, dictionary: U8[:] = []) -> Int {
-        let matcher = Lz4Matcher(level: level, acceleration: acceleration)
-        let known = dictionary.count < 65536 ? dictionary.count : 65536
-        let input = Block(count: known + source.count + 64)
-        let room = Block(count: lz4Bound(source.count) + 64)
-        var written = 0
-        unsafe {
-            let start = input.address &+ known
-            NativeMemory.copy(from: dictionary[dictionary.count - known...], to: RawPtr(address: input.address))
-            NativeMemory.copy(from: source, to: RawPtr(address: start))
-            clearAfter(start &+ source.count)
-            matcher.prime(from: input.address, to: start, base: input.address)
-
-            written = matcher.compress(from: start, to: start &+ source.count, low: input.address, base: input.address, into: room.address)
-            output.write(from: RawPtr(address: room.address), byteCount: written)
-        }
-
-        return written
+        return Lz4BlockEncoder(level: level, acceleration: acceleration, count: source.count + dictionary.count)
+            .compress(source, into: &output, dictionary: dictionary)
     }
 
     /// A block decompressed, to no more than so many bytes, matching the last
@@ -81,5 +66,82 @@ public struct Lz4Block {
     /// The most bytes so many can be compressed to.
     public static fn maxCompressedLength(_ count: Int) -> Int {
         return lz4Bound(count)
+    }
+}
+
+/// What compresses LZ4 blocks one after another, each alone, as
+/// `Lz4Block.compress` does and to the same bytes, in memory that it keeps
+/// from one to the next and does not clear: for many small ones, such as
+/// messages, which cost little but that memory. It grows to what the largest
+/// needs, somewhat more than twice its bytes and up to 256 KiB.
+///
+/// ```sable
+/// import Sable.Text
+///
+/// let encoder = Lz4BlockEncoder()
+/// var packed = ByteBuffer()
+/// for message in ["so so so so so so so so so", "and and and and and and and"] {
+///     let count = encoder.compress(message.utf8Bytes(), into: &packed)
+///     assert(packed.bytes[(packed.count - count)...] == Lz4Block.compress(message.utf8Bytes()))
+/// }
+/// ```
+public final class Lz4BlockEncoder {
+    let matcher: Lz4Matcher
+    var input: Block
+    var room: Block
+
+    /// The place the next block begins at: past the last one by more than a
+    /// match may reach, so that nothing remembered of it is a match.
+    var place: Int
+
+    /// At a level from 1 to 12, the smallest; at levels 1 and 2, faster and
+    /// larger the higher the acceleration.
+    public convenience init(level: Int = 1, acceleration: Int = 1) {
+        self.init(level: level, acceleration: acceleration, count: 0)
+    }
+
+    /// With room for so many bytes, a dictionary's among them.
+    init(level: Int, acceleration: Int, count: Int) {
+        matcher = Lz4Matcher(level: level, acceleration: acceleration, count: count)
+        input = Block(count: 64)
+        room = input
+        place = 0
+    }
+
+    /// The bytes compressed to a block at the buffer's end, to how many;
+    /// matching the last 64 KiB of the dictionary too.
+    @discardable
+    public fn compress(_ source: U8[:], into output: inout ByteBuffer, dictionary: U8[:] = []) -> Int {
+        let known = dictionary.count < 65536 ? dictionary.count : 65536
+        let count = known + source.count
+        matcher.fit(count)
+        if input.count < count + 64 {
+            input = Block(count: count + 64)
+        }
+
+        if room.count < lz4Bound(source.count) + 64 || room === input {
+            room = Block(count: lz4Bound(source.count) + 64)
+        }
+
+        // A table holds 32 bits of a place.
+        if place > 1 << 30 {
+            matcher.reset()
+            place = 0
+        }
+
+        var written = 0
+        unsafe {
+            let start = input.address &+ known
+            NativeMemory.copy(from: dictionary[dictionary.count - known...], to: RawPtr(address: input.address))
+            NativeMemory.copy(from: source, to: RawPtr(address: start))
+            clearAfter(start &+ source.count)
+            let base = input.address &- place
+            matcher.prime(from: input.address, to: start, base: base)
+            written = matcher.compress(from: start, to: start &+ source.count, low: input.address, base: base, into: room.address)
+            output.write(from: RawPtr(address: room.address), byteCount: written)
+        }
+
+        place += count + 65536
+        return written
     }
 }

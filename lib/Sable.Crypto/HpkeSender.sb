@@ -1,0 +1,92 @@
+module Sable.Crypto
+
+/// Bytes encrypted to someone's public key, whoever sends them: hybrid
+/// public key encryption (RFC 9180), to a key of X25519, P-256, P-384 or
+/// P-521, or of X-Wing, which holds against a quantum computer too. It makes
+/// a secret for the recipient alone, and the messages' keys of it: each
+/// message is opened in its turn, and none can be changed, dropped or put in
+/// another's place unnoticed. Nothing says who the sender is, unless a
+/// pre-shared key does.
+///
+/// The recipient makes an `HpkeRecipient` of its private key, the
+/// `encapsulatedKey`, which is no secret and sent before the messages, and
+/// the same info, cipher and hash.
+///
+/// ```sable
+/// import Sable.Text
+///
+/// let key = X25519PrivateKey.generate().anyKey
+/// let info = "example.com backups v1".utf8Bytes()
+/// var sender = try! HpkeSender(to: key.publicKey, info: info)
+/// let first = try! sender.seal("a message".utf8Bytes())
+/// let second = try! sender.seal("another".utf8Bytes(), associatedData: [2])
+///
+/// var recipient = try! HpkeRecipient(key: key, encapsulatedKey: sender.encapsulatedKey, info: info)
+/// assert(try! recipient.open(first) == "a message".utf8Bytes())
+/// assert(try! recipient.open(second, associatedData: [2]) == "another".utf8Bytes())
+/// ```
+///
+/// It cannot be copied: two that seal would use one nonce twice.
+@noncopy
+public struct HpkeSender: Sendable {
+    var context: HpkeContext
+
+    /// What the recipient needs beside the messages: the encapsulated key,
+    /// as RFC 9180 writes it (`enc`).
+    public let encapsulatedKey: U8[]
+
+    /// A sender to a key of X25519, P-256, P-384 or P-521; another is an
+    /// `InvalidKey` error. The info says what the messages are for, and is
+    /// not sent. The hash makes the keys, and is the one of the key's own
+    /// size unless another is given: SHA-384 for P-384, SHA-512 for P-521
+    /// and SHA-256 for the others.
+    public init(to recipient: PublicKey, info: U8[:], cipher: HpkeCipher = .Aes256Gcm, hash: HashAlgorithm? = none, preSharedKey: HpkePreSharedKey? = none) throws(CryptoError) {
+        let kem = try HpkeKem(recipient)
+        let ephemeral: PrivateKey = match recipient {
+            case .X25519(_) => .X25519(.generate())
+            case .P256(_)   => .P256(.generate())
+            case .P384(_)   => .P384(.generate())
+            default         => .P521(.generate())
+        }
+
+        encapsulatedKey = HpkeKem.bytes(ephemeral.publicKey)
+        let secret = try kem.secret(ephemeral, recipient, encapsulated: encapsulatedKey, recipient: HpkeKem.bytes(recipient))
+        context = try HpkeContext(secret, kem, hash, cipher, info: info, preSharedKey)
+    }
+
+    /// A sender to a key of X-Wing.
+    ///
+    /// ```sable
+    /// let key = XWingPrivateKey.generate()
+    /// var sender = try! HpkeSender(to: key.publicKey, info: [], cipher: .ChaCha20Poly1305)
+    /// let sealed = try! sender.seal([1, 2, 3])
+    /// var recipient = try! HpkeRecipient(key: key, encapsulatedKey: sender.encapsulatedKey, info: [], cipher: .ChaCha20Poly1305)
+    /// assert(try! recipient.open(sealed) == [1, 2, 3])
+    /// ```
+    public init(to recipient: XWingPublicKey, info: U8[:], cipher: HpkeCipher = .Aes256Gcm, hash: HashAlgorithm? = none, preSharedKey: HpkePreSharedKey? = none) throws(CryptoError) {
+        let (secret, ciphertext) = recipient.encapsulate()
+        encapsulatedKey = ciphertext
+        context = try HpkeContext(secret, .xWing, hash, cipher, info: info, preSharedKey)
+    }
+
+    /// The next message: the ciphertext, and its tag of 16 bytes after it.
+    /// The associated data is not in it, and the recipient must have the
+    /// same.
+    public mutating fn seal(_ plaintext: U8[:], associatedData: U8[:] = []) throws(CryptoError) -> U8[] {
+        return try context.seal(plaintext, associatedData)
+    }
+
+    /// A secret of so many bytes for another use, which the context names:
+    /// the recipient's `exportSecret` gives the same. At most 255 of the
+    /// hash's digests' bytes.
+    ///
+    /// ```sable
+    /// let key = X25519PrivateKey.generate().anyKey
+    /// let sender = try! HpkeSender(to: key.publicKey, info: [])
+    /// let recipient = try! HpkeRecipient(key: key, encapsulatedKey: sender.encapsulatedKey, info: [])
+    /// assert(try! sender.exportSecret(context: [1], byteCount: 32) == recipient.exportSecret(context: [1], byteCount: 32))
+    /// ```
+    public fn exportSecret(context use: U8[:], byteCount: Int) throws(CryptoError) -> SymmetricKey {
+        return try context.exportSecret(use, byteCount)
+    }
+}

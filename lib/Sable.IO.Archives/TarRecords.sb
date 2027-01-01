@@ -11,8 +11,8 @@ struct TarRecords {
     /// of all after it. Of all, those that a field of an entry is for are
     /// apart, no more than there are such fields; and whether there is one of
     /// a sparse file.
-    var own: [String: String] = [:]
-    var all: [String: String] = [:]
+    var own: TarSaid = TarSaid()
+    var all: [String: U8[]] = [:]
     var allFields: [String: String] = [:]
     var isSparse = false
     var longName: String? = none
@@ -42,10 +42,14 @@ struct TarRecords {
                 try TarRecords.parse(bytes, into: &own)
             }
             case 0x67 => {
-                var said: [String: String] = [:]
+                var said = TarSaid()
                 try TarRecords.parse(bytes, into: &said)
-                for (key, value) in said {
+                for (key, value) in said.fields {
                     try self.keep(key, value)
+                }
+
+                for (key, value) in said.others {
+                    self.keep(key, value)
                 }
 
                 if allBytes > TarRecords.most {
@@ -57,33 +61,38 @@ struct TarRecords {
         }
     }
 
-    /// A record of all the entries that come, kept once for all of them: a
-    /// field's as short as it can be written, as it is read for each.
-    mutating fn keep(_ key: String, _ value: String) throws(IoError) {
+    /// A record of all the entries that come, which is for no field of theirs,
+    /// kept once for all of them.
+    mutating fn keep(_ key: String, _ value: U8[]) {
         if key.hasPrefix("GNU.sparse.") {
             isSparse = true
             return
         }
 
         if value.isEmpty {
-            // What was said of all so far is taken back: a field's that the
-            // headers have themselves, too.
-            if TarRecords.isField(key) {
-                allFields[key] = ""
-            } else if let last = all.remove(key) {
-                allBytes -= key.utf8Count + last.utf8Count
+            // What was said of all so far is taken back.
+            if let last = all.remove(key) {
+                allBytes -= key.utf8Count + last.count
             }
 
             return
         }
 
-        var read = TarEntry("")
-        if !(try TarRecords.set(key, value, on: &read)) {
-            allBytes += value.utf8Count - (all[key]?.utf8Count ?? -key.utf8Count)
-            all[key] = value
+        allBytes += value.count - (all[key]?.count ?? -key.utf8Count)
+        all[key] = value
+    }
+
+    /// A field's record of all the entries that come, kept as short as it can
+    /// be written, as it is read for each. One of nothing takes back what the
+    /// headers have themselves, too.
+    mutating fn keep(_ key: String, _ value: String) throws(IoError) {
+        if value.isEmpty {
+            allFields[key] = ""
             return
         }
 
+        var read = TarEntry("")
+        try TarRecords.set(key, value, on: &read)
         let short = match key {
             case "uid"   => "\(read.userId)"
             case "gid"   => "\(read.groupId)"
@@ -101,7 +110,7 @@ struct TarRecords {
 
     /// The records in a pax header: each its length in decimal, a space, a
     /// keyword, "=", a value, and a line's end.
-    static fn parse(_ bytes: U8[], into records: inout [String: String]) throws(IoError) {
+    static fn parse(_ bytes: U8[], into said: inout TarSaid) throws(IoError) {
         var at = 0
         while at < bytes.count {
             // What pads them is zeros.
@@ -131,7 +140,14 @@ struct TarRecords {
                 throw TarHeader.corrupt("a pax record is none")
             }
 
-            records[.fromUtf8Lossy(bytes[keyStart..<equals])] = .fromUtf8Lossy(bytes[(equals + 1)..<(end - 1)])
+            let key = String.fromUtf8Lossy(bytes[keyStart..<equals])
+            let value = bytes[(equals + 1)..<(end - 1)]
+            if TarRecords.isField(key) {
+                said.fields[key] = .fromUtf8Lossy(value)
+            } else {
+                said.others[key] = value.toArray()
+            }
+
             at = end
         }
     }
@@ -191,7 +207,7 @@ struct TarRecords {
     /// What was said of the entry that comes next put in it, and forgotten.
     mutating fn apply(to entry: inout TarEntry) throws(IoError) {
         let said = own
-        own = [:]
+        own = TarSaid()
         ownBytes = 0
         if let name = longName {
             entry.name = name
@@ -204,22 +220,21 @@ struct TarRecords {
         }
 
         // What the entry's own headers say, for a record that says nothing.
-        let name = said.isEmpty && allFields.isEmpty ? "" : entry.name
+        let name = said.fields.isEmpty && allFields.isEmpty ? "" : entry.name
         let size = entry.size
         for (key, value) in allFields {
-            if value.isEmpty {
-                _ = TarRecords.takeBack(key, from: &entry, name: name, size: size)
-            } else {
-                _ = try TarRecords.set(key, value, on: &entry)
-            }
+            try TarRecords.set(key, value, on: &entry, name: name, size: size)
+        }
+
+        for (key, value) in said.fields {
+            try TarRecords.set(key, value, on: &entry, name: name, size: size)
         }
 
         var isOfSparse = isSparse
-        for (key, value) in said {
-            isOfSparse = isOfSparse || key.hasPrefix("GNU.sparse.")
-            let isField = value.isEmpty ? TarRecords.takeBack(key, from: &entry, name: name, size: size) : try TarRecords.set(key, value, on: &entry)
-            if !isField {
-                entry.attributes[key] = value
+        if !said.others.isEmpty {
+            entry.attributes = said.others
+            for (key, _) in said.others {
+                isOfSparse = isOfSparse || key.hasPrefix("GNU.sparse.")
             }
         }
 
@@ -240,61 +255,52 @@ struct TarRecords {
         }
     }
 
-    /// The entry's field that a record is for as if nothing had been said of
-    /// it, by its header or by a record of all: what a record of no value asks
-    /// for (POSIX.1-2017, pax, "pax Extended Header"). The name and the size,
-    /// which an entry cannot be without, are its header's. False where there
-    /// is no field for it.
-    static fn takeBack(_ key: String, from entry: inout TarEntry, name: String, size: Int) -> Bool {
+    /// A record's value in the entry's field it is for. One of nothing makes
+    /// the field as if nothing had been said of it, by its header or by a
+    /// record of all (POSIX.1-2017, pax, "pax Extended Header"); the name and
+    /// the size, which an entry cannot be without, are its header's.
+    static fn set(_ key: String, _ value: String, on entry: inout TarEntry, name: String = "", size: Int = 0) throws(IoError) {
+        let isSaid = !value.isEmpty
         match key {
-            case "path"     => { entry.name = name }
-            case "linkpath" => { entry.linkTarget = "" }
-            case "uname"    => { entry.userName = "" }
-            case "gname"    => { entry.groupName = "" }
-            case "uid"      => { entry.userId = 0 }
-            case "gid"      => { entry.groupId = 0 }
-            case "mtime"    => { entry.modified = .unixEpoch }
-            case "size"     => { entry.size = size }
-            case _          => { return false }
-        }
-
-        return true
-    }
-
-    /// A record's value in the entry's field it is for: false where there is
-    /// none, and it is an attribute.
-    static fn set(_ key: String, _ value: String, on entry: inout TarEntry) throws(IoError) -> Bool {
-        match key {
-            case "path"     => { entry.name = value }
+            case "path"     => { entry.name = isSaid ? value : name }
             case "linkpath" => { entry.linkTarget = value }
             case "uname"    => { entry.userName = value }
             case "gname"    => { entry.groupName = value }
-            case "uid"      => { entry.userId = try TarRecords.decimal(value) }
-            case "gid"      => { entry.groupId = try TarRecords.decimal(value) }
-            case "mtime"    => { entry.modified = try TarRecords.time(value) }
-            case "size" => {
-                entry.size = try TarRecords.decimal(value)
+            case "uid"      => { entry.userId = isSaid ? try TarRecords.decimal(value) : 0 }
+            case "gid"      => { entry.groupId = isSaid ? try TarRecords.decimal(value) : 0 }
+            case "mtime"    => { entry.modified = isSaid ? try TarRecords.time(value) : .unixEpoch }
+            case _ => {
+                entry.size = isSaid ? try TarRecords.decimal(value) : size
                 if entry.size < 0 {
                     throw TarHeader.corrupt("an entry of less than no bytes")
                 }
             }
-            case _ => { return false }
         }
-
-        return true
     }
 
     // ---- Written ---------------------------------------------------------------
 
     /// A pax record, whose length has its own digits in it.
     static fn add(_ key: String, _ value: String, to bytes: inout U8[]) {
-        let rest = key.utf8Count + value.utf8Count + 3
+        bytes.append(utf8: "\(TarRecords.length(key, value.utf8Count)) \(key)=\(value)\n")
+    }
+
+    /// One whose value is any bytes.
+    static fn add(_ key: String, _ value: U8[], to bytes: inout U8[]) {
+        bytes.append(utf8: "\(TarRecords.length(key, value.count)) \(key)=")
+        bytes.append(contentsOf: value)
+        bytes.append(0x0A)
+    }
+
+    /// How long a record is, of the keyword and a value of so many bytes.
+    static fn length(_ key: String, _ count: Int) -> Int {
+        let rest = key.utf8Count + count + 3
         var length = rest + 1
         while "\(length)".utf8Count + rest != length {
             length = "\(length)".utf8Count + rest
         }
 
-        bytes.append(utf8: "\(length) \(key)=\(value)\n")
+        return length
     }
 
     /// A name in two, where it fits ustar's fields so: at a "/", at most 155
@@ -463,4 +469,11 @@ struct TarRecords {
     static fn rest(_ left: Int, _ padding: Int) -> Int {
         return left > Int.max - padding ? .max : left + padding
     }
+}
+
+/// What a pax header says, by the keyword: of an entry's fields, text; and
+/// whatever else, as it is there.
+struct TarSaid {
+    var fields: [String: String] = [:]
+    var others: [String: U8[]] = [:]
 }

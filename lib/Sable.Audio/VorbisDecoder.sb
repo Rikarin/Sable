@@ -11,6 +11,12 @@ import Sable.Text
 /// 1, and samples may pass it: clamp them before they are made integers
 /// (`AudioBuffer.toSamples(bitsPerSample:)` does).
 ///
+/// Vorbis's order is not `AudioBuffer`'s, which OggVorbisFile gives, for
+/// three channels (left, center, right), five (left, center, right, back
+/// left, back right), six (those five, then LFE), seven (left, center,
+/// right, side left, side right, back center, LFE) and eight (left, center,
+/// right, side left, side right, back left, back right, LFE).
+///
 /// The first audio packet only primes the decoder; each one after gives
 /// a quarter of the previous block and a quarter of its own. OggVorbisFile
 /// reads the packets from a file and cuts the ends by granule position.
@@ -33,10 +39,13 @@ public struct VorbisDecoder {
     /// How many channels each frame has, from 1 to 255.
     public let channels: Int
 
-    /// The encoder's name, from the comment header.
+    /// The encoder's name, from the comment header, U+FFFD in place of what
+    /// is not UTF-8.
     public let vendor: String
 
-    /// The comment header's `NAME=value` comments, as written.
+    /// The comment header's `NAME=value` comments, as written, U+FFFD in
+    /// place of what is not UTF-8 (old programs wrote Latin-1). A header cut
+    /// short has those before the cut.
     public let comments: String[]
 
     // The short and long blocks' sizes.
@@ -248,11 +257,7 @@ public struct VorbisDecoder {
             bytes[i] = U8(bits.read(8))
         }
 
-        do {
-            return try .fromUtf8(bytes)
-        } catch {
-            throw .Corrupt("a Vorbis comment that is not UTF-8")
-        }
+        return .fromUtf8Lossy(bytes)
     }
 
     // sin(π/2 · sin²((i + ½) / n · π/2)) for i below n.
@@ -272,39 +277,58 @@ public struct VorbisDecoder {
         previousSize = 0
     }
 
+    // An audio packet's mode, and whether the blocks before and after its
+    // own are long; none where the packet is not audio.
+    fn readMode(_ bits: inout VorbisBits) -> (Int, Bool, Bool)? {
+        if bits.read(1) != 0 || bits.ended {
+            return none
+        }
+
+        let mode = bits.read(ilog(modeLong.count - 1))
+        if bits.ended || mode >= modeLong.count {
+            return none
+        }
+
+        if !modeLong[mode] {
+            return (mode, true, true)
+        }
+
+        let previousLong = bits.read(1) == 1
+        let nextLong = bits.read(1) == 1
+        return bits.ended ? none : (mode, previousLong, nextLong)
+    }
+
+    // The size of a packet's block, 0 where it is not audio.
+    fn blockSize(of packet: U8[:]) -> Int {
+        var bits = VorbisBits(packet)
+        guard let (mode, _, _) = readMode(&bits) else {
+            return 0
+        }
+
+        return modeLong[mode] ? longSize : shortSize
+    }
+
+    // How many frames a block of `n` completes with the last one.
+    fn frames(before n: Int) -> Int => previousSize == 0 ? 0 : previousSize / 4 + n / 4
+
     /// Decodes an audio packet, appending its frames to `samples`: how
     /// many. A packet that is not audio, or names a mode there is not, is
     /// passed over, as the specification has it: no frames.
     public mutating fn decode(_ packet: U8[:], into samples: inout F32[]) throws(AudioError) -> Int {
         var bits = VorbisBits(packet)
-        if packet.isEmpty || bits.read(1) != 0 {
-            return 0
-        }
-
-        let mode = bits.read(ilog(modeLong.count - 1))
-        if bits.ended || mode >= modeLong.count {
+        guard let (mode, previousLong, nextLong) = readMode(&bits) else {
             return 0
         }
 
         let isLong = modeLong[mode]
         let n = isLong ? longSize : shortSize
-        var previousLong = true
-        var nextLong = true
-        if isLong {
-            previousLong = bits.read(1) == 1
-            nextLong = bits.read(1) == 1
-            if bits.ended {
-                return 0
-            }
-        }
-
         let half = n / 2
         let map = modeMapping[mode]
         decodeSpectra(&bits, mapping: map, n: n)
         let mdctLong = isLong
 
         // Each channel to a block, windowed, overlapped with the last.
-        let returned = previousSize == 0 ? 0 : previousSize / 4 + n / 4
+        let returned = frames(before: n)
         let first = samples.count
         samples.append(repeating: 0, count: returned * channels)
         for c in 0..<channels {

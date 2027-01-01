@@ -3297,9 +3297,12 @@ function reads, calls and makes is kept beside the interfaces
 (`interfaces/*.order`, `OrderRecord`, `KeptReferences`, #6670), under the hash
 of every file's text without its bodies and comments, and with the files it was
 read from: a build after an edit inside some bodies reads the functions of the
-files edited alone, and every one where a declaration changed, or a body
-declares a type that inherits or conforms. `--timings` counts the `functions
-followed for the globals` and those `followed before`. The
+files edited alone, and every one where a declaration changed, one of a type in
+a body that inherits or conforms among them. The order is kept with them, and
+is taken as it was where each of those functions reads and calls what it did
+(`SilGen.keptOrder`); `SABLE_CHECK_FRONT=1` works it out all the same, and holds
+the two to each other. `--timings` counts the `functions followed for the
+globals` and those `followed before`. The
 units are lowered each after those it depends on, and a unit's checks and
 stack promotion take a call to another's function as the whole program's
 would (#1057, #996): beside its object (`<key>.roots`, a library's in its
@@ -5754,6 +5757,15 @@ of its methods dispatch: in a check those of an open class do in any case
 hides none. So an error found on SIL is looked for again with the program
 lowered as it is and nothing known: what is said is what a check of the whole
 says.
+
+`sable check` checks the members of a workspace that do not depend on each other
+at once (`MemberRuns`, #6669), each on one thread, where one that is checked
+alone has those of `-j`: up to four, and no more together than the files of the
+heaviest member and its dependencies take, or 4 MB, so that the peak of a check
+stays about that of its largest member. Each starts after the members it depends
+on have ended, with what they found. The generators run on one thread. What is
+said is in the members' order for any `-j`; with `-v` or `--message-format json`,
+whose steps are told as they are taken, the members are checked one by one.
 
 A build only checks a member that is a library, with its files and its
 dependencies' alone. `sable check` writes the answer of that beside its own

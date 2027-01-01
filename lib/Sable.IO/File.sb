@@ -27,13 +27,19 @@ public struct File {
             throw .InvalidInput(path: Path.text(file))
         }
 
-        let given = try file.given()
-        let handle = Runtime.fileOpen(given, options.flags, options.permissions)
+        var given = try file.given()
+        // Windows removes it itself.
+        let removes = options.deleteOnClose && Platform.operatingSystem != .Windows
+        if removes {
+            given = (try file.absolute()).systemString
+        }
+
+        let handle = Runtime.fileOpen(given, options.flags, options.permissions.mode)
         if handle == -1 {
             throw .lastFileError(Path.text(file))
         }
 
-        return FileHandle(handle: handle, path: given, owned: true)
+        return FileHandle(handle: handle, path: given, owned: true, removes: removes)
     }
 
     /// Every byte of the file.
@@ -136,7 +142,9 @@ public struct File {
         try File.replaceWith(path.filePath, permissions, sync) { (file) throws(IoError) in try File.write(text, to: file) }
     }
 
-    static fn replaceWith(_ target: FilePath, _ permissions: FilePermissions?, _ sync: Bool, _ write: (FileHandle) throws(IoError) -> Void) throws(IoError) {
+    // As 'replaceBytes', the bytes those the closure writes to the file,
+    // which it may close.
+    package static fn replaceWith(_ target: FilePath, _ permissions: FilePermissions?, _ sync: Bool, _ write: (FileHandle) throws(IoError) -> Void) throws(IoError) {
         do {
             try File.replaceByRename(target, permissions, sync, write)
         } catch {
@@ -149,11 +157,11 @@ public struct File {
         let directory = try target.absolute().parent ?? target
         // Those that say who may do what: a file others wrote is not run as
         // its owner because the one before it was.
-        let kept = permissions != none ? none : (try? File.metadata(target)).map { $0.permissions.mode & 0o777 }
+        let kept = permissions != none ? none : try? File.metadata(target)
         let beside = try Temp.path(".sable-write-", "", directory)
         var options = OpenOptions.writing
         options.createNew = true
-        options.permissions = permissions?.mode ?? (kept == none ? 0o644 : 0o600)
+        options.permissions = permissions ?? FilePermissions(mode: kept == none ? 0o644 : 0o600)
         let file = try File.open(beside, options: options)
         do {
             defer {
@@ -188,8 +196,21 @@ public struct File {
     // The mode of the file that was there given to the new one: whole, as the
     // umask was applied to it once. A file system that has none of its own
     // gives each file the same, and is asked for nothing.
-    static fn keep(_ mode: Int, on file: FileHandle, at path: FilePath) throws(IoError) {
-        if ((try file.metadata()).permissions.mode & 0o777) == mode {
+    //
+    // What its group might do is its group's: the new file is given that
+    // one, or, where it cannot be (the user is not in it), its own group and
+    // everybody else get what both could do: nobody gets more than before.
+    static fn keep(_ old: FileMetadata, on file: FileHandle, at path: FilePath) throws(IoError) {
+        var mode = old.permissions.mode & 0o777
+        let new = try file.metadata()
+        let shared = mode & (mode >> 3) & 0o7
+        if let group = old.gid, group != new.gid && (mode & 0o77) != shared * 0o11 {
+            if !fileSetGroup(try file.live(), group) {
+                mode = (mode & 0o700) | shared * 0o11
+            }
+        }
+
+        if (new.permissions.mode & 0o777) == mode {
             return
         }
 
@@ -492,9 +513,9 @@ public struct File {
     ///
     /// ```sable
     /// let file = try! Temp.file()
-    /// try! File.setAttributes(file.path, .readOnly)
-    /// assert((try! File.metadata(file.path)).attributes.contains(.readOnly))
-    /// try! File.setAttributes(file.path, .empty)
+    /// try! File.setAttributes(file.path, .ReadOnly)
+    /// assert((try! File.metadata(file.path)).attributes.contains(.ReadOnly))
+    /// try! File.setAttributes(file.path, .None)
     /// assert(!(try! File.metadata(file.path)).permissions.isReadOnly)
     /// ```
     public static fn setAttributes(_ path: some PathLike, _ attributes: FileAttributes) throws(IoError) {
@@ -502,7 +523,7 @@ public struct File {
         let name = try file.given()
         let set = withBytes(name) { at, count in
             unsafe {
-                return setPathAttributes(at.address, count, attributes.bits)
+                return setPathAttributes(at.address, count, attributes as Int)
             }
         }
 

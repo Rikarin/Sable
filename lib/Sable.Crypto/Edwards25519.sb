@@ -288,7 +288,11 @@ struct Edwards25519 {
 
     /// The point's encoding, as four limbs: y, and x's sign in the top bit.
     unsafe static fn pack(_ r: Int, _ a: Int) {
-        let memory = SecretMemory(count: 360)
+        let memory = WorkMemory(count: 360)
+        defer {
+            memory.done()
+        }
+
         let inverse = memory.address
         let scratch = inverse + 120
         Field25519.invert(inverse, a &+ 80, scratch: scratch)
@@ -302,7 +306,11 @@ struct Edwards25519 {
     /// y is the modulus or more, is no point's, or if x is 0 and its sign
     /// set (RFC 8032 §5.1.3).
     unsafe static fn unpackPublic(_ r: Int, _ a: Int) -> Bool {
-        let memory = SecretMemory(count: 800)
+        let memory = WorkMemory(count: 800)
+        defer {
+            memory.done()
+        }
+
         let u = memory.address
         let v = u + 40
         let t = u + 80
@@ -369,10 +377,10 @@ struct Edwards25519 {
         return (Field25519.equalMask(r, r &+ 120, scratch: scratch) & Field25519.equalMask(r &+ 40, r &+ 80, scratch: scratch)) != 0
     }
 
-    /// The scalar's digits, a bit each, odd or zero and under 2^(width - 1)
-    /// either way, at most one in 'width' of them not zero.
-    unsafe static fn slidePublic(_ scalar: Int, width: U64) -> Int[] {
-        var digits = Int[](repeating: 0, count: 256)
+    /// The scalar's digits, a bit each and a byte each in the 256 zeros at
+    /// 'digits': odd or zero and under 2^(width - 1) either way, at most one
+    /// in 'width' of them not zero.
+    unsafe static fn slidePublic(_ digits: Int, _ scalar: Int, width: U64) {
         let window = 1 << (width unchecked as Int)
         var carry = 0
         var bit = 0
@@ -391,25 +399,29 @@ struct Edwards25519 {
             }
 
             if digit >= window / 2 {
-                digits[bit] = digit - window
+                store8((digit - window) unchecked as U8, digits + bit)
                 carry = 1
             } else {
-                digits[bit] = digit
+                store8(digit unchecked as U8, digits + bit)
                 carry = 0
             }
 
             bit += width unchecked as Int
         }
-
-        return digits
     }
 
     /// r = a·A + b·B, B the base point; the scalars' four limbs under 2^253.
     unsafe static fn multiplyPublic(_ r: Int, _ a: Int, point: Int, _ b: Int) {
-        let memory = SecretMemory(count: 8 * 160 + 320 + scratchBytes)
+        let memory = WorkMemory(count: 8 * 160 + 320 + scratchBytes + 2 * 256)
+        defer {
+            memory.done()
+        }
+
         let table = memory.address
         let twice = table + 8 * 160
         let scratch = twice + 320
+        let aDigits = scratch + scratchBytes
+        let bDigits = aDigits + 256
         cache(table, point)
         double(twice, point, withT: true, scratch: scratch)
         var i = 1
@@ -419,18 +431,18 @@ struct Edwards25519 {
             i += 1
         }
 
-        let aDigits = slidePublic(a, width: 5)
-        let bDigits = slidePublic(b, width: 8)
+        slidePublic(aDigits, a, width: 5)
+        slidePublic(bDigits, b, width: 8)
         let odd = edwardsOddTable.get(Edwards25519.makeOddTable)
         setIdentity(r)
         i = 255
-        while i >= 0 && aDigits[i] == 0 && bDigits[i] == 0 {
+        while i >= 0 && load8(aDigits + i) == 0 && load8(bDigits + i) == 0 {
             i -= 1
         }
 
         while i >= 0 {
-            let first = aDigits[i]
-            let second = bDigits[i]
+            let first = Int(load8(aDigits + i) unchecked as I8)
+            let second = Int(load8(bDigits + i) unchecked as I8)
             double(r, r, withT: first != 0 || second != 0, scratch: scratch)
             if first != 0 {
                 addCached(r, r, table + 160 * ((first < 0 ? -first : first) >> 1), subtract: first < 0, withT: second != 0, scratch: scratch)

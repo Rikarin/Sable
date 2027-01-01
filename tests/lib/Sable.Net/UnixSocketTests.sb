@@ -805,3 +805,47 @@ fn aReadWithNoRoomForEveryDescriptorSaysSo(socket: SocketPath) async throws {
 }
 #endif
 #endif
+
+#if !os(windows)
+/// A datagram read with what came with it: none came here, so those given stay
+/// as they are. Sable.Hosting's journal tests have one that has a descriptor.
+@test
+fn aDatagramIsReadWithItsDescriptors(socket: SocketPath) async throws {
+    let receiver = try UnixDatagramSocket.bind(socket.path)
+    let sender = try UnixDatagramSocket.unbound()
+    var descriptors: OwnedFd[] = []
+    try await sender.send([1, 2, 3], to: socket.path)
+    assertEqual(try await receiver.receive(upTo: 2, descriptors: &descriptors), [1, 2])
+    try await sender.send([4], to: socket.path)
+    assertEqual(try await receiver.receive(upTo: 100, descriptors: &descriptors), [4])
+    expect(descriptors.isEmpty)
+    receiver.close()
+    await expectThrows(saying: "the connection failed or was closed") {
+        _ = try await receiver.receive(upTo: 1, descriptors: &descriptors)
+    }
+}
+#endif
+
+#if !os(windows)
+@test
+fn aDatagramWaitsForRoomOrSaysThereIsNone(socket: SocketPath) async throws {
+    let sender = try UnixDatagramSocket.unbound()
+    let text = socket.path
+    await expectThrows(IoError.self) { try await sender.send([1], to: text) }
+    expectThrows(IoError.self) { _ = try sender.trySend([1], to: text) }
+    let receiver = try UnixDatagramSocket.bind(socket.path)
+    var sent = 0
+    while sent < 100_000 && (try sender.trySend([7], to: text)) {
+        sent += 1
+    }
+
+    expect(sent > 0 && sent < 100_000, "\(sent)")
+    let waiting = Task.spawn { await thrown { try await sender.send([8], to: text) } }
+    for _ in 0..<sent {
+        expect(try await receiver.receive(upTo: 9) == [7])
+    }
+
+    expect(try await receiver.receive(upTo: 9) == [8])
+    assertEqual(await waiting.value, "")
+}
+#endif

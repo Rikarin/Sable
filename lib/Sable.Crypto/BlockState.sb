@@ -12,8 +12,9 @@ protocol BlockHash {
     /// How many bytes at a block's end the message's length takes: 8, or 16.
     static var lengthBytes: Int { get }
 
-    /// Whether the length is written with its most significant byte first.
-    static var bigEndianLength: Bool { get }
+    /// Whether the length, and the state's words as a digest, are written
+    /// with the most significant byte first.
+    static var bigEndian: Bool { get }
 
     /// Whole blocks at an address worked into the state at another by the
     /// processor's instructions (ShaInstructions.sb); false, with nothing
@@ -186,7 +187,7 @@ struct BlockState<Hash: BlockHash>: Sendable {
             Native.zero(block + used, Hash.blockBytes - used)
             let bits = length << 3
             let last = block + Hash.blockBytes
-            if Hash.bigEndianLength {
+            if Hash.bigEndian {
                 store64(bits.byteSwapped, last &- 8)
                 if Hash.lengthBytes == 16 {
                     store64((length >> 61).byteSwapped, last &- 16)
@@ -200,8 +201,8 @@ struct BlockState<Hash: BlockHash>: Sendable {
     }
 
     /// HashFunction's 'iterateHmac', for a hash whose digest is the start of
-    /// its state's big-endian words: each HMAC is two blocks, a digest and
-    /// its padding, worked into one state in place.
+    /// its state's words: each HMAC is two blocks, a digest and its padding,
+    /// worked into one state in place.
     static fn iterateHmac(inner: BlockState<Hash>, outer: BlockState<Hash>, first: U8[:], iterations: Int) -> U8[] {
         let size = first.count
         let work = SecretMemory(count: Hash.stateBytes + 2 * Hash.blockBytes)
@@ -211,7 +212,8 @@ struct BlockState<Hash: BlockHash>: Sendable {
         unsafe {
             store(first, at: block)
             store8(0x80, block &+ size)
-            store64((8 * (Hash.blockBytes + size) unchecked as U64).byteSwapped, block &+ Hash.blockBytes &- 8)
+            let bits = 8 * (Hash.blockBytes + size) unchecked as U64
+            store64(Hash.bigEndian ? bits.byteSwapped : bits, block &+ Hash.blockBytes &- 8)
             var done = 1
             while done < iterations {
                 BlockState<Hash>.hashBlock(inner.box.memory.address, state, digest: size)
@@ -236,7 +238,9 @@ struct BlockState<Hash: BlockHash>: Sendable {
         NativeMemory.copy(from: RawPtr<U8>(address: from), to: RawPtr<U8>(address: state), byteCount: Hash.stateBytes)
         BlockState<Hash>.compressBlock(state)
         var i = 0
-        if Hash.lengthBytes == 16 {
+        if !Hash.bigEndian {
+            NativeMemory.copy(from: RawPtr<U8>(address: state), to: RawPtr<U8>(address: block), byteCount: size)
+        } else if Hash.lengthBytes == 16 {
             while i < size {
                 store64(load64(state &+ i).byteSwapped, block &+ i)
                 i += 8
@@ -262,7 +266,7 @@ struct BlockState<Hash: BlockHash>: Sendable {
 
 extension BlockState {
     /// HashFunction's 'hmac', for a hash whose digest is the start of its
-    /// state's big-endian 32-bit words: its two states and a block in one
+    /// state's 32-bit words: its two states and a block in one
     /// allocation of raw memory, which is zeroed before it is freed, and no
     /// object.
     static fn hmac(_ words: U32[:], keyBlock pad: U8[:], _ message: U8[:], into code: inout U8[:], digest size: Int) {
@@ -302,7 +306,7 @@ extension BlockState {
         return NativeMemory.allocate(byteCount: count, alignment: 16, zeroed: true).address
     }
 
-    /// HashFunction's 'hash' of a hash of big-endian 32-bit words, in the
+    /// HashFunction's 'hash' of a hash of 32-bit words, in the
     /// thread's room: no state of its own.
     static fn hash(_ words: U32[:], _ bytes: U8[:], digest size: Int) -> Digest {
         var digest = U8[](repeating: 0, count: size)
@@ -426,12 +430,14 @@ extension BlockState {
         BlockState<Hash>.release(room)
     }
 
-    /// The state's big-endian words written at the start of the block: the
-    /// digest is the first of them.
+    /// The state's words written at the start of the block: the digest is
+    /// the first of them.
     unsafe static fn storeDigest(_ state: Int) {
         let block = state + Hash.stateBytes
         var i = 0
-        if Hash.lengthBytes == 16 {
+        if !Hash.bigEndian {
+            NativeMemory.copy(from: RawPtr<U8>(address: state), to: RawPtr<U8>(address: block), byteCount: Hash.stateBytes)
+        } else if Hash.lengthBytes == 16 {
             while i < Hash.stateBytes {
                 store64(load64(state &+ i).byteSwapped, block &+ i)
                 i += 8

@@ -1,0 +1,285 @@
+module Sable.Math
+
+// The statistics of decimals (Statistics.sb), for money above all: a sum, a
+// mean and a quantile are worked out exactly and rounded once to a decimal,
+// and only a variance and what is made of it are F64s. A decimal has no NaN:
+// where a float's answer is one, for no values or a share outside 0 to 1,
+// a decimal's is none.
+
+// ---- The work, exactly -------------------------------------------------------
+
+// Decimals added up with nothing rounded away: an integer over 10^scale, kept
+// in 128 bits while they hold it, and past that in a BigInt over 10^28.
+struct DecimalTotal {
+    var near: I128 = 0
+    var scale = 0
+    var far: BigInt? = none
+
+    // The most places a value had.
+    var places = 0
+
+    mutating fn add(_ value: Decimal) {
+        let coefficient = signedCoefficient(value)
+        places = value.scale > places ? value.scale : places
+        if value.scale == scale, let next = near.checkedAdd(coefficient) {
+            near = next
+            return
+        }
+
+        let common = value.scale > scale ? value.scale : scale
+        if let raised = near.checkedMul(I128(powerOfTen(common - scale))), let other = coefficient.checkedMul(I128(powerOfTen(common - value.scale))), let next = raised.checkedAdd(other) {
+            near = next
+            scale = common
+            return
+        }
+
+        far = self.all
+        near = coefficient
+        scale = value.scale
+    }
+
+    // The whole sum over 10^28.
+    var all: BigInt => (far ?? .zero) + BigInt(near) * BigInt(powerOfTen(28 - scale))
+
+    // The sum over the count given: none where that is past any decimal.
+    fn divided(by count: Int) -> Decimal? {
+        if far == none && U128.truncating(near.magnitude) <= Decimal.limit {
+            let sum = Decimal.make(near.magnitude, scale, near < 0)
+            return count == 1 ? sum : .quotient(sum, Decimal(count))
+        }
+
+        return decimalOf(self.all, over: BigInt(powerOfTen(28)) * BigInt(count), leastScale: places)
+    }
+}
+
+fn signedCoefficient(_ value: Decimal) -> I128 {
+    let magnitude = I128(value.magnitude)
+    return value.isNegative ? 0 - magnitude : magnitude
+}
+
+fn totalOf(_ values: Decimal[:]) -> DecimalTotal {
+    var total = DecimalTotal { }
+    for value in values {
+        total.add(value)
+    }
+
+    return total
+}
+
+// The decimal nearest a quotient of integers, the divisor positive, ties to
+// even, as '/' of decimals gives it: with as many places as it needs, but no
+// fewer than 'leastScale' where it is exact; none where it is past the
+// greatest.
+fn decimalOf(_ numerator: BigInt, over divisor: BigInt, leastScale: Int) -> Decimal? {
+    let magnitude = numerator.magnitude
+    var places = 28
+    while places >= 0 {
+        let (quotient, rest) = (magnitude * BigInt(powerOfTen(places))).divRem(divisor)
+        if quotient.bitLength <= 96 {
+            var coefficient = U128.truncating(quotient)
+            let twice = rest + rest
+            if twice > divisor || twice == divisor && (coefficient & 1) == 1 {
+                coefficient += 1
+            }
+
+            if coefficient <= Decimal.limit {
+                return .withoutZeros(coefficient, places, rest.isZero ? leastScale : 0, numerator.isNegative)
+            }
+        }
+
+        // No fewer digits too many than three tenths of the bits.
+        let extra = (quotient.bitLength - 97) * 3 / 10
+        places -= extra > 1 ? extra : 1
+    }
+
+    return none
+}
+
+// The type-7 quantile at a share of 'parts' over 10^scale.
+fn decimalQuantile(_ values: Decimal[:], _ parts: U128, _ scale: Int) -> Decimal? {
+    let whole = powerOfTen(scale)
+    if values.isEmpty || parts > whole {
+        return none
+    }
+
+    var copy = values.toArray()
+    let (below, rest) = (parts * U128(copy.count - 1)).divRem(whole)
+    let index = Int(below)
+    if rest == 0 {
+        copy.selectNth(index)
+        return copy[index]
+    }
+
+    return between(neighbors(&copy, at: index), rest, whole)
+}
+
+// The number a share 'part' over 'whole' of the way from the first to the
+// second. It is between the two, so it is a decimal.
+fn between(_ pair: (Decimal, Decimal), _ part: U128, _ whole: U128) -> Decimal {
+    let (low, high) = pair
+    if low == high {
+        return low
+    }
+
+    let places = low.scale > high.scale ? low.scale : high.scale
+    let lower = BigInt(signedCoefficient(low)) * BigInt(powerOfTen(places - low.scale))
+    let upper = BigInt(signedCoefficient(high)) * BigInt(powerOfTen(places - high.scale))
+    let sum = lower * BigInt(whole) + (upper - lower) * BigInt(part)
+    return decimalOf(sum, over: BigInt(whole) * BigInt(powerOfTen(places)), leastScale: places) ?? high
+}
+
+// A share as the decimal its digits write, over 10^scale: 0.1 is a tenth, which
+// the F64 is not. None outside 0 to 1, and for NaN.
+fn shareOf(_ p: F64) -> (parts: U128, scale: Int)? {
+    if !(p >= 0.0 && p <= 1.0) {
+        return none
+    }
+
+    let share = Decimal.converting(p)
+    return (parts: share.magnitude, scale: share.scale)
+}
+
+// ---- The functions -----------------------------------------------------------
+
+/// The decimals' sum, exact on the way however large it grows, and rounded
+/// once if a decimal does not hold all of its digits. It has as many places as
+/// the value with the most. A sum past the greatest decimal traps, as '+' does.
+///
+/// ```sable
+/// let prices = [Decimal(1999, scale: 2), Decimal(5, scale: 1)]
+/// assert("\(sum(prices))" == "20.49")
+/// ```
+public fn sum(_ values: Decimal[:]) -> Decimal {
+    let total = totalOf(values)
+    if let result = total.far == none ? fitting(total.near.magnitude, total.scale, total.near < 0, .ToNearestOrEven, false) : total.divided(by: 1) {
+        return result
+    }
+
+    preconditionFailure("decimal overflow")
+}
+
+/// The decimals' mean: their exact sum over the count, rounded once, as '/'
+/// rounds. None for no values.
+///
+/// ```sable
+/// let prices = [Decimal(100, scale: 2), Decimal(250, scale: 2)]
+/// assert("\(mean(prices)!)" == "1.75")
+/// assert("\(mean([Decimal(1), Decimal(1), Decimal(2)])!)" == "1.3333333333333333333333333333")
+/// assert(mean([] as Decimal[]) == none)
+/// ```
+public fn mean(_ values: Decimal[:]) -> Decimal? {
+    return values.isEmpty ? none : totalOf(values).divided(by: values.count)
+}
+
+/// The least decimal; none with none.
+public fn minimum(_ values: Decimal[:]) -> Decimal? {
+    guard var least = values.first else {
+        return none
+    }
+
+    for value in values {
+        if value < least {
+            least = value
+        }
+    }
+
+    return least
+}
+
+/// The greatest decimal; none with none.
+public fn maximum(_ values: Decimal[:]) -> Decimal? {
+    guard var greatest = values.first else {
+        return none
+    }
+
+    for value in values {
+        if value > greatest {
+            greatest = value
+        }
+    }
+
+    return greatest
+}
+
+/// The decimals' median, in decimal: the mean of the two middle ones for an
+/// even count, and none for no values.
+///
+/// ```sable
+/// let prices = [Decimal(300, scale: 2), Decimal(100, scale: 2), Decimal(199, scale: 2), Decimal(200, scale: 2)]
+/// assert("\(median(prices)!)" == "1.995")
+/// ```
+public fn median(_ values: Decimal[:]) -> Decimal? => decimalQuantile(values, 5, 1)
+
+/// The decimals' type-7 quantile at p, in decimal: p is the number its digits
+/// write, so that 0.1 is a tenth. None for no values, and for a p outside 0
+/// to 1.
+///
+/// ```sable
+/// let prices = (0...10).map { Decimal($0) }
+/// assert(quantile(prices, 0.1) == Decimal(1))
+/// assert(quantile(prices, 0.25) == Decimal(25, scale: 1))
+/// assert(quantile(prices, 1.5) == none)
+/// ```
+public fn quantile(_ values: Decimal[:], _ p: F64) -> Decimal? {
+    guard let (parts, scale) = shareOf(p) else {
+        return none
+    }
+
+    return decimalQuantile(values, parts, scale)
+}
+
+/// The decimals' quantiles at each p, put in order once for them all.
+public fn quantiles(_ values: Decimal[:], _ ps: F64[:]) -> Decimal?[] {
+    let sorted = values.toArray().sorted()
+    return ps.map { p in
+        guard !sorted.isEmpty, let (parts, scale) = shareOf(p) else {
+            return none
+        }
+
+        let whole = powerOfTen(scale)
+        let (below, rest) = (parts * U128(sorted.count - 1)).divRem(whole)
+        let index = Int(below)
+        return rest == 0 ? sorted[index] : between((sorted[index], sorted[index + 1]), rest, whole)
+    }
+}
+
+/// The decimals' quantile at a percentage, 0 to 100.
+public fn percentile(_ values: Decimal[:], _ percent: F64) -> Decimal? {
+    if !(percent >= 0.0 && percent <= 100.0) {
+        return none
+    }
+
+    // Over a hundred: two places more.
+    let share = Decimal.converting(percent)
+    return decimalQuantile(values, share.magnitude, share.scale + 2)
+}
+
+/// The decimals' variance, of a sample or of the population, as an F64: of
+/// their differences from the first, which are taken in decimal.
+///
+/// ```sable
+/// assert(variance([Decimal(15, scale: 1), Decimal(25, scale: 1)], .Population) == 0.25)
+/// ```
+public fn variance(_ values: Decimal[:], _ kind: VarianceKind = .Sample) -> F64 {
+    return wideVariance(values, kind, from: values.first)
+}
+
+/// The square root of the decimals' variance.
+public fn standardDeviation(_ values: Decimal[:], _ kind: VarianceKind = .Sample) -> F64 {
+    return wideStandardDeviation(values, kind, from: values.first)
+}
+
+/// The paired decimals' covariance, as an F64.
+public fn covariance(_ xs: Decimal[:], _ ys: Decimal[:], _ kind: VarianceKind = .Sample) -> F64 {
+    return wideCovariance(xs, ys, kind, from: xs.first, ys.first)
+}
+
+/// The paired decimals' Pearson correlation, as an F64.
+public fn correlation(_ xs: Decimal[:], _ ys: Decimal[:]) -> F64 {
+    return wideCorrelation(xs, ys, from: xs.first, ys.first)
+}
+
+/// The straight line nearest paired decimals, by least squares, as F64s.
+public fn linearFit(_ xs: Decimal[:], _ ys: Decimal[:]) -> (slope: F64, intercept: F64) {
+    return wideFit(xs, ys, from: xs.first, ys.first)
+}

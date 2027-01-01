@@ -248,6 +248,11 @@ static void terminal_take(const INPUT_RECORD *record) {
 
     const KEY_EVENT_RECORD *key = &record->Event.KeyEvent;
     WCHAR unit = key->uChar.UnicodeChar;
+    // What ended the read of a line, left over (platform_console_win32.c).
+    if (key->wVirtualScanCode == CONSOLE_WAKE_SCAN) {
+        return;
+    }
+
     // A key that types nothing, as Shift alone, or is let go, but for Alt
     // after a character entered by its number, which comes then.
     if ((unit == 0 && !terminal_types_nul(key)) || (!key->bKeyDown && key->wVirtualKeyCode != VK_MENU)) {
@@ -303,6 +308,121 @@ static int terminal_read(int64_t milliseconds) {
     }
 
     return (unsigned char)terminal_typed[terminal_typed_at++];
+}
+
+// ---- Waiting for input -------------------------------------------------------
+
+// A key is waited for with an event that stops it. A line of a console is
+// read, and edited, by one call that waits, which a key ends (console_wake),
+// and a pipe cannot be waited for: that read is canceled, by the thread it is
+// on, again until it is over, as the thread may not be in it yet.
+struct InputWait {
+    HANDLE stop;
+    HANDLE thread;
+    LONG stopped;
+    LONG reading;
+};
+
+static InputWait *input_wait_open(void) {
+    InputWait *wait = calloc(1, sizeof *wait);
+    if (wait == NULL) {
+        sable_trap("out of memory");
+    }
+
+    wait->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (wait->stop == NULL) {
+        free(wait);
+        return NULL;
+    }
+
+    return wait;
+}
+
+static bool input_wait(InputWait *wait, int64_t milliseconds) {
+    HANDLE on[2] = { GetStdHandle(STD_INPUT_HANDLE), wait == NULL ? NULL : wait->stop };
+    int64_t until = milliseconds < 0 ? 0 : sable_time_monotonic() + milliseconds * 1000000;
+    for (;;) {
+        DWORD left = INFINITE;
+        if (milliseconds >= 0) {
+            int64_t rest = (until - sable_time_monotonic() + 999999) / 1000000;
+            left = rest < 0 ? 0 : rest > 1000000000 ? 1000000000 : (DWORD)rest;
+        }
+
+        if (WaitForMultipleObjects(wait == NULL ? 1 : 2, on, FALSE, left) != WAIT_TIMEOUT) {
+            return true;
+        }
+
+        if (left == 0) {
+            return false;
+        }
+    }
+}
+
+static bool input_wait_begin(InputWait *wait) {
+    if (wait->thread == NULL && !DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &wait->thread, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        wait->thread = NULL;
+        return false;
+    }
+
+    console_reader = wait;
+    InterlockedExchange(&wait->reading, 1);
+    if (input_wait_stopped(wait)) {
+        input_wait_end(wait);
+        return false;
+    }
+
+    return true;
+}
+
+static void input_wait_end(InputWait *wait) {
+    InterlockedExchange(&wait->reading, 0);
+    console_reader = NULL;
+}
+
+static void input_wait_stop(InputWait *wait) {
+    InterlockedExchange(&wait->stopped, 1);
+    SetEvent(wait->stop);
+    if (InterlockedCompareExchange(&wait->reading, 0, 0) == 0) {
+        return;
+    }
+
+    // A console that waits itself, as while text in it is selected, ends the
+    // read only after, and is not waited for.
+    bool woken = console_wake();
+    for (int i = 0; InterlockedCompareExchange(&wait->reading, 0, 0) != 0 && !(woken && i == 100); i++) {
+        if (!woken) {
+            CancelSynchronousIo(wait->thread);
+        }
+
+        Sleep(1);
+    }
+}
+
+static bool input_wait_stopped(const InputWait *wait) {
+    return __atomic_load_n(&wait->stopped, __ATOMIC_SEQ_CST) != 0;
+}
+
+static void input_wait_close(InputWait *wait) {
+    if (wait->thread != NULL) {
+        CloseHandle(wait->thread);
+    }
+
+    CloseHandle(wait->stop);
+    free(wait);
+}
+
+// Of a console, never: a line typed there is read by the call that waits.
+static bool input_is_ready(void) {
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD ready;
+    switch (GetFileType(input)) {
+    case FILE_TYPE_CHAR:
+        return console_typed.at < console_typed.count || !GetConsoleMode(input, &ready);
+    case FILE_TYPE_PIPE:
+        return !PeekNamedPipe(input, NULL, 0, NULL, &ready, NULL) || ready > 0;
+    default:
+        return true;
+    }
 }
 
 // ---- Pseudoterminals -------------------------------------------------------

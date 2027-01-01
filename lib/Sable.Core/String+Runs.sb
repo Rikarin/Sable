@@ -56,8 +56,24 @@ fn firstRun(_ text: String, _ from: Int, _ to: Int, _ part: String, _ partFrom: 
         let at = count >= 16 ? findBytes(base, from, count, b, size) : findNear(base, from, count, b, size)
         RawMemory.sliceEnd(needle)
         RawMemory.sliceEnd(bytes)
-        return at
+        return at >= -1 ? at : linearRun(text, -2 &- at, to, part, partFrom, partTo)
     }
+}
+
+/// As 'firstRun' finds it, in time that grows with the text and the part
+/// whatever they hold: what is left of a search whose candidates cost too
+/// much to compare.
+@inline(never)
+fn linearRun(_ text: String, _ from: Int, _ to: Int, _ part: String, _ partFrom: Int, _ partTo: Int) -> Int {
+    let at = twoWaySearch(text.utf8Slice().slice(from: from, to: to), part.utf8Slice().slice(from: partFrom, to: partTo), fromEnd: false)
+    return at < 0 ? -1 : from &+ at
+}
+
+/// The same of the last, as Runtime.findLastUtf8 finds it.
+@inline(never)
+fn lastLinearRun(_ text: String, _ from: Int, _ to: Int, _ part: String, _ partFrom: Int, _ partTo: Int) -> Int {
+    let at = twoWaySearch(text.utf8Slice().slice(from: from, to: to), part.utf8Slice().slice(from: partFrom, to: partTo), fromEnd: true)
+    return at < 0 ? -1 : from &+ at
 }
 
 /// Where the 'size' bytes at 'part', two at least, first are from one of the
@@ -66,7 +82,9 @@ fn firstRun(_ text: String, _ from: Int, _ to: Int, _ part: String, _ partFrom: 
 /// last bytes, which rarely both match by chance; only a candidate that
 /// passes is compared whole (Muła's "generic SIMD" search, as
 /// firstOccurrence is of any array). The starts short of a whole step are
-/// tried with the last whole one over again.
+/// tried with the last whole one over again. Where comparing the candidates
+/// of a part of more than sixteen bytes has cost too much, it gives up: -2
+/// less the offset to go on from.
 @inline(always)
 fn findBytes(_ base: Int, _ from: Int, _ count: Int, _ part: Int, _ size: Int) -> Int {
     unsafe {
@@ -76,13 +94,26 @@ fn findBytes(_ base: Int, _ from: Int, _ count: Int, _ part: Int, _ size: Int) -
         let last = SIMD<U8, 16>(repeating: tail)
         let whole = base &+ from &+ count &- 16
         var at = base &+ from
+        var compared = 0
         while true {
             while at <= whole {
                 var bits = candidates(at, size, first, last)
                 while bits != 0 {
                     let start = at &+ bits.trailingZeroCount
-                    if size <= 8 ? sameMiddle(start, part, size) : sameInside(start, part, size) {
-                        return start &- base
+                    if size <= 8 {
+                        if sameMiddle(start, part, size) {
+                            return start &- base
+                        }
+                    } else {
+                        let shared = sharedInside(start, part, size)
+                        if shared == size {
+                            return start &- base
+                        }
+
+                        compared &+= shared
+                        if isCostly(compared, passed: start &- base &- from) {
+                            return -3 &- (start &- base)
+                        }
                     }
 
                     bits = bits & (bits &- 1)
@@ -173,11 +204,29 @@ fn sameMiddle(_ a: Int, _ b: Int, _ size: Int) -> Bool {
     }
 }
 
-/// The same, out of line: what a search's loop calls for a candidate of a
-/// longer part, so that the loop stays small enough for LLVM to inline where
-/// a text is searched for a literal, as 'text.split(", ")' does.
+/// How many of the 'size' bytes are the same until two differ, 0 for any
+/// fewer than all where they are sixteen at most. Out of line: what a
+/// search's loop calls for a candidate of a longer part, so that the loop
+/// stays small enough for LLVM to inline where a text is searched for a
+/// literal, as 'text.split(", ")' does.
 @inline(never)
-fn sameInside(_ a: Int, _ b: Int, _ size: Int) -> Bool => sameMiddle(a, b, size)
+fn sharedInside(_ a: Int, _ b: Int, _ size: Int) -> Int {
+    return size > 16 ? firstDifference(a, b, size) : sameMiddle(a, b, size) ? size : 0
+}
+
+/// The same of a part of any length, at offsets in the two texts, which is
+/// not checked here.
+@inline(never)
+fn sharedRun(_ a: String, _ aFrom: Int, _ b: String, _ bFrom: Int, _ size: Int) -> Int {
+    unsafe {
+        let x = a.utf8Slice()
+        let y = b.utf8Slice()
+        let shared = firstDifference(RawMemory.sliceAddress(x) &+ aFrom, RawMemory.sliceAddress(y) &+ bFrom, size)
+        RawMemory.sliceEnd(y)
+        RawMemory.sliceEnd(x)
+        return shared
+    }
+}
 
 /// Where the character first is in the text's range, its offset in the text,
 /// or -1: its UTF-8 encoding searched for. Out of line, so that what searches

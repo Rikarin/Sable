@@ -33,7 +33,6 @@ public final class ZstdDecoder: Decompressor {
     }
 
     let limits: DecompressionLimits
-    let maximumWindow: Int
     let dictionary: ZstdDictionary?
     var input: InputBuffer
     var window: OutputWindow
@@ -64,7 +63,6 @@ public final class ZstdDecoder: Decompressor {
     /// Of frames of any length, windows of up to 128 MiB, and no dictionary.
     public init() {
         limits = DecompressionLimits()
-        maximumWindow = 1 << 27
         dictionary = none
         input = InputBuffer(capacity: 2 * 131072)
         window = OutputWindow(history: 0, room: 131072)
@@ -86,11 +84,10 @@ public final class ZstdDecoder: Decompressor {
     }
 
     /// Decompressing no more than the limits, of frames that need a window of
-    /// no more than so many bytes, with a dictionary, if with one.
-    public init(limits: DecompressionLimits, maximumWindow: Int = 1 << 27, dictionary: ZstdDictionary? = none) {
-        precondition(maximumWindow >= 1024, "a window of \(maximumWindow) bytes")
+    /// no more than the limits' `maximumWindow`, 128 MiB by default (or
+    /// `.WindowTooLarge`), with a dictionary, if with one.
+    public init(limits: DecompressionLimits, dictionary: ZstdDictionary? = none) {
         self.limits = limits
-        self.maximumWindow = maximumWindow
         self.dictionary = dictionary
         input = InputBuffer(capacity: 2 * 131072)
         window = OutputWindow(history: 0, room: 131072)
@@ -196,7 +193,7 @@ public final class ZstdDecoder: Decompressor {
                     let given = (source.count - consumed + input.count) * 32768
                     var room = announced < limit - produced ? announced : limit - produced
                     let allowed = limits.most(of: totalRead + source.count - consumed)
-                    room = room < maximumWindow ? room : maximumWindow
+                    room = room < limits.maximumWindow ? room : limits.maximumWindow
                     room = room < allowed ? room : allowed
                     // At least doubled, so that short frames do not each move
                     // those before them.
@@ -304,7 +301,7 @@ public final class ZstdDecoder: Decompressor {
                 throw .DictionaryNeeded(id: id)
             }
 
-            if windowSize > maximumWindow {
+            if windowSize > limits.maximumWindow {
                 throw .WindowTooLarge(bytes: windowSize)
             }
 
@@ -318,7 +315,6 @@ public final class ZstdDecoder: Decompressor {
             hash = XxHash64()
             hadFrame = true
             input.position = at + size
-            window.forget()
             let known = dictionary == none ? 0 : dictionary!.content.count
             let reach = contentSize >= 0 && contentSize < windowSize ? contentSize : windowSize
             // A frame may say any size up to Int.max, and the window may be
@@ -326,8 +322,9 @@ public final class ZstdDecoder: Decompressor {
             let history = (reach < 1 << 60 ? reach : 1 << 60) + known
             window.setHistory(history, total: contentSize >= 0 && contentSize < .max - known ? contentSize + known : .max)
             if known > 0 {
-                window.makeRoom(for: known)
-                window.addDictionary(dictionary!.content)
+                window.begin(after: dictionary!.content)
+            } else {
+                window.forget()
             }
 
             blocks.entropy.reset(dictionary)

@@ -8,8 +8,10 @@ module Sable.Math
 // number of n digits costs a division or a multiplication of n digits a
 // level, and not n² of one-limb steps: 10⁵ digits in milliseconds.
 //
-// Writing is worked in one run of limbs, as products and divisions are
-// (Limbs.sb), and straight into the string's own bytes.
+// Either is worked in one run of limbs, as products and divisions are
+// (Limbs.sb), and writing straight into the string's own bytes. What is
+// around the digits, and what text is a number at all, is Sable.Core's to
+// say, for this type as for an Int (NumberFormatting.sb, NumberParsing.sb).
 
 /// Up to this many limbs a number is written by dividing by a chunk's base
 /// again and again, and up to this many chunks read by multiplying one in at a
@@ -104,7 +106,7 @@ extension BigInt {
         // the division at the top need.
         let size = 1 << levels
         let half = size / 2
-        let square = mulScratch(half / 2, half / 2)
+        let square = squareScratch(half / 2)
         let division = divScratch(half)
         text.shifts = size - 1
         let value = text.shifts + levels
@@ -170,7 +172,7 @@ struct TextWork {
         for level in 1..<levels {
             let n = 1 << (level - 1)
             let power = 2 * n - 1
-            mulAt(&work, power, n - 1, n, n - 1, n, scratch)
+            squareAt(&work, power, n - 1, n, scratch)
             // The square of a number whose top bit is set has its top bit
             // set, or the next.
             up = 2 * up
@@ -371,58 +373,20 @@ extension BigInt: Formattable {
             return spec.formatDecimal(negative: negative, digits: magnitude.toString(), scale: 0)
         }
 
-        var radix = 10
-        var marker = ""
-        if kind == .Hex || kind == .UpperHex {
-            radix = 16
-            marker = "0x"
-        } else if kind == .Octal {
-            radix = 8
-            marker = "0o"
-        } else if kind == .Binary {
-            radix = 2
-            marker = "0b"
-        }
-
-        let digits = magnitude.toString(radix: radix, uppercase: kind == .UpperHex)
-        if spec.width == 0 && spec.separator == none && spec.sign == .Negative && !spec.alternate {
-            return negative ? "-" + digits : digits
-        }
-
-        let sign = negative ? "-" : spec.sign == .Always ? "+" : spec.sign == .Space ? " " : ""
-        let lead = sign + (spec.alternate ? marker : "")
-        let size = radix == 10 ? 3 : 4
-        var whole = digits
-        if spec.zeroPadded {
-            // The fewest digits that, grouped, fill the room.
-            let room = spec.width - lead.count
-            var count = digits.count
-            let marks = spec.separator == none ? 0 : 1
-            while count + marks * ((count - 1) / size) < room {
-                count = count + 1
-            }
-
-            whole = "0".repeated(count - digits.count) + digits
-        }
-
-        let text = lead + grouped(whole, size, spec.separator)
-        // Padded as a number is: on the left, unless the spec says otherwise.
-        let missing = spec.width - text.count
-        if missing <= 0 {
-            return text
-        }
-
-        let fill = String.fromChar(spec.fill)
-        return match spec.alignment {
-            case .Left   => text + fill.repeated(missing)
-            case .Center => fill.repeated(missing / 2) + text + fill.repeated(missing - missing / 2)
-            case _       => fill.repeated(missing) + text
+        unsafe {
+            let (radix, _) = radixOf(spec)
+            let digits = digitBound(radix)
+            // A separator takes 4 bytes at most, and so does the fill.
+            let marks = spec.separator == none ? 0 : digits / 3 * 4
+            var writer = StringWriter.allocate(capacity: digits + marks + spec.width.max(other: 0) * 4 + 3)
+            format(spec, into: &writer)
+            return writer.finish()
         }
     }
 
     /// The number as `format(spec)` writes it, at the end of the buffer
-    /// (.NET's 'TryFormat'): in decimal or another radix with nothing else
-    /// asked, its digits with no string made for them.
+    /// (.NET's 'TryFormat'): an integer's kinds with no string made for the
+    /// digits, however they are grouped and padded.
     ///
     /// ```sable
     /// unsafe {
@@ -433,46 +397,18 @@ extension BigInt: Formattable {
     /// ```
     public fn format(_ spec: FormatSpec, into buffer: inout StringWriter) {
         let kind = spec.kind
-        let radix = kind == .Hex || kind == .UpperHex ? 16 : kind == .Octal ? 8 : kind == .Binary ? 2 : kind == .Decimal || kind == .Automatic ? 10 : 0
-        if radix == 0 || spec.width != 0 || spec.separator != none || spec.sign != .Negative || spec.alternate {
+        if kind == .Exponent || kind == .UpperExponent || kind == .Fixed || kind == .General || kind == .UpperGeneral || kind == .Percent {
             let text = format(spec)
             buffer.append(utf8: text, from: 0, to: text.utf8Count)
             return
         }
 
-        if negative {
-            buffer.append(byte: 45)
-        }
-
-        buffer.reserveCapacity(buffer.count + digitBound(radix))
+        let (radix, _) = radixOf(spec)
+        let mark = buffer.count
+        buffer.reserveCapacity(mark + digitBound(radix) + 1)
         appendDigits(radix, kind == .UpperHex, &buffer)
+        layOutDigits(from: mark, negative: negative, spec, in: &buffer)
     }
-}
-
-/// The digits with the separator between each group of 'size', counted
-/// from the right; as they are without one.
-fn grouped(_ digits: String, _ size: Int, _ separator: Char?) -> String {
-    if let mark = separator {
-        if digits.count <= size {
-            return digits
-        }
-
-        var pieces: String[] = []
-        var start = digits.count % size
-        if start == 0 {
-            start = size
-        }
-
-        pieces.append(digits.slice(from: 0, to: start))
-        while start < digits.count {
-            pieces.append(digits.slice(from: start, to: start + size))
-            start = start + size
-        }
-
-        return Runtime.joinStrings(pieces, .fromChar(mark))
-    }
-
-    return digits
 }
 
 extension BigInt: Debug {
@@ -505,170 +441,194 @@ extension BigInt: Parsable {
     /// assert(try! BigInt.parse("zz", radix: 36) == BigInt(1295))
     /// ```
     public static fn parse<S: StringProtocol>(_ text: S, radix: Int, styles: NumberStyles = .Sign) throws(ParseError) -> BigInt {
-        precondition(radix >= 2 && radix <= 36, "a radix must be 2 to 36, not \(radix)")
-        var scalars: Char[] = []
-        for c in text {
-            scalars.append(c)
+        let whole = text.asSubstring
+        if let value = shortInteger(whole, radix, styles) {
+            return BigInt(value)
         }
 
-        var start = 0
-        var end = scalars.count
-        if styles.contains(.LeadingWhite) {
-            while start < end && scalars[start].isWhitespace {
-                start = start + 1
-            }
+        let number = try readInteger(whole, radix, styles)
+        if let magnitude = number.magnitude {
+            let value = BigInt.fromMagnitude(magnitude)
+            return number.negative ? -value : value
         }
 
-        if styles.contains(.TrailingWhite) {
-            while end > start && scalars[end - 1].isWhitespace {
-                end = end - 1
-            }
-        }
-
-        if start == end {
-            throw .Empty
-        }
-
-        var i = start
-        var negative = false
-        let first = scalars[i]
-        if (first == '+' || first == '-') && styles.contains(.Sign) {
-            negative = first == '-'
-            i = i + 1
-        }
-
-        if styles.contains(.Prefix) && i + 1 < end && scalars[i] == '0' {
-            let mark = scalars[i + 1]
-            if radix == 16 && (mark == 'x' || mark == 'X') || radix == 8 && (mark == 'o' || mark == 'O') || radix == 2 && (mark == 'b' || mark == 'B') {
-                i = i + 2
-            }
-        }
-
-        // The digits' values, the most significant first.
-        var digits: U8[] = []
-        digits.reserveCapacity(end - i)
-        var wanted = true
-        while i < end {
-            let c = scalars[i]
-            let digit = digitValue(c)
-            if digit < radix {
-                digits.append(U8(digit))
-                wanted = false
-            } else if !wanted && i + 1 < end && (c == '_' && styles.contains(.Separators) || c == ',' && styles.contains(.Thousands)) {
-                wanted = true
-            } else {
-                throw .InvalidDigit(at: i)
-            }
-
-            i = i + 1
-        }
-
-        if wanted {
-            throw .InvalidDigit(at: i)
-        }
-
-        let magnitude = BigInt.fromDigits(digits, radix)
-        return negative ? -magnitude : magnitude
-    }
-
-    /// The number the digits' values write in the radix, the most
-    /// significant first.
-    static fn fromDigits(_ digits: U8[:], _ radix: Int) -> BigInt {
-        if (radix & (radix - 1)) == 0 {
-            // Each digit its bits, packed from the least significant up.
-            let bits = radix.trailingZeroCount
-            var limbs = zeroLimbs((digits.count * bits + 63) / 64 + 1)
-            var position = 0
-            var d = digits.count - 1
-            while d >= 0 {
-                let value = U64(digits[d])
-                let limb = position / 64
-                let offset = position % 64
-                limbs[limb] = limbs[limb] | (value << U64(offset))
-                if offset + bits > 64 {
-                    limbs[limb + 1] = limbs[limb + 1] | (value >> U64(64 - offset))
-                }
-
-                position = position + bits
-                d = d - 1
-            }
-
-            return .make(false, limbs)
-        }
-
-        // Chunks of as many digits as fit a limb, the least significant
-        // first; the most significant may be short.
-        let (width, base) = chunkOf(radix)
-        let r = U64(radix)
-        var chunks: U64[] = []
-        chunks.reserveCapacity(digits.count / width + 1)
-        var end = digits.count
-        while end > 0 {
-            let start = end > width ? end - width : 0
-            var value: U64 = 0
-            var k = start
-            while k < end {
-                value = value * r + U64(digits[k])
-                k = k + 1
-            }
-
-            chunks.append(value)
-            end = start
-        }
-
-        // powers[i] is base^(2^i), as far as the halves need.
-        var powers = [BigInt(base)]
-        while (1 << powers.count) < chunks.count {
-            let last = powers[powers.count - 1]
-            powers.append(last * last)
-        }
-
-        return .fromChunks(chunks, 0, chunks.count, powers, base)
-    }
-
-    /// The number chunks 'from' up to 'to' write in the base: the low ones
-    /// a power of two of them, multiplied by base to that many and added to
-    /// the high ones; one at a time below the base case.
-    static fn fromChunks(_ chunks: U64[:], _ from: Int, _ to: Int, _ powers: BigInt[:], _ base: U64) -> BigInt {
-        let count = to - from
-        if count <= TEXT_BASE_CASE {
-            var limbs: U64[] = []
-            var i = to - 1
-            while i >= from {
-                limbs = mulAddSmall(trimmed(limbs), base, chunks[i])
-                i = i - 1
-            }
-
-            return .make(false, limbs)
-        }
-
-        var level = 0
-        while (2 << level) < count {
-            level = level + 1
-        }
-
-        let split = from + (1 << level)
-        let high = BigInt.fromChunks(chunks, split, to, powers, base)
-        let low = BigInt.fromChunks(chunks, from, split, powers, base)
-        return high * powers[level] + low
+        return .make(number.negative, digitLimbs(whole.base, number.start, number.end, radix))
     }
 }
 
-/// A scalar's value as a digit, in any radix up to 36 — letters of either
-/// case past 9 — or 99 for one that is no digit at all.
-fn digitValue(_ c: Char) -> Int {
-    let code = c.codePoint
-    if code >= 48 && code <= 57 {
-        return code - 48
+/// The magnitude an integer's digits write in the radix: those of the string
+/// from one byte offset to another, checked already, with separators between
+/// them or none.
+fn digitLimbs(_ text: String, _ start: Int, _ end: Int, _ radix: Int) -> U64[] {
+    var count = end - start
+    for i in start..<end {
+        if isSeparatorByte(text.utf8[i]) {
+            count = count - 1
+        }
     }
 
-    if code >= 97 && code <= 122 {
-        return code - 87
+    if (radix & (radix - 1)) == 0 {
+        return bitDigitLimbs(text, end, count, radix.trailingZeroCount)
     }
 
-    if code >= 65 && code <= 90 {
-        return code - 55
+    // A chunk of as many digits as fit a limb for each limb, the first of
+    // them short. In leaves of as many chunks each, more than half the base
+    // case; two numbers of so many chunks are then one of twice as many,
+    // the high one times the base to that many, plus the low one.
+    let (width, base) = chunkOf(radix)
+    let chunks = (count + width - 1) / width
+    var leaf = chunks
+    while leaf > TEXT_BASE_CASE {
+        leaf = (leaf + 1) / 2
     }
 
-    return 99
+    // The value, and where it is of more leaves than one a power of the base,
+    // a product and its scratch: sized once, for the last step has the
+    // longest power, and the longest product.
+    var most = chunks
+    var size = leaf
+    while size < chunks {
+        let high = chunks - size < size ? chunks - size : size
+        let scratch = mulScratch(size, high).max(other: mulScratch(size, size)).max(other: squareScratch(size))
+        most = most.max(other: chunks + size + 2 * size + scratch)
+        size = 2 * size
+    }
+
+    var work = zeroLimbs(most)
+    readLeaves(&work, text, start, chunks, leaf, count - (chunks - 1) * width, width, radix, base)
+    if leaf == chunks {
+        return work
+    }
+
+    joinLeaves(&work, chunks, leaf, base)
+    return work.slice(from: 0, to: chunks).toArray()
 }
+
+/// The chunks' values, the most significant first, each leaf's in its place
+/// in the work, of 'leaf' limbs: 'first' digits in the first chunk, and
+/// 'width' in any other.
+fn readLeaves(_ work: inout U64[], _ text: String, _ start: Int, _ chunks: Int, _ leaf: Int, _ first: Int, _ width: Int, _ radix: Int, _ base: U64) {
+    var i = start
+    var left = first
+    var chunk = chunks - 1
+    var length = 0
+    while chunk >= 0 {
+        var value: U64 = 0
+        while left > 0 {
+            let byte = text.utf8[i]
+            i = i + 1
+            if !isSeparatorByte(byte) {
+                value = value &* U64(radix) &+ digitOf(byte)
+                left = left - 1
+            }
+        }
+
+        // The leaf's value so far, times the base, plus the chunk.
+        let x = chunk / leaf * leaf
+        for k in x..<x + length {
+            let t = U128(work[k]) &* U128(base) &+ U128(value)
+            work[k] = t unchecked as U64
+            value = (t >> 64) unchecked as U64
+        }
+
+        if value != 0 {
+            work[x + length] = value
+            length = length + 1
+        }
+
+        if chunk == x {
+            length = 0
+        }
+
+        left = width
+        chunk = chunk - 1
+    }
+}
+
+/// The number of 'chunks' chunks whose leaves are in the work, each of 'leaf'
+/// limbs but for a shorter last: in their place, twice as many at a time.
+fn joinLeaves(_ work: inout U64[], _ chunks: Int, _ leaf: Int, _ base: U64) {
+    // base^size, in as many limbs.
+    let power = chunks
+    work[power] = 1
+    for k in 0..<leaf {
+        var carry: U64 = 0
+        for i in power..<power + k + 1 {
+            let t = U128(work[i]) &* U128(base) &+ U128(carry)
+            work[i] = t unchecked as U64
+            carry = (t >> 64) unchecked as U64
+        }
+
+        if k + 1 < leaf {
+            work[power + k + 1] = carry
+        }
+    }
+
+    var size = leaf
+    while true {
+        let product = power + size
+        let scratch = product + 2 * size
+        var x = 0
+        while x + size < chunks {
+            let high = chunks - x - size < size ? chunks - x - size : size
+            mulAt(&work, product, power, size, x + size, high, scratch)
+            clearAt(&work, x + size, high)
+            addProductAt(&work, x, product, size + high)
+            x = x + 2 * size
+        }
+
+        if 2 * size >= chunks {
+            return
+        }
+
+        squareAt(&work, product, power, size, scratch)
+        size = 2 * size
+        copyAt(&work, power, size, product, size)
+    }
+}
+
+/// work[x..<x + count] += work[product..<product + count], whose sum fits.
+fn addProductAt(_ work: inout U64[], _ x: Int, _ product: Int, _ count: Int) {
+    var carry: U64 = 0
+    for i in 0..<count {
+        let t = U128(work[x + i]) &+ U128(work[product + i]) &+ U128(carry)
+        work[x + i] = t unchecked as U64
+        carry = (t >> 64) unchecked as U64
+    }
+}
+
+/// The 'count' digits before the byte offset, each of 'bits' bits, packed from
+/// the least significant up.
+fn bitDigitLimbs(_ text: String, _ end: Int, _ count: Int, _ bits: Int) -> U64[] {
+    var limbs = zeroLimbs((count * bits + 63) / 64)
+    var i = end
+    var position = 0
+    while position < count * bits {
+        i = i - 1
+        let byte = text.utf8[i]
+        if isSeparatorByte(byte) {
+            continue
+        }
+
+        let value = digitOf(byte)
+        let limb = position / 64
+        let offset = position % 64
+        limbs[limb] = limbs[limb] | (value << U64(offset))
+        if offset + bits > 64 && limb + 1 < limbs.count {
+            limbs[limb + 1] = value >> U64(64 - offset)
+        }
+
+        position = position + bits
+    }
+
+    return limbs
+}
+
+/// Whether the byte is one of the separators between a number's digits.
+@inline(always)
+fn isSeparatorByte(_ byte: U8) -> Bool => byte == 95 || byte == 44
+
+/// The value of a byte that is a digit of some radix, a letter of either case
+/// past 9.
+@inline(always)
+fn digitOf(_ byte: U8) -> U64 => U64(byte <= 57 ? byte - 48 : (byte | 32) - 87)

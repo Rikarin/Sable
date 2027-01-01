@@ -1,6 +1,8 @@
 module Sable.Net
 
+import Sable.Interop
 import Sable.IO
+import Sable.Text
 
 /// A Unix domain socket of datagrams, whole and in order, to programs on
 /// this machine: what systemd is told by that a service is ready. Unsupported
@@ -97,6 +99,64 @@ public final class UnixDatagramSocket {
         }
 
         throw socketError(text)
+    }
+
+    // The bytes sent as `trySend` sends them, but in a file of memory that no
+    // one can change any more, whose descriptor goes in a datagram of no bytes:
+    // what systemd's journal takes where no datagram holds them. Linux alone;
+    // Unsupported elsewhere.
+    package fn trySendMemory(_ bytes: U8[:], to path: String) throws(IoError) -> Bool {
+        let name = path.utf8Bytes()
+        let _sent = bytes.withPointer { from in
+            return name.withPointer { at in
+                unsafe {
+                    return sendMemory(handle, from.address, bytes.count, at.address, name.count)
+                }
+            }
+        }
+
+        let status = Runtime.socketStatus()
+        if status > 1 {
+            throw socketError(path)
+        }
+
+        return status == 0
+    }
+
+    /// The next datagram's bytes, as `receive(upTo:)` gives them, and at the
+    /// end of 'descriptors' those that came with it, as
+    /// `UnixStream.read(upTo:descriptors:)` gives a stream's: this program's
+    /// from now on. A datagram may have descriptors and no byte, as one to
+    /// systemd's journal has whose fields are in a file. Unsupported on Windows
+    /// and WASI.
+    ///
+    /// ```sable
+    /// import Sable.Interop
+    ///
+    /// #if !os(windows)
+    /// // What a program sends to a journal: in the datagram, or in the file.
+    /// async fn entry(_ journal: UnixDatagramSocket) throws -> U8[] {
+    ///     var descriptors: OwnedFd[] = []
+    ///     let bytes = try await journal.receive(upTo: 65536, descriptors: &descriptors)
+    ///     if descriptors.count != 1 {
+    ///         return bytes
+    ///     }
+    ///
+    ///     let file = FileHandle.owning(descriptors.removeLast(), path: "an entry")
+    ///     _ = try file.seek(0, from: .Start)
+    ///     return try file.readToEnd()
+    /// }
+    /// #endif
+    /// ```
+    public fn receive(upTo count: Int, descriptors: inout OwnedFd[]) async throws(IoError) -> U8[] {
+        while true {
+            let bytes = readOnce(handle, upTo: count, &descriptors)
+            if Runtime.socketStatus() == 0 {
+                return bytes
+            }
+
+            try await waitForHandle(handle, writable: false, of: "the socket")
+        }
     }
 
     /// The next datagram's bytes, no more than 'count' of them.

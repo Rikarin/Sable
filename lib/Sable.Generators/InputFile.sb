@@ -17,6 +17,11 @@ public struct InputFile {
     // The file's bytes, where they are no UTF-8.
     var held: U8[]? = none
 
+    // Where the lines of the text asked about last start, found once for all
+    // that is copied from it: shared by the file's copies, and of no account
+    // in comparing two.
+    let lines: AtomicReference<LineStarts> = AtomicReference()
+
     /// Its bytes, whatever they are.
     ///
     /// ```sable
@@ -24,4 +29,116 @@ public struct InputFile {
     /// assert(input.bytes == [0xC3, 0xA9, 0x0D])
     /// ```
     public var bytes: U8[] => held ?? text.utf8.toArray()
+
+    /// The line and column, from 0, the column in UTF-16 units, of a byte
+    /// offset of its text, as `SourceMapping.position` gives them; where its
+    /// lines start is found once.
+    fn position(of offset: Int) -> (line: Int, character: Int) {
+        if let known = lines.load(), known.text == text {
+            return known.position(of: offset)
+        }
+
+        let found = LineStarts(text)
+        lines.store(found)
+        return found.position(of: offset)
+    }
+}
+
+extension InputFile: Equatable, Hashable {
+    /// Whether the two have the same path, text, package and bytes.
+    public operator == (lhs: InputFile, rhs: InputFile) -> Bool {
+        return lhs.path == rhs.path && lhs.packageName == rhs.packageName && lhs.text == rhs.text && lhs.held == rhs.held
+    }
+
+    /// Hashes its path, its package and its text.
+    public fn hash(into hasher: inout Hasher) {
+        path.hash(into: &hasher)
+        packageName.hash(into: &hasher)
+        text.hash(into: &hasher)
+    }
+}
+
+// Where a text's lines start. One ends at '\n', '\r\n' or '\r', and nowhere
+// else, as the Language Server Protocol has it, and so an editor: a mapping's
+// places are an editor's.
+@immutable
+final class LineStarts {
+    let text: String
+    let starts: Int[]
+
+    // Whether each byte is a character: a column is then a subtraction.
+    let isAscii: Bool
+
+    init(_ text: String) {
+        var bytes: U8[] = []
+        bytes.append(utf8: text)
+        var starts = [0]
+        var from = 0
+        while true {
+            let end = firstByte(of: lineEnds, in: bytes, from: from)
+            if end == bytes.count {
+                break
+            }
+
+            from = bytes[end] == 0x0D && end + 1 < bytes.count && bytes[end + 1] == 0x0A ? end + 2 : end + 1
+            starts.append(from)
+        }
+
+        self.text = text
+        self.starts = starts
+        self.isAscii = text.count == bytes.count
+    }
+
+    fn position(of offset: Int) -> (line: Int, character: Int) {
+        let at = offset.max(other: 0).min(other: text.utf8Count)
+        var low = 0
+        var high = starts.count - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if starts[middle] <= at {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+
+        return (line: low, character: isAscii ? at - starts[low] : LineStarts.units(text, from: starts[low], to: at))
+    }
+
+    // How many UTF-16 units the characters that start between two offsets
+    // take.
+    static fn units(_ text: String, from start: Int, to end: Int) -> Int {
+        let bytes = text.utf8
+        var units = 0
+        for i in start..<end {
+            let byte = bytes[i]
+            units += (byte & 0xC0) == 0x80 ? 0 : byte >= 0xF0 ? 2 : 1
+        }
+
+        return units
+    }
+}
+
+// What ends a line, as often as makes them six (`firstByte`).
+let lineEnds: U8[] = [0x0A, 0x0D, 0x0A, 0x0D, 0x0A, 0x0D]
+
+// Where the first of the bytes is from the offset on, or the end. A call
+// copies what it is given, so it is given more each time it finds none. A few
+// bytes are looked for by the library's own loop, which in a generator is
+// many steps, and six or more by the runtime, in one: so those that are fewer
+// are given more than once.
+fn firstByte(of stops: U8[], in bytes: U8[], from start: Int) -> Int {
+    var from = start
+    var window = 64
+    while from < bytes.count {
+        let to = from + window < bytes.count ? from + window : bytes.count
+        if let found = bytes[from..<to].firstIndex(ofAny: stops) {
+            return from + found
+        }
+
+        from = to
+        window *= 2
+    }
+
+    return bytes.count
 }

@@ -278,7 +278,7 @@ async fn eachIsWrittenAndReadWhileATaskWaits(_ format: CompressionFormat) throws
         try! await writer.flush()
         try! await writer.write(bytes[9000...])
         try! await writer.finish()
-        await pipe.writer.complete()
+        pipe.writer.complete()
     }
 
     let reader = Compression.asyncReader(pipe.reader, format: format)
@@ -311,4 +311,116 @@ fn aReaderOfNoFormatIsRefused() throws {
     let limits = DecompressionLimits(maximumLength: 100)
     var chosen = Compression.reader(MemoryStream(Gzip.compress(sample(4, 5000))), format: .Gzip, limits: limits)
     expectThrows(IoError.self) { _ = try chosen.readToEnd() }
+}
+
+/// A skippable frame of so many bytes, the last digit of its magic given.
+fn skippable(_ count: Int, _ digit: U8 = 0) -> U8[] {
+    var frame: U8[] = [0x50 + digit, 0x2A, 0x4D, 0x18, U8(count & 0xFF), U8(count >> 8 & 0xFF), U8(count >> 16), 0]
+    frame.append(repeating: 7, count: count)
+    return frame
+}
+
+@test
+fn skippableFramesAreSteppedOver() throws {
+    let bytes = sample(4, 500)
+    for format in [CompressionFormat.Zstd, .Lz4] {
+        let packed = Compression.compress(bytes, format: format)
+        for before in [skippable(2), skippable(0, 15), join(skippable(3, 5), skippable(70_000)), skippable(9)] {
+            let file = join(before, packed)
+            expect(Compression.detect(file) == format, "\(format) after \(before.count)")
+            expect((try Compression.decompress(file)) == bytes)
+            // No more than is needed: the magic after it.
+            expect(Compression.detect(file[..<before.count + 4]) == format)
+            expect(Compression.detect(file[..<before.count + 3]) == none)
+            expect(Compression.detect(file[..<before.count]) == none)
+            for most in [1, 7, 100_000] {
+                var reader = try Compression.reader(detecting: Dribble(bytes: file, most: most))
+                expect(try reader.readToEnd() == bytes)
+            }
+        }
+    }
+
+    // None of those of another format, nor what says it is longer than what
+    // may be read for it.
+    for after in [Gzip.compress(bytes), [], [1, 2]] as U8[][] {
+        expect(Compression.detect(join(skippable(2), after)) == none)
+        expectThrows(CompressionError.self) { _ = try Compression.decompress(join(skippable(2), after)) }
+        expectThrows(IoError.self) { _ = try Compression.reader(detecting: MemoryStream(join(skippable(2), after))) }
+    }
+
+    expect(Compression.detect([0x50, 0x2A, 0x4D, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2, 3, 4, 5]) == none)
+    let long = join(skippable(2_000_000), Zstd.compress(bytes))
+    expect(Compression.detect(long) == .Zstd)
+    expectThrows(IoError.self) { _ = try Compression.reader(detecting: MemoryStream(long)) }
+}
+
+// Each is added to what a buffer has, and never becomes more than it says.
+@test
+fn eachIsAddedToABufferWithinItsBound() throws {
+    for count in [0, 1, 100, 5000, 65_536, 65_537, 300_000] {
+        for kind in [0, 4] {
+            let bytes = sample(kind, count)
+            var packed = ByteBuffer()
+            packed.writeU8(9)
+            var plain = ByteBuffer()
+            plain.writeU8(8)
+            let what = "kind \(kind), \(count) bytes"
+            for level in [1, 9] {
+                let at = packed.count
+                let sizes = [
+                    Bzip2.compress(bytes, into: &packed, level: level),
+                    Lz4.compress(bytes, into: &packed, level: level, blockChecksum: true),
+                    Xz.compress(bytes, into: &packed, level: level, check: .Sha256),
+                    Lzma.compress(bytes, into: &packed, level: level),
+                    Lzma.compress(bytes, into: &packed, format: .Lzip, level: level),
+                ]
+                let most = [Bzip2.maxCompressedLength(count), Lz4.maxCompressedLength(count), Xz.maxCompressedLength(count), Lzma.maxCompressedLength(count), Lzma.maxCompressedLength(count)]
+                var starts = [at]
+                for i in 0..<5 {
+                    expect(sizes[i] <= most[i], "codec \(i), level \(level), \(what): \(sizes[i]) of \(most[i])")
+                    starts.append(starts[i] + sizes[i])
+                }
+
+                expect(starts[5] == packed.count)
+                let all = packed.bytes
+                expect(all[starts[0]..<starts[1]] == Bzip2.compress(bytes, level: level))
+                expect(all[starts[2]..<starts[3]] == Xz.compress(bytes, level: level, check: .Sha256))
+                expect((try Bzip2.decompress(all[starts[0]..<starts[1]], into: &plain)) == count)
+                expect((try Lz4.decompress(all[starts[1]..<starts[2]], into: &plain)) == count)
+                expect((try Xz.decompress(all[starts[2]..<starts[3]], into: &plain)) == count)
+                expect((try Lzma.decompress(all[starts[3]..<starts[4]], into: &plain)) == count)
+                expect((try Lzma.decompress(all[starts[4]...], into: &plain, format: .Lzip)) == count)
+            }
+
+            expect(packed.bytes[0] == 9 && plain.bytes[0] == 8 && plain.count == 1 + 10 * count)
+            for i in 0..<10 {
+                expect(plain.bytes[(1 + i * count)..<(1 + (i + 1) * count)] == bytes, what)
+            }
+        }
+    }
+}
+
+// What a decoder may keep is said in one place for all of them.
+@test
+fn aWindowPastTheLimitIsRefused() throws {
+    let bytes = sample(4, 300_000)
+    for format in [CompressionFormat.Zstd, .Xz, .Lzma, .Lzip, .Brotli] {
+        let packed = Compression.compress(bytes, format: format)
+        expect((try Compression.decompress(packed, format: format)) == bytes)
+        expect((try Compression.decompress(packed, format: format, limits: DecompressionLimits(maximumWindow: 1 << 30))) == bytes)
+        let small = DecompressionLimits(maximumWindow: 4096)
+        let error = expectThrows(CompressionError.self, "\(format)") { _ = try Compression.decompress(packed, format: format, limits: small) }
+        if case .Some(.WindowTooLarge(let needed)) = error {
+            expect(needed > 4096, "\(format): \(needed)")
+        } else {
+            recordFailure("\(format) is not refused for its window")
+        }
+    }
+
+    // A raw stream's too, whose dictionary is said beside it.
+    var output = ByteBuffer()
+    var raw = Lzma2Decoder(dictionarySize: 1 << 28)
+    expectThrows(CompressionError.WindowTooLarge(bytes: 1 << 28)) { _ = try raw.decompress([0], into: &output) }
+    raw = Lzma2Decoder(dictionarySize: 1 << 28, limits: DecompressionLimits(maximumWindow: 1 << 28))
+    expect((try raw.decompress([0], into: &output)).status == .Finished)
 }

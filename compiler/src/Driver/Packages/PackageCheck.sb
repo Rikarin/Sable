@@ -21,7 +21,20 @@ struct MemberCheck {
     /// Those of both that the lints said; none ran on what does not compile.
     var lints: String[] = []
 
+    /// Whether it has no files to check, which whoever asked says.
+    var hasNoSources: Bool = false
+
     var said: (errors: String[], warnings: String[]) => (errors: errors, warnings: warnings)
+}
+
+/// What the generators made of a member's tests (PackageBuilder.testsMade).
+struct TestsMade {
+    /// What they wrote; none where there are no tests, or they are wrong.
+    var tests: GeneratedSources? = none
+    var errors: String[] = []
+
+    /// What they warn of that the library's own run did not say (#6455).
+    var warnings: String[] = []
 }
 
 extension PackageBuilder {
@@ -175,62 +188,29 @@ extension PackageBuilder {
             failed = true
         }
 
-        for member in selected {
-            steps.of(member.name)
-            let bins = member.bins.filter { request.bin == none || $0.name == request.bin }
-            if request.bin != none && bins.isEmpty {
-                continue
+        let members = selected.filter { member in
+            request.bin == none || member.bins.contains(where: { $0.name == request.bin })
+        }
+
+        let runs = MemberRuns(workspace, graph, checks, request, denied: denied, deniesReflection: deniesReflection, timings)
+        try runs.run(members, { said throws(PackageError) in
+            CheckCommand.write(said.generatedErrors)
+            CheckCommand.write(said.generatedWarnings)
+            reported.append(contentsOf: said.generatedErrors)
+            reported.append(contentsOf: said.generatedWarnings)
+            if let problem = said.problem {
+                throw problem
             }
 
-            let plan = steps.program()
-            defer {
-                plan.close()
-            }
-
-            GlobalOptions.status("    Checking \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
-            graph.reads = checks.reads
-            let generated = PackageGenerators.run(graph, member.name, optimize: false, timings: timings, checkingOwn: true)
-            if !generated.errors.isEmpty || !generated.warnings.isEmpty {
-                CheckCommand.write(generated.errors)
-                CheckCommand.write(generated.warnings)
-                reported.append(contentsOf: generated.errors)
-                reported.append(contentsOf: generated.warnings)
-                if !generated.errors.isEmpty {
-                    failed = true
-                    continue
-                }
-            }
-
-            var errors = denied.first(where: { $0.member == member.name })?.errors ?? []
-            errors.append(contentsOf: try PackageBuilder.tiersBroken(graph, member, generated))
-            var said: (errors: String[], warnings: String[]) = (errors: [], warnings: [])
-            if request.bin == none {
-                let checked = try PackageBuilder.checkMember(workspace, graph, member, generated, timings, checks: checks)
-                checks.checked(member.name)
-                said = checked.said
-            } else {
-                said = try PackageBuilder.checkBinaries(graph, member, bins, generated, timings)
-            }
-
-            let (found, warnings) = said
-            errors.append(contentsOf: found)
-            if found.isEmpty {
-                for bin in bins {
-                    if let problem = Pipeline.startless(try PackageBuilder.program(graph, member.name, bin, generated, deferred: true), bin.name) {
-                        errors.append(problem)
-                    }
-                }
-            }
-
-            if found.isEmpty && deniesReflection {
-                errors.append(contentsOf: try PackageBuilder.reflectionDenied(graph, member, bins, generated, withLibrary: request.bin == none))
+            if said.hasNoSources {
+                PackageBuilder.warnOfNoSources(said.member, "check", otherwise: "'sable check .' checks the files of a folder")
             }
 
             let output = BuildTimings.start(timings)
-            PackageBuilder.writeOnce(errors, warnings, &reported)
+            PackageBuilder.writeOnce(said.errors, said.warnings, &reported)
             BuildTimings.end(timings, "output", output)
-            failed = failed || !errors.isEmpty
-        }
+            failed = failed || !said.errors.isEmpty || !said.generatedErrors.isEmpty
+        })
 
         steps.finish()
         DiagnosticDocs.writeHint(reported)
@@ -284,6 +264,17 @@ extension PackageBuilder {
         return errors
     }
 
+    /// What a member's dev-dependencies' generators make of its tests, which
+    /// they may say are wrong: the rest is checked without those.
+    static fn testsMade(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ timings: BuildTimings?) -> TestsMade {
+        if PackageBuilder.testFiles(member).isEmpty {
+            return TestsMade()
+        }
+
+        let made = PackageGenerators.run(graph, member.name, dev: true, optimize: false, timings: timings)
+        return TestsMade(tests: made.errors.isEmpty ? made : none, errors: made.errors, warnings: made.warnings.filter { !generated.warnings.contains($0) })
+    }
+
     /// What checking and linting a member says: its library, its binaries,
     /// and its tests and benches with its dev-dependencies, their
     /// generators and Sable.Testing whether or not a file imports it.
@@ -297,6 +288,8 @@ extension PackageBuilder {
     /// 'sable lint' goes by it too, and says the lints: 'given' is then what
     /// the generators wrote for the tests, run already, and 'levels' the
     /// command line's, over the member's; what is said at those is not kept.
+    /// 'made' is all that those generators said and wrote, where that is
+    /// known (testsMade).
     ///
     /// 'checks': what is known of the packages it depends on, and what this
     /// finds of them.
@@ -308,21 +301,13 @@ extension PackageBuilder {
         _ timings: BuildTimings?,
         tests given: GeneratedSources? = none,
         levels: (name: String, level: LintLevel)[] = [],
+        made: TestsMade? = none,
         checks: MemberChecks
     ) throws(PackageError) -> MemberCheck {
-        // With the dev-dependencies' generators, which may say that the
-        // tests are wrong: the rest is checked without them.
-        var tests = given
-        var found: String[] = []
-
-        // What they warn of that the library's own run did not say (#6455).
-        var warned: String[] = []
-        if tests == none && !PackageBuilder.testFiles(member).isEmpty {
-            let made = PackageGenerators.run(graph, member.name, dev: true, optimize: false, timings: timings)
-            found = made.errors
-            warned = made.warnings.filter { !generated.warnings.contains($0) }
-            tests = found.isEmpty ? made : none
-        }
+        let own = given == none ? made ?? PackageBuilder.testsMade(graph, member, generated, timings) : TestsMade(tests: given)
+        let tests = own.tests
+        let warned = own.warnings
+        var found = own.errors
 
         // Unchanged sources, the same lints: the same answer, read rather
         // than worked out again.
@@ -334,8 +319,7 @@ extension PackageBuilder {
         if plan.together.files.isEmpty {
             // Such as lib/, whose files are the toolchain's and no
             // package's: a check that looked at nothing says so (#1709).
-            PackageBuilder.warnOfNoSources(member, "check", otherwise: "'sable check .' checks the files of a folder")
-            return MemberCheck(errors: found, warnings: warned)
+            return MemberCheck(errors: found, warnings: warned, hasNoSources: true)
         }
 
         started = BuildTimings.start(timings)

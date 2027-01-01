@@ -1,0 +1,189 @@
+module Sable.Audio
+
+/// An Ogg Vorbis file's audio a block at a time (`OggVorbisFile.reader`), of
+/// every stream chained in it: an `AudioReader`. A seek passes over the
+/// packets before the frame it goes to by their sizes, and decodes the one
+/// before its own, so that what is read is exactly what `decode()` gives
+/// there.
+///
+/// ```sable
+/// // A second from a minute in.
+/// fn excerpt(_ file: OggVorbisFile) throws(AudioError) -> F32[] {
+///     var reader = try file.reader()
+///     try reader.seek(toFrame: 60 * file.sampleRate)
+///     var samples = F32[](repeating: 0, count: file.sampleRate * file.channels)
+///     let frames = try reader.read(into: &samples[0..<samples.count])
+///     samples.removeLast(samples.count - frames * file.channels)
+///     return samples
+/// }
+/// ```
+public struct OggVorbisReader: AudioReader, BlockReader {
+    let file: OggVorbisFile
+    var ogg: OggReader
+    var decoder: VorbisDecoder
+
+    // As libvorbis: the granule position known so far of the stream (-1
+    // before a page has given one), and its frames decoded.
+    var known: Int
+    var produced: Int
+    var held: HeldBlock<F32>
+
+    init(_ file: OggVorbisFile) throws(AudioError) {
+        self.file = file
+        // Every page was checked as the file was parsed.
+        ogg = OggReader(file.bytes, chained: true, checked: false)
+        decoder = try OggVorbisFile.headers(&ogg, file.maximumCodebookBytes)
+        known = -1
+        produced = 0
+        held = HeldBlock()
+    }
+
+    public var sampleRate: Int => file.sampleRate
+    public var channels: Int => file.channels
+    public var position: Int => held.position
+
+    public mutating fn read(into samples: inout F32[:]) throws(AudioError) -> Int {
+        return try readBlocks(room: samples.count) { block, at in
+            for i in 0..<block.count {
+                samples[samples.startIndex + at + i] = block[block.startIndex + i]
+            }
+        }
+    }
+
+    // Where the file is being read, before a packet.
+    struct Mark {
+        let ogg: OggReader
+        let known: Int
+        let produced: Int
+        let previousSize: Int
+        let position: Int
+    }
+
+    public mutating fn seek(toFrame frame: Int) throws(AudioError) {
+        precondition(frame >= 0, "OggVorbisReader.seek: frame \(frame)")
+        ogg = OggReader(file.bytes, chained: true, checked: false)
+        decoder = try OggVorbisFile.headers(&ogg, file.maximumCodebookBytes)
+        known = -1
+        produced = 0
+        restart(at: 0)
+        // Before the last packet of audio passed over, whose second half the
+        // next one's frames begin with.
+        var last: Mark? = none
+        while true {
+            let mark = Mark(ogg: ogg, known: known, produced: produced, previousSize: decoder.previousSize, position: held.position)
+            guard let packet = try nextPacket() else {
+                return
+            }
+
+            let kept = passOver(packet)
+            if let before = last {
+                if held.position > frame {
+                    ogg = before.ogg
+                    known = before.known
+                    produced = before.produced
+                    decoder.previousSize = before.previousSize
+                    held.position = before.position
+                    if let primer = try nextPacket() {
+                        _ = passOver(primer)
+                        decoder.reset()
+                        var unused: F32[] = []
+                        _ = try decoder.decode(primer, into: &unused)
+                    }
+
+                    try passOver(to: frame)
+                    return
+                }
+            }
+
+            if kept {
+                last = mark
+            }
+        }
+    }
+
+    // A packet's frames counted, as `next` counts them, and not decoded:
+    // whether it is audio.
+    mutating fn passOver(_ packet: U8[]) -> Bool {
+        let size = decoder.blockSize(of: packet)
+        let frames = size == 0 ? 0 : decoder.frames(before: size)
+        if size > 0 {
+            decoder.previousSize = size
+        }
+
+        let (front, back) = cuts(frames)
+        held.position += frames - front - back
+        return size > 0
+    }
+
+    // The next packet that is not a header, of the next stream where one
+    // ended.
+    mutating fn nextPacket() throws(AudioError) -> U8[]? {
+        guard let packet = try ogg.next() else {
+            return none
+        }
+
+        if !ogg.startsStream {
+            return packet
+        }
+
+        // The stream's first header: read again from it.
+        ogg.pushBack(packet)
+        decoder = try OggVorbisFile.headers(&ogg, file.maximumCodebookBytes)
+        if decoder.sampleRate != sampleRate || decoder.channels != channels {
+            throw .Unsupported("a chain of Vorbis streams of more than one rate or channel count")
+        }
+
+        known = -1
+        produced = 0
+        return try nextPacket()
+    }
+
+    // How many of the frames of the packet last read are cut off, by the
+    // positions of its page: at the front, and at the end.
+    mutating fn cuts(_ frames: Int) -> (Int, Int) {
+        produced += frames
+        let granule = ogg.endsPage ? ogg.pageGranule : -1
+        let last = ogg.endsPage && ogg.endsStream
+        if known < 0 {
+            if granule < 0 {
+                return (0, 0)
+            }
+
+            known = granule
+            // A short first page: the end cut where it is also the last,
+            // else the beginning; of this packet's frames only.
+            let extra = (produced - granule).max(other: 0).min(other: frames)
+            return last ? (0, extra) : (extra, 0)
+        }
+
+        // A page may give any position: the last ones wrap, and are then as
+        // if none were known.
+        known = known &+ frames
+        if granule < 0 || known == granule {
+            return (0, 0)
+        }
+
+        let extra = known > granule && last ? (known &- granule).min(other: frames) : 0
+        known = granule
+        return (0, extra)
+    }
+
+    mutating fn next(into samples: inout F32[]) throws(AudioError) -> Bool {
+        guard let packet = try nextPacket() else {
+            return false
+        }
+
+        let first = samples.count
+        let frames = try decoder.decode(packet, into: &samples)
+        OggVorbisFile.reorder(&samples, from: first, channels: channels)
+        let (front, back) = cuts(frames)
+        if front > 0 {
+            for i in first..<samples.count - front * channels {
+                samples[i] = samples[front * channels + i]
+            }
+        }
+
+        samples.removeLast((front + back) * channels)
+        return true
+    }
+}

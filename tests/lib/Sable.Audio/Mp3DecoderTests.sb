@@ -12,6 +12,7 @@ module Mp3DecoderTests
 import Sable.Audio
 import Sable.Math
 import Sable.Testing
+import Sable.Text
 
 // ---- A Layer III writer --------------------------------------------------------
 
@@ -818,9 +819,6 @@ fn filesNotOfLayerThreeOrBrokenAreRefused() {
         _ = try Mp3File(parsing: [0xFF, 0xFD, 0x90, 0x00, 0, 0, 0, 0])
     }
 
-    var junk = one
-    junk.append(contentsOf: [1, 2, 3, 4, 5, 6])
-    expectThrows(AudioError.Corrupt("bytes between MPEG audio frames that are not one")) { _ = try Mp3File(parsing: junk) }
     var changing = one
     changing.append(contentsOf: frame(rate: 1, granules: alike(Granule())))
     expectThrows(AudioError.Unsupported("an MPEG audio stream changing its rate or channels")) { _ = try Mp3File(parsing: changing) }
@@ -863,4 +861,320 @@ fn shortBlocksFirstRegionIsThreeBands(_ version: Int, _ rate: Int, _ lines: Int)
     let whole = try decoded(lines, later: 1)
     expect(whole.contains { $0 != 0 } && whole == (try decoded(lines, later: 0)))
     expect(try decoded(lines + 2, later: 1) != (try decoded(lines + 2, later: 0)))
+}
+
+// A frame refused is passed over by its caller: the frame after it, whose
+// main data is in the one refused, decodes as it would have; and where what
+// was given was no whole frame, or of another stream, as silence, never as
+// the data of a frame before that.
+@test
+fn aFrameAfterARefusedOneDecodesItsOwnDataOrSilence() throws(AudioError) {
+    fn holding(_ index: Int, table: Int = 1, protected: Bool = false) -> U8[] {
+        var main = Bits()
+        for g in alike(Granule(lines: line(index), gain: 210)) {
+            main.append(mainData(g))
+        }
+
+        var silent = Granule()
+        silent.table = table
+        return frame(bitrate: 9, protected: protected, granules: alike(silent), trailing: main.bytes)
+    }
+
+    // The last frame decoded, after one holding other data and then these.
+    fn last(after given: U8[], refused: Bool, reachBack: Int = 417 - 21) throws(AudioError) -> F32[] {
+        var decoder = Mp3Decoder()
+        var samples: F32[] = []
+        _ = try decoder.decode(holding(300), into: &samples)
+        var nothing: F32[] = []
+        if refused {
+            expect(expectThrows(AudioError.self) { _ = try decoder.decode(given, into: &nothing) } != none)
+            expect(nothing.isEmpty)
+        } else {
+            _ = try decoder.decode(given, into: &nothing)
+        }
+
+        samples = []
+        let reaching = frame(bitrate: 9, granules: alike(Granule(lines: line(50), gain: 210)), reachBack: reachBack, own: false)
+        assertEqual(try decoder.decode(reaching, into: &samples), 1152)
+        return samples
+    }
+
+    let whole = try last(after: holding(50), refused: false)
+    expect(whole.contains { $0.abs() > 0.1 })
+    expect(try last(after: holding(50, table: 4), refused: true) == whole)
+    // One whose CRC is wrong, its two bytes before the side information.
+    var damaged = holding(50, protected: true)
+    damaged[4] ^= 1
+    expect(try last(after: damaged, refused: true, reachBack: 417 - 23) == whole)
+    for bad in [U8[](holding(50)[0..<300]), U8[](holding(50)[0..<10]), [1, 2, 3, 4, 5]] {
+        expect(try last(after: bad, refused: true).allSatisfy { $0 == 0 })
+    }
+
+    var silent = Granule()
+    silent.table = 4
+    let other = frame(rate: 1, granules: alike(silent))
+    expect(try last(after: other, refused: true).allSatisfy { $0 == 0 })
+}
+
+// An APEv2 tag of one item of `length` bytes, each 0xFF or a header's: with
+// its own header or only its footer.
+fn apeTag(_ length: Int, header withHeader: Bool) -> U8[] {
+    fn end(_ flags: Int) -> U8[] {
+        var bytes = "APETAGEX".utf8Bytes()
+        for value in [2000, length + 32, 1, flags] {
+            for i in 0..<4 {
+                bytes.append(U8((value >> (8 * i)) & 0xFF))
+            }
+        }
+
+        bytes.append(contentsOf: U8[](repeating: 0, count: 8))
+        return bytes
+    }
+
+    let has = withHeader ? 0x8000_0000 : 0
+    var tag = withHeader ? end(has | 0x2000_0000) : []
+    // A picture may hold what looks like frames.
+    while tag.count < length + (withHeader ? 32 : 0) {
+        tag.append(contentsOf: [0xFF, 0xFB, 0xE0, 0xC0])
+    }
+
+    tag.append(contentsOf: end(has))
+    return tag
+}
+
+// What files of MP3 often have that is no frame, and the frames all there.
+@test
+fn whatIsNoFrameOfAFileIsPassedOver() throws(AudioError) {
+    let tone = frame(granules: alike(Granule(lines: line(70))))
+    let frames = [frame(granules: alike(Granule(lines: line(30)))), tone, tone]
+    let good = joined(frames)
+    let whole = try decodeAll(frames)
+    var id3: U8[] = [0x54, 0x41, 0x47]
+    id3.append(contentsOf: U8[](repeating: 0x20, count: 125))
+
+    fn decoded(_ parts: U8[][]) throws(AudioError) -> F32[] {
+        return try Mp3File(parsing: joined(parts)).decode().samples
+    }
+
+    let zeros = U8[](repeating: 0, count: 16)
+    expect(try decoded([good, apeTag(4000, header: true)]) == whole)
+    expect(try decoded([good, apeTag(4000, header: false), id3]) == whole)
+    expect(try decoded([apeTag(4000, header: true), good, id3, apeTag(0, header: true)]) == whole)
+    expect(try decoded([good, zeros]) == whole)
+    expect(try decoded([good, "LYRICSBEGINLYR00005words000016LYRICS200".utf8Bytes(), id3]) == whole)
+    // One that states more than the file has is but bytes after the last.
+    var long = apeTag(0, header: false)
+    long[14] = 0xFF
+    expect(try decoded([good, long]) == whole)
+
+    // The last frame cut short, and the first without its front.
+    let cut = try Mp3File(parsing: good[0..<good.count - 10])
+    assertEqual(cut.totalFrames, 2 * 1152)
+    expect(try cut.decode().samples == whole[0..<2 * 1152])
+    expect(try decoded([good, [0xFF, 0xFB]]) == whole)
+    expect(try decoded([U8[](good[100..<good.count])]) == (try decodeAll([tone, tone])))
+    expect(try decoded([zeros, good]) == whole)
+    // No frame within 64 KiB.
+    expect(try decoded([U8[](repeating: 0, count: 65535), good]) == whole)
+    expectThrows(AudioError.Corrupt("no MPEG audio frame where the file should start")) {
+        _ = try Mp3File(parsing: joined([U8[](repeating: 0, count: 65536), good[0..<1044].toArray()]))
+    }
+
+    // One frame and something after it.
+    expect(try decoded([tone, zeros]) == (try decodeAll([tone])))
+}
+
+// Between two frames bytes that are none, a header among them that no frame
+// follows: the next frames are found, and one that counts on the bytes before
+// the gap for its data is silence.
+@test
+fn framesAreFoundAgainAfterBytesThatAreNone() throws(AudioError) {
+    let tone = frame(granules: alike(Granule(lines: line(70))))
+    let false_ = [0, 0xFF, 0xFB, 0x90, 0xC0, 0, 0, 0xFF, 0xFF, 0xFB] as U8[]
+    let file = try Mp3File(parsing: joined([tone, false_, tone, tone]))
+    assertEqual(file.totalFrames, 3 * 1152)
+    expect(try file.decode().samples == (try decodeAll([tone, tone, tone])))
+
+    var main = Bits()
+    for g in alike(Granule(lines: line(50), gain: 210)) {
+        main.append(mainData(g))
+    }
+
+    let silent = frame(bitrate: 9, granules: alike(Granule()))
+    let holding = frame(bitrate: 9, granules: alike(Granule()), trailing: main.bytes)
+    let reaching = frame(bitrate: 9, granules: alike(Granule(lines: line(50), gain: 210)), reachBack: 417 - 21, own: false)
+    expect(try Mp3File(parsing: joined([holding, reaching, silent])).decode().samples.contains { $0 != 0 })
+    expect(try Mp3File(parsing: joined([holding, [1, 2, 3], reaching, silent])).decode().samples.allSatisfy { $0 == 0 })
+}
+
+@test
+fn bytesAtRandomAreAFileOrRefused() {
+    let tone = frame(granules: alike(Granule(lines: line(70))))
+    forAll(cases: 200) { (junk: U8[], at: Int) in
+        var bytes = joined([tone, tone, tone])
+        for (i, byte) in junk.enumerated() {
+            bytes[((at & 0xFFFF) + i) % bytes.count] = byte
+        }
+
+        do {
+            let file = try Mp3File(parsing: bytes)
+            expect(file.totalFrames <= 4 * 1152)
+            _ = try file.decode()
+        } catch { }
+    }
+}
+
+// What the filter bank's forms by their definitions, in double precision, gave
+// of a spectrum of lines at random in each of the block types: sums of its
+// samples weighed by two sequences.
+@test(arguments: [
+    (0, false, 9.888051, 8.362932),
+    (1, false, 4.457080, 9.979814),
+    (1, true, 5.466174, 8.364600),
+    (2, false, 17.513134, 7.571290),
+    (2, true, 15.513156, 9.562430),
+    (3, false, 8.614462, 8.574370),
+])
+fn theFilterBankIsWhatItsDefinitionGives(_ blockType: Int, _ mixed: Bool, _ first: F64, _ second: F64) throws(AudioError) {
+    var seed: U64 = 5
+    var frames: U8[][] = []
+    for _ in 0..<4 {
+        var granules: Granule[] = []
+        for _ in 0..<2 {
+            var lines = Int[](repeating: 0, count: 500)
+            for i in 0..<lines.count {
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                lines[i] = Int((seed >> 40) % 3) - 1
+            }
+
+            granules.append(Granule(lines: lines, gain: 190, blockType: blockType, mixed: mixed))
+        }
+
+        frames.append(frame(granules: granules))
+    }
+
+    let samples = try decodeAll(frames)
+    var sums = (0.0, 0.0)
+    for (i, s) in samples.enumerated() {
+        sums.0 += F64(s) * F64.cos(F64(i * i % 1013))
+        sums.1 += F64(s) * F64.cos(F64(i * i % 1447))
+    }
+
+    expect((sums.0 - first).abs() < 0.0001)
+    expect((sums.1 - second).abs() < 0.0001)
+}
+
+@test
+fn aSteadyStreamOfFramesAllocatesNothing() throws(AudioError) {
+    var decoder = Mp3Decoder()
+    var samples: F32[] = []
+    let long = frame(mode: 1, modeExtension: 2, protected: true, granules: alike(Granule(lines: line(70)), channels: 2))
+    let short = frame(mode: 1, modeExtension: 1, granules: alike(Granule(lines: line(70), blockType: 2), channels: 2))
+    for _ in 0..<4 {
+        _ = try decoder.decode(long, into: &samples)
+        _ = try decoder.decode(short, into: &samples)
+    }
+
+    try assertNoAllocations {
+        for _ in 0..<4 {
+            samples.removeAll(keepingCapacity: true)
+            _ = try decoder.decode(long, into: &samples)
+            _ = try decoder.decode(short, into: &samples)
+        }
+    }
+}
+
+// ---- A block at a time ----------------------------------------------------------
+
+// What is left of a file, read in blocks of so many frames; `most` at most.
+fn readAll<R: AudioReader>(_ reader: inout R, by frames: Int, most: Int = Int.max) throws(AudioError) -> F32[] {
+    var all: F32[] = []
+    var block = F32[](repeating: 9, count: frames * reader.channels)
+    while all.count < most {
+        let before = reader.position
+        let got = try reader.read(into: &block[0..<block.count])
+        assertEqual(reader.position, before + got)
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: block[0..<got * reader.channels])
+    }
+
+    return all
+}
+
+// A file of frames that take their data from several before them: each has its
+// own data at the end of the one before, 190 bytes of it.
+fn reservoirFile(version: Int, count: Int) -> Mp3File {
+    var frames: U8[][] = []
+    var held: U8[] = []
+    for k in 0..<count {
+        var main = Bits()
+        for g in alike(Granule(lines: line(20 + 7 * k), gain: 205), version: version) {
+            main.append(mainData(g))
+        }
+
+        let granules = alike(Granule(lines: line(20 + 7 * (k - 1)), gain: 205), version: version)
+        let bitrate = version == 1 ? 9 : 8
+        var bytes = frame(version: version, bitrate: bitrate, granules: held.isEmpty ? alike(Granule(), version: version) : granules, reachBack: held.isEmpty ? 0 : 190, own: false)
+        for i in 0..<main.bytes.count {
+            bytes[bytes.count - 190 + i] = main.bytes[i]
+        }
+
+        require(main.bytes.count <= 190 && !main.bytes.isEmpty)
+        held = main.bytes
+        frames.append(bytes)
+    }
+
+    return try! Mp3File(parsing: joined(frames))
+}
+
+@test(arguments: [1, 2])
+fn aFileReadInBlocksIsTheFileDecoded(_ version: Int) throws(AudioError) {
+    let file = reservoirFile(version: version, count: 12)
+    let whole = try file.decode().samples
+    expect(whole[whole.count / 2..<whole.count].contains { $0.abs() > 0.01 })
+    for size in [1, 500, 576, 1152, 5000, 100_000] {
+        var reader = file.reader()
+        expect(reader.sampleRate == file.sampleRate && reader.channels == 1 && reader.position == 0)
+        expect(try readAll(&reader, by: size) == whole)
+        assertEqual(reader.position, file.totalFrames)
+    }
+
+    // Anywhere, and back.
+    var reader = file.reader()
+    let frames = file.totalFrames
+    for at in [frames - 1, 0, 1, 575, 577, 1152, frames / 2 + 3, frames / 3, frames - 1153, 5 * 1152] {
+        try reader.seek(toFrame: at)
+        assertEqual(reader.position, at)
+        expect(try readAll(&reader, by: 700, most: 1400) == whole[at..<(at + 1400).min(other: frames)])
+    }
+
+    for past in [frames, frames + 1, Int.max] {
+        try reader.seek(toFrame: past)
+        assertEqual(reader.position, frames)
+        expect(try readAll(&reader, by: 10).isEmpty)
+    }
+}
+
+// The frames before a damaged one are given, and then why there are no more;
+// a seek past it reads on.
+@test
+fn aReaderGivesWhatIsBeforeTheDamage() throws(AudioError) {
+    let tone = frame(granules: alike(Granule(lines: line(70))))
+    var bad = Granule()
+    bad.table = 4
+    let file = try Mp3File(parsing: joined([tone, tone, frame(granules: alike(bad)), tone, tone, tone, tone]))
+    var reader = file.reader()
+    var block = F32[](repeating: 0, count: 5000)
+    assertEqual(try reader.read(into: &block[0..<block.count]), 2 * 1152)
+    for _ in 0..<2 {
+        expectThrows(AudioError.Corrupt("an MPEG audio granule coded with Huffman table 4, which is not one")) { _ = try reader.read(into: &block[0..<block.count]) }
+    }
+
+    assertEqual(reader.position, 2 * 1152)
+    try reader.seek(toFrame: 6 * 1152)
+    assertEqual(try reader.read(into: &block[0..<block.count]), 1152)
+    expect(block[0..<1152] == (try decodeAll([tone, tone, tone, tone]))[3 * 1152..<4 * 1152])
 }

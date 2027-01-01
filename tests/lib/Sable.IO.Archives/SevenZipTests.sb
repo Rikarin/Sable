@@ -432,7 +432,7 @@ fn whatSevenZipWritesIsRead(_ given: String) async throws {
 }
 
 @test(tags: ["slow"], timeout: .minutes(2))
-fn whatIsEncryptedIsRefused() async throws {
+fn whatSevenZipEncryptsIsRead() async throws {
     let there = await has7z()
     try skip(if: !there, "there is no 7z command")
     let temp = try Temp.directory()
@@ -440,10 +440,19 @@ fn whatIsEncryptedIsRefused() async throws {
     _ = try makeFiles(root)
     require(await run("7z", ["a", "-bso0", "-bsp0", "-psecret", "../files.7z", "."], in: root) != none)
     require(await run("7z", ["a", "-bso0", "-bsp0", "-psecret", "-mhe=on", "../all.7z", "."], in: root) != none)
+    for name in ["files.7z", "all.7z"] {
+        let path = temp.path.appending(name)
+        let read = try SevenZipArchive.open(path, password: "secret")
+        expect(read.entries.count == 7)
+        for entry in read.entries where !entry.isDirectory {
+            expect((try read.read(entry)) == (try File.readBytes(root.appending(entry.name))), "\(name) \(entry.name)")
+        }
+    }
+
+    // The names of the first are not encrypted.
     let archive = try SevenZipArchive.open(temp.path.appending("files.7z"))
-    expect(archive.entries.count == 7)
-    expectThrows(saying: "'a 7z archive encrypted with a password' is not supported here") { _ = try archive.read(archive.entry(named: "text.txt")!) }
-    expectThrows(saying: "'a 7z archive encrypted with a password' is not supported here") { _ = try SevenZipArchive.open(temp.path.appending("all.7z")) }
+    expectThrows(IoError.PermissionDenied(path: "text.txt")) { _ = try archive.read(archive.entry(named: "text.txt")!) }
+    expectThrows(IoError.PermissionDenied(path: "the 7z archive's header")) { _ = try SevenZipArchive.open(temp.path.appending("all.7z")) }
 }
 
 @test(arguments: goldens)
@@ -789,4 +798,204 @@ fn whatIsPassedOverDoesNotBeginItsFolderAgain(temp: TemporaryFiles) throws {
     expect(stream.times.count == 1)
     expect(try Directory.list(temp.path).count == 13)
     expect((try File.readBytes(temp.path.appending("37"))) == solidFile(37))
+}
+
+@test
+fn eachFoldersPackedStreamIsWhereItIs() throws {
+    // Three folders of a byte, four and none, after one that is of no folder.
+    let made = archive("-hello".utf8Bytes(), hex("01040601" + "03" + "09010400" + "00070b0300" + "010100".repeated(3) + "0c010400" + "000005" + "03110d00" + "610000006200000063000000" + "0000"))
+    let read = try SevenZipArchive(made)
+    let expected = ["h", "ello", ""]
+    for i in [2, 0, 1, 0] {
+        expect((try read.read(read.entries[i])) == expected[i].utf8Bytes())
+    }
+}
+
+/// A header written by hand around what `xz --format=raw` 5.8.2 made, by its
+/// RISC-V and its IA-64 filter and LZMA2, of 40 calls to three places: 7-Zip has
+/// the same filters, by these numbers.
+let riscV: String = [
+    "377abcaf271c00046f210a6c65000000000000002d00000000000000c8f47d8be001df005d5d000b9d3eb0177fac5b23",
+    "21aee7098dfc1f965d585cb4281c807978f00346714737be47f9b070d3ccc3fbb08d64671d5e3849cd367c7729a4f387",
+    "8092420e8a20a89ce038ef3bbcd7871d352fa527bb5853efe699a04f709072b4153ffd29000104060001096500070b01",
+    "0002010b2121010800010c81e081e00a0109339cb000000501110500610000000000"
+].joined(separator: "")
+
+let ia64: String = [
+    "377abcaf271c00047a93de182200000000000000300000000000000017cda1efe0027f001a5d000880338addce16d6e0",
+    "ca4a99bf3e523e8d21b4488ed0a3391a00000104060001092200070b01000204030304012121010800010c828082800a",
+    "01338380fc00000501110500610000000000"
+].joined(separator: "")
+
+/// RISC-V's `auipc` and `jalr` to one of three places, and another instruction.
+fn riscVCalls() -> U8[] {
+    var code = ByteBuffer()
+    for i in 0..<40 {
+        let offset = 4096 + i % 3 * 64 - code.count
+        let high = (offset + 0x800) >> 12
+        code.writeU32(U32((high & 0xFFFFF) << 12 | 1 << 7 | 0x17))
+        code.writeU32(U32((offset - (high << 12)) & 0xFFF) << 20 | 1 << 15 | 1 << 7 | 0x67)
+        code.writeU32(U32(0x13 | (i & 31) << 7))
+    }
+
+    return code.takeBytes()
+}
+
+/// IA-64's bundles of a branch to one of three places.
+fn ia64Calls() -> U8[] {
+    var code = ByteBuffer()
+    for i in 0..<40 {
+        let offset = U64((8192 + i % 3 * 64 - code.count) >> 4 & 0xFFFFF)
+        // The third slot, of 41 bits, from bit 87.
+        code.writeU64(0x11 | 1 << 46)
+        code.writeU64((5 << 37 | offset << 13) << 23)
+    }
+
+    return code.takeBytes()
+}
+
+@test
+fn theFiltersOfRiscVAndIa64AreUndone() throws {
+    for (text, expected) in [(riscV, riscVCalls()), (ia64, ia64Calls())] {
+        let read = try SevenZipArchive(hex(text))
+        expect((try read.read(read.entries[0])) == expected)
+    }
+}
+
+/// Archives made by a script after the format's description, with Python's
+/// SHA-256 and OpenSSL's AES, not by 7-Zip: two files in one folder of LZMA2 and
+/// one stored. With 2^19 rounds as 7-Zip has, and then its names encrypted too;
+/// with a salt, a short vector and a password that is not ASCII; and with the
+/// password itself as the key.
+let encrypted: (String, String, String)[] = [
+    ("names", "secret", [
+        "377abcaf271c0004991575af50000000000000008b00000000000000d8279c9bf3de74c8128dec41066578f35f3a731c",
+        "5fc3f089fbe60c802011f9eec4220389d0635a02b91e7d44e8c7a44e9cbe652b5c2a2f1d9d6f7909caf7c8c4a2672ddf",
+        "3c7602c2f9274dcbc1767a5b7fc10830010406000209302000070b0200022406f1070112530f0102030405060708090a",
+        "0b0c0d0e0f10212101080100012406f1070112530f100f0e0d0c0b0a0908070605040302010c2c621700080d0201095c",
+        "0a0113a3d11869111fb6abe899ba0000050311250061002e00740078007400000062002e00740078007400000063002e",
+        "00620069006e0000000000",
+    ].joined(separator: "")),
+    ("header", "secret", [
+        "377abcaf271c000493a7672ad0000000000000003700000000000000558942baf3de74c8128dec41066578f35f3a731c",
+        "5fc3f089fbe60c802011f9eec4220389d0635a02b91e7d44e8c7a44e9cbe652b5c2a2f1d9d6f7909caf7c8c4a2672ddf",
+        "3c7602c2f9274dcbc1767a5b7fc10830d049900f9499a3a632469d0008b05077079b1ae6478bb7bf0c49c30929223757",
+        "838a75471a5e042e5f3a73d19b8780b2778e6a4365f94a7221caeff6dd912467a4047cf1fe256b98138ed95fa4bd2f64",
+        "40c277cc8bcce75bfa98774a6e8120dd4003cc715212ad3b3801f19bcc32e6b9df2aaa61d8bb595c28d08abd227e5981",
+        "1706500109808000070b0100022406f1070112530f02030405060708090a0b0c0d0e0f10012121010801000c78808b0a",
+        "01d8279c9b0000",
+    ].joined(separator: "")),
+    ("salted", "päss 😀", [
+        "377abcaf271c00040a3bb19ed000000000000000380000000000000009bb78971f858029c6812468bf4a9b95e458486d",
+        "76d0eaf6ecb6e0ec4b19532552e0b37df906d137b74e9169f38fa0c2e8d56cb3a6df2c1fe182bb0dd4028234f302d4e4",
+        "bbe77b023080bfa18bdf07d0e2b2a5e6832932d300ba5d4e2146d0883c6d4bcb4950e3be704ac31aa41f01f85d53a4d1",
+        "88042944ff4d67bc2a80cf48e11661572e19dc58c893b710587625fa3a275e3c0e74f0ec2892cc43f14e04d28f8959dd",
+        "6a4aa815d9632f24f13c95e438f817a5e15764a4665bdb5f4a58964e806548eef41d6ad4892c44632707f6feaf610571",
+        "1706500109808000070b0100022406f1070113c4d273616c7420616e64206d6f7265210809072121010801000c74808d",
+        "0a01379965110000",
+    ].joined(separator: "")),
+    ("plain", "a", [
+        "377abcaf271c00043969a90a50000000000000008f000000000000009bd213eedd034c3f2d27cdcb278460019cf00a43",
+        "1138a80850fa9d79e7e3bff85c072dc8c5efcd898eb2871a3bb12549c09ff190a65a409e239b6dfe6300055f931b85ed",
+        "eafa09e5a52fdd5a9439c5d90b9891c9010406000209302000070b0200022406f1070114ff1f78790102030405060708",
+        "090a0b0c0d0e0f10212101080100012406f1070114ff1f7879100f0e0d0c0b0a0908070605040302010c2c621700080d",
+        "0201095c0a0113a3d11869111fb6abe899ba0000050311250061002e00740078007400000062002e0074007800740000",
+        "0063002e00620069006e0000000000",
+    ].joined(separator: "")),
+]
+
+let secrets: [String: String] = ["a.txt": "The first, said twice. ".repeated(4), "b.txt": "second", "c.bin": "0123456789abcdef-stored"]
+
+@test(arguments: encrypted)
+fn whatIsEncryptedIsReadWithItsPassword(_ golden: (String, String, String)) throws {
+    let (name, password, text) = golden
+    let bytes = hex(text)
+    let archive = try SevenZipArchive(bytes, password: password)
+    expect(archive.entries.map { $0.name } == ["a.txt", "b.txt", "c.bin"])
+    for entry in archive.entries {
+        expect((try archive.read(entry)) == secrets[entry.name]!.utf8Bytes(), "\(entry.name)")
+    }
+
+    // From a stream, by few bytes at a time, and the second file alone.
+    let other = try SevenZipArchive(MemoryStream(bytes), password: password)
+    let reader = try other.reader(for: other.entries[1])
+    var all: U8[] = []
+    var room = U8[](repeating: 0, count: 5)
+    while true {
+        let got = try reader.read(into: &room[0...])
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: room[0..<got])
+    }
+
+    expect(all == "second".utf8Bytes())
+
+    // With none, and with others.
+    let isListed = name == "names" || name == "plain"
+    let others = [none, "", "Secret", "secret ", "other"]
+    for wrong in others {
+        if !isListed {
+            expectThrows(IoError.PermissionDenied(path: "the 7z archive's header")) { _ = try SevenZipArchive(bytes, password: wrong) }
+            continue
+        }
+
+        let closed = try SevenZipArchive(bytes, password: wrong)
+        for entry in closed.entries {
+            expectThrows(IoError.PermissionDenied(path: entry.name)) { _ = try closed.read(entry) }
+        }
+    }
+}
+
+@test
+fn anyArchiveTakesAPassword(temp: TemporaryFiles) throws {
+    let names = hex(encrypted[0].2)
+    let whole = hex(encrypted[1].2)
+    // Its names encrypted, it is opened with the password, or not at all.
+    expectThrows(IoError.PermissionDenied(path: "the 7z archive's header")) { _ = try Archive(whole) }
+    let opened = try Archive(whole, password: "secret")
+    expect((try opened.read(opened.entries[0])) == secrets["a.txt"]!.utf8Bytes())
+    try opened.extract(to: temp.path.appending("whole"))
+    expect((try File.read(temp.path.appending("whole/c.bin"))) == secrets["c.bin"]!)
+
+    // Listed without, it may be given with what is read, as a zip's is.
+    let listed = try Archive(names)
+    expectThrows(IoError.PermissionDenied(path: "b.txt")) { _ = try listed.read(listed.entries[1]) }
+    expectThrows(IoError.PermissionDenied(path: "b.txt")) { _ = try listed.read(listed.entries[1], password: "no") }
+    expect((try listed.read(listed.entries[1], password: "secret")) == "second".utf8Bytes())
+    expect((try listed.reader(for: listed.entries[2], password: "secret").readToEnd()).count == 23)
+    expectThrows(IoError.PermissionDenied(path: "a.txt")) { try Archive(names).extract(to: temp.path.appending("names")) }
+    try Archive(names).extract(to: temp.path.appending("names"), password: "secret")
+    expect((try File.read(temp.path.appending("names/b.txt"))) == "second")
+    try SevenZipArchive(names, password: "secret").extract(to: temp.path.appending("own"))
+    expect((try File.read(temp.path.appending("own/b.txt"))) == "second")
+}
+
+@test
+fn whatIsEncryptedAndDamagedIsSaidToBe() throws {
+    let good = hex(encrypted[0].2)
+    // Until something was read right, it may as well be the password.
+    var changed = good
+    changed[90] ^= 1
+    let read = try SevenZipArchive(changed, password: "secret")
+    expectThrows(IoError.PermissionDenied(path: "c.bin")) { _ = try read.read(read.entries[2]) }
+    expect((try read.read(read.entries[0])) == secrets["a.txt"]!.utf8Bytes())
+    expectThrows(saying: "'c.bin' has another checksum than the archive says") { _ = try read.read(read.entries[2]) }
+
+    // What its key is made by, as a stranger says it: of 1 KiB stored.
+    fn said(_ properties: String, _ packed: Int = 32) throws(IoError) -> U8[] {
+        let count = properties.utf8Count / 2
+        let header = "01040600" + "0109" + (packed == 32 ? "20" : "1f") + "00070b0100" + "012406f10701" + "0\(count)" + properties + "0c" + (packed == 32 ? "10" : "1f") + "0000" + "0501110500" + "61000000" + "0000"
+        let one = try SevenZipArchive(archive(U8[](repeating: 1, count: packed), hex(header)), password: "x")
+        return try one.read(one.entries[0])
+    }
+
+    expect((try said("04")).count == 16)
+    // The second block is not whole.
+    expectThrows(IoError.PermissionDenied(path: "a")) { _ = try said("04", 31) }
+    expectThrows(saying: "'a 7z archive whose key takes 2^25 rounds to make' is not supported here") { _ = try said("19") }
+    for wrong in ["44", "4400", "0400", "c41101"] {
+        expectThrows(saying: "the 7z archive is damaged: AES's properties are of another length than they say") { _ = try said(wrong) }
+    }
 }

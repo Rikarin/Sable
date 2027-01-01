@@ -294,7 +294,7 @@ fn moreThanTwoGibibytesAreReadAtOnce(temp: TemporaryFiles) throws {
 fn aHiddenFileIsWrittenAndStaysHidden(temp: TemporaryFiles) throws {
     let path = temp.path.appending("h.txt")
     try File.write(path, "one and more")
-    for attributes in [FileAttributes.hidden, .system] {
+    for attributes in [FileAttributes.Hidden, .System] {
         try File.setAttributes(path, attributes)
         try File.write(path, "two")
         assertEqual(try File.read(path), "two")
@@ -441,4 +441,105 @@ fn aHandleSaysThePathItWasOpenedByUtf8OrNot(temp: TemporaryFiles) async throws {
     let taken = try AsyncFileHandle(taking: file)
     assertEqual(taken.path.bytes, path.bytes)
     taken.close()
+}
+
+// A link at the path is refused as the file is opened, and not what it
+// leads to touched (#4830).
+@test
+fn aLinkIsNotOpenedWhereItIsNotToBeFollowed(temp: TemporaryFiles) throws {
+    let target = temp.path.appending("target")
+    try File.write(target, "kept")
+    var reading = OpenOptions.reading
+    reading.followLinks = false
+    assertEqual(try File.open(target, options: reading).read(upTo: 9), [0x6B, 0x65, 0x70, 0x74])
+    let link = temp.path.appending("link")
+    do {
+        try File.createSymlink(at: link, to: target)
+    } catch .PermissionDenied(_) {
+        try skip("links need a right this user has not")
+    }
+
+    var writing = OpenOptions.writing
+    writing.followLinks = false
+    writing.deleteOnClose = true
+    for options in [reading, writing] {
+        expectIoError("InvalidInput") { _ = try File.open(link, options: options) }
+    }
+
+    assertEqual(try File.read(link), "kept")
+    expect((try File.metadata(link, followLinks: false)).isSymlink)
+    // One that leads nowhere is a link all the same.
+    try File.remove(target)
+    writing.truncate = false
+    for options in [reading, writing] {
+        expectIoError("InvalidInput") { _ = try File.open(link, options: options) }
+    }
+
+    expect(!File.exists(target) && (try File.metadata(link, followLinks: false)).isSymlink)
+    try File.remove(link)
+}
+
+@test
+fn aFileOpenedToGoIsGoneOnceItIsClosed(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("gone")
+    var options = OpenOptions.writing
+    options.deleteOnClose = true
+    options.writeThrough = true
+    let file = try File.open(path, options: options)
+    try file.write([1, 2])
+    assertEqual(try File.readBytes(path), [1, 2])
+    file.close()
+    expect(!File.exists(path))
+    do {
+        _ = try File.open(path, options: options)
+    }
+
+    expect(!File.exists(path))
+
+    // By a link to it, the file goes and not another that took its place.
+    #if !os(windows)
+    let held = try File.open(path, options: options)
+    try File.rename(from: path, to: temp.path.appending("moved"))
+    try File.write(path, "another")
+    held.close()
+    assertEqual(try File.read(path), "another")
+    #endif
+}
+
+@test
+fn aFilesPermissionsAndTimesAreSetThroughItsHandle(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a")
+    try File.write(path, "a")
+    for options in [OpenOptions.reading, .appending] {
+        let file = try File.open(path, options: options)
+        try file.setModified(.fromUnix(1_000_000_000))
+        try file.setAccessed(.fromUnix(1_100_000_000))
+        let now = try File.metadata(path)
+        expect(now.modified == .fromUnix(1_000_000_000) && now.accessed == .fromUnix(1_100_000_000))
+        try file.setPermissions(FilePermissions(mode: 0o444))
+        expect((try File.metadata(path)).permissions.isReadOnly)
+        try file.setPermissions(FilePermissions(mode: 0o666))
+        expect((try File.metadata(path)).permissions.mode == 0o666)
+        file.close()
+        expectIoError("InvalidInput") { try file.setPermissions(FilePermissions(mode: 0o600)) }
+        expectIoError("InvalidInput") { try file.setModified(.fromUnix(0)) }
+    }
+}
+
+@test(skip(if: Platform.operatingSystem != .Windows, "only Windows keeps others from a file that is open"))
+fn whatIsNotSharedIsRefused(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a")
+    var options = OpenOptions.writing
+    options.sharing = [.Read, .Remove]
+    let file = try File.open(path, options: options)
+    expectIoError("PermissionDenied") { _ = try File.open(path, options: .appending) }
+    // A reader lets the one that writes go on.
+    try File.open(path).close()
+    file.close()
+    options.sharing = .None
+    let alone = try File.open(path, options: options)
+    expectIoError("PermissionDenied") { _ = try File.open(path) }
+    expectIoError("PermissionDenied") { try File.remove(path) }
+    alone.close()
+    try File.remove(path)
 }

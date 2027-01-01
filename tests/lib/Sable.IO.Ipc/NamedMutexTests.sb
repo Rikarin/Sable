@@ -183,3 +183,54 @@ fn itIsFreeOnceEitherOfTwoThreadsHasUnlockedIt() throws {
 
     expect(isFree && !held.isHeld)
 }
+
+// Held while the closure runs, over its waits, and let go however it ends (#5779).
+@test
+fn itIsHeldWhileTheClosureRuns() async throws {
+    let mutex = try NamedMutex(name: unique())
+    let other = try NamedMutex(name: mutex.name)
+    let given = try await mutex.withLock {
+        expect(try other.tryLock() == none)
+        await Task.yield()
+        expect(try other.tryLock() == none)
+        return 7
+    }
+
+    assertEqual(given, 7)
+    await expectThrows(saying: IoError.UnexpectedEof.description()) {
+        try await mutex.withLock {
+            throw IoError.UnexpectedEof
+        }
+    }
+
+    let after = require(try other.tryLock())
+    // Another holds it: the closure is not run.
+    await expectThrows(saying: IoError.TimedOut.description()) {
+        try await mutex.withLock(timeout: .zero) { fail("run without the mutex") }
+    }
+    after.unlock()
+}
+
+@test
+fn aClosureCanceledLetsItGo() async throws {
+    let mutex = try NamedMutex(name: unique())
+    let inside = Channel<Int>(capacity: 1)
+    let task = Task.spawn {
+        do {
+            try await mutex.withLock {
+                await inside.send(1)
+                try await Task.sleep(for: .seconds(3600))
+            }
+
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    assertEqual(await inside.receive(), 1)
+    expect(try mutex.tryLock() == none)
+    task.cancel()
+    expect(await task.value)
+    expect(try mutex.tryLock() != none)
+}

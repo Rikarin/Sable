@@ -602,8 +602,14 @@ static bool same_protocol(const SableProtocol *a, const SableProtocol *b) {
     return a == b || (a != NULL && b != NULL && protocol_name(a) != NULL && protocol_name(b) != NULL && strcmp(protocol_name(a), protocol_name(b)) == 0);
 }
 
-// The superclass's metadata, for a class's; null for any other type.
+// The superclass's metadata, for a class's; of a metatype, 'Int.Type', that of
+// 'Type', whose conformances it has, which is after its one argument
+// (LlvmEmitter.typeMetadataName); null for any other type.
 static const SableTypeMetadata *superclass_of(const SableTypeMetadata *type) {
+    if (type->kind == SABLE_KIND_METATYPE && type->argument_count == 1) {
+        return type_argument(type, 1);
+    }
+
     if (type->kind != SABLE_KIND_CLASS || type_object(type) == NULL) {
         return NULL;
     }

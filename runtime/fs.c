@@ -4,17 +4,23 @@
 // Over the platform's calls (platform.h, "The file system"); a call that
 // fails says why as a file handle's does ('sable_file_error').
 
+// A new array of so many bytes, more than none, to be written.
+static SableArray *new_bytes(size_t length, const SableMetadata *type) {
+    SableArray *array = array_alloc(type);
+    array->elements = buffer_alloc((int64_t)length);
+    array->capacity = (int64_t)length;
+    array->count = (int64_t)length;
+    return array;
+}
+
 // The bytes as a new array; none for none.
 static SableArray *bytes_array(const char *bytes, size_t length, const SableMetadata *type) {
     if (length == 0) {
         return NULL;
     }
 
-    SableArray *array = array_alloc(type);
-    array->elements = buffer_alloc((int64_t)length);
+    SableArray *array = new_bytes(length, type);
     memcpy(array->elements, bytes, length);
-    array->capacity = (int64_t)length;
-    array->count = (int64_t)length;
     return array;
 }
 
@@ -199,23 +205,17 @@ int64_t sable_fs_open_directory(const SableString *path) {
 // say), then its name's; none at the end, or on failure.
 SableArray *sable_fs_next_entry(int64_t handle, const SableMetadata *type) {
     int kind = -1;
-    char *name = directory_next((void *)(intptr_t)handle, &kind, file_error_cleared());
+    const char *name = directory_next((void *)(intptr_t)handle, &kind, file_error_cleared());
     if (name == NULL) {
         return NULL;
     }
 
     size_t length = strlen(name);
-    char *entry = malloc(length + 1);
-    if (entry == NULL) {
-        sable_trap("out of memory");
-    }
-
-    entry[0] = (char)kind;
-    memcpy(entry + 1, name, length);
-    SableArray *bytes = bytes_array(entry, length + 1, type);
-    free(entry);
-    free(name);
-    return bytes;
+    SableArray *entry = new_bytes(length + 1, type);
+    char *bytes = (char *)entry->elements;
+    bytes[0] = (char)kind;
+    memcpy(bytes + 1, name, length);
+    return entry;
 }
 
 void sable_fs_close_directory(int64_t handle) {

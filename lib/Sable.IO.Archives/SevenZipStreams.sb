@@ -178,6 +178,14 @@ final class SevenZipFilter: Reader {
 
 /// The coders of 7z's methods that are read here.
 struct SevenZipMethods {
+    /// AES-256 with a key made of a password by SHA-256.
+    static var aes: Int => 0x06F1_0701
+
+    /// Whether a folder's bytes are encrypted.
+    static fn isEncrypted(_ folder: SevenZipFolder) -> Bool {
+        return folder.coders.contains { SevenZipMethods.id($0.method) == SevenZipMethods.aes }
+    }
+
     /// The size of LZMA2's dictionary, by its properties; none where they
     /// are not its.
     static fn dictionary(lzma2 p: U8[]) -> Int? {
@@ -203,10 +211,12 @@ struct SevenZipMethods {
     }
 
     /// A coder's output, of its inputs.
-    static fn reader(_ coder: SevenZipCoder, _ inputs: ArchiveInput[], size: Int) throws(IoError) -> any Reader {
+    static fn reader(_ coder: SevenZipCoder, _ inputs: ArchiveInput[], size: Int, _ password: SevenZipPassword?) throws(IoError) -> any Reader {
         let id = SevenZipMethods.id(coder.method)
         let p = coder.properties
-        let limits = DecompressionLimits(maximumLength: size)
+        // A dictionary may be of any size: what of it is used is no more than
+        // the folder's sizes, which the archive's limits were held to.
+        let limits = DecompressionLimits(maximumLength: size, maximumWindow: .max)
         if coder.inputs != (id == 0x0303_011B ? 4 : 1) || coder.outputs != 1 {
             throw .Unsupported(what: "a 7z coder of method \(SevenZipMethods.name(coder.method)) with \(coder.inputs) streams in and \(coder.outputs) out")
         }
@@ -221,14 +231,14 @@ struct SevenZipMethods {
                     throw SevenZipParser.corrupt("LZMA's properties are not five bytes")
                 }
 
-                return DecompressingReader(input, decoder: LzmaDecoder(properties: p, length: size, limits: limits, maximumWindow: .max))
+                return DecompressingReader(input, decoder: LzmaDecoder(properties: p, length: size, limits: limits))
             }
             case 0x21 => {
                 guard let dictionary = SevenZipMethods.dictionary(lzma2: p) else {
                     throw SevenZipParser.corrupt("LZMA2's properties are wrong")
                 }
 
-                return DecompressingReader(input, decoder: Lzma2Decoder(dictionarySize: dictionary, limits: limits, maximumWindow: .max))
+                return DecompressingReader(input, decoder: Lzma2Decoder(dictionarySize: dictionary, limits: limits))
             }
             case 0x04_0108 => {
                 return DecompressingReader(input, decoder: DeflateDecoder(limits: limits))
@@ -268,18 +278,22 @@ struct SevenZipMethods {
             case 0x09 | 0x0303_0805 => {
                 return SevenZipFilter(input, .Sparc)
             }
-            case 0x0A => {
+            case 0x06 | 0x0303_0401 => {
+                return SevenZipFilter(input, .Ia64)
+            }
+            case 0x0A | 0x0B => {
                 if !p.isEmpty {
-                    throw .Unsupported(what: "a 7z ARM64 filter with a start offset")
+                    throw .Unsupported(what: "a 7z \(id == 0x0A ? "ARM64" : "RISC-V") filter with a start offset")
                 }
 
-                return SevenZipFilter(input, .Arm64)
+                return SevenZipFilter(input, id == 0x0A ? .Arm64 : .RiscV)
             }
             case 0x0303_011B => {
                 return SevenZipBcj2(inputs, size: size)
             }
-            case 0x06F1_0701 => {
-                throw .Unsupported(what: "a 7z archive encrypted with a password")
+            case SevenZipMethods.aes => {
+                let (cipher, iv) = try password!.cipher(p)
+                return SevenZipDecipher(input, cipher, iv: iv)
             }
             case _ => {
                 throw .Unsupported(what: "a 7z coder of method \(SevenZipMethods.name(coder.method))")
@@ -307,8 +321,13 @@ struct SevenZipMethods {
     }
 
     /// A folder's bytes, its coders' streams bound as it says. What its
-    /// coders ask for together is held to the limits before any is made.
-    static fn folder(_ folder: SevenZipFolder, _ streams: SevenZipStreams, _ source: ArchiveSource, _ limits: ArchiveLimits) throws(IoError) -> ArchiveInput {
+    /// coders ask for together is held to the limits before any is made. With
+    /// no password, one that is encrypted is `.PermissionDenied` of the name.
+    static fn folder(_ folder: SevenZipFolder, _ streams: SevenZipStreams, _ source: ArchiveSource, _ limits: ArchiveLimits, _ password: SevenZipPassword?, for name: String) throws(IoError) -> ArchiveInput {
+        if password == none && SevenZipMethods.isEncrypted(folder) {
+            throw .PermissionDenied(path: name)
+        }
+
         var memory = 0
         var output = 0
         for coder in folder.coders {
@@ -320,10 +339,10 @@ struct SevenZipMethods {
             throw .Unsupported(what: "a 7z folder that takes \(memory) bytes of memory to read, where \(limits.maximumMemory) are allowed")
         }
 
-        return ArchiveInput(try SevenZipMethods.output(folder, folder.mainOutput, streams, source, depth: 0))
+        return ArchiveInput(try SevenZipMethods.output(folder, folder.mainOutput, streams, source, password, depth: 0))
     }
 
-    static fn output(_ folder: SevenZipFolder, _ output: Int, _ streams: SevenZipStreams, _ source: ArchiveSource, depth: Int) throws(IoError) -> any Reader {
+    static fn output(_ folder: SevenZipFolder, _ output: Int, _ streams: SevenZipStreams, _ source: ArchiveSource, _ password: SevenZipPassword?, depth: Int) throws(IoError) -> any Reader {
         if depth > folder.coders.count {
             throw SevenZipParser.corrupt("a folder's streams are bound in a circle")
         }
@@ -336,17 +355,10 @@ struct SevenZipMethods {
         while i < coder.inputs {
             let input = first + i
             if let b = folder.boundInputs.firstIndex(of: input) {
-                inputs.append(ArchiveInput(try SevenZipMethods.output(folder, folder.boundOutputs[b], streams, source, depth: depth + 1)))
+                inputs.append(ArchiveInput(try SevenZipMethods.output(folder, folder.boundOutputs[b], streams, source, password, depth: depth + 1)))
             } else if let p = folder.packedInputs.firstIndex(of: input) {
                 let index = folder.firstPacked + p
-                var offset = 32 + streams.packPosition
-                var j = 0
-                while j < index {
-                    offset += streams.packSizes[j]
-                    j += 1
-                }
-
-                inputs.append(ArchiveInput(SevenZipPacked(source, at: offset, count: streams.packSizes[index])))
+                inputs.append(ArchiveInput(SevenZipPacked(source, at: streams.packOffsets[index], count: streams.packSizes[index])))
             } else {
                 throw SevenZipParser.corrupt("a coder's stream is fed by nothing")
             }
@@ -355,6 +367,6 @@ struct SevenZipMethods {
         }
 
         let size = folder.outputSizes[output]
-        return SevenZipSized(try SevenZipMethods.reader(coder, inputs, size: size), size)
+        return SevenZipSized(try SevenZipMethods.reader(coder, inputs, size: size, password), size)
     }
 }

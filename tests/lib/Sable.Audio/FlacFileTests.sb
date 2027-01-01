@@ -796,3 +796,132 @@ fn aSmallFileOfLongAudioIsDecodedNoFurtherThanTheLimit() throws {
     expect(try FlacFile(parsing: known).decode(limit: 64).frameCount == 64)
     expectThrows(AudioError.LimitExceeded(63)) { _ = try FlacFile(parsing: known).decode(limit: 63) }
 }
+
+// What is left of a file, read in blocks of so many frames; `most` at most.
+fn readAll<R: AudioReader>(_ reader: inout R, by frames: Int, most: Int = Int.max) throws(AudioError) -> F32[] {
+    var all: F32[] = []
+    var block = F32[](repeating: 9, count: frames * reader.channels)
+    while all.count < most {
+        let before = reader.position
+        let got = try reader.read(into: &block[0..<block.count])
+        assertEqual(reader.position, before + got)
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: block[0..<got * reader.channels])
+    }
+
+    return all
+}
+
+@test(arguments: [[64], [4608], [64, 16, 200, 576]] as Int[][])
+fn aFileReadInBlocksIsTheFileDecoded(_ blockSizes: Int[]) throws(AudioError) {
+    let buffer = samples(3, channels: 2, depth: 16, frames: 30_011)
+    var options = Options()
+    options.blockSizes = blockSizes
+    let file = try FlacFile(parsing: flac(buffer, options))
+    let floats = buffer.toFloats().samples
+    for size in [1, 64, 7000] {
+        var reader = file.reader()
+        expect(reader.sampleRate == 44100 && reader.channels == 2)
+        expect(try readAll(&reader, by: size) == floats)
+    }
+
+    var reader = file.reader()
+    var block = I32[](repeating: 0, count: 300)
+    for at in [30_010, 0, 1, 63, 64, 15_000, 15_001, 7_777, 29_000, 20_000] {
+        try reader.seek(toFrame: at)
+        assertEqual(reader.position, at)
+        let got = try reader.read(into: &block[0..<300])
+        assertEqual(got, (30_011 - at).min(other: 150))
+        expect(block[0..<got * 2] == buffer.samples[at * 2..<(at + got) * 2])
+        // The floats go on where the integers ended.
+        expect(try readAll(&reader, by: 20, most: 40) == floats[(at + got) * 2..<(at + got + 20).min(other: 30_011) * 2])
+    }
+
+    try reader.seek(toFrame: .max)
+    assertEqual(reader.position, 30_011)
+    assertEqual(try reader.read(into: &block[0..<300]), 0)
+}
+
+// A stream whose frames are all numbered 0, and one whose length is not
+// known: a seek is to the right frame all the same.
+@test
+fn aSeekDoesNotTrustTheNumbersOfFrames() throws(AudioError) {
+    let buffer = samples(4, channels: 1, depth: 16, frames: 40_000)
+    var options = Options()
+    options.blockSizes = [200]
+    let bytes = flac(buffer, options)
+    var unknown = bytes
+    // STREAMINFO's count of frames: its last 36 bits before the MD5.
+    unknown[21] &= 0xF0
+    for i in 22..<26 {
+        unknown[i] = 0
+    }
+
+    // Each frame again, its number made 0.
+    var zeros = U8[](bytes[0..<42])
+    var at = 42
+    while at < bytes.count {
+        var next = at + 2
+        while next < bytes.count && !(bytes[next] == 0xFF && bytes[next + 1] == 0xF8 && bytes[next + 2] == bytes[at + 2] && bytes[next + 3] == bytes[at + 3]) {
+            next += 1
+        }
+
+        var header = U8[](bytes[at..<at + 4])
+        let more = bytes[at + 4] < 0x80 ? 0 : 1
+        header.append(0)
+        header.append(bytes[at + 5 + more])
+        header.append(crc8(header))
+        header.append(contentsOf: bytes[at + 7 + more..<next - 2])
+        let crc = crc16(header)
+        header.append(U8(crc >> 8))
+        header.append(U8(crc & 0xFF))
+        zeros.append(contentsOf: header)
+        at = next
+    }
+
+    for stream in [bytes, unknown, zeros] {
+        let file = try FlacFile(parsing: stream)
+        expect(try file.decode().samples == buffer.samples)
+        var reader = file.reader()
+        var block = I32[](repeating: 0, count: 250)
+        for frame in [39_900, 20_001, 0, 12_345] {
+            try reader.seek(toFrame: frame)
+            let got = try reader.read(into: &block[0..<250])
+            expect(block[0..<got] == buffer.samples[frame..<frame + got] && got == (40_000 - frame).min(other: 250))
+        }
+    }
+}
+
+// Headers that are right and the frames after them not, as many as there is
+// room for: a seek gives up looking, and says what reading says.
+@test
+fn aReaderOfADamagedFileThrows() throws(AudioError) {
+    let buffer = samples(5, channels: 1, depth: 16, frames: 20_000)
+    var options = Options()
+    options.blockSizes = [200]
+    let whole = flac(buffer, options)
+    var bytes = whole
+    let header = U8[](bytes[42..<49])
+    var at = whole.count / 3
+    while at + 7 < bytes.count {
+        for i in 0..<7 {
+            bytes[at + i] = header[i]
+        }
+
+        at += 20
+    }
+
+    let file = try FlacFile(parsing: bytes)
+    var reader = file.reader()
+    expect(expectThrows(AudioError.self) { try reader.seek(toFrame: 19_000) } != none)
+    let given = reader.position
+    expect(given > 0 && given < 10_000)
+    expect(expectThrows(AudioError.self) { _ = try readAll(&reader, by: 64) } != none)
+    try reader.seek(toFrame: given - 100)
+    var block = I32[](repeating: 0, count: 1000)
+    assertEqual(try reader.read(into: &block[0..<1000]), 100)
+    expect(block[0..<100] == buffer.samples[given - 100..<given])
+}

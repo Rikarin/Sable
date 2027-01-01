@@ -927,3 +927,105 @@ fn aSeekThatOverflowsIsAnError() throws {
     expectIoError("InvalidInput") { try memory.seek(1, from: .Current) }
     assertEqual(try memory.seek(.min + 1, from: .Current), 0)
 }
+
+// Runs long enough to be copied at once, over bytes that are there, across
+// the end and past a gap (#4812).
+@test
+fn aMemoryStreamWritesOverAndPastItsBytes() throws {
+    let ones = U8[](repeating: 1, count: 100)
+    let twos = U8[](repeating: 2, count: 60)
+    var stream = MemoryStream(ones)
+    stream.position = 20
+    try stream.write(twos[0...])
+    expect(stream.bytes.count == 100 && stream.position == 80)
+    expect(stream.bytes[0..<20] == ones[0..<20] && stream.bytes[20..<80] == twos[0...] && stream.bytes[80...] == ones[0..<20])
+    try stream.write(twos[0...])
+    expect(stream.bytes.count == 140 && stream.bytes[80...] == twos[0...])
+
+    try stream.seek(50, from: .End)
+    try stream.write(ones[0..<1])
+    expect(stream.bytes.count == 191 && stream.bytes[190] == 1)
+    expect(stream.bytes[140..<190] == U8[](repeating: 0, count: 50)[0...])
+}
+
+// Each write it is given, as it was given.
+struct EachWrite: Writer {
+    var writes: U8[][] = []
+
+    mutating fn write(_ bytes: U8[:]) throws(IoError) {
+        writes.append(bytes.toArray())
+    }
+
+    mutating fn flush() throws(IoError) { }
+}
+
+// A line and its end are one write, in every encoding (#4861).
+@test(arguments: [TextEncoding.Utf8, .Latin1, .Utf16LittleEndian, .Utf16BigEndian, .Utf32LittleEndian, .Utf32BigEndian, .codePage(.ShiftJis), .codePage(.Iso2022Jp)])
+fn aLineIsOneWrite(_ encoding: TextEncoding) throws {
+    let lines = ["one", "", "ｶﾅ日本", "é"]
+    var writer = EncodingWriter(EachWrite(), encoding: encoding)
+    var whole = EncodingWriter(MemoryStream(), encoding: encoding)
+    expect(writer.encoding == encoding)
+    for line in lines {
+        try writer.writeLine(line)
+        try whole.write(line)
+        try whole.write("\n")
+    }
+
+    expect(writer.inner.writes.count == lines.count)
+    expect(writer.inner.writes.flatMap { $0 } == whole.inner.bytes)
+}
+
+@test
+fn aLineOfIso2022JpEndsInAscii() throws {
+    var writer = EncodingWriter(EachWrite(), encoding: .codePage(.Iso2022Jp))
+    try writer.writeLine("日")
+    try writer.writeLine("a")
+    expect(writer.inner.writes == [[0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42, 0x0A], [0x61, 0x0A]])
+}
+
+@test
+fn theLinesOfATextAreGoneThrough() throws {
+    for (encoding, bytes) in [(TextEncoding.Latin1, [0xE9, 0x0D, 0x0A, 0x0A, 0x62] as U8[]), (.Utf16BigEndian, [0, 0xE9, 0, 0x0D, 0, 0x0A, 0, 0x0A, 0, 0x62])] {
+        var lines: String[] = []
+        for try line in TextReader(MemoryStream(bytes), encoding: encoding).lines() {
+            lines.append(line)
+        }
+
+        expect(lines == ["é", "", "b"])
+    }
+
+    var text = TextReader(MemoryStream([0x61, 0x0A, 0x62]))
+    expect(try text.readLine() == "a")
+    // It was read to its end.
+    expect(text.intoInner().position == 3)
+}
+
+// The text is written as it lies, and what is encoded is kept (#4817, #4861).
+@test
+fn textIsWrittenWithNoCopyOfIt() throws {
+    let line = "a line of fifty characters, more than any kept inline"
+    var binary = BinaryWriter(Discard())
+    var text = EncodingWriter(Discard(), encoding: .Utf16LittleEndian)
+    try binary.writeUtf8(line)
+    try text.writeLine(line)
+    let before = Runtime.allocationCount()
+    for _ in 0..<100 {
+        try binary.writeUtf8(line)
+        try text.writeLine(line)
+    }
+
+    let made = Runtime.allocationCount() - before
+    expect(made == 0)
+    expect(text.inner.count == 101 * 2 * (line.utf8Count + 1))
+}
+
+struct Discard: Writer {
+    var count: Int = 0
+
+    mutating fn write(_ bytes: U8[:]) throws(IoError) {
+        count += bytes.count
+    }
+
+    mutating fn flush() throws(IoError) { }
+}

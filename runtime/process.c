@@ -760,9 +760,11 @@ SableString *sable_process_current_directory(void) {
     return result;
 }
 
+// The working directory changed; false on failure, which sable_file_error
+// tells of.
 bool sable_process_change_directory(const SableString *path) {
     char *name = c_string(path);
-    bool changed = change_directory(name);
+    bool changed = change_directory(name, file_error_cleared());
     free(name);
     return changed;
 }

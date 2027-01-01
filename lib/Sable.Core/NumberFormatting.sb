@@ -22,46 +22,75 @@ fn signText(_ negative: Bool, _ spec: FormatSpec) -> String {
     return spec.sign == .Always ? "+" : spec.sign == .Space ? " " : ""
 }
 
-/// A number under the spec: its sign, a marker ('0x'), its whole digits
-/// grouped, then the rest (a fraction, an exponent, '%'). With '0' the whole
-/// digits take leading zeros up to the width, grouped with them, as "0,001"
-/// is; otherwise the fill pads it, on the left unless the spec says not.
-fn laidOut(_ negative: Bool, _ marker: String, _ whole: String, _ rest: String, _ size: Int, _ spec: FormatSpec) -> String {
-    let sign = signText(negative, spec)
-    let marks = spec.separator == none ? 0 : 1
-    var count = whole.count
-    if spec.zeroPadded {
-        let room = spec.width - sign.count - marker.count - rest.count
-        // The fewest digits that, grouped, fill the room: counted on from
-        // no more than they can be, not one by one from none.
-        let least = marks == 0 ? room : room > 0 ? room - (room - 1) / (size + 1) - 1 : 0
-        if count < least {
-            count = least
+/// Where the parts of a number under a spec go: its sign, a marker ('0x'),
+/// its whole digits grouped, then the rest (a fraction, an exponent, '%').
+/// With '0' the whole digits take leading zeros up to the width, grouped with
+/// them, as "0,001" is; otherwise the fill pads it, on the left unless the
+/// spec says not.
+struct NumberLayout {
+    /// How many whole digits there are, the leading zeros among them, and how
+    /// many separators between them.
+    let digits: Int
+    let marks: Int
+
+    /// How many of the fill come before the sign, and after the rest.
+    let before: Int
+    let after: Int
+
+    /// Of a number with so many scalars in its sign and its marker, 'whole'
+    /// digits, a separator after each 'size' of them, and so many scalars in
+    /// the rest.
+    @inline(always)
+    init(_ lead: Int, _ whole: Int, _ rest: Int, _ size: Int, _ spec: FormatSpec) {
+        if spec.width <= 0 && spec.separator == none {
+            (digits, marks, before, after) = (whole, 0, 0, 0)
+            return
         }
 
-        while count + marks * ((count - 1) / size) < room {
-            count = count + 1
+        let grouped = spec.separator == none ? 0 : 1
+        var count = whole
+        let room = spec.width - lead - rest
+        if spec.zeroPadded {
+            // The fewest digits that, grouped, fill the room: counted on from
+            // no more than they can be, not one by one from none.
+            let least = grouped == 0 ? room : room > 0 ? room - (room - 1) / (size + 1) - 1 : 0
+            if count < least {
+                count = least
+            }
+
+            while count + grouped * ((count - 1) / size) < room {
+                count = count + 1
+            }
+        }
+
+        digits = count
+        marks = grouped * ((count - 1) / size)
+        let missing = room - count - marks
+        if missing > 0 {
+            let side = spec.alignment == .Automatic ? .Right : spec.alignment
+            before = side == .Right ? missing : side == .Center ? missing / 2 : 0
+            after = missing - before
+        } else {
+            before = 0
+            after = 0
         }
     }
+}
+
+/// A number under the spec, from its sign, a marker, its whole digits, of
+/// which 'size' are a group, and the rest: as NumberLayout has them.
+fn laidOut(_ negative: Bool, _ marker: String, _ whole: String, _ rest: String, _ size: Int, _ spec: FormatSpec) -> String {
+    let sign = signText(negative, spec)
+    let layout = NumberLayout(sign.count + marker.count, whole.count, rest.count, size, spec)
+    let count = layout.digits
 
     // Written once, where it will be: the fill before, the sign, the
     // marker, the digits grouped, the rest, the fill after.
-    let groupedCount = count + marks * ((count - 1) / size)
-    let missing = spec.width - sign.count - marker.count - groupedCount - rest.count
-    var before = 0
-    var after = 0
-    if missing > 0 {
-        let side = spec.alignment == .Automatic ? .Right : spec.alignment
-        before = side == .Right ? missing : side == .Center ? missing / 2 : 0
-        after = missing - before
-    }
-
     let fillCode = spec.fill.codePoint
-    let fillBytes = fillCode < 0x80 ? 1 : fillCode < 0x800 ? 2 : fillCode < 0x10000 ? 3 : 4
     unsafe {
-        var writer = StringWriter.allocate(capacity: sign.utf8Count + marker.utf8Count + groupedCount + rest.utf8Count + missing.max(other: 0) * fillBytes)
+        var writer = StringWriter.allocate(capacity: sign.utf8Count + marker.utf8Count + count + layout.marks + rest.utf8Count + (layout.before + layout.after) * utf8Length(fillCode))
         var i = 0
-        while i < before {
+        while i < layout.before {
             writer.append(codePoint: fillCode)
             i += 1
         }
@@ -79,7 +108,7 @@ fn laidOut(_ negative: Bool, _ marker: String, _ whole: String, _ rest: String, 
             }
 
             let left = count - 1 - i
-            if marks > 0 && left > 0 && left % size == 0 {
+            if layout.marks > 0 && left > 0 && left % size == 0 {
                 writer.append(codePoint: mark.codePoint)
             }
 
@@ -88,7 +117,7 @@ fn laidOut(_ negative: Bool, _ marker: String, _ whole: String, _ rest: String, 
 
         writer.append(utf8: rest, from: 0, to: rest.utf8Count)
         i = 0
-        while i < after {
+        while i < layout.after {
             writer.append(codePoint: fillCode)
             i += 1
         }
@@ -133,21 +162,23 @@ fn formatInteger(_ magnitude: U128, _ negative: Bool, _ spec: FormatSpec) -> Str
         return laidOut(negative, "", whole, rest, 3, spec)
     }
 
-    var radix = 10
-    var marker = ""
-    if kind == .Hex || kind == .UpperHex {
-        radix = 16
-        marker = "0x"
-    } else if kind == .Octal {
-        radix = 8
-        marker = "0o"
-    } else if kind == .Binary {
-        radix = 2
-        marker = "0b"
+    let (radix, marker) = radixOf(spec)
+    let digits = radix == 10 ? "\(magnitude)" : radixDigits(magnitude, radix, kind == .UpperHex)
+    return laidOut(negative, marker, digits, "", radix == 10 ? 3 : 4, spec)
+}
+
+/// The radix a spec writes an integer in, and the marker before the digits:
+/// the radix's prefix with '#', none otherwise.
+package fn radixOf(_ spec: FormatSpec) -> (Int, String) {
+    let (radix, marker) = match spec.kind {
+        case .Hex      => (16, "0x")
+        case .UpperHex => (16, "0x")
+        case .Octal    => (8, "0o")
+        case .Binary   => (2, "0b")
+        case _         => (10, "")
     }
 
-    let digits = radix == 10 ? "\(magnitude)" : radixDigits(magnitude, radix, kind == .UpperHex)
-    return laidOut(negative, spec.alternate ? marker : "", digits, "", radix == 10 ? 3 : 4, spec)
+    return (radix, spec.alternate ? marker : "")
 }
 
 /// Up to what integer an F64 holds every one: 2^53.

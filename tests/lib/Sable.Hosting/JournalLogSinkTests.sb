@@ -7,6 +7,7 @@ module JournalLogSinkTests
 import Sable.Diagnostics
 import Sable.Hosting
 import Sable.IO
+import Sable.Interop
 import Sable.Net
 import Sable.Process
 import Sable.Testing
@@ -71,5 +72,52 @@ fn theJournalIsSentTheRecord() async throws {
     let datagram = try await journal.receive()
     _ = try? File.remove(path)
     expect(text(datagram) == "PRIORITY=4\nSYSLOG_IDENTIFIER=shop\nLOGGER=orders\nMESSAGE=slow\nORDER_ID=7\n")
+}
+#endif
+
+#if !os(windows)
+// More than a datagram holds comes in a file of memory, which the journal
+// takes only where no one can change it.
+@test
+fn aLongRecordIsSentWhole() async throws {
+    try skip(if: Platform.os != "linux", "a file of memory sent by its descriptor is Linux's")
+    let path = "/tmp/sable-journal-\(Process.id())-\(Int.random(in: 0..<1 << 32))"
+    let journal = try UnixDatagramSocket.bind(path)
+    let sink = JournalLogSink(socket: path, identifier: "shop")
+    let record = LogRecord(level: .Error, name: "orders", message: "é\n".repeated(350_000), fields: [field("order-id", 7)])
+    sink.write(record)
+    sink.write(LogRecord(level: .Info, name: "n", message: "short", fields: []))
+    expect(sink.dropped == 0)
+    var descriptors: OwnedFd[] = []
+    expect(try await journal.receive(upTo: 100, descriptors: &descriptors).isEmpty)
+    require(descriptors.count == 1)
+    _ = try? File.remove(path)
+    let file = FileHandle.owning(descriptors.removeLast(), path: "the record")
+    _ = try file.seek(0, from: .Start)
+    let bytes = try file.readToEnd()
+    expect(bytes == JournalLogSink.encode(record, identifier: "shop"))
+    expect(expectThrows(IoError.self) { try file.write([0x41]) } != none)
+    expect(expectThrows(IoError.self) { try file.setLength(3) } != none)
+    expect(text(try await journal.receive()) == "PRIORITY=6\nSYSLOG_IDENTIFIER=shop\nLOGGER=n\nMESSAGE=short\n")
+}
+
+// Where the journal has as many as it holds, a long record is dropped as a
+// short one is, at once.
+@test
+fn aLongRecordDoesNotWait() throws {
+    try skip(if: Platform.os != "linux", "a file of memory sent by its descriptor is Linux's")
+    let path = "/tmp/sable-journal-\(Process.id())-\(Int.random(in: 0..<1 << 32))"
+    let journal = try UnixDatagramSocket.bind(path)
+    let sink = JournalLogSink(socket: path)
+    let record = LogRecord(level: .Error, name: "n", message: "m".repeated(300_000), fields: [])
+    var written = 0
+    while sink.dropped == 0 && written < 100_000 {
+        sink.write(record)
+        written += 1
+    }
+
+    _ = try? File.remove(path)
+    expect(sink.dropped == 1 && written > 1)
+    journal.close()
 }
 #endif

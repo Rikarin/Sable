@@ -901,3 +901,193 @@ fn aMarkedMethodSaysWhatItSaysAsAMember(_ declared: String, _ told: String) {
         expect(commentsOf(result, "\(name).told.sb") == "// " + told, name)
     }
 }
+
+/// The texts a literal of is compiled again: every ASCII character, what a
+/// line may end at elsewhere, and what begins an interpolation.
+@test
+fn aTextWrittenAsALiteralIsTheTextAgain() {
+    let generators = generatorSet("generators/literal.sb", #"""
+        module Literal
+
+        import Sable.Generators
+
+        @generator("literal")
+        fn literal(_ d: Declaration, into output: inout Output) {
+            var text = ""
+            for code in 0...0x7F {
+                text += String.fromChar(Char.fromCodePoint(code)!)
+            }
+
+            text += #"\u{85}\(x)é"# + "\u{85}\u{2028}\u{2029}𝄞"
+            output.add(file: "literal.sb", "let written = \(text.stringLiteral())\n")
+        }
+        """#)
+    let options = optionsSeeing(generators)
+    let main = SourceFile("src/main.sb", .parse(#"""
+        module App
+
+        @literal
+        struct S { }
+
+        fn main() {
+            var text = ""
+            for code in 0...0x7F {
+                text += String.fromChar(Char.fromCodePoint(code)!)
+            }
+
+            text += #"\u{85}\(x)é"# + "\u{85}\u{2028}\u{2029}𝄞"
+            print("\(written == text) \(written.utf8Count)")
+        }
+        """#, options))
+    let result = SourceGenerators.run(GenerationInput("app", [generators], [main]))
+    require(!result.hasErrors, generatorMessages(result).joined(separator: "\n"))
+    expect(programOutput([main], result, options) == "true 152\n")
+}
+
+/// #4021: a mapping's place in its input is found by the input's lines, and
+/// not by going over the input from its start: a thousand of them ran out of
+/// steps in an input of 20 KB. Here each may take a thousand steps.
+@test
+fn aMappingCostsTheSameWhereverInTheInputItIs() {
+    var input = GenerationInput("app", [generatorSet("generators/map.sb", #"""
+        module Map
+
+        import Sable.Generators
+
+        @generator("map")
+        fn map(_ pkg: Package, into output: inout Output) {
+            let input = pkg.inputs[0]
+            let lines = input.text.split(separator: '\n').count - 1
+            var text = ""
+            var mappings: SourceMapping[] = []
+            for i in 0..<lines {
+                text += "// name\n"
+                mappings.append(SourceMapping.copied("// name\n", at: 3, length: 4, from: input, offset: i * 22 + 13))
+            }
+
+            output.add(file: "Map.sb", "// \(mappings.count) \(mappings[lines - 1].line):\(mappings[lines - 1].character)\n")
+        }
+        """#)], [parsedFile("src/main.sb", "module App\n\n@map\nstruct S { }\n")])
+    input.inputs = [GeneratorInputFile("a.txt", "<Label text={name}/> \n".repeated(2000))]
+    input.stepLimit = 2_000_000
+    let result = SourceGenerators.run(input)
+    require(!result.hasErrors, generatorMessages(result).joined(separator: "\n"))
+    expect(commentsOf(result, "Map.sb") == "// 2000 1999:13")
+}
+
+/// #5955: what a declaration's doc comment says, and its members'.
+@test
+fn aDocCommentIsGivenWithWhatItIsOn() {
+    let result = generatedFrom(generatorSet("generators/told.sb", #"""
+        module Told
+
+        import Sable.Generators
+        import Sable.Text
+
+        @generator("told", members: ["mark"])
+        fn told(_ d: Declaration, into output: inout Output) {
+            let t = TextBuilder()
+            t.appendLine("// \(d.keyword) \(d.name) \(d.documentation:?)")
+            for f in d.fields {
+                t.appendLine("// field \(f.name) \(f.documentation:?)")
+            }
+
+            for c in d.cases {
+                t.appendLine("// case \(c.name) \(c.documentation:?)")
+            }
+
+            for members in [d.initializers, d.methods, d.properties] {
+                for m in members {
+                    t.appendLine("// \(m.keyword) \(m.name) \(m.documentation:?)")
+                }
+            }
+
+            output.add(file: "\(d.name).told.sb", t.build())
+        }
+        """#), ["""
+        module App
+
+        // Not this.
+        /// A pair.
+        ///
+        ///     of two
+        @told
+        struct Pair {
+            /// The first.
+            @mark
+            let a: Int
+            let b: Int
+
+            /// Made.
+            init() {
+                a = 0
+                b = 0
+            }
+
+            /** Said
+              * twice. */
+            fn say() { }
+
+            /// Computed.
+            var c: Int => 1
+
+            /// Not this.
+            // For a comment is between.
+            static let d = 1
+        }
+
+        /// Of two.
+        @told
+        union Either {
+            /// The left.
+            Left(a: Int)
+            Right(b: Int)
+        }
+
+        @told
+        enum Level {
+            /// Low.
+            Low
+            High = 2
+        }
+
+        @told
+        protocol Named {
+            /// The name.
+            var name: String { get }
+
+            /// Its item.
+            associatedtype Item
+
+            /// Renamed.
+            fn rename(_ name: String)
+        }
+
+        /// Free.
+        @told
+        fn free() { }
+        """])
+    require(!result.hasErrors, generatorMessages(result).joined(separator: "\n"))
+    expect(["Pair", "Either", "Level", "Named", "free"].map({ commentsOf(result, $0 + ".told.sb") }).joined(separator: "\n") == #"""
+        // struct Pair "A pair.\n\n    of two"
+        // field a "The first."
+        // field b ""
+        // init init "Made."
+        // fn say "Said\ntwice."
+        // let a "The first."
+        // let b ""
+        // var c "Computed."
+        // let d ""
+        // union Either "Of two."
+        // case Left "The left."
+        // case Right ""
+        // enum Level ""
+        // case Low "Low."
+        // case High ""
+        // protocol Named ""
+        // fn rename "Renamed."
+        // associatedtype Item "Its item."
+        // var name "The name."
+        // fn free "Free."
+        """#)
+}

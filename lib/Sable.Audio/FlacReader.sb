@@ -1,0 +1,176 @@
+module Sable.Audio
+
+/// A FLAC file's audio a block at a time (`FlacFile.reader`), as the exact
+/// integers or as floats: an `AudioReader`. Every frame's CRCs are checked;
+/// the MD5 is of the whole stream, and `FlacFile.decode` alone checks it.
+///
+/// A seek finds the frame by halving the file, by the numbers its blocks
+/// carry. In a file whose numbers do not count its samples, which the format
+/// forbids, it decodes from the start.
+///
+/// ```sable
+/// fn copy(_ file: FlacFile, _ give: (I32[:]) -> Void) throws(AudioError) {
+///     var reader = file.reader()
+///     var block = I32[](repeating: 0, count: 4096 * reader.channels)
+///     while true {
+///         let frames = try reader.read(into: &block[0..<block.count])
+///         if frames == 0 {
+///             return
+///         }
+///
+///         give(block[0..<frames * reader.channels])
+///     }
+/// }
+/// ```
+public struct FlacReader: AudioReader, BlockReader {
+    let file: FlacFile
+    var decoder: FlacDecoder
+
+    // Where the next frame starts, and how many frames of samples are
+    // before it.
+    var at: Int
+    var decoded: Int
+    var held: HeldBlock<I32>
+
+    init(_ file: FlacFile) {
+        self.file = file
+        decoder = FlacDecoder(file.streamInfo)
+        at = file.firstFrame
+        decoded = 0
+        held = HeldBlock()
+    }
+
+    public var sampleRate: Int => file.streamInfo.sampleRate
+    public var channels: Int => file.streamInfo.channels
+    public var position: Int => held.position
+
+    /// Each sample divided by 2^(bits - 1), as `SampleBuffer.toFloats` has
+    /// them.
+    public mutating fn read(into samples: inout F32[:]) throws(AudioError) -> Int {
+        let scale = 1.0 / F64(Int(1) << (file.streamInfo.bitsPerSample - 1))
+        return try readBlocks(room: samples.count) { block, at in
+            for i in 0..<block.count {
+                samples[samples.startIndex + at + i] = F32(F64(block[block.startIndex + i]) * scale)
+            }
+        }
+    }
+
+    /// The samples themselves, signed, of `bitsPerSample` bits: otherwise as
+    /// the floats are read, and the two may be mixed.
+    public mutating fn read(into samples: inout I32[:]) throws(AudioError) -> Int {
+        return try readBlocks(room: samples.count) { block, at in
+            for i in 0..<block.count {
+                samples[samples.startIndex + at + i] = block[block.startIndex + i]
+            }
+        }
+    }
+
+    public mutating fn seek(toFrame frame: Int) throws(AudioError) {
+        precondition(frame >= 0, "FlacReader.seek: frame \(frame)")
+        (at, decoded) = find(frame)
+        restart(at: decoded)
+        try passOver(to: frame)
+    }
+
+    // The start of a frame at or before one of samples, and the first of its
+    // own.
+    mutating fn find(_ frame: Int) -> (Int, Int) {
+        let start = (file.firstFrame, 0)
+        var low = file.firstFrame
+        var first = 0
+        var high = file.bytes.count
+        var refused = 0
+        guard let (_, zero) = blockStart(from: low, to: low + 1, &refused), zero == 0 else {
+            return start
+        }
+
+        // Near enough to decode from: some frames of the greatest.
+        let near = (file.streamInfo.maximumFrameSize * 4).max(other: 16384)
+        while high - low > near {
+            let middle = low + (high - low) / 2
+            if let (found, position) = blockStart(from: middle, to: high, &refused), position <= frame {
+                low = found
+                first = position
+            } else {
+                high = middle
+            }
+
+            if refused > FlacReader.mostRefused {
+                return start
+            }
+        }
+
+        // What follows the one found must begin where it ends.
+        var block: I32[] = []
+        guard let end = try? decoder.frame(file.bytes, at: low, into: &block, limit: .max) else {
+            return start
+        }
+
+        let after = first + block.count / channels
+        if end < file.bytes.count {
+            guard let (_, next) = blockStart(from: end, to: end + 1, &refused), next == after else {
+                return start
+            }
+        } else if file.streamInfo.totalFrames > 0 && after != file.streamInfo.totalFrames {
+            return start
+        }
+
+        return (low, first)
+    }
+
+    // How many headers that are of no frame a file may have where a seek
+    // looks: in a true one hardly one is, and a file made to have many would
+    // have each of them decoded.
+    static let mostRefused: Int = 16
+
+    // The first frame that starts from a byte on and before another: where,
+    // and the number of its first sample. None where there is none.
+    mutating fn blockStart(from: Int, to: Int, _ refused: inout Int) -> (Int, Int)? {
+        var block: I32[] = []
+        for at in from..<to.min(other: file.bytes.count - 1) {
+            if file.bytes[at] != 0xFF || (file.bytes[at + 1] & 0xFE) != 0xF8 {
+                continue
+            }
+
+            // Bytes of a frame may look like a header: a CRC of 8 bits is
+            // not enough to tell, and the frame's of 16 is.
+            guard let position = try? decoder.position(file.bytes, at: at) else {
+                continue
+            }
+
+            block.removeAll(keepingCapacity: true)
+            if (try? decoder.frame(file.bytes, at: at, into: &block, limit: .max)) != none {
+                return (at, position)
+            }
+
+            refused += 1
+            if refused > FlacReader.mostRefused {
+                return none
+            }
+        }
+
+        return none
+    }
+
+    mutating fn next(into samples: inout I32[]) throws(AudioError) -> Bool {
+        return try next(into: &samples, limit: .max)
+    }
+
+    // The next frame's samples, if there are then no more frames of them
+    // than the limit.
+    mutating fn next(into samples: inout I32[], limit: Int) throws(AudioError) -> Bool {
+        let total = file.streamInfo.totalFrames
+        if at >= file.bytes.count || (total > 0 && decoded >= total) {
+            if total > 0 && decoded != total {
+                throw .Corrupt("\(decoded) frames of samples where STREAMINFO says \(total)")
+            }
+
+            return false
+        }
+
+        let first = samples.count
+        at = try decoder.frame(file.bytes, at: at, into: &samples, limit: limit)
+        decoded += (samples.count - first) / channels
+        return true
+    }
+}

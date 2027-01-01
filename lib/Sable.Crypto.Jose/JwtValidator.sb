@@ -14,6 +14,9 @@ import Sable.Time
 /// audience and the type asked for, if any is. A token that names whom it
 /// is for ('aud') is refused by a validator that has no `audiences`, unless
 /// `acceptsAnyAudience` says that it is not looked at (RFC 7519 §4.1.3).
+/// Claims that it must have can be asked for (`requiredClaims`), an issuer
+/// decided on by a function (`acceptIssuers(where:)`), and a token whose time is past
+/// be taken where only who made it matters (`checksLifetime`).
 ///
 /// .NET's `TokenValidationParameters` and `JsonWebTokenHandler`.
 ///
@@ -46,6 +49,9 @@ public struct JwtValidator {
     /// `keys` that are one issuer's alone: whoever has one of them can say
     /// that it is anyone.
     public var issuers: String[] = []
+
+    // What decides on an 'iss' that is not among them.
+    var otherIssuers: IssuerDecision = .NotAsked
 
     /// Whom it must be for ('aud'), one of them at least: the names this
     /// program has at the issuer. If none is given, only a token that names
@@ -80,6 +86,42 @@ public struct JwtValidator {
     /// Whether a token without 'exp' is refused.
     public var requiresExpiration: Bool = true
 
+    /// Whether 'exp', 'nbf' and 'iat' are held to the clock. Without it an
+    /// expired token is taken, for good: only where it says whom something is
+    /// about and gives no access, as the `id_token_hint` of a sign-out or the
+    /// old access token beside a refresh token. Everything else is checked.
+    ///
+    /// ```sable
+    /// let key = JsonWebKey(.random(byteCount: 32))
+    /// var claims = JwtClaims()
+    /// claims.expiration = .fromUnix(1600)
+    /// let token = try! JsonWebToken.sign(claims, with: key, algorithm: .Hs256)
+    /// let clock = TestClock(at: UtcDateTime.fromUnix(9000))
+    /// var validator = JwtValidator(algorithms: [.Hs256], keys: JsonWebKeySet([key]))
+    /// assert((try? validator.validate(token, clock: clock)) == none)
+    /// validator.checksLifetime = false
+    /// assert(try! validator.validate(token, clock: clock).claims.expiration == .fromUnix(1600))
+    /// ```
+    public var checksLifetime: Bool = true
+
+    /// Claims a token must have, whatever their values: for an access token
+    /// of OAuth 2.0 (RFC 9068 §2.2) 'sub', 'client_id', 'iat' and 'jti'.
+    ///
+    /// ```sable
+    /// let key = JsonWebKey(.random(byteCount: 32))
+    /// var claims = JwtClaims()
+    /// claims.expiration = .fromUnix(1600)
+    /// let token = try! JsonWebToken.sign(claims, with: key, algorithm: .Hs256)
+    /// var validator = JwtValidator(algorithms: [.Hs256], keys: JsonWebKeySet([key]))
+    /// validator.requiredClaims = ["sub", "jti"]
+    /// do {
+    ///     _ = try validator.validate(token, clock: TestClock(at: UtcDateTime.fromUnix(1000)))
+    /// } catch {
+    ///     assert(error == .InvalidClaim(name: "sub", reason: "is missing"))
+    /// }
+    /// ```
+    public var requiredClaims: String[] = []
+
     /// The critical headers ('crit') that the caller understands, and looks
     /// at in the token's `header`: a token with any other is refused.
     ///
@@ -104,10 +146,66 @@ public struct JwtValidator {
         self.keys = keys
     }
 
+    /// Has the function asked of an 'iss' that is not among `issuers`, which
+    /// may be empty: whether it is trusted all the same. It is for a provider
+    /// that has an issuer for each tenant, and its keys are then all of
+    /// theirs, so it must take none but those that the `keys` may speak for.
+    /// A token without 'iss' is refused, and it is not asked. Asked for
+    /// again, the later function is the one.
+    ///
+    /// ```sable
+    /// let key = JsonWebKey(.random(byteCount: 32))
+    /// var claims = JwtClaims()
+    /// claims.issuer = "https://id.example.com/tenants/7"
+    /// claims.expiration = .fromUnix(1600)
+    /// let token = try! JsonWebToken.sign(claims, with: key, algorithm: .Hs256)
+    /// let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    /// var validator = JwtValidator(algorithms: [.Hs256], keys: JsonWebKeySet([key]))
+    /// let tenants = ["https://id.example.com/tenants/7", "https://id.example.com/tenants/9"]
+    /// validator.acceptIssuers { (issuer) in tenants.contains(issuer) }
+    /// assert(try! validator.validate(token, clock: clock).claims.issuer == claims.issuer)
+    /// ```
+    public mutating fn acceptIssuers(where isTrusted: @escaping @Sendable (String) -> Bool) {
+        otherIssuers = .Asked(isTrusted)
+    }
+
+    /// The token, if it is all it must be now, by the system's time; throws
+    /// why it is not.
+    ///
+    /// ```sable
+    /// let key = JsonWebKey(.random(byteCount: 32))
+    /// var claims = JwtClaims()
+    /// claims.subject = "ann"
+    /// let token = try! JsonWebToken.sign(claims, with: key, algorithm: .Hs256)
+    /// var validator = JwtValidator(algorithms: [.Hs256], keys: JsonWebKeySet([key]))
+    /// validator.requiresExpiration = false
+    /// assert(try! validator.validate(token).claims.subject == "ann")
+    /// ```
+    public fn validate(_ token: String) throws(JoseError) -> JsonWebToken {
+        return try validate(token, clock: SystemClock())
+    }
+
     /// The token, if it is all it must be at the clock's time; throws why
     /// it is not.
     public fn validate<C: Clock>(_ token: String, clock: C) throws(JoseError) -> JsonWebToken where C.Instant == UtcDateTime {
         return try validate(try JsonWebToken.parse(token, understood: understood), keys, at: clock.now())
+    }
+
+    /// The token, if it is all it must be now, by the system's time, verified
+    /// with a key of the issuer's set that the cache has, as with a clock.
+    ///
+    /// ```sable
+    /// let key = JsonWebKey(.random(byteCount: 32), keyId: "2026-12")
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(.ok, text: JsonWebKeySet([key]).json)
+    /// let cache = JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(fake))
+    /// let token = try! JsonWebToken.sign(JwtClaims(), with: key, algorithm: .Hs256)
+    /// var validator = JwtValidator(algorithms: [.Hs256])
+    /// validator.requiresExpiration = false
+    /// assert(try! await validator.validate(token, keys: cache).header.keyId == "2026-12")
+    /// ```
+    public fn validate(_ token: String, keys cache: JsonWebKeySetCache) async throws(JoseError) -> JsonWebToken {
+        return try await validate(token, keys: cache, clock: SystemClock())
     }
 
     /// The token, if it is all it must be at the clock's time, verified
@@ -162,10 +260,17 @@ public struct JwtValidator {
         }
 
         try checkTimes(read.claims, now)
-        if !issuers.isEmpty {
-            let issuer = try JwtValidator.text(read.claims, "iss") ?? ""
-            if !issuers.contains(issuer) {
-                throw .InvalidClaim(name: "iss", reason: "is '\(issuer)', which is not an issuer trusted")
+        for name in requiredClaims {
+            if read.claims[name] == none {
+                throw .InvalidClaim(name: name, reason: "is missing")
+            }
+        }
+
+        if !issuers.isEmpty || otherIssuers.isAsked {
+            let issuer = try JwtValidator.text(read.claims, "iss")
+            let isTrusted = issuer.map { (name) in issuers.contains(name) || otherIssuers.accepts(name) } ?? false
+            if !isTrusted {
+                throw .InvalidClaim(name: "iss", reason: "is '\(issuer ?? "")', which is not an issuer trusted")
             }
         }
 
@@ -191,7 +296,7 @@ public struct JwtValidator {
         let at = F64(now.secondsSinceEpoch) + F64(now.nanosecond) / 1000000000.0
         let skew = clockSkew.inSeconds
         if let expiration = try JwtValidator.seconds(claims, "exp") {
-            if at >= expiration + skew {
+            if checksLifetime && at >= expiration + skew {
                 throw .Expired
             }
         } else if requiresExpiration {
@@ -199,13 +304,13 @@ public struct JwtValidator {
         }
 
         if let notBefore = try JwtValidator.seconds(claims, "nbf") {
-            if at + skew < notBefore {
+            if checksLifetime && at + skew < notBefore {
                 throw .NotYetValid
             }
         }
 
         if let issued = try JwtValidator.seconds(claims, "iat") {
-            if at + skew < issued {
+            if checksLifetime && at + skew < issued {
                 throw .NotYetValid
             }
         }
@@ -250,5 +355,23 @@ public struct JwtValidator {
         }
 
         return lower
+    }
+}
+
+/// Whether a function is asked about an issuer that no list has, and which.
+union IssuerDecision: Sendable {
+    NotAsked
+    Asked(@Sendable (String) -> Bool)
+
+    var isAsked: Bool => match self {
+        case .NotAsked => false
+        case .Asked(_) => true
+    }
+
+    fn accepts(_ issuer: String) -> Bool {
+        return match self {
+            case .NotAsked             => false
+            case .Asked(let isTrusted) => isTrusted(issuer)
+        }
     }
 }

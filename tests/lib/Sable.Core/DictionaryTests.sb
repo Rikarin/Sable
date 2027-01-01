@@ -1205,3 +1205,121 @@ fn hashingADictionaryHashesNoKeyAgain() {
     _ = d.hashValue
     expect(CountedKey.hashed.load() == before)
 }
+
+/// A key that counts how often it is hashed, for the one test.
+struct ComparedKey: Hashable {
+    let id: Int
+    static let hashed: Atomic<Int> = Atomic(0)
+
+    fn hash(into hasher: inout Hasher) {
+        ComparedKey.hashed.add(1)
+        hasher.combine(id)
+    }
+
+    operator == (lhs: ComparedKey, rhs: ComparedKey) -> Bool => lhs.id == rhs.id
+}
+
+@test
+fn comparingDictionariesHashesNoKeyAgain() {
+    var one: [ComparedKey: F64] = [:]
+    var two: [ComparedKey: F64] = [:]
+    for i in 0..<20 {
+        one[ComparedKey(id: i)] = F64(i)
+        two[ComparedKey(id: 19 - i)] = F64(19 - i)
+    }
+
+    let before = ComparedKey.hashed.load()
+    expect(one == two && ComparedKey.hashed.load() == before)
+    two[ComparedKey(id: 3)] = 0
+    expect(one != two)
+}
+
+@test
+fn aDictionaryIsEqualToItsCopyButForANaN() {
+    var numbers = ["a": 1, "b": 2, "c": 3]
+    let same = numbers
+    expect(numbers == same)
+    numbers["b"] = 5
+    expect(numbers != same)
+    numbers["b"] = 2
+    numbers.remove("c")
+    expect(numbers != same)
+    numbers["d"] = 3
+    expect(numbers != same)
+
+    let holdsNaN = ["a": F64.nan]
+    let itsCopy = holdsNaN
+    expect(holdsNaN != itsCopy)
+    let words = [1: "one"]
+    let sameWords = words
+    expect(words == sameWords && words != [1: "two"])
+}
+
+@test
+fn aDictionaryOfPairsHasRoomForThemAtOnce() {
+    let pairs = (0..<1000).map { ($0, $0) }
+    let wanted = [Int: Int](minimumCapacity: 1000).capacity
+    var made: [Int: Int] = [:]
+    expect(allocations { made = [Int: Int](pairs) } <= 2 && made.capacity == wanted && made.count == 1000)
+    expect(allocations { made = Dictionary(uniqueKeysWithValues: pairs) } <= 2 && made.capacity == wanted)
+    expect([Int: Int](pairs.enumerated().lazy.map { $0.element }).capacity == wanted)
+
+    // Of a few keys it has room for a few.
+    let sums = Dictionary(pairs.map { ($0.0 % 3, $0.1) }, uniquingKeysWith: { $0 + $1 })
+    expect(sums.count == 3 && sums.capacity < 10)
+}
+
+@test
+fn wordsCutFromATextAreCountedWithAStringForEachNewOne() {
+    let text = "pears and apples and plums which are longer than sixteen bytes: and pears".repeated(3)
+    let words = text[text.startIndex...].split(" ")
+    var counts: [String: Int] = [:]
+    counts.reserveCapacity(100)
+    let made = allocations {
+        for word in words {
+            counts[word, default: 0] += 1
+        }
+    }
+
+    expect(made <= counts.count, "\(made) allocations for \(counts.count) words")
+    var wanted: [String: Int] = [:]
+    for word in words {
+        wanted[word.toString(), default: 0] += 1
+    }
+
+    expect(counts == wanted && counts["and"] == 9)
+}
+
+@test
+fn aPieceOfATextSetsAndRemovesItsKey() {
+    let text = "one two three"
+    let words = text[text.startIndex...].split(" ")
+    var d: [String: Int] = [:]
+    d[words[0]] = 1
+    d[words[1], default: 5] = 2
+    expect(d == ["one": 1, "two": 2] && d[words[0]] == 1 && d[words[2]] == none)
+    d[words[0]] = 4
+    expect(d["one"] == 4 && d.count == 2 && d[words[2], default: 7] == 7)
+    d[words[0]] = none
+    d[words[2]] = none
+    expect(d == ["two": 2] && d.remove(words[1]) == 2 && d.remove(words[1]) == none && d.isEmpty)
+
+    // Past the first table's room, among keys removed and added again.
+    var model: [String: Int] = [:]
+    for i in 0..<300 {
+        let key = "key\(i % 90)"
+        let piece = key[key.startIndex...]
+        if i % 7 == 3 {
+            expect(d.remove(piece) == model.remove(key))
+        } else {
+            d[piece, default: 0] += i
+            model[key, default: 0] += i
+        }
+    }
+
+    expect(d == model)
+    // A value that is an optional is set to none, and not removed.
+    var optionals: [String: Int?] = ["one": 1]
+    optionals[words[0], default: 5] = none
+    expect(optionals.count == 1 && optionals["one", default: 5] == none)
+}

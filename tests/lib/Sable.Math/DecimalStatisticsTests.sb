@@ -1,0 +1,153 @@
+module DecimalStatisticsTests
+
+// The statistics of decimals and of fixed-point numbers (Sable.Math, #3320),
+// against the exact fractions a BigInt has.
+
+import Sable.Math
+import Sable.Testing
+
+fn d(_ text: String) -> Decimal => try! Decimal.parse(text)
+
+fn all(_ texts: String[]) -> Decimal[] => texts.map { d($0) }
+
+// The value over 10^28.
+fn units(_ value: Decimal) -> BigInt {
+    let magnitude = try! BigInt.parse("\(value.abs())".replacing(".", with: "")) * BigInt(10).pow(28 - value.scale)
+    return value.isNegative ? -magnitude : magnitude
+}
+
+// Whether a decimal is as near numerator / divisor / 10^28 as any: within half
+// a unit of its last place, where it has all the places it can.
+fn isNearest(_ value: Decimal, _ numerator: BigInt, _ divisor: BigInt) -> Bool {
+    let error = (units(value) * divisor - numerator).magnitude
+    if error.isZero {
+        return true
+    }
+
+    // The places that fit: as many as keep the coefficient within 96 bits.
+    var places = 28
+    while places > 0 && (numerator.magnitude / divisor / BigInt(10).pow(28 - places)).bitLength > 96 {
+        places -= 1
+    }
+
+    return error + error <= BigInt(10).pow(28 - places) * divisor
+}
+
+fn randomDecimals(_ count: Int, bits: Int, scales: Range<Int>, _ generator: inout SeededRandomNumberGenerator) -> Decimal[] {
+    return (0..<count).map { _ in
+        let coefficient = U128.random(in: 0...(U128.max >> U128(128 - bits)), using: &generator)
+        let value = Decimal.exactly(coefficient)!
+        let scaled = d("\(value)e-\(Int.random(in: scales, using: &generator))")
+        return Bool.random(using: &generator) ? scaled : -scaled
+    }
+}
+
+@test
+fn theMeanAndMedianOfPrices() {
+    let prices = all(["19.99", "5.00", "0.01", "100.00"])
+    assertEqual("\(sum(prices))", "125.00")
+    assertEqual("\(mean(prices)!)", "31.25")
+    assertEqual("\(median(prices)!)", "12.495")
+    assertEqual("\(minimum(prices)!) \(maximum(prices)!)", "0.01 100.00")
+    assertEqual("\(mean(all(["1.00", "3.00"]))!)", "2.00")
+    assertEqual("\(median(all(["2.50", "1.00", "1.5"]))!)", "1.5")
+    assertEqual("\(quantile(prices, 0.25)!) \(percentile(prices, 25)!)", "3.7525 3.7525")
+    expect(mode(all(["1.0", "1", "2"])) == [Decimal(1)])
+    assertNoAllocations({ _ = (sum(prices), mean(prices), variance(prices)) })
+}
+
+@test
+fn aMeanWithNoFiniteDecimalIsRoundedOnce() {
+    assertEqual("\(mean(all(["1", "1", "2"]))!)", "1.3333333333333333333333333333")
+    assertEqual("\(mean(all(["-1", "-1", "0"]))!)", "-0.6666666666666666666666666667")
+    assertEqual("\(mean(all(["1e-28", "2e-28"]))!)", "0.0000000000000000000000000002")
+    assertEqual("\(mean(all(["1e-28", "0"]))!)", "0")
+    // Of each 0.1, which no float is.
+    assertEqual("\(mean((0..<10).map { _ in d("0.1") })!)", "0.1")
+}
+
+@test
+fn noDecimalsHaveNoMean() {
+    let empty: Decimal[] = []
+    expect(sum(empty) == .zero && mean(empty) == none && median(empty) == none && minimum(empty) == none && maximum(empty) == none)
+    expect(quantile(empty, 0.5) == none && percentile(empty, 50) == none && quantiles(empty, [0.5]) == [none])
+    expect(variance(empty).isNaN && standardDeviation([Decimal(1)]).isNaN && covariance(empty, empty).isNaN && correlation(empty, empty).isNaN)
+    let pair = all(["1", "2"])
+    for p in [-0.1, 1.1, F64.nan, .infinity] {
+        expect(quantile(pair, p) == none && percentile(pair, p * 100.0) == none && quantiles(pair, [p, 0.5]) == [none, d("1.5")])
+    }
+}
+
+@test
+fn aSumPastADecimalOnTheWayIsExact() {
+    let most = Decimal.max
+    assertEqual(mean([most, most, most]), most)
+    assertEqual(mean([most, most, -most, -most]), Decimal(0))
+    assertEqual(sum([most, Decimal(1), -most]), Decimal(1))
+    assertEqual(sum([most, d("0.0000000000000000000000000001"), -most]), d("1e-28"))
+    assertEqual(median([most, most]), most)
+    assertEqual(median([-most, most]), Decimal(0))
+    assertEqual("\(mean([most, most - Decimal(1)])!)", "79228162514264337593543950334")
+    expectPanic { _ = sum([most, Decimal(1)]) }
+
+    var generator = SeededRandomNumberGenerator(seed: 3320)
+    for round in 0..<300 {
+        let values = randomDecimals(1 + round % 40, bits: 1 + round % 96, scales: 0..<29, &generator)
+        var exact = BigInt(0)
+        for value in values {
+            exact = exact + units(value)
+        }
+
+        expect(isNearest(mean(values)!, exact, BigInt(values.count)), "\(values)")
+        if exact.magnitude < BigInt(10).pow(56) {
+            expect(isNearest(sum(values), exact, BigInt(1)), "\(values)")
+        }
+    }
+}
+
+@test
+fn aQuantileIsTheExactOneRounded() {
+    var generator = SeededRandomNumberGenerator(seed: 3321)
+    for round in 0..<300 {
+        let values = randomDecimals(1 + round % 30, bits: 1 + round % 96, scales: 0..<29, &generator)
+        let sorted = values.sorted()
+        for thousandths in [0, 1, 100, 250, 333, 500, 900, 999, 1000] {
+            let (below, rest) = (thousandths * (values.count - 1)).divRem(1000)
+            let low = units(sorted[below])
+            let high = units(sorted[below + 1 < sorted.count ? below + 1 : below])
+            let exact = low * BigInt(1000) + (high - low) * BigInt(rest)
+            let p = F64(thousandths) / 1000.0
+            let value = quantile(values, p)!
+            expect(isNearest(value, exact, BigInt(1000)), "\(p) of \(values)")
+            expect(quantiles(values, [p]) == [value] && value >= sorted[0] && value <= sorted[sorted.count - 1])
+        }
+    }
+
+    assertEqual(quantile((0...10).map { Decimal($0) }, 0.1), Decimal(1))
+}
+
+@test
+fn theSpreadOfDecimalsIsOfTheirDifferences() {
+    let base = d("1000000000000000000000")
+    let near = all(["0.1", "0.3", "0.2", "0.4"])
+    let far = near.map { base + $0 }
+    for kind in [VarianceKind.Sample, .Population] {
+        expect(variance(far, kind) == variance(near, kind) && standardDeviation(far, kind) == standardDeviation(near, kind))
+        expect(covariance(far, near, kind) == covariance(near, near, kind))
+    }
+
+    expect((variance(near, .Population) - 0.0125).abs() < 1e-17)
+    expect((correlation(far, far.map { Decimal(0) - $0 }) + 1.0).abs() < 1e-15)
+    expect(Decimal.max.measure(from: .min) == 2.0 * Decimal.max.measure && d("1.5").measure(from: d("1.25")) == 0.25)
+}
+
+@test
+fn fixedPointNumbersAreMeasured() {
+    let values = (1...4).map { Fixed64($0) + .ulp }
+    expect(values[0].measure(from: Fixed64(1)) == F64(1).scaled(byPowerOfTwo: -32) && Fixed64.max.measure(from: .min) == 4294967296.0)
+    expect(Fixed32(3).measure == 3.0 && (-Fixed32.pi).measure == -205887.0 / 65536.0)
+    var stats = RunningStatistics()
+    stats.add(contentsOf: [Fixed32(1), Fixed32(2), Fixed32(6)])
+    expect(stats.mean == 3.0 && mode([values[0], values[2], values[2]]) == [values[2]])
+    expect(histogram([Fixed32(0), Fixed32(1), Fixed32(4)], bins: 2).counts == [2, 1])
+}

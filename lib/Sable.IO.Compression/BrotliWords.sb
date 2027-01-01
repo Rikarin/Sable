@@ -70,3 +70,236 @@ unsafe fn findBrotliWord(_ at: Int, most: Int) -> Int {
 
     return best
 }
+
+/// Which transforms there are with each prefix and change of the word: for each
+/// byte a list of the prefixes that begin with it, a word; for each prefix its
+/// length and first eight bytes, and for the word as it is, with a capital and
+/// all in capitals, a list of transforms. A list is how many there are, in the
+/// low 8 bits, of the entries from the number above it on; an entry of a prefix
+/// is its number, and one of a transform its number, its suffix's length from
+/// bit 8 and its suffix's place from bit 16.
+static let brotliAffixes: LazyTable = LazyTable {
+    unsafe {
+        let texts = brotliTables.get() &+ brotliTransformStart
+        // The prefixes, no two the same: none of them is longer than five.
+        var prefixes: (text: U64, count: Int)[] = []
+        var made: (prefix: Int, kind: Int, entry: U32)[] = []
+        var number = 0
+        while number < 121 {
+            let transform = load32(brotliTransforms.get() &+ 4 &* number) unchecked as Int
+            let from = texts &+ (transform & 0x7FF)
+            var text: U64 = 0
+            var count = 0
+            while load8(from &+ count) != 0 {
+                text = text | ((load8(from &+ count) unchecked as U64) << ((8 &* count) unchecked as U64))
+                count += 1
+            }
+
+            var prefix = 0
+            while prefix < prefixes.count && (prefixes[prefix].text != text || prefixes[prefix].count != count) {
+                prefix += 1
+            }
+
+            if prefix == prefixes.count {
+                prefixes.append((text: text, count: count))
+            }
+
+            let suffix = transform >> 16
+            var length = 0
+            while load8(texts &+ suffix &+ length) != 0 {
+                length += 1
+            }
+
+            made.append((prefix: prefix, kind: transform >> 11 & 31, entry: U32(number | length << 8 | suffix << 16)))
+            number += 1
+        }
+
+        var entries: U32[] = []
+        var table = U32[](repeating: 0, count: 256 + 6 * prefixes.count)
+        for byte in 0..<256 {
+            let first = entries.count
+            for (i, prefix) in prefixes.enumerated() {
+                if prefix.count > 0 && Int(prefix.text & 0xFF) == byte {
+                    entries.append(U32(i))
+                }
+            }
+
+            table[byte] = U32(first << 8 | entries.count - first)
+        }
+
+        for (i, prefix) in prefixes.enumerated() {
+            table[256 + 6 * i] = U32(prefix.count)
+            table[256 + 6 * i + 1] = U32(prefix.text & 0xFFFF_FFFF)
+            table[256 + 6 * i + 2] = U32(prefix.text >> 32)
+            for kind in 0..<3 {
+                let first = entries.count
+                for one in made where one.prefix == i && one.kind == kind {
+                    entries.append(one.entry)
+                }
+
+                table[256 + 6 * i + 3 + kind] = U32(first << 8 | entries.count - first)
+            }
+        }
+
+        // The lists say where their entries are, from the table's start.
+        let start = table.count
+        for i in 0..<start where i < 256 || (i - 256) % 6 >= 3 {
+            table[i] += U32(start << 8)
+        }
+
+        table.append(contentsOf: entries)
+        return constantTable(table)
+    }
+}
+
+/// The dictionary's words that bytes begin with, each put through one of the
+/// transforms: of each length from four to 37 the nearest.
+final class BrotliWordFinder {
+    /// For each length the word's number with its transform, and one more, and
+    /// its own length at bit 32, which is another where the transform is long;
+    /// 0 for none.
+    let words: Block
+
+    /// The longest there is at the place asked for last.
+    var longest: Int
+
+    static var most: Int => 37
+
+    init() {
+        words = Block(count: 8 * 40, zeroed: true)
+        longest = 0
+    }
+
+    /// What was found forgotten.
+    unsafe fn clear() {
+        fillBytes(words.address, with: 0, 8 &* (longest &+ 1))
+        longest = 0
+    }
+
+    @inline(always)
+    unsafe fn add(_ made: Int, word length: Int, id: Int) {
+        let slot = words.address &+ 8 &* made
+        let old = load64(slot)
+        if old == 0 || id &+ 1 < (old & 0xFFFF_FFFF) unchecked as Int {
+            store64((length << 32 | (id &+ 1)) unchecked as U64, slot)
+            longest = made > longest ? made : longest
+        }
+    }
+
+    /// The words at a place with so many bytes, after which seven may be read.
+    unsafe fn find(_ at: Int, most: Int) {
+        let affixes = brotliAffixes.get()
+        // The first prefix is none.
+        self.find(at, most, prefix: 0, affixes)
+        let list = load32(affixes &+ 4 &* load8(at)) unchecked as Int
+        var i = 0
+        while i < (list & 0xFF) {
+            let prefix = load32(affixes &+ 4 &* ((list >> 8) &+ i)) unchecked as Int
+            let known = affixes &+ 1024 &+ 24 &* prefix
+            let count = load32(known) unchecked as Int
+            let text = load64(known &+ 4)
+            if count &+ 4 <= most && ((load64(at) ^ text) << ((64 &- 8 &* count) unchecked as U64)) == 0 {
+                self.find(at &+ count, most &- count, prefix: prefix, affixes)
+            }
+
+            i = i &+ 1
+        }
+    }
+
+    unsafe fn find(_ at: Int, _ most: Int, prefix: Int, _ affixes: Int) {
+        if most < 4 {
+            return
+        }
+
+        let word = load32(at)
+        self.find(at, most, prefix: prefix, affixes, kind: 0, word: word)
+        // With a capital, or all in capitals, where it can be.
+        let first = load8(at)
+        if first >= 0x41 && first <= 0x5A {
+            self.find(at, most, prefix: prefix, affixes, kind: 1, word: word ^ 0x20)
+            let second = load8(at &+ 1)
+            if second >= 0x41 && second <= 0x5A {
+                var small = word
+                var i: U32 = 0
+                while i < 32 {
+                    let byte = word >> i & 0xFF
+                    small = byte >= 0x41 && byte <= 0x5A ? small ^ (0x20 << i) : small
+                    i = i &+ 8
+                }
+
+                self.find(at, most, prefix: prefix, affixes, kind: 2, word: small)
+            }
+        }
+    }
+
+    unsafe fn find(_ at: Int, _ most: Int, prefix: Int, _ affixes: Int, kind: Int, word: U32) {
+        let table = brotliWordIndex.get()
+        let words = brotliTables.get()
+        let known = affixes &+ 1024 &+ 24 &* prefix
+        let before = load32(known) unchecked as Int
+        var number = load16(table &+ 2 &* brotliWordHash(word))
+        var left = 64
+        while number != 0 && left > 0 {
+            let entry = table &+ 32768 &+ 6 &* number
+            number = load16(entry)
+            left = left &- 1
+            let length = load16(entry &+ 2)
+            let index = load16(entry &+ 4)
+            let from = words &+ (load32(brotliWords &+ 8 &* length &+ 4) unchecked as Int) &+ index &* length
+            if load32(from) != word {
+                continue
+            }
+
+            let end = at &+ (length < most ? length : most)
+            var same = 0
+            if kind == 0 {
+                same = matchEnd(from, at, end) &- at
+            } else if kind == 1 {
+                same = matchEnd(from &+ 1, at &+ 1, end) &- at
+            } else {
+                while at &+ same < end {
+                    let letter = load8(from &+ same)
+                    if letter >= 0x80 || load8(at &+ same) != (letter >= 0x61 && letter <= 0x7A ? letter ^ 0x20 : letter) {
+                        break
+                    }
+
+                    same = same &+ 1
+                }
+            }
+
+            let width = load32(brotliWords &+ 8 &* length) unchecked as Int
+            if same < length {
+                // Its end left out.
+                if kind == 0 && prefix == 0 && length &- same <= 9 {
+                    let cut = length &- same
+                    self.add(same, word: length, id: index | brotliCuts(cut) << width)
+                }
+
+                continue
+            }
+
+            let list = load32(known &+ 12 &+ 4 &* kind) unchecked as Int
+            var i = list >> 8
+            let last = i &+ (list & 0xFF)
+            while i < last {
+                let transform = load32(affixes &+ 4 &* i) unchecked as Int
+                let count = transform >> 8 & 0xFF
+                if count <= most &- length {
+                    let suffix = brotliTables.get() &+ brotliTransformStart &+ (transform >> 16)
+                    // The longest is of eight bytes.
+                    if count == 0 || ((load64(suffix) ^ load64(at &+ length)) << ((64 &- 8 &* count) unchecked as U64)) == 0 {
+                        self.add(before &+ length &+ count, word: length, id: index | (transform & 0xFF) << width)
+                    }
+                }
+
+                i = i &+ 1
+            }
+        }
+    }
+}
+
+/// The transform that leaves out so many of a word's last letters, one to nine.
+@inline(always)
+fn brotliCuts(_ count: Int) -> Int {
+    return count == 9 ? 64 : (0x3B30_383F_2A17_1B0C >> (8 &* (count &- 1))) & 0xFF
+}

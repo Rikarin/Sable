@@ -1,0 +1,282 @@
+module Sable.Math
+
+// Whether a number is prime, without its divisors. Below 2⁶⁴ by the Miller–Rabin
+// test for bases that are known to leave no composite there. Above it by the
+// Baillie–PSW test (R. Baillie, S. Wagstaff, "Lucas Pseudoprimes", 1980): a
+// strong test for base 2 and a strong Lucas test, of which no number is
+// known to pass both and be composite.
+
+/// Whether n is a prime number: false for every number below 2, which are
+/// not. Exact below 2^64, in a few microseconds. Of a greater number, a wide
+/// integer or a BigInt, false is certain, and true means that it is probably
+/// prime: it passed the Baillie–PSW test, which every prime passes and no
+/// composite number is known to, though it is not proved that there is none.
+/// One of 1024 bits takes some milliseconds.
+///
+/// ```sable
+/// assert(isPrime(97))
+/// assert(!isPrime(91 as U8))
+/// assert(isPrime(18446744073709551557 as U64))
+/// assert(isPrime(BigInt(2).pow(127) - BigInt(1)))
+/// ```
+public fn isPrime<T: BinaryInteger>(_ n: T) -> Bool {
+    if n <= T.one {
+        return false
+    }
+
+    if n.fitsWideBitPattern && n.wideBitPattern <= U128(U64.max) {
+        return isPrimeLimb(n.wideBitPattern unchecked as U64)
+    }
+
+    return passesBailliePsw(.converting(n))
+}
+
+/// Whether a limb is prime, exactly.
+fn isPrimeLimb(_ n: U64) -> Bool {
+    if (n & 1) == 0 {
+        return n == 2
+    }
+
+    // The odd primes below 41, which also settle every n below 41².
+    for prime in smallPrimes() {
+        if n % prime == 0 {
+            return n == prime
+        }
+    }
+
+    if n < 1681 {
+        return true
+    }
+
+    // No composite below this passes for 2, 3, 5 and 7 (C. Jaeschke, "On
+    // Strong Pseudoprimes to Several Bases", 1993), nor below 2⁶⁴ for the
+    // first twelve primes (J. Sorenson, J. Webster, "Strong Pseudoprimes to
+    // Twelve Prime Bases", 2017).
+    let field = MontgomeryLimb(n)
+    if !field.passesStrongTest(2) {
+        return false
+    }
+
+    var left = n < 3215031751 ? 3 : 11
+    for prime in smallPrimes() {
+        if left == 0 {
+            return true
+        }
+
+        if !field.passesStrongTest(prime) {
+            return false
+        }
+
+        left -= 1
+    }
+
+    return true
+}
+
+/// The eleven odd primes up to 37.
+@inline(always)
+fn smallPrimes() -> U64[] => [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+
+/// Products modulo an odd limb by Montgomery's reduction: of x · 2⁶⁴ for x.
+struct MontgomeryLimb {
+    let modulus: U64
+
+    /// The modulus's inverse modulo 2⁶⁴.
+    let inverse: U64
+
+    /// 1 and 2⁶⁴ in this form.
+    let one: U64
+    let square: U64
+
+    init(_ modulus: U64) {
+        self.modulus = modulus
+        inverse = inverseModuloLimb(modulus)
+        one = (0 &- modulus) % modulus
+        square = (U128(one) * U128(one) % U128(modulus)) unchecked as U64
+    }
+
+    /// The product over 2⁶⁴.
+    @inline(always)
+    fn multiply(_ a: U64, _ b: U64) -> U64 {
+        // The multiple of the modulus with the product's low limb, taken from
+        // it: the high limbs are left, their difference over minus the modulus.
+        let product = U128(a) &* U128(b)
+        let multiple = U128((product unchecked as U64) &* inverse) &* U128(modulus)
+        let high = (product >> 64) unchecked as U64
+        let taken = (multiple >> 64) unchecked as U64
+        return high >= taken ? high - taken : high &+ (modulus &- taken)
+    }
+
+    /// Whether the modulus, not a multiple of the base, is a strong probable
+    /// prime to it: with modulus - 1 = d · 2^s, that the base to the power d is
+    /// 1, or one of its first s squares is -1.
+    fn passesStrongTest(_ base: U64) -> Bool {
+        let minusOne = modulus - one
+        let twos = (modulus - 1).trailingZeroCount
+        let exponent = (modulus - 1) >> U64(twos)
+        let factor = multiply(base, square)
+        var power = factor
+        var bit = 62 - exponent.leadingZeroCount
+        while bit >= 0 {
+            power = multiply(power, power)
+            if ((exponent >> U64(bit)) & 1) == 1 {
+                power = multiply(power, factor)
+            }
+
+            bit -= 1
+        }
+
+        if power == one || power == minusOne {
+            return true
+        }
+
+        for _ in 1..<twos {
+            power = multiply(power, power)
+            if power == minusOne {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+/// The Baillie–PSW test of a number above 1: whether it is prime, or a
+/// composite no one has found yet.
+fn passesBailliePsw(_ n: BigInt) -> Bool {
+    if n.trailingZeroCount > 0 {
+        return n == BigInt(2)
+    }
+
+    // What most composites have: a small factor.
+    for prime in smallPrimes() {
+        if (n % BigInt(prime)).isZero {
+            return n == BigInt(prime)
+        }
+    }
+
+    return passesStrongTest(n) && isStrongLucasProbablePrime(n)
+}
+
+/// Whether an odd n above 2 is a strong probable prime to base 2.
+fn passesStrongTest(_ n: BigInt) -> Bool {
+    let minusOne = n - .one
+    let twos = minusOne.trailingZeroCount
+    var power = BigInt(2).powMod(minusOne >> twos, n)
+    if power == .one || power == minusOne {
+        return true
+    }
+
+    for _ in 1..<twos {
+        power = power * power % n
+        if power == minusOne {
+            return true
+        }
+    }
+
+    return false
+}
+
+/// Whether an odd n above 2 is a strong Lucas probable prime, with the
+/// parameters Selfridge chose: D the first of 5, -7, 9, -11, 13 and so on
+/// whose Jacobi symbol over n is -1, P = 1 and Q = (1 - D) / 4. With
+/// n + 1 = d · 2^s, n divides U(d), or V(d · 2^r) for an r below s. A square
+/// has no such D, and a D that has a factor in common with n shows that
+/// factor.
+fn isStrongLucasProbablePrime(_ n: BigInt) -> Bool {
+    var d = 5
+    while true {
+        let symbol = jacobi(d, n)
+        if symbol == -1 {
+            break
+        }
+
+        if symbol == 0 && BigInt(d).magnitude != n {
+            return false
+        }
+
+        d = d > 0 ? -d - 2 : 2 - d
+        // Half of all Ds do for a number that is no square: by now it is time
+        // to ask.
+        if d == 21 {
+            let root = n.isqrt()
+            if root * root == n {
+                return false
+            }
+        }
+    }
+
+    let next = n + .one
+    let twos = next.trailingZeroCount
+    let index = next >> twos
+    let discriminant = BigInt(d)
+    let q = BigInt((1 - d) / 4)
+
+    // U(k), V(k) and Q^k modulo n for the index's top bits k, one more at a
+    // time: k doubled, then one more where the bit is set.
+    var u = BigInt.one
+    var v = BigInt.one
+    var power = q.remEuclid(n)
+    var bit = index.bitLength - 2
+    while bit >= 0 {
+        u = u * v % n
+        v = (v * v - power - power) % n
+        power = power * power % n
+        if index.hasBit(bit) {
+            let sum = half(u + v, n)
+            v = half(discriminant * u + v, n)
+            u = sum
+            power = power * q % n
+        }
+
+        bit -= 1
+    }
+
+    if (u % n).isZero || (v % n).isZero {
+        return true
+    }
+
+    for _ in 1..<twos {
+        v = (v * v - power - power) % n
+        if v.isZero {
+            return true
+        }
+
+        power = power * power % n
+    }
+
+    return false
+}
+
+/// Half of x modulo an odd n, the sign as it is.
+fn half(_ x: BigInt, _ n: BigInt) -> BigInt => (x.trailingZeroCount > 0 || x.isZero ? x : x + n) >> 1
+
+/// The Jacobi symbol of a over an odd n above 2: -1, 0 where they have a common
+/// factor, or 1, by the law of quadratic reciprocity. Of a prime n, whether a
+/// is a square modulo it.
+fn jacobi(_ a: Int, _ n: BigInt) -> Int {
+    let lowest = Int((n & BigInt(7)).small)
+    var symbol = a < 0 && lowest % 4 == 3 ? -1 : 1
+    // |a| is odd: the two change places, and the rest is of integers.
+    var bottom = U64(a.magnitude)
+    if bottom % 4 == 3 && lowest % 4 == 3 {
+        symbol = -symbol
+    }
+
+    var top = (n % BigInt(bottom)).small.magnitude
+    while top != 0 {
+        let twos = top.trailingZeroCount
+        top = top >> U64(twos)
+        if twos % 2 == 1 && (bottom % 8 == 3 || bottom % 8 == 5) {
+            symbol = -symbol
+        }
+
+        if top % 4 == 3 && bottom % 4 == 3 {
+            symbol = -symbol
+        }
+
+        (top, bottom) = (bottom % top, top)
+    }
+
+    return bottom == 1 ? symbol : 0
+}

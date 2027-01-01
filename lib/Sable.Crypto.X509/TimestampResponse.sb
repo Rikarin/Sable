@@ -1,0 +1,242 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+
+/// What a timestamping authority's answer is (RFC 3161's PKIStatus).
+///
+/// ```sable
+/// assert(TimestampStatus.Rejection as Int == 2)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum TimestampStatus: Int {
+    /// The token that was asked for is there.
+    Granted = 0
+
+    /// A token is there, and something of it is not as it was asked for.
+    GrantedWithChanges = 1
+
+    /// There is none, and `TimestampResponse.failure` says why.
+    Rejection = 2
+
+    /// There is none yet.
+    Waiting = 3
+
+    /// The authority's certificate is about to be revoked.
+    RevocationWarning = 4
+
+    /// It has been revoked.
+    RevocationNotification = 5
+
+    /// The status of a number.
+    static fn of(_ number: Int) -> TimestampStatus? {
+        return match number {
+            case 0 => .Granted
+            case 1 => .GrantedWithChanges
+            case 2 => .Rejection
+            case 3 => .Waiting
+            case 4 => .RevocationWarning
+            case 5 => .RevocationNotification
+            case _ => none
+        }
+    }
+}
+
+/// Why a timestamping authority gives no token (RFC 3161's PKIFailureInfo):
+/// `TimeNotAvailable` and `SystemFailure` are worth another try, and the
+/// others ask for another request.
+///
+/// ```sable
+/// let failure: TimestampFailure = [.BadRequest, .UnacceptedPolicy]
+/// assert(failure.contains(.UnacceptedPolicy) && !failure.contains(.SystemFailure))
+/// ```
+@flags
+@derive(Equatable, Hashable, Debug)
+public enum TimestampFailure: U64 {
+    /// It is not said.
+    None = 0
+
+    /// The digest is by a hash the authority does not take.
+    BadAlgorithm = 1
+
+    /// It does not do what is asked, or that is not allowed.
+    BadRequest = 4
+
+    /// What it was sent is not well-formed.
+    BadDataFormat = 32
+
+    /// Its source of time is not there.
+    TimeNotAvailable = 16384
+
+    /// It has not the policy.
+    UnacceptedPolicy = 32768
+
+    /// It has not an extension.
+    UnacceptedExtension = 65536
+
+    /// What more was asked for it does not understand, or has not.
+    AdditionalInformationNotAvailable = 131072
+
+    /// It failed.
+    SystemFailure = 33554432
+
+    static let all: TimestampFailure[] = [.BadAlgorithm, .BadRequest, .BadDataFormat, .TimeNotAvailable, .UnacceptedPolicy, .UnacceptedExtension, .AdditionalInformationNotAvailable, .SystemFailure]
+
+    /// The failures of the bits that are set; none where one is of no
+    /// failure, which who reads an answer may not pass over (RFC 3161
+    /// §2.4.2).
+    static fn of(_ bits: U64) -> TimestampFailure? {
+        var failure: TimestampFailure = .None
+        for each in all {
+            if (bits & (each as U64)) != 0 {
+                failure = failure | each
+            }
+        }
+
+        return failure as U64 == bits ? failure : none
+    }
+}
+
+/// A timestamping authority's answer (RFC 3161's TimeStampResp): a token, or
+/// why there is none. Its `der` is what is sent, as HTTP's
+/// `application/timestamp-reply`.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// var builder = CertificateBuilder(subject: DistinguishedName(commonName: "TSA"))
+/// builder.purposes = [.timeStamping]
+/// let authority = try! builder.selfSigned(with: key)
+/// let request = try! TimestampRequest(hashing: [1, 2, 3], hash: .Sha512)
+/// // The authority's side.
+/// let token = try! TimestampToken.issue(for: request, key: key, certificate: authority, serialNumber: [7], policy: ObjectIdentifier([1, 2, 3]))
+/// let granted = TimestampResponse(granting: token).der
+/// let refused = TimestampResponse(refusing: .BadAlgorithm, texts: ["SHA-256 alone"]).der
+/// // The client's.
+/// assert((try! TimestampResponse.parse(der: granted).token!.verify(request)) == authority)
+/// let answer = try! TimestampResponse.parse(der: refused)
+/// assert(answer.token == none && answer.status == .Rejection)
+/// assert(answer.failure == .BadAlgorithm && answer.texts == ["SHA-256 alone"])
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct TimestampResponse: Sendable {
+    /// Whether there is a token, and why not.
+    public let status: TimestampStatus
+
+    /// What the authority says of it, for people.
+    public let texts: String[]
+
+    /// Why there is no token, if the authority says: `None` beside a token.
+    public let failure: TimestampFailure
+
+    /// The token: there where the status is `Granted` or
+    /// `GrantedWithChanges`, and only there. It is as it was sent, and
+    /// `TimestampToken.verify` is what to ask of it.
+    public let token: TimestampToken?
+
+    /// The answer with the token.
+    public init(granting token: TimestampToken) {
+        status = .Granted
+        texts = []
+        failure = .None
+        self.token = token
+    }
+
+    /// The answer that there is none: `Rejection`, for the failure.
+    public init(refusing failure: TimestampFailure, texts: String[] = []) {
+        status = .Rejection
+        self.texts = texts
+        self.failure = failure
+        token = none
+    }
+
+    /// An answer in DER, or BER as some are written. `Malformed` for one
+    /// whose status or failure there is not, or that has a token where it
+    /// says that there is none, or none where it says that there is.
+    public static fn parse(der: U8[:]) throws(CertificateError) -> TimestampResponse {
+        var status = TimestampStatus.Granted
+        var texts: String[] = []
+        var failure = TimestampFailure.None
+        var token: U8[]? = none
+        do {
+            var reader = AsnReader(der, rules: .Ber)
+            var answer = try reader.readSequence()
+            try reader.finish()
+            var info = try answer.readSequence()
+            let number = try info.readInt()
+            guard let known = TimestampStatus.of(number) else {
+                throw AsnError.OutOfRange(at: info.position, reason: "a status of \(number)")
+            }
+
+            status = known
+            if info.isNext(.sequence) {
+                var list = try info.readSequence()
+                while !list.isAtEnd {
+                    texts.append(try list.readString(.Utf8))
+                }
+            }
+
+            if info.isNext(.bitString) {
+                let bits = try info.readNamedBitsAsFlags()
+                guard let read = TimestampFailure.of(bits) else {
+                    throw AsnError.OutOfRange(at: info.position, reason: "a failure of no name")
+                }
+
+                failure = read
+            }
+
+            try info.finish()
+            if status == .Granted || status == .GrantedWithChanges {
+                token = (try answer.readEncoded()).toArray()
+            }
+
+            try answer.finish()
+        } catch {
+            throw .Malformed(reason: "not a timestamp response: \(error.description())")
+        }
+
+        if let token {
+            return TimestampResponse(status, texts, failure, try TimestampToken.parse(der: token))
+        }
+
+        return TimestampResponse(status, texts, failure, none)
+    }
+
+    init(_ status: TimestampStatus, _ texts: String[], _ failure: TimestampFailure, _ token: TimestampToken?) {
+        self.status = status
+        self.texts = texts
+        self.failure = failure
+        self.token = token
+    }
+
+    /// The answer in DER.
+    public var der: U8[] =>
+        // The token was read, so writing it again does not fail.
+        try! self.written()
+
+    fn written() throws(AsnError) -> U8[] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.writeInt(status as Int)
+        if !texts.isEmpty {
+            try writer.beginSequence()
+            for text in texts {
+                try writer.writeString(text, .Utf8)
+            }
+
+            try writer.endSequence()
+        }
+
+        if failure != .None {
+            try writer.writeNamedBits(flags: failure as U64)
+        }
+
+        try writer.endSequence()
+        if let token {
+            try writer.writeEncoded(token.der)
+        }
+
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+}

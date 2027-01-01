@@ -731,6 +731,10 @@ struct KeptDocuments: KeyRepository {
     fn store(_ document: U8[:], name: String) throws {
         stored.withLock { $0.append(KeyDocument(name: name, bytes: document.toArray())) }
     }
+
+    fn remove(name: String) throws {
+        stored.withLock { $0.removeAll { $0.name == name } }
+    }
 }
 
 // The ring zeroes what it read and wrote of a secret, and nothing of the
@@ -779,4 +783,101 @@ fn aDocumentIsReadAsItsJsonSays() throws {
         try documents.store(text.utf8Bytes(), name: "key-1")
         assertEqual(try KeyRing(repository: documents, clock: testClock()).keys().count, isRead ? 1 : 0, rest)
     }
+}
+
+@test
+fn aRevokedKeySaysWhenAndWhy() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let ring = KeyRing(repository: shared, clock: clock)
+    let key = try ring.defaultKey()
+    expect(key.revocation == none && !key.isRevoked)
+    await clock.advance(by: .seconds(10))
+    try ring.revokeAll(createdBefore: clock.now(), reason: "all of them")
+    await clock.advance(by: .seconds(10))
+    try ring.revoke(key.id, reason: "it leaked")
+    // The earliest, here and in a ring that reads them, in whatever order.
+    let first = start().adding(.seconds(10))
+    for of in [ring, KeyRing(repository: shared, clock: clock)] {
+        let found = try ring.keys()[0]
+        expect(found.isRevoked && found.revocation?.instant == first && found.revocation?.reason == "all of them")
+        expect(try of.keys()[0].revocation == found.revocation)
+    }
+
+    // A document that does not say when revokes too, and another's instant is
+    // told before it.
+    let other = Shared()
+    let made = try KeyRing(repository: other, clock: clock).defaultKey()
+    try other.store("".utf8Bytes(), name: "revocation-\(made.id)")
+    let damaged = try KeyRing(repository: other, clock: clock).keys()[0]
+    expect(damaged.isRevoked && damaged.revocation?.instant == none && damaged.revocation?.reason == "")
+    await clock.advance(by: .seconds(1))
+    try KeyRing(repository: other, clock: clock).revokeAll(createdBefore: clock.now(), reason: "later")
+    assertEqual(try KeyRing(repository: other, clock: clock).keys()[0].revocation?.reason, "later")
+}
+
+@test
+fn expiredKeysAreRemovedWithTheirRevocations() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let ring = KeyRing(repository: shared, clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1])
+    try ring.revoke(keyId(old), reason: "it leaked")
+    let second = try ring.createKey(expiration: start().adding(.days(10)))
+    await clock.advance(by: .days(20))
+    let third = try ring.createKey()
+    try ring.revoke(third.id)
+    let later = try ring.createKey(activation: clock.now().adding(.days(100)))
+    try ring.revokeAll(createdBefore: start())
+
+    // None expired before then, one at that instant.
+    assertEqual(try ring.removeKeys(expiredBefore: start().adding(.days(10))), 0)
+    assertEqual(try ring.removeKeys(expiredBefore: start().adding(.days(11))), 1)
+    expect(!(try ring.keys()).contains { $0.id == second.id })
+    expectThrows(DataProtectionError.KeyRevoked(keyId(old))) { _ = try protector.unprotect(old) }
+
+    // An instant ahead removes none that is active, yet to be, or revoked
+    // before its expiration.
+    await clock.advance(by: .days(71))
+    assertEqual(try ring.removeKeys(expiredBefore: clock.now().adding(.days(1000))), 1)
+    let left = try ring.keys().map { $0.id }
+    assertEqual(left, [third.id, later.id])
+    let names = shared.names()
+    expect(!names.contains("key-\(keyId(old))") && !names.contains("revocation-\(keyId(old))"))
+    expect(names.contains("revocation-\(third.id)"))
+    // The two keys, the revocation of one, and that of all.
+    assertEqual(names.count, 4)
+    await clock.advance(by: .seconds(6))
+    expectThrows(DataProtectionError.KeyNotFound(keyId(old))) { _ = try protector.unprotect(old) }
+    assertEqual(try KeyRing(repository: shared, clock: clock).keys().map { $0.id }, left)
+}
+
+@test
+fn keysThatCannotBeRemovedStay() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let ring = KeyRing(repository: shared, clock: clock)
+    let key = try ring.defaultKey()
+    await clock.advance(by: .days(200))
+    shared.isReadOnly.store(true)
+    expectThrows(DataProtectionError.KeyStorage(reason: "the key ring could not remove 'key-\(key.id)': IoError.Failed(path: \"share\")")) { try ring.removeKeys(expiredBefore: clock.now()) }
+    assertEqual(try ring.keys().count, 1)
+    shared.isAway.store(true)
+    expectThrows(DataProtectionError.KeyStorage(reason: unread)) { try ring.removeKeys(expiredBefore: clock.now()) }
+    shared.isAway.store(false)
+    shared.isReadOnly.store(false)
+    assertEqual(try ring.removeKeys(expiredBefore: clock.now()), 1)
+    assertEqual(shared.names().count, 0)
+}
+
+@test
+fn aDirectorysDocumentIsRemovedOnce() throws {
+    let files = InMemoryFileSystem()
+    let repository = DirectoryKeyRepository("keys", files: files)
+    try repository.store([1], name: "key-1")
+    try repository.store([2], name: "key-2")
+    try repository.remove(name: "key-1")
+    try repository.remove(name: "key-1")
+    assertEqual(try repository.documents().map { $0.name }, ["key-2"])
 }

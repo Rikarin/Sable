@@ -7,10 +7,17 @@ import Sable.Text
 /// A 7z archive read: its entries are what its header, at its end, says,
 /// and each can be read, or all of them extracted. Folders coded by LZMA,
 /// LZMA2, PPMd, deflate, Deflate64, bzip2 or stored, after the branch
-/// filters (x86's BCJ and BCJ2, ARM's, ARM Thumb's, ARM64's, PowerPC's,
-/// SPARC's) and delta, are read, and headers coded so too; archives
-/// encrypted with a password, or in several parts, are not
-/// (`IoError.Unsupported`). Writing them is not done here.
+/// filters (x86's BCJ and BCJ2, ARM's, ARM Thumb's, ARM64's, IA-64's,
+/// PowerPC's, RISC-V's, SPARC's) and delta, are read, encrypted with a
+/// password (7-Zip's AES-256) or not, and headers so too; archives in several
+/// parts are not. Writing them is not done here.
+///
+/// The password is given as the archive is opened, as its names may be
+/// encrypted too. Without one, or with another, `.PermissionDenied`: of the
+/// entry read, or, where the names are encrypted, of the header as it is
+/// opened. The format has nothing that says a password is right but the
+/// checksums of what was encrypted, so an archive that is damaged says the
+/// same until something in it has been read whole.
 ///
 /// The entries of a folder are one stream of bytes ("solid"): each is read
 /// after those before it in the folder, which reading them in their order,
@@ -29,6 +36,7 @@ public final class SevenZipArchive {
     let source: ArchiveSource
     let streams: SevenZipStreams
     let limits: ArchiveLimits
+    var password: SevenZipPassword?
 
     /// Its files, directories and links, in the header's order.
     public let entries: SevenZipEntry[]
@@ -38,8 +46,8 @@ public final class SevenZipArchive {
 
     /// The archive in a file, which is open as long as this is: the file
     /// read as `init(_:)` reads any stream.
-    public static fn open(_ path: some PathLike, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) -> SevenZipArchive {
-        return try SevenZipArchive(try File.open(path), limits: limits)
+    public static fn open(_ path: some PathLike, limits: ArchiveLimits = ArchiveLimits(), password: String? = none) throws(IoError) -> SevenZipArchive {
+        return try SevenZipArchive(try File.open(path), limits: limits, password: password)
     }
 
     /// The archive read from any reader that can seek: a file, a
@@ -59,18 +67,20 @@ public final class SevenZipArchive {
     /// let archive = try! SevenZipArchive(MemoryStream(bytes))
     /// assert(archive.entries.isEmpty)
     /// ```
-    public convenience init<Stream: Reader & Seekable>(_ reader: Stream, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) {
-        try self.init(source: try ArchiveSource(reader), limits)
+    public convenience init<Stream: Reader & Seekable>(_ reader: Stream, limits: ArchiveLimits = ArchiveLimits(), password: String? = none) throws(IoError) {
+        try self.init(source: try ArchiveSource(reader), limits, password)
     }
 
     /// The archive in memory.
-    public convenience init(_ bytes: U8[], limits: ArchiveLimits = ArchiveLimits()) throws(IoError) {
-        try self.init(source: ArchiveSource(bytes), limits)
+    public convenience init(_ bytes: U8[], limits: ArchiveLimits = ArchiveLimits(), password: String? = none) throws(IoError) {
+        try self.init(source: ArchiveSource(bytes), limits, password)
     }
 
-    init(source: ArchiveSource, _ limits: ArchiveLimits) throws(IoError) {
+    init(source: ArchiveSource, _ limits: ArchiveLimits, _ password: String?) throws(IoError) {
         self.source = source
         self.limits = limits
+        let given = password.map { SevenZipPassword($0) }
+        self.password = given
         cursor = none
         let start = try source.readExactly(at: 0, 32)
         if start[..<6] != [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
@@ -116,13 +126,7 @@ public final class SevenZipArchive {
 
             let folder = coded.folders[0]
             try limits.check(header: folder.size)
-            var input = try SevenZipMethods.folder(folder, coded, source, limits)
-            header = try input.readAll(expecting: folder.size)
-
-            if let crc = folder.crc, Crc32.hash(header) != crc {
-                throw SevenZipParser.corrupt("its header's CRC is wrong")
-            }
-
+            header = try SevenZipArchive.header(folder, coded, source, limits, given)
             parser = SevenZipParser(header, packed: source.size - 32, limits)
         }
 
@@ -160,6 +164,37 @@ public final class SevenZipArchive {
 
         streams = main
         entries = try SevenZipArchive.list(items, main)
+    }
+
+    /// A header that is coded, its CRC checked.
+    static fn header(_ folder: SevenZipFolder, _ streams: SevenZipStreams, _ source: ArchiveSource, _ limits: ArchiveLimits, _ password: SevenZipPassword?) throws(IoError) -> U8[] {
+        let name = "the 7z archive's header"
+        var input = try SevenZipMethods.folder(folder, streams, source, limits, password, for: name)
+        let isEncrypted = SevenZipMethods.isEncrypted(folder)
+        do {
+            let header = try input.readAll(expecting: folder.size)
+            if let crc = folder.crc {
+                if Crc32.hash(header) != crc {
+                    throw SevenZipParser.corrupt("its header's CRC is wrong")
+                }
+
+                if isEncrypted {
+                    password!.isRight = true
+                }
+            }
+
+            return header
+        } catch {
+            throw isEncrypted ? password!.blamed(error, name) : error
+        }
+    }
+
+    /// The password changed to one given for a part of the archive.
+    fn use(_ password: String?) {
+        if let text = password, text != self.password?.text {
+            self.password = SevenZipPassword(text)
+            cursor = none
+        }
     }
 
     /// The entries of the files listed, each in its folder.
@@ -214,7 +249,7 @@ public final class SevenZipArchive {
     /// end, their CRC-32 is checked.
     public fn reader(for entry: SevenZipEntry) throws(IoError) -> SevenZipEntryReader {
         if entry.folder < 0 {
-            return SevenZipEntryReader(entry, none)
+            return SevenZipEntryReader(entry, none, none)
         }
 
         var use: SevenZipCursor? = none
@@ -223,10 +258,11 @@ public final class SevenZipArchive {
         }
 
         if use == none {
-            use = SevenZipCursor(entry.folder, try SevenZipMethods.folder(streams.folders[entry.folder], streams, source, limits))
+            use = SevenZipCursor(entry.folder, try SevenZipMethods.folder(streams.folders[entry.folder], streams, source, limits, password, for: entry.name))
         }
 
         let found = use!
+        let secret = SevenZipMethods.isEncrypted(streams.folders[entry.folder]) ? password : none
         // Until its reader gives it back: for good, where passing over what
         // is before the entry fails.
         found.isBusy = true
@@ -239,16 +275,21 @@ public final class SevenZipArchive {
                 passed = U8[](repeating: 0, count: most)
             }
 
-            let skipped = try found.input.read(into: &passed[0..<most])
-            if skipped == 0 {
-                throw SevenZipParser.corrupt("a folder ends before its files do")
+            var skipped = 0
+            do {
+                skipped = try found.input.read(into: &passed[0..<most])
+                if skipped == 0 {
+                    throw SevenZipParser.corrupt("a folder ends before its files do")
+                }
+            } catch {
+                throw secret?.blamed(error, entry.name) ?? error
             }
 
             found.position += skipped
         }
 
         cursor = found
-        return SevenZipEntryReader(entry, found)
+        return SevenZipEntryReader(entry, found, secret)
     }
 
     /// An entry's bytes, all of them: no more than 'limit'.
@@ -342,6 +383,9 @@ public final class SevenZipEntryReader: Reader {
     /// What is read.
     public let entry: SevenZipEntry
     let cursor: SevenZipCursor?
+
+    /// The password, where it is encrypted.
+    let password: SevenZipPassword?
     var crc: Crc32
     var count: Int
 
@@ -351,9 +395,10 @@ public final class SevenZipEntryReader: Reader {
     /// Whether the folder is read, which stays so where that fails.
     var isReading: Bool
 
-    init(_ entry: SevenZipEntry, _ cursor: SevenZipCursor?) {
+    init(_ entry: SevenZipEntry, _ cursor: SevenZipCursor?, _ password: SevenZipPassword?) {
         self.entry = entry
         self.cursor = cursor
+        self.password = password
         crc = Crc32()
         count = 0
         ended = false
@@ -373,6 +418,18 @@ public final class SevenZipEntryReader: Reader {
             return 0
         }
 
+        if let secret = password {
+            do {
+                return try self.more(&bytes)
+            } catch {
+                throw secret.blamed(error, entry.name)
+            }
+        }
+
+        return try self.more(&bytes)
+    }
+
+    fn more(_ bytes: inout U8[:]) throws(IoError) -> Int {
         var got = 0
         if let folder = cursor, count < entry.size {
             let most = entry.size - count < bytes.count ? entry.size - count : bytes.count
@@ -390,8 +447,15 @@ public final class SevenZipEntryReader: Reader {
         if count == entry.size {
             ended = true
             cursor?.isBusy = false
-            if let expected = entry.crc32, crc.value != expected {
-                throw .InvalidData(what: "'\(entry.name)' has another checksum than the archive says")
+            if let expected = entry.crc32 {
+                if crc.value != expected {
+                    throw .InvalidData(what: "'\(entry.name)' has another checksum than the archive says")
+                }
+
+                // Three bytes may be right by chance.
+                if count > 3 {
+                    password?.isRight = true
+                }
             }
         }
 

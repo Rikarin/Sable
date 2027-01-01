@@ -374,6 +374,39 @@ int64_t sable_net_take_descriptor(void) {
     return net_descriptors_taken < net_descriptors_count ? net_descriptors[net_descriptors_taken++] : -1;
 }
 
+// The bytes at an address sent to the Unix socket at a path, whose bytes are
+// at an address too, as the descriptor of a file of memory that holds them: how
+// many; or 0, with net_status saying how it went.
+int64_t sable_net_send_memory(int64_t handle, int64_t bytes, int64_t size, int64_t path, int64_t path_length) {
+    PlatformAddress address;
+    memset(&address, 0, sizeof address);
+    address.family = NET_UNIX;
+    if (path_length > (int64_t)sizeof address.path) {
+        net_last_status = NET_FAILED;
+        net_last_failure.kind = NET_ERROR_INVALID;
+        net_last_failure.code = 0;
+        return 0;
+    }
+
+    memcpy(address.path, (const void *)(intptr_t)path, (size_t)path_length);
+    address.path_length = (size_t)path_length;
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 1, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    int64_t sent = socket_send_memory(at, (const void *)(intptr_t)bytes, size, &address);
+    if (sent == IO_WOULD_BLOCK) {
+        io_would_block(source, 1, ticks);
+    }
+
+    io_end(source);
+    return net_result(sent) < 0 ? 0 : sent;
+}
+
 // A datagram sent: how many bytes; or 0, with net_status saying how it went.
 int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, int64_t count, int64_t family, int64_t high, int64_t low, int64_t scope, int64_t port, const SableString *path, int64_t segment) {
     PlatformAddress address;

@@ -305,6 +305,37 @@ public struct TextReader<Inner: Reader> {
         }
     }
 
+    /// The lines to the end, read as they are asked for: of a file, once
+    /// (see `LineSequence`).
+    ///
+    /// ```sable
+    /// let text = TextReader(MemoryStream([0xE9, 0x0A, 0x62]), encoding: .Latin1)
+    /// var lines: String[] = []
+    /// do {
+    ///     for try line in text.lines() {
+    ///         lines.append(line)
+    ///     }
+    /// } catch {
+    ///     fail("could not read it")
+    /// }
+    /// assert(lines == ["é", "b"])
+    /// ```
+    public fn lines() -> TextLineSequence<Inner> {
+        return TextLineSequence { reader: self }
+    }
+
+    /// The reader it reads, given back. What was read of it and not given yet,
+    /// up to 64 KiB, is not in it any more.
+    ///
+    /// ```sable
+    /// var text = TextReader(MemoryStream([0x68, 0x69]))
+    /// assert(try! text.read() == "hi")
+    /// assert(text.intoInner().position == 2)
+    /// ```
+    public fn intoInner() -> Inner {
+        return inner
+    }
+
     /// Every character to the end.
     public mutating fn readToEnd() throws(IoError) -> String {
         var parts: String[] = []
@@ -357,7 +388,35 @@ public struct TextReader<Inner: Reader> {
     }
 }
 
+/// The lines of a text in any encoding, read one at a time as they are asked
+/// for: `TextReader.lines()`. As of a `LineSequence`, those of a file are gone
+/// through once.
+public struct TextLineSequence<Inner: Reader>: Sequence {
+    public alias Element = String
+    public alias Failure = IoError
+    public alias Iter = TextLineIterator<Inner>
+
+    let reader: TextReader<Inner>
+
+    public fn makeIterator() -> TextLineIterator<Inner> {
+        return TextLineIterator { reader: reader }
+    }
+}
+
+/// Reads a text's lines one at a time.
+public struct TextLineIterator<Inner: Reader>: Iterator {
+    public alias Element = String
+    public alias Failure = IoError
+
+    var reader: TextReader<Inner>
+
+    public mutating fn next() throws(IoError) -> String? {
+        return try reader.readLine()
+    }
+}
+
 /// Text written to a writer of bytes in an encoding: .NET's `StreamWriter`.
+/// Each `write` and `writeLine` is one write of the writer's.
 /// In ISO-2022-JP, whose escapes switch between ASCII and Japanese, a line
 /// feed is written in ASCII and `flush` returns to it.
 ///
@@ -372,7 +431,12 @@ public struct TextReader<Inner: Reader> {
 public struct EncodingWriter<Inner: Writer> {
     /// The writer it writes to.
     public var inner: Inner
-    let encoding: TextEncoding
+
+    /// The encoding it writes in.
+    public let encoding: TextEncoding
+
+    // What is encoded, kept from one write to the next.
+    var buffer: U8[] = []
 
     // A code page's encoder, which keeps ISO-2022-JP's state between writes.
     var codePage: CodePageEncoder?
@@ -388,23 +452,30 @@ public struct EncodingWriter<Inner: Writer> {
 
     /// The text, encoded and written.
     public mutating fn write(_ text: String) throws(IoError) {
-        let bytes = match encoding {
-            case .Utf8              => text.utf8Bytes()
-            case .Latin1            => EncodingWriter.latin1(text)
-            case .Utf16LittleEndian => EncodingWriter.utf16(text, littleEndian: true)
-            case .Utf16BigEndian    => EncodingWriter.utf16(text, littleEndian: false)
-            case .Utf32LittleEndian => EncodingWriter.utf32(text, littleEndian: true)
-            case .Utf32BigEndian    => EncodingWriter.utf32(text, littleEndian: false)
-            case .CodePage(_)       => encoded(text)
+        if case .Utf8 = encoding {
+            try inner.write(text.utf8Slice())
+            return
         }
 
-        try inner.write(bytes)
+        encode(text)
+        try writeEncoded()
     }
 
-    /// The text and a "\n", encoded and written.
+    /// The text and a "\n", encoded and written, in one write.
     public mutating fn writeLine(_ text: String) throws(IoError) {
-        try write(text)
-        try write("\n")
+        encode(text)
+        encode("\n")
+        try writeEncoded()
+    }
+
+    // The buffer written, and emptied whether or not that fails.
+    mutating fn writeEncoded() throws(IoError) {
+        defer {
+            // What one long text took is not kept for the short ones.
+            buffer.removeAll(keepingCapacity: buffer.capacity <= 65536)
+        }
+
+        try inner.write(buffer)
     }
 
     /// What is written so far flushed, an ISO-2022-JP writer back in ASCII
@@ -422,27 +493,32 @@ public struct EncodingWriter<Inner: Writer> {
         try inner.flush()
     }
 
-    // The text in the code page, '?' for each scalar it has not.
-    mutating fn encoded(_ text: String) -> U8[] {
-        var encoder = codePage!
-        var bytes: U8[] = []
-        _ = encoder.encode(text, into: &bytes, replacement: 0x3F)
-        codePage = encoder
-        return bytes
+    // The text, encoded, put after what the buffer has.
+    mutating fn encode(_ text: String) {
+        match encoding {
+            case .Utf8              => buffer.append(utf8: text)
+            case .Latin1            => EncodingWriter.latin1(text, into: &buffer)
+            case .Utf16LittleEndian => EncodingWriter.utf16(text, littleEndian: true, into: &buffer)
+            case .Utf16BigEndian    => EncodingWriter.utf16(text, littleEndian: false, into: &buffer)
+            case .Utf32LittleEndian => EncodingWriter.utf32(text, littleEndian: true, into: &buffer)
+            case .Utf32BigEndian    => EncodingWriter.utf32(text, littleEndian: false, into: &buffer)
+            case .CodePage(_) => {
+                // '?' for each scalar it has not.
+                var encoder = codePage!
+                _ = encoder.encode(text, into: &buffer, replacement: 0x3F)
+                codePage = encoder
+            }
+        }
     }
 
-    static fn latin1(_ text: String) -> U8[] {
-        var bytes: U8[] = []
+    static fn latin1(_ text: String, into bytes: inout U8[]) {
         for scalar in text {
             let code = scalar.codePoint
             bytes.append(code < 256 ? .truncating(code) : 0x3F)
         }
-
-        return bytes
     }
 
-    static fn utf16(_ text: String, littleEndian: Bool) -> U8[] {
-        var bytes: U8[] = []
+    static fn utf16(_ text: String, littleEndian: Bool, into bytes: inout U8[]) {
         for unit in text.utf16 {
             let high = U8.truncating(Int(unit) >> 8)
             let low = U8.truncating(Int(unit) & 0xFF)
@@ -454,13 +530,9 @@ public struct EncodingWriter<Inner: Writer> {
                 bytes.append(low)
             }
         }
-
-        return bytes
     }
 
-    static fn utf32(_ text: String, littleEndian: Bool) -> U8[] {
-        var bytes: U8[] = []
-        bytes.reserveCapacity(4 * text.utf8Count)
+    static fn utf32(_ text: String, littleEndian: Bool, into bytes: inout U8[]) {
         for scalar in text {
             let code = scalar.codePoint
             var k = 0
@@ -469,8 +541,6 @@ public struct EncodingWriter<Inner: Writer> {
                 k += 1
             }
         }
-
-        return bytes
     }
 }
 

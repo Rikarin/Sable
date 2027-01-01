@@ -277,7 +277,7 @@ fn limitsAreKept() throws {
     expectThrows(CompressionError.LimitExceeded) { _ = try Zstd.decompress(unsaid.bytes, limits: most) }
     expect((try Zstd.decompress(unsaid.bytes)).count == 20_000_000)
     // A window of 512 KiB, where 256 KiB are allowed.
-    let decoder = ZstdDecoder(limits: DecompressionLimits(), maximumWindow: 262_144)
+    let decoder = ZstdDecoder(limits: DecompressionLimits(maximumWindow: 262_144))
     var bytes = ByteBuffer()
     expectThrows(CompressionError.WindowTooLarge(bytes: 524_288)) { _ = try decoder.decompress(unsaid.bytes, into: &bytes) }
     // One of two terabytes is refused before anything is allocated for it.
@@ -431,7 +431,7 @@ fn windowsOfAnySizeRoundTrip(_ log: Int) throws {
     var packed = ByteBuffer()
     encoder.compress(bytes, into: &packed)
     encoder.finish(into: &packed)
-    let decoder = ZstdDecoder(limits: DecompressionLimits(), maximumWindow: 1 << log)
+    let decoder = ZstdDecoder(limits: DecompressionLimits(maximumWindow: 1 << log))
     var back = ByteBuffer()
     expect((try decoder.decompress(packed.bytes, into: &back)).status == .Finished && back.bytes == bytes, "2 to the \(log)")
 }
@@ -596,7 +596,7 @@ fn aFrameMaySayAnySizeWithADictionary() throws {
             // One whose window is as large, where any is allowed.
             let single = lyingFrame(.max - less, isSingle: true)
             var room = ByteBuffer()
-            expectThrows(CompressionError.Corrupt("a frame shorter than it says")) { _ = try ZstdDecoder(limits: DecompressionLimits(), maximumWindow: .max, dictionary: given).decompress(single, into: &room) }
+            expectThrows(CompressionError.Corrupt("a frame shorter than it says")) { _ = try ZstdDecoder(limits: DecompressionLimits(maximumWindow: .max), dictionary: given).decompress(single, into: &room) }
             expectThrows(CompressionError.WindowTooLarge(bytes: .max - less)) { _ = try ZstdDecoder(limits: DecompressionLimits(), dictionary: given).decompress(single, into: &room) }
         }
     }
@@ -979,4 +979,48 @@ fn anOffsetOfADictionaryIsNotUsedPastTheWindow(_ level: Int) throws {
 
     let within = (try packed(source)).count
     expect(within < plain - 500, "\(within) bytes, and \(plain) where nothing repeats")
+}
+
+// The dictionary is kept in the window from one frame to the next, and is
+// the same for each, though a frame longer than all that is kept came
+// between, and one that changed the tables a dictionary of zstd's format has.
+@test
+fn aDictionaryIsThereForEachFrame() throws {
+    let content = sample(4, 100_000, seed: 3)
+    var samples: U8[][] = []
+    for i in 0..<400 {
+        samples.append(content[(i * 200)..<(i * 200 + 190)].toArray())
+    }
+
+    let trained = Zstd.trainDictionary(samples, size: 20_000)
+    for known in [content, trained] {
+        let dictionary = try ZstdDictionary(known)
+        var packed: U8[] = []
+        var bytes: U8[] = []
+        for i in 0..<60 {
+            let empty: U8[] = []
+            let part = match i % 6 {
+                case 0 | 1 => empty
+                case 2     => sample(0, 400_000, seed: U64(i))
+                case 3     => sample(2, 3000, seed: U64(i))
+                case _     => content[(i * 300)..<(i * 300 + 500)].toArray()
+            }
+
+            bytes.append(contentsOf: part)
+            packed.append(contentsOf: Zstd.compress(part, dictionary: dictionary))
+        }
+
+        expect((try Zstd.decompress(packed, dictionary: dictionary)) == bytes)
+        // And a decoder used again after one frame was wrong.
+        let decoder = ZstdDecoder(limits: DecompressionLimits(), dictionary: dictionary)
+        var output = ByteBuffer()
+        var wrong = Zstd.compress(content[500..<900], dictionary: dictionary)
+        wrong.removeLast(3)
+        wrong.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF])
+        try? decoder.decompress(wrong, into: &output, limit: .max)
+        decoder.reset()
+        output = ByteBuffer()
+        expect((try decoder.decompress(packed, into: &output, limit: .max)).status == .Finished)
+        expect(output.bytes == bytes)
+    }
 }

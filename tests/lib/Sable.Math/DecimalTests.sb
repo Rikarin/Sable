@@ -845,3 +845,160 @@ fn reading(_ parse: () throws(ParseError) -> Decimal) -> String {
         return "\(error)"
     }
 }
+
+/// A coefficient of so many random bits, at the scale, of either sign.
+fn randomDecimal(_ bits: Int, _ scale: Int, _ generator: inout SeededRandomNumberGenerator) -> Decimal {
+    let coefficient = (U128(generator.next()) << 64 | U128(generator.next())) >> U128(128 - bits)
+    let value = Decimal(coefficient, scale: scale)
+    return generator.next() % 2 == 0 ? value : -value
+}
+
+@test
+fn aDecimalIsTheFloatItsTextIs() {
+    var generator = SeededRandomNumberGenerator(seed: 4711)
+    for scale in 0...28 {
+        for bits in 1...96 {
+            let value = randomDecimal(bits, scale, &generator)
+            let text = value.isZero ? "0" : "\(value)"
+            expect(F64.converting(value) == (try! F64.parse(text)), "\(text) as an F64")
+            expect(F32.converting(value) == (try! F32.parse(text)), "\(text) as an F32")
+            expect(F16.converting(value) == (try! F16.parse(text)), "\(text) as an F16")
+            expect(BF16.converting(value) == (try! BF16.parse(text)), "\(text) as a BF16")
+        }
+    }
+}
+
+// A number halfway between two floats, and the decimals next to it: with an
+// even float below and with an odd one.
+@test
+fn aDecimalHalfwayBetweenTwoFloatsGoesToTheEvenOne() {
+    for (bits, places) in [(53, 20), (24, 28), (11, 20), (8, 20)] {
+        for odd in [0, 1] {
+            // The number with 'bits' bits and a half of its last place, over 2.
+            let low = (1 as I128) << I128(bits - 1) | I128(odd)
+            let tie = Decimal(low * 2 + 1) / Decimal(4)
+            let step = Decimal(1, scale: places - bits / 3)
+            for value in [tie, tie - step, tie + step, -tie, -tie + step] {
+                let text = "\(value)"
+                expect(F64.converting(value) == (try! F64.parse(text)), "\(text) as an F64")
+                expect(F32.converting(value) == (try! F32.parse(text)), "\(text) as an F32")
+                expect(F16.converting(value) == (try! F16.parse(text)), "\(text) as an F16")
+                expect(BF16.converting(value) == (try! BF16.parse(text)), "\(text) as a BF16")
+            }
+        }
+    }
+}
+
+@test
+fn aDecimalBecomesAFloatWithNothingAllocated() {
+    let values = [Decimal.max, Decimal(1) / Decimal(3), Decimal(1, scale: 28), -Decimal.max, .zero]
+    assertNoAllocations({
+        for value in values {
+            _ = F64.converting(value)
+            _ = F32.converting(value)
+            _ = F16.converting(value)
+        }
+    })
+}
+
+@test
+fn everyFloatTypeIsADecimalByItsShortestDigits() {
+    let half: F16 = 0.1
+    let brain: BF16 = 0.1
+    let single: F32 = -16777216
+    expect(Decimal.converting(half) == d("0.1") && Decimal.converting(brain) == d("0.1"))
+    expect(Decimal.converting(single) == Decimal(-16777216))
+    expect(F16.converting(d("65504")) == F16.greatestFiniteMagnitude)
+    expect(F16.converting(Decimal.max) == .infinity && F16.converting(Decimal.min) == -F16.infinity)
+}
+
+@test
+fn aFixed32IsADecimalAndBack() {
+    for (bits, text) in [(0, "0"), (1, "0.0000152587890625"), (-1, "-0.0000152587890625"), (I32.max, "32767.9999847412109375"), (I32.min, "-32768"), (-98304, "-1.5"), (65536 * 100, "100")] as (I32, String)[] {
+        let value = Fixed32(bits: bits)
+        expect(Decimal(value) == d(text) && "\(Decimal(value))" == text)
+        expect(Fixed32.exactly(d(text)) == value && Fixed32.converting(d(text)) == value)
+    }
+
+    var generator = SeededRandomNumberGenerator(seed: 4709)
+    for _ in 0..<2000 {
+        let value = Fixed32(bits: .truncating(generator.next()))
+        expect(Fixed32.exactly(Decimal(value)) == value)
+        let wide = randomDecimal(.random(in: 1...96, using: &generator), 28, &generator)
+        let place = Decimal(1, scale: 5)
+        if wide.abs() < Decimal(32767) {
+            expect(Fixed32.converting(wide) == (try! Fixed32.parse("\(wide)")))
+            expect(Fixed32.converting(wide + place) == (try! Fixed32.parse("\(wide + place)")))
+        }
+    }
+
+    // Half a count goes to the even one, past the bounds there is none.
+    expect(Fixed32.converting(Decimal(Fixed32(bits: 1)) / Decimal(2)) == .zero)
+    expect(Fixed32.converting(Decimal(Fixed32(bits: -3)) / Decimal(2)) == Fixed32(bits: -2))
+    expect(Fixed32.exactly(d("32768")) == none && Fixed32.exactly(d("-32768.0000152587890625")) == none)
+    expect(Fixed32.exactly(Decimal.max) == none && Fixed32.exactly(d("0.1")) == none)
+    expectPanic { _ = Fixed32.converting(d("32767.9999999")) }
+}
+
+@test
+fn aFixed64IsADecimalWhereItsPlacesFit() {
+    for (bits, text) in [(0, "0"), (16, "0.0000000037252902984619140625"), (-16, "-0.0000000037252902984619140625"), (I64.min, "-2147483648"), (-6442450944, "-1.5")] as (I64, String)[] {
+        let value = Fixed64(bits: bits)
+        expect(Decimal.exactly(value) == d(text) && "\(Decimal.converting(value))" == text)
+        expect(Fixed64.exactly(d(text)) == value && Fixed64.converting(d(text)) == value)
+    }
+
+    // 32 places, and 42 digits.
+    expect(Decimal.exactly(Fixed64.ulp) == none && Decimal.exactly(Fixed64.max) == none)
+    expect("\(Decimal.converting(Fixed64.max))" == "2147483647.9999999997671693563")
+    expect("\(Decimal.converting(Fixed64(bits: -1)))" == "-0.0000000002328306436538696289")
+    expect("\(Decimal.converting(Fixed64(bits: 3 << 30)))" == "0.75")
+
+    var generator = SeededRandomNumberGenerator(seed: 4710)
+    for round in 0..<2000 {
+        // The decimal is nearer than half a count: it comes back.
+        let value = Fixed64(bits: I64.truncating(generator.next()) >> I64(round % 60))
+        expect(Fixed64.converting(Decimal.converting(value)) == value)
+        if let exact = Decimal.exactly(value) {
+            expect(Fixed64.exactly(exact) == value && exact == .converting(value))
+        }
+
+        let wide = randomDecimal(.random(in: 1...96, using: &generator), 20, &generator)
+        if wide.abs() < Decimal(2147483647) {
+            expect(Fixed64.converting(wide) == (try! Fixed64.parse("\(wide)")))
+        }
+    }
+
+    expect(Fixed64.exactly(d("2147483648")) == none && Fixed64.exactly(Decimal.min) == none)
+    expectPanic { _ = Fixed64.converting(d("-2147483649")) }
+}
+
+@test
+fn aBigIntIsTheIntegerADecimalIs() {
+    expect(BigInt.exactly(Decimal.max) == BigInt(2).pow(96) - BigInt(1))
+    expect(BigInt.exactly(Decimal.min) == BigInt(1) - BigInt(2).pow(96))
+    expect(BigInt.exactly(d("-3.00")) == BigInt(-3) && BigInt.exactly(d("-3.01")) == none)
+    expect(BigInt.truncating(d("-3.99")) == BigInt(-3) && BigInt.truncating(d("0.99")) == .zero)
+}
+
+@test(arguments: [("2.5", "2", "3", "2", "1"), ("-2.5", "-3", "-2", "-2", "-1"), ("-0.1", "-1", "0", "0", "-1"), ("7", "7", "7", "7", "1"), ("-7.00", "-7", "-7", "-7", "-1"), ("0.00", "0", "0", "0", "0")])
+fn aDecimalRoundsAsItsKinDo(_ text: String, _ floor: String, _ ceiling: String, _ truncated: String, _ sign: String) {
+    let value = d(text)
+    expect(value.floor() == d(floor) && value.ceiling() == d(ceiling) && value.truncated() == d(truncated))
+    expect("\(value.signum())" == sign)
+}
+
+@test
+fn normalizingCutsEveryZeroAndNoMore() {
+    for scale in 0...28 {
+        for zeros in 0...scale {
+            let value = -Decimal(7 * powerOf10(zeros), scale: scale)
+            let normal = value.normalized()
+            expect(normal == value && normal.scale == scale - zeros && normal.coefficient == -7)
+        }
+    }
+
+    expect(d("0.000").normalized().scale == 0 && d("100").normalized().scale == 0)
+}
+
+fn powerOf10(_ n: Int) -> I128 => (0..<n).reduce(1 as I128) { $0 * 10 }

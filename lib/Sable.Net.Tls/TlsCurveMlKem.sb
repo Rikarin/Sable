@@ -1,0 +1,46 @@
+module Sable.Net.Tls
+
+import Sable.Crypto
+
+/// TLS's hybrids of a curve of NIST's and ML-KEM (draft-ietf-tls-ecdhe-mlkem:
+/// SecP256r1MLKEM768 and SecP384r1MLKEM1024): each share is the curve's
+/// point, uncompressed, and then ML-KEM's key or ciphertext, and the secret
+/// the curve's and then ML-KEM's, the other way round from X25519MLKEM768.
+struct TlsCurveMlKem<Curve: EllipticCurve, Parameters: MlKemParameters> {
+    /// How many bytes the point has.
+    static var pointByteCount: Int => 2 * Curve.curve.byteCount + 1
+
+    /// The client's share, of its two public keys.
+    static fn share(_ curve: EcdhPublicKey<Curve>, _ mlKem: MlKemPublicKey<Parameters>) -> U8[] {
+        var share = curve.bytes
+        share.append(contentsOf: mlKem.bytes)
+        return share
+    }
+
+    /// The server's answer to a client's share: a new secret, and the share
+    /// that tells it to the client alone.
+    static fn encapsulate(to share: U8[:]) throws(CryptoError) -> (sharedSecret: SymmetricKey, share: U8[]) {
+        let count = pointByteCount + Parameters.parameterSet.publicKeyByteCount
+        if share.count != count {
+            throw .InvalidKey(reason: "a share of \(share.count) bytes for \(Curve.curve) and \(Parameters.parameterSet), not \(count)")
+        }
+
+        let theirs = try EcdhPublicKey<Curve>(share[..<pointByteCount])
+        let (secretM, ciphertext) = try MlKemPublicKey<Parameters>(share[pointByteCount...]).encapsulate()
+        let ephemeral = EcdhPrivateKey<Curve>.generate()
+        var answer = ephemeral.publicKey.bytes
+        answer.append(contentsOf: ciphertext)
+        return (hybridSecret(ephemeral.sharedSecret(with: theirs), secretM), answer)
+    }
+
+    /// The secret the server's share tells to the two keys.
+    static fn decapsulate(_ share: U8[:], _ curve: EcdhPrivateKey<Curve>, _ mlKem: MlKemPrivateKey<Parameters>) throws(CryptoError) -> SymmetricKey {
+        let count = pointByteCount + Parameters.parameterSet.ciphertextByteCount
+        if share.count != count {
+            throw .InvalidParameter(reason: "a share of \(share.count) bytes for \(Curve.curve) and \(Parameters.parameterSet), not \(count)")
+        }
+
+        let theirs = try EcdhPublicKey<Curve>(share[..<pointByteCount])
+        return hybridSecret(curve.sharedSecret(with: theirs), try mlKem.decapsulate(share[pointByteCount...]))
+    }
+}

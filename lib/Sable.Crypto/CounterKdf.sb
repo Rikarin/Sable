@@ -34,32 +34,110 @@ public struct CounterKdf<H: HashFunction> {
             throw .InvalidParameter(reason: "SP 800-108 derives no key of \(byteCount) bytes")
         }
 
-        let keyed = Hmac<H>(key: secret)
-        let derived = SecretMemory(count: byteCount)
-        var number = U8[](repeating: 0, count: 4)
-        var length = U8[](repeating: 0, count: 4)
-        length.writeU32(U32(8 * byteCount), at: 0, endian: .Big)
-        var at = 0
-        var index: U32 = 1
-        while at < byteCount {
-            var code = keyed
-            number.writeU32(index, at: 0, endian: .Big)
-            code.update(number)
-            code.update(label)
-            code.update([0])
-            code.update(context)
-            code.update(length)
-            var block = code.finalize().bytes
-            let taken = block.count.min(other: byteCount - at)
-            unsafe {
-                store(block[..<taken], at: derived.address + at)
-            }
+        if byteCount <= H.digestByteCount && H.digestByteCount <= 64 && H.blockByteCount <= 144 && label.count < 128 && context.count < 110 {
+            return CounterKdf<H>.deriveBlock(secret, label, context, byteCount)
+        }
 
+        var keyed = Hmac<H>(key: secret)
+        let derived = SecretMemory(count: byteCount)
+        // The block in the frame for every hash of the library, whose digests
+        // are 64 bytes at most.
+        if H.digestByteCount <= 64 {
+            var block: U8[..64] = []
+            block.append(repeating: 0, count: H.digestByteCount)
+            CounterKdf.derive(&keyed, label, context, into: derived, &block)
             block.zeroSecurely()
-            at += taken
-            index = index &+ 1
+        } else {
+            var block = U8[](repeating: 0, count: H.digestByteCount)
+            CounterKdf.derive(&keyed, label, context, into: derived, &block)
+            block.zeroSecurely()
         }
 
         return SymmetricKey(memory: derived)
     }
+
+    /// The blocks of a key written into 'derived', each made in 'block', a
+    /// digest's bytes; the last in the keyed code itself, which is not
+    /// needed after.
+    static fn derive(_ keyed: inout Hmac<H>, _ label: U8[:], _ context: U8[:], into derived: SecretMemory, _ block: inout U8[:]) {
+        let byteCount = derived.count
+        var at = 0
+        var index: U32 = 1
+        while at < byteCount {
+            let left = byteCount - at
+            if left <= H.digestByteCount {
+                round(&keyed, index, label, context, byteCount, &block)
+            } else {
+                var code = keyed
+                round(&code, index, label, context, byteCount, &block)
+            }
+
+            let taken = H.digestByteCount < left ? H.digestByteCount : left
+            unsafe {
+                store(block[0..<taken], at: derived.address + at)
+            }
+
+            at += taken
+            index = index &+ 1
+        }
+    }
+
+    /// A block: the code of the counter, the label, a zero, the context and
+    /// the key's length in bits.
+    static fn round(_ code: inout Hmac<H>, _ index: U32, _ label: U8[:], _ context: U8[:], _ byteCount: Int, _ block: inout U8[:]) {
+        var number: U8[..256] = []
+        appendBigEndian32(&number, index)
+        code.update(number)
+        code.update(label)
+        number.removeAll()
+        number.append(0)
+        code.update(number)
+        code.update(context)
+        number.removeAll()
+        appendBigEndian32(&number, (8 * byteCount) unchecked as U32)
+        code.update(number)
+        code.spend(into: &block)
+    }
+
+    /// A key of a block or less, in one call of the hash's HMAC: the key's
+    /// block, the message and the code in the frame.
+    static fn deriveBlock(_ secret: SymmetricKey, _ label: U8[:], _ context: U8[:], _ byteCount: Int) -> SymmetricKey {
+        var message: U8[..256] = []
+        appendBigEndian32(&message, 1)
+
+        for byte in label {
+            message.append(byte)
+        }
+
+        message.append(0)
+        for byte in context {
+            message.append(byte)
+        }
+
+        appendBigEndian32(&message, (8 * byteCount) unchecked as U32)
+
+        var pad: U8[..144] = []
+        pad.append(repeating: 0, count: H.blockByteCount)
+        Hmac<H>.padKey(secret, &pad)
+        var code: U8[..64] = []
+        code.append(repeating: 0, count: H.digestByteCount)
+        H.hmac(keyBlock: &pad, message, into: &code)
+        pad.zeroSecurely()
+        let derived = SecretMemory(count: byteCount)
+        unsafe {
+            store(code[0..<byteCount], at: derived.address)
+        }
+
+        code.zeroSecurely()
+        return SymmetricKey(memory: derived)
+    }
+}
+
+/// A number of 32 bits, most significant byte first, after what a buffer in
+/// the frame has.
+fn appendBigEndian32(_ bytes: inout U8[..256], _ value: U32) {
+    bytes.append((value >> 24) unchecked as U8)
+    bytes.append((value >> 16) unchecked as U8)
+    bytes.append((value >> 8) unchecked as U8)
+    bytes.append(value unchecked as U8)
 }

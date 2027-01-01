@@ -244,3 +244,60 @@ fn whatIsGoneAlreadyIsNotRemovedAgain(temp: TemporaryFiles) throws {
 
     expect(File.exists(paths[0]) && Directory.exists(paths[1]))
 }
+
+// On Windows only whether anyone may write is a file's own (#4862).
+fn mode(_ path: FilePath) throws -> Int => (try File.metadata(path, followLinks: false)).permissions.mode
+
+let hasModes: Bool = Platform.operatingSystem != .Windows && Platform.operatingSystem != .Wasi
+
+@test(skip(if: !hasModes, "a file's permissions are its directory's here"))
+fn aFilePutInPlaceHasThePermissionsOfTheOneItReplaces(temp: TemporaryFiles) throws {
+    let target = temp.path.appending("settings")
+    try File.write(target, "old")
+    for before in [0o644, 0o640, 0o600, 0o755, 0o666] {
+        try File.setPermissions(target, FilePermissions(mode: before))
+        let file = try Temp.file(in: temp.path)
+        expect(try mode(file.path) == 0o600)
+        try file.persist(to: target)
+        expect(try mode(target) == before)
+    }
+
+    // Those that run it as its owner do not go over to what another wrote.
+    try File.setPermissions(target, FilePermissions(mode: 0o4755))
+    try (try Temp.file(in: temp.path)).persist(to: target)
+    expect(try mode(target) == 0o755)
+
+    // Also where the file was closed before.
+    let closed = try Temp.file(in: temp.path)
+    closed.file.close()
+    try closed.persist(to: target)
+    expect(try mode(target) == 0o755)
+}
+
+@test(skip(if: !hasModes, "a file's permissions are its directory's here"))
+fn aFilePutWhereNoneWasIsItsUsersAloneUnlessToldOtherwise(temp: TemporaryFiles) throws {
+    let target = temp.path.appending("new")
+    try (try Temp.file(in: temp.path)).persist(to: target)
+    expect(try mode(target) == 0o600)
+
+    let given = temp.path.appending("given")
+    try (try Temp.file(in: temp.path)).persist(to: given, permissions: FilePermissions(mode: 0o664))
+    expect(try mode(given) == 0o664)
+    // Less than what was there.
+    try (try Temp.file(in: temp.path)).persist(to: given, permissions: FilePermissions(mode: 0o600))
+    expect(try mode(given) == 0o600)
+
+    // What a link there leads to says nothing of the file put in its place.
+    let open = temp.path.appending("open")
+    try File.write(open, "open")
+    try File.setPermissions(open, FilePermissions(mode: 0o666))
+    let link = temp.path.appending("link")
+    try File.createSymlink(at: link, to: open)
+    try (try Temp.file(in: temp.path)).persist(to: link)
+    expect(try mode(link) == 0o600 && mode(open) == 0o666)
+
+    // One that could not be put in place is no more open than it was.
+    let left = try Temp.file(in: temp.path)
+    expectIoError("NotFound") { try left.persist(to: temp.path.appending("no/such"), permissions: FilePermissions(mode: 0o666)) }
+    expect(try mode(left.path) == 0o600)
+}

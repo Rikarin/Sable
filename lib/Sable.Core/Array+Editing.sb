@@ -1,11 +1,13 @@
 module Sable.Core
 
-// Editing a growable array anywhere, beyond what Array.sb gives it (one
+// Editing an array anywhere, beyond what Array.sb gives it (one
 // element put in or taken out at an index): runs put in, taken out and
 // replaced, elements kept or dropped by a test, the array cut short. What
 // .NET's List<T> and Rust's Vec<T> do in place. The elements after a
 // change are moved as they are, by rotating their bytes, not copied one by
-// one, and nothing is allocated but the array's own growth.
+// one, and nothing is allocated but the array's own growth. A growable array
+// has them and an inline one, which traps where it would have to grow past
+// its capacity; what the two do alike is the slice's, every array's.
 
 extension<Element> Element[] {
     /// An empty array with room for 'capacity' elements before it grows:
@@ -49,7 +51,7 @@ extension<Element> Element[] {
         let tail = self.count - range.upperBound
         // The range's elements go round to the end, and are dropped there;
         // the new ones go on the end, and round to the front of the tail.
-        self.rotate(from: range.lowerBound, to: self.count, left: range.count)
+        self.moveToEnd(range)
         self.truncate(range.lowerBound + tail)
         let needed = self.count + elements.count
         if needed > self.capacity {
@@ -72,8 +74,25 @@ extension<Element> Element[] {
         self.replaceSubrange(range, with: elements[0...])
     }
 
+    /// The elements in the range, taken out, those after it moving down; a
+    /// range not within 0...count traps, before anything changes. The buffer
+    /// is kept and nothing is allocated (.NET's RemoveRange). `drain` gives
+    /// them back.
+    ///
+    /// ```sable
+    /// var xs: Int[] = [1, 2, 3, 4, 5]
+    /// xs.removeSubrange(1..<3)
+    /// assert(xs == [1, 4, 5])
+    /// ```
+    public mutating fn removeSubrange(_ range: Range<Int>) {
+        self.checkRange(range)
+        self.moveToEnd(range)
+        self.truncate(self.count - range.count)
+    }
+
     /// The elements in the range, taken out and given back in order, those
     /// after it moving down; a range not within 0...count traps.
+    /// `removeSubrange` takes them out with no array made of them.
     ///
     /// ```sable
     /// var xs: Int[] = [1, 2, 3, 4, 5]
@@ -88,8 +107,7 @@ extension<Element> Element[] {
             return self.taking(range.count)
         } else {
             let drained = self[range].toArray()
-            let nothing: Element[] = []
-            self.replaceSubrange(range, with: nothing)
+            self.removeSubrange(range)
             return drained
         }
     }
@@ -137,28 +155,7 @@ extension<Element> Element[] {
     /// assert(xs == [1, 3, 5])
     /// ```
     public mutating fn removeAll(where shouldRemove: (Element) throws -> Bool) rethrows {
-        try self.keep(where: shouldRemove, is: false)
-    }
-
-    /// Only the elements the test gives 'wanted' of kept, in their order.
-    mutating fn keep(where test: (Element) throws -> Bool, is wanted: Bool) rethrows {
-        var kept = 0
-        var i = 0
-        while i < self.count {
-            if (try test(self[i])) == wanted {
-                // Swapped, so that the array has each element once while the
-                // closure runs.
-                if kept != i {
-                    self.exchange(kept, i)
-                }
-
-                kept = kept + 1
-            }
-
-            i = i + 1
-        }
-
-        self.truncate(kept)
+        self.truncate(try self.gather(where: shouldRemove, is: false))
     }
 
     /// Only the elements that pass the test kept, in their order (Rust's
@@ -170,7 +167,7 @@ extension<Element> Element[] {
     /// assert(words == ["pear"])
     /// ```
     public mutating fn retain(where shouldKeep: (Element) throws -> Bool) rethrows {
-        try self.keep(where: shouldKeep, is: true)
+        self.truncate(try self.gather(where: shouldKeep, is: true))
     }
 
     /// The elements from 'count' on, taken out, the buffer kept; a count
@@ -251,7 +248,7 @@ extension<Element: ~Copyable> Element[] {
     public mutating fn replaceSubrange(_ range: Range<Int>, with elements: consuming Element[]) {
         _ = self[range]
         let tail = self.count - range.upperBound
-        self.rotate(from: range.lowerBound, to: self.count, left: range.count)
+        self.moveToEnd(range)
         self.truncate(range.lowerBound + tail)
         // Taken from the end, so put there the wrong way round.
         var incoming = elements
@@ -261,6 +258,22 @@ extension<Element: ~Copyable> Element[] {
 
         self.reverse(from: range.lowerBound + tail, to: self.count)
         self.rotate(from: range.lowerBound, to: self.count, left: tail)
+    }
+}
+
+extension<Element> Element[] {
+    /// Each element that is the same, by the closure, as the one kept before
+    /// it, taken out (Rust's dedup_by): neighbors equal by one field, say.
+    /// The closure is given the one kept and then the one after it. Linear;
+    /// where it throws, all the elements are still there, each once.
+    ///
+    /// ```sable
+    /// var words: String[] = ["ant", "asp", "bee", "axe"]
+    /// words.dedup(by: { kept, word in kept.first == word.first })
+    /// assert(words == ["ant", "bee", "axe"])
+    /// ```
+    public mutating fn dedup(by areSame: (Element, Element) throws -> Bool) rethrows {
+        self.truncate(try self.gatherDistinct(by: areSame))
     }
 }
 
@@ -274,14 +287,20 @@ extension<Element: Equatable> Element[] {
     /// assert(xs == [1, 2, 3, 1])
     /// ```
     public mutating fn dedup() {
-        if self.count < 2 {
-            return
-        }
+        self.truncate(self.gatherDistinct(by: { $0 == $1 }))
+    }
+}
 
-        var kept = 1
-        var i = 1
+extension<Element> Element[:] {
+    // The elements the test gives 'wanted' of moved to the front, in their
+    // order, the rest after them in none, to be cut off; how many they are.
+    mutating fn gather(where test: (Element) throws -> Bool, is wanted: Bool) rethrows -> Int {
+        var kept = 0
+        var i = 0
         while i < self.count {
-            if self[i] != self[kept - 1] {
+            if (try test(self[i])) == wanted {
+                // Swapped, so that the array has each element once while the
+                // closure runs.
                 if kept != i {
                     self.exchange(kept, i)
                 }
@@ -292,6 +311,209 @@ extension<Element: Equatable> Element[] {
             i = i + 1
         }
 
-        self.truncate(kept)
+        return kept
+    }
+
+    // The same of the first element and each that is not the same as the one
+    // kept before it.
+    mutating fn gatherDistinct(by areSame: (Element, Element) throws -> Bool) rethrows -> Int {
+        if self.count < 2 {
+            return self.count
+        }
+
+        var kept = 1
+        var i = 1
+        while i < self.count {
+            if !(try areSame(self[kept - 1], self[i])) {
+                if kept != i {
+                    self.exchange(kept, i)
+                }
+
+                kept = kept + 1
+            }
+
+            i = i + 1
+        }
+
+        return kept
+    }
+}
+
+// An inline array's: a growable array's members, by the same names and with
+// the same meanings.
+extension<Element> Element[..] {
+    /// The elements of 'elements' put at 'index', in order, those after it
+    /// moving up; outside 0...count traps, as do more elements than the
+    /// capacity has room for, before anything changes.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 4]
+    /// xs.insert(contentsOf: [2, 3], at: 1)
+    /// assert(xs == [1, 2, 3, 4])
+    /// ```
+    public mutating fn insert(contentsOf elements: Element[:], at index: Int) {
+        self.replaceSubrange(index..<index, with: elements)
+    }
+
+    /// The elements in the range taken out, and these put in their place:
+    /// more or fewer, an empty range inserting them and no elements
+    /// removing the range. A range not within 0...count traps, and so does a
+    /// result longer than the capacity, before anything changes.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 2, 3]
+    /// xs.replaceSubrange(1..<2, with: [7, 8, 9])
+    /// assert(xs == [1, 7, 8, 9, 3])
+    /// ```
+    public mutating fn replaceSubrange<C: Collection>(_ range: Range<Int>, with elements: C) where C.Element == Element {
+        self.checkRange(range)
+        let tail = self.count - range.upperBound
+        if elements.count > self.capacity - range.lowerBound - tail {
+            fatalError("inline array is full")
+        }
+
+        self.moveToEnd(range)
+        self.truncate(range.lowerBound + tail)
+        for element in elements {
+            self.append(element)
+        }
+
+        self.rotate(from: range.lowerBound, to: self.count, left: tail)
+    }
+
+    /// The elements in the range, taken out, those after it moving down; a
+    /// range not within 0...count traps, before anything changes.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 2, 3, 4, 5]
+    /// xs.removeSubrange(1..<3)
+    /// assert(xs == [1, 4, 5])
+    /// ```
+    public mutating fn removeSubrange(_ range: Range<Int>) {
+        self.checkRange(range)
+        self.moveToEnd(range)
+        self.truncate(self.count - range.count)
+    }
+
+    /// The elements in the range, taken out and given back in order, in a
+    /// growable array, those after it moving down; a range not within
+    /// 0...count traps.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 2, 3, 4, 5]
+    /// let middle = xs.drain(1..<3)
+    /// assert(middle == [2, 3])
+    /// assert(xs == [1, 4, 5])
+    /// ```
+    public mutating fn drain(_ range: Range<Int>) -> Element[] {
+        self.checkRange(range)
+        self.rotate(from: range.lowerBound, to: self.count, left: range.count)
+        var drained = Element[](capacity: range.count)
+        for _ in 0..<range.count {
+            drained.append(self.removeLast())
+        }
+
+        drained.reverse()
+        return drained
+    }
+
+    /// The element at 'index', taken out and given back, the last element
+    /// taking its place: constant time, but the order is not kept. Outside
+    /// 0..<count traps.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 2, 3, 4]
+    /// assert(xs.swapRemove(at: 0) == 1)
+    /// assert(xs == [4, 2, 3])
+    /// ```
+    @discardable
+    public mutating fn swapRemove(at index: Int) -> Element {
+        self.swapAt(index, self.count - 1)
+        return self.removeLast()
+    }
+
+    /// The last element, taken out and given back, or none when the array
+    /// is empty.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [7]
+    /// assert(xs.popLast() == 7)
+    /// assert(xs.popLast() == none)
+    /// ```
+    @discardable
+    public mutating fn popLast() -> Element? {
+        if self.isEmpty {
+            return none
+        }
+
+        return self.removeLast()
+    }
+
+    /// Every element that passes the test, taken out, the rest keeping
+    /// their order. Linear: each element is tested once. Where the closure
+    /// throws, or panics and the panic is caught, all the elements are still
+    /// there, each once.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 2, 3, 4, 5]
+    /// xs.removeAll(where: { x in x % 2 == 0 })
+    /// assert(xs == [1, 3, 5])
+    /// ```
+    public mutating fn removeAll(where shouldRemove: (Element) throws -> Bool) rethrows {
+        self.truncate(try self.gather(where: shouldRemove, is: false))
+    }
+
+    /// Only the elements that pass the test kept, in their order:
+    /// 'removeAll(where:)' with the test turned round.
+    ///
+    /// ```sable
+    /// var words: String[..8] = ["apple", "fig", "pear"]
+    /// words.retain(where: { w in w.count == 4 })
+    /// assert(words == ["pear"])
+    /// ```
+    public mutating fn retain(where shouldKeep: (Element) throws -> Bool) rethrows {
+        self.truncate(try self.gather(where: shouldKeep, is: true))
+    }
+
+    /// The elements from 'count' on, taken out; a count at or past the
+    /// array's own changes nothing, and a negative one traps.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 2, 3, 4]
+    /// xs.truncate(to: 2)
+    /// assert(xs == [1, 2])
+    /// ```
+    public mutating fn truncate(to count: Int) {
+        if count < self.count {
+            precondition(nonNegative: count, "count")
+            self.truncate(count)
+        }
+    }
+
+    /// Each element that is the same, by the closure, as the one kept before
+    /// it, taken out. The closure is given the one kept and then the one
+    /// after it.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 3, 4, 6, 7]
+    /// xs.dedup(by: { kept, x in kept % 2 == x % 2 })
+    /// assert(xs == [1, 4, 7])
+    /// ```
+    public mutating fn dedup(by areSame: (Element, Element) throws -> Bool) rethrows {
+        self.truncate(try self.gatherDistinct(by: areSame))
+    }
+}
+
+extension<Element: Equatable> Element[..] {
+    /// Each element equal to the one before it, taken out, so that runs of
+    /// equal elements are left one long. Linear.
+    ///
+    /// ```sable
+    /// var xs: Int[..8] = [1, 1, 2, 2, 2, 3, 1]
+    /// xs.dedup()
+    /// assert(xs == [1, 2, 3, 1])
+    /// ```
+    public mutating fn dedup() {
+        self.truncate(self.gatherDistinct(by: { $0 == $1 }))
     }
 }

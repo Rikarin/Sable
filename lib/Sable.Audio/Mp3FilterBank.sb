@@ -1,0 +1,433 @@
+module Sable.Audio
+
+import Sable.Math
+
+// MPEG audio Layer III's filter bank (ISO/IEC 11172-3 §2.4.3.4.10 and
+// §2.4.3.2.2): a granule's spectrum to its samples, by an inverse MDCT of
+// each of 32 subbands, windowed and overlapped with the last granule's, and
+// the polyphase synthesis of the 18 sets of 32 subband samples that gives.
+//
+// Both are done by fast forms, four at a time in the lanes of a vector: the
+// inverse MDCT's 36 values are the 18 of a DCT-IV mirrored, which is a
+// complex DFT of nine points, for four subbands at once; and the synthesis's
+// 64 the 32 of a DCT-II mirrored, by halves (Lee's), for four of the sets
+// at once.
+struct Mp3FilterBank {
+    // The DCT-II's output for each channel: a row for each of its 32
+    // coefficients, of the last 15 sets before the granule and its 18, and
+    // room for a last vector.
+    var sets: F32[]
+
+    // Each channel's last half of the inverse MDCT's output: for each four
+    // subbands 18 vectors.
+    var overlap: F32[]
+
+    // A granule's subband samples, 18 of each subband and 2 unused.
+    var hybrid: F32[]
+
+    // Tables.
+    let halves: F32[]
+    let windows: F32[]
+    let taps: F32[]
+
+    static let setRow: Int = 36
+    static let hybridRow: Int = 20
+
+    init() {
+        sets = F32[](repeating: 0, count: 2 * 32 * Mp3FilterBank.setRow)
+        overlap = F32[](repeating: 0, count: 2 * 576)
+        hybrid = F32[](repeating: 0, count: 32 * Mp3FilterBank.hybridRow)
+        halves = Mp3FilterBank.halfFactors
+        windows = Mp3FilterBank.blockWindows
+        taps = Mp3FilterBank.synthesisTaps
+    }
+
+    // As if nothing had been decoded.
+    mutating fn reset() {
+        for i in 0..<sets.count {
+            sets[i] = 0
+        }
+
+        for i in 0..<overlap.count {
+            overlap[i] = 0
+        }
+    }
+
+    // The factors of the DCT-II's halvings, 2 cos((2k + 1)π / 2n): 16 of
+    // 32 points, 8 of 16, 4, 2, and for 2 points cos(π/4) itself.
+    static let halfFactors: F32[] = Mp3FilterBank.makeHalfFactors()
+
+    static fn makeHalfFactors() -> F32[] {
+        var factors: F32[] = []
+        var n = 32
+        while n > 1 {
+            for k in 0..<n / 2 {
+                factors.append(F32((n == 2 ? 1.0 : 2.0) * F64.cos(F64(2 * k + 1) * F64.pi / F64(2 * n))))
+            }
+
+            n /= 2
+        }
+
+        return factors
+    }
+
+    // The block types' windows (11172-3 §2.4.3.4.10.3), 36 values each.
+    static let blockWindows: F32[] = Mp3FilterBank.makeBlockWindows()
+
+    static fn makeBlockWindows() -> F32[] {
+        var windows = F32[](repeating: 0, count: 4 * 36)
+        for i in 0..<36 {
+            windows[i] = F32(F64.sin(F64.pi / 36 * (F64(i) + 0.5)))
+        }
+
+        for i in 0..<18 {
+            windows[36 + i] = windows[i]
+            windows[3 * 36 + 18 + i] = windows[18 + i]
+        }
+
+        for i in 0..<12 {
+            windows[2 * 36 + i] = F32(F64.sin(F64.pi / 12 * (F64(i) + 0.5)))
+        }
+
+        for i in 0..<6 {
+            windows[36 + 18 + i] = 1
+            windows[36 + 24 + i] = windows[2 * 36 + 6 + i]
+            windows[3 * 36 + 6 + i] = windows[2 * 36 + i]
+            windows[3 * 36 + 12 + i] = 1
+        }
+
+        return windows
+    }
+
+    // The synthesis window D for each of a set's 32 samples: eight factors
+    // of the sets 0, 2, … before it, whose value is the DCT-II's coefficient
+    // `evenRow`, and eight of the sets 1, 3, … before it, of `oddRow`; the
+    // mirror's signs in them.
+    static let synthesisTaps: F32[] = Mp3FilterBank.makeSynthesisTaps()
+
+    static fn makeSynthesisTaps() -> F32[] {
+        var taps = F32[](repeating: 0, count: 32 * 16)
+        for j in 0..<32 {
+            for m in 0..<8 {
+                let even = F32(mp3SynthesisWindow[j + 64 * m]) / 65536
+                let odd = F32(mp3SynthesisWindow[j + 64 * m + 32]) / 65536
+                // V[16] is the DCT-II's 32nd, which is 0.
+                taps[j * 16 + m] = j == 16 ? 0 : j < 16 ? even : -even
+                taps[j * 16 + 8 + m] = -odd
+            }
+        }
+
+        return taps
+    }
+
+    static fn evenRow(_ j: Int) -> Int => j < 16 ? 16 + j : j == 16 ? 0 : 48 - j
+    static fn oddRow(_ j: Int) -> Int => j <= 16 ? 16 - j : j - 16
+
+    // A granule of a channel, its spectrum's 576 lines from `at`, those from
+    // `end` on 0, to its samples, every `stride`th from `first`.
+    mutating fn synthesize(_ spectrum: F32[:], at: Int, end: Int, blockType: Int, mixed: Bool, ch: Int, into samples: inout F32[], from first: Int, stride: Int) {
+        var sb = 0
+        while sb < 32 {
+            if sb * 18 >= end {
+                carryOver(sb, ch)
+            } else {
+                inverseMdct(spectrum, at, sb, blockType, mixed: mixed, ch)
+            }
+
+            sb += 4
+        }
+
+        transform(ch)
+        window(ch, into: &samples, from: first, stride: stride)
+    }
+
+    // Four subbands with nothing coded: the last granule's overlap alone.
+    mutating fn carryOver(_ sb: Int, _ ch: Int) {
+        let over = ch * 576 + sb * 18
+        let zero = SIMD<F32, 4>()
+        for i in 0..<18 {
+            put(.load(from: overlap, at: over + i * 4), sb, i)
+            overlap.store(zero, at: over + i * 4)
+        }
+    }
+
+    // The samples of a time of four subbands, every odd one of an odd
+    // subband negated.
+    @inline(always)
+    mutating fn put(_ v: SIMD<F32, 4>, _ sb: Int, _ i: Int) {
+        let row = Mp3FilterBank.hybridRow
+        let at = sb * row + i
+        let odd = (i & 1) == 1
+        hybrid[at] = v[0]
+        hybrid[at + row] = odd ? -v[1] : v[1]
+        hybrid[at + 2 * row] = v[2]
+        hybrid[at + 3 * row] = odd ? -v[3] : v[3]
+    }
+
+    // The inverse MDCT of four subbands, windowed by their block type (a
+    // mixed block's first two by type 0) and overlapped.
+    mutating fn inverseMdct(_ spectrum: F32[:], _ at: Int, _ sb: Int, _ blockType: Int, mixed: Bool, _ ch: Int) {
+        var x: SIMD<F32, 4>[18] = .init(repeating: SIMD())
+        let line = at + sb * 18
+        for m in 0..<18 {
+            var v = SIMD<F32, 4>()
+            v[0] = spectrum[line + m]
+            v[1] = spectrum[line + 18 + m]
+            v[2] = spectrum[line + 36 + m]
+            v[3] = spectrum[line + 54 + m]
+            x[m] = v
+        }
+
+        let over = ch * 576 + sb * 18
+        if mixed && sb == 0 && blockType != 0 {
+            // The first two as of type 0, the others as they are.
+            let low = SIMDMask<4>([true, true, false, false])
+            let first = windowedLong(x, 0)
+            let others = blockType == 2 ? shortBlocks(x) : windowedLong(x, blockType)
+            for i in 0..<18 {
+                finish(.select(low, first[i], others[i]), .select(low, first[18 + i], others[18 + i]), sb, i, over)
+            }
+        } else if blockType == 2 {
+            let short = shortBlocks(x)
+            for i in 0..<18 {
+                finish(short[i], short[18 + i], sb, i, over)
+            }
+        } else {
+            let y = longBlocks(x)
+            let w = blockType * 36
+            for i in 0..<9 {
+                finish(y[9 + i] * windows[w + i], y[8 - i] * -windows[w + 18 + i], sb, i, over)
+                finish(y[17 - i] * -windows[w + 9 + i], y[i] * -windows[w + 27 + i], sb, 9 + i, over)
+            }
+        }
+    }
+
+    // A long block's 36 values, windowed.
+    fn windowedLong(_ x: SIMD<F32, 4>[18], _ blockType: Int) -> SIMD<F32, 4>[36] {
+        let y = longBlocks(x)
+        let w = blockType * 36
+        var all: SIMD<F32, 4>[36] = .init(repeating: SIMD())
+        for i in 0..<9 {
+            all[i] = y[9 + i] * windows[w + i]
+            all[9 + i] = y[17 - i] * -windows[w + 9 + i]
+            all[18 + i] = y[8 - i] * -windows[w + 18 + i]
+            all[27 + i] = y[i] * -windows[w + 27 + i]
+        }
+
+        return all
+    }
+
+    // A time's value of this granule and of the next's overlap.
+    @inline(always)
+    mutating fn finish(_ now: SIMD<F32, 4>, _ next: SIMD<F32, 4>, _ sb: Int, _ i: Int, _ over: Int) {
+        put(now + SIMD.load(from: overlap, at: over + i * 4), sb, i)
+        overlap.store(next, at: over + i * 4)
+    }
+
+    // The DCT-IV of 18 points, y[k] = Σ x[m] cos(π/72 (2k + 1)(2m + 1)), by
+    // a complex DFT of nine, x[2n] and x[17 - 2n] its real and imaginary
+    // parts, turned before and after. The 36 values of the inverse MDCT are
+    // y[9...17], then -y[17...0], then -y[0...8].
+    fn longBlocks(_ x: SIMD<F32, 4>[18]) -> SIMD<F32, 4>[18] {
+        var re: SIMD<F32, 4>[9] = .init(repeating: SIMD())
+        var im: SIMD<F32, 4>[9] = .init(repeating: SIMD())
+        // exp(-iπ(4n + 1)/72).
+        let beforeRe: F32[9] = [0.9990482215818578, 0.9762960071199334, 0.9238795325112867, 0.8433914458128857, 0.737277336810124, 0.6087614290087207, 0.4617486132350339, 0.3007057995042731, 0.13052619222005157]
+        let beforeIm: F32[9] = [-0.043619387365336, -0.21643961393810288, -0.3826834323650898, -0.5372996083468239, -0.6755902076156602, -0.7933533402912352, -0.8870108331782217, -0.9537169507482269, -0.9914448613738104]
+        for n in 0..<9 {
+            let a = x[2 * n]
+            let b = x[17 - 2 * n]
+            re[n] = a * beforeRe[n] - b * beforeIm[n]
+            im[n] = a * beforeIm[n] + b * beforeRe[n]
+        }
+
+        // Nine points as three threes of every third, turned by
+        // exp(-2πi jk/9), and three threes of those.
+        for j in 0..<3 {
+            third(&re, &im, j, j + 3, j + 6)
+        }
+
+        turn(&re, &im, 4, 0.766044443118978, -0.6427876096865393)
+        turn(&re, &im, 7, 0.17364817766693041, -0.984807753012208)
+        turn(&re, &im, 5, 0.17364817766693041, -0.984807753012208)
+        turn(&re, &im, 8, -0.9396926207859083, -0.3420201433256689)
+        for j in 0..<3 {
+            third(&re, &im, j * 3, j * 3 + 1, j * 3 + 2)
+        }
+
+        // exp(-iπk/18); the values are where the threes left them.
+        let afterRe: F32[9] = [1, 0.984807753012208, 0.9396926207859084, 0.8660254037844387, 0.766044443118978, 0.6427876096865394, 0.5, 0.3420201433256688, 0.17364817766693041]
+        let afterIm: F32[9] = [0, -0.17364817766693033, -0.3420201433256687, -0.49999999999999994, -0.6427876096865393, -0.766044443118978, -0.8660254037844386, -0.9396926207859083, -0.984807753012208]
+        var y: SIMD<F32, 4>[18] = .init(repeating: SIMD())
+        for k in 0..<9 {
+            let at = k / 3 + k % 3 * 3
+            y[2 * k] = re[at] * afterRe[k] - im[at] * afterIm[k]
+            y[17 - 2 * k] = -(re[at] * afterIm[k] + im[at] * afterRe[k])
+        }
+
+        return y
+    }
+
+    // The DFT of three points, in place.
+    @inline(always)
+    fn third(_ re: inout SIMD<F32, 4>[9], _ im: inout SIMD<F32, 4>[9], _ a: Int, _ b: Int, _ c: Int) {
+        let half: F32 = 0.5
+        let sine: F32 = 0.8660254037844386
+        let sumRe = re[b] + re[c]
+        let sumIm = im[b] + im[c]
+        let turnRe = (im[b] - im[c]) * sine
+        let turnIm = (re[c] - re[b]) * sine
+        let midRe = re[a] - sumRe * half
+        let midIm = im[a] - sumIm * half
+        re[a] = re[a] + sumRe
+        im[a] = im[a] + sumIm
+        re[b] = midRe + turnRe
+        im[b] = midIm + turnIm
+        re[c] = midRe - turnRe
+        im[c] = midIm - turnIm
+    }
+
+    @inline(always)
+    fn turn(_ re: inout SIMD<F32, 4>[9], _ im: inout SIMD<F32, 4>[9], _ at: Int, _ c: F32, _ s: F32) {
+        let a = re[at]
+        let b = im[at]
+        re[at] = a * c - b * s
+        im[at] = a * s + b * c
+    }
+
+    // Three short blocks, each a DCT-IV of six points mirrored to twelve
+    // values and windowed, where they stand in the 36.
+    fn shortBlocks(_ x: SIMD<F32, 4>[18]) -> SIMD<F32, 4>[36] {
+        // cos(π/24 n), n below 48.
+        let quarter: F32[13] = [1, 0.9914448613738104, 0.9659258262890683, 0.9238795325112867, 0.8660254037844387, 0.7933533402912352, 0.7071067811865476, 0.6087614290087205, 0.5, 0.38268343236508984, 0.25881904510252074, 0.13052619222005157, 0]
+        var all: SIMD<F32, 4>[36] = .init(repeating: SIMD())
+        for w in 0..<3 {
+            for k in 0..<6 {
+                var y = SIMD<F32, 4>()
+                for m in 0..<6 {
+                    let angle = (2 * k + 1) * (2 * m + 1) % 48
+                    let folded = angle > 24 ? 48 - angle : angle
+                    y += x[w + 3 * m] * (folded > 12 ? -quarter[24 - folded] : quarter[folded])
+                }
+
+                // y[3...5], then -y[5...0], then -y[0...2].
+                let at = 6 + 6 * w
+                if k >= 3 {
+                    all[at + k - 3] += y * windows[72 + k - 3]
+                } else {
+                    all[at + 9 + k] -= y * windows[72 + 9 + k]
+                }
+
+                all[at + 8 - k] -= y * windows[72 + 8 - k]
+            }
+        }
+
+        return all
+    }
+
+    // The DCT-II of 32 points of each of a granule's 18 sets, four at once:
+    // rows[n] = Σ hybrid[k] cos(n(2k + 1)π/64).
+    mutating fn transform(_ ch: Int) {
+        let rows = ch * 32 * Mp3FilterBank.setRow
+        for row in 0..<32 {
+            // The last 15 sets of the granule before.
+            let at = rows + row * Mp3FilterBank.setRow
+            for i in 0..<15 {
+                sets[at + i] = sets[at + 18 + i]
+            }
+        }
+
+        var t = 0
+        while t < 18 {
+            var a: SIMD<F32, 4>[32] = .init(repeating: SIMD())
+            var b: SIMD<F32, 4>[32] = .init(repeating: SIMD())
+            for k in 0..<32 {
+                a[k] = .load(from: hybrid, at: k * Mp3FilterBank.hybridRow + t)
+            }
+
+            halve(a, &b, 32, 0)
+            halve(b, &a, 16, 16)
+            halve(a, &b, 8, 24)
+            halve(b, &a, 4, 28)
+            halve(a, &b, 2, 30)
+            join(b, &a, 4)
+            join(a, &b, 8)
+            join(b, &a, 16)
+            join(a, &b, 32)
+            for n in 0..<32 {
+                sets.store(b[n], at: rows + n * Mp3FilterBank.setRow + 15 + t)
+            }
+
+            t += 4
+        }
+    }
+
+    // Each block of n points to two of half as many: the sums of its pairs
+    // from the ends in, whose DCT-II is its even coefficients, and their
+    // differences times the factors from `at`, whose DCT-II is the sums of
+    // each odd coefficient and the one before.
+    @inline(always)
+    fn halve(_ from: SIMD<F32, 4>[32], _ to: inout SIMD<F32, 4>[32], _ n: Int, _ at: Int) {
+        var base = 0
+        while base < 32 {
+            for k in 0..<n / 2 {
+                let a = from[base + k]
+                let b = from[base + n - 1 - k]
+                to[base + k] = a + b
+                to[base + n / 2 + k] = (a - b) * halves[at + k]
+            }
+
+            base += n
+        }
+    }
+
+    // Each block's n coefficients from its halves'.
+    @inline(always)
+    fn join(_ from: SIMD<F32, 4>[32], _ to: inout SIMD<F32, 4>[32], _ n: Int) {
+        var base = 0
+        while base < 32 {
+            var odd = from[base + n / 2] * 0.5
+            to[base] = from[base]
+            to[base + 1] = odd
+            for k in 1..<n / 2 {
+                odd = from[base + n / 2 + k] - odd
+                to[base + 2 * k] = from[base + k]
+                to[base + 2 * k + 1] = odd
+            }
+
+            base += n
+        }
+    }
+
+    // The windowed sums of a granule's 18 sets with the 15 before each: 32
+    // samples a set, held to -1 to 1.
+    mutating fn window(_ ch: Int, into samples: inout F32[], from first: Int, stride: Int) {
+        let rows = ch * 32 * Mp3FilterBank.setRow
+        let step = 32 * stride
+        for j in 0..<32 {
+            let even = rows + Mp3FilterBank.evenRow(j) * Mp3FilterBank.setRow + 15
+            let odd = rows + Mp3FilterBank.oddRow(j) * Mp3FilterBank.setRow + 14
+            let tap = j * 16
+            var t = 0
+            var at = first + j * stride
+            while t < 18 {
+                var sum = SIMD<F32, 4>()
+                for m in 0..<8 {
+                    sum += SIMD.load(from: sets, at: even + t - 2 * m) * taps[tap + m]
+                    sum += SIMD.load(from: sets, at: odd + t - 2 * m) * taps[tap + 8 + m]
+                }
+
+                sum = sum.clamped(lower: -1, upper: 1)
+                samples[at] = sum[0]
+                samples[at + step] = sum[1]
+                if t < 16 {
+                    samples[at + 2 * step] = sum[2]
+                    samples[at + 3 * step] = sum[3]
+                }
+
+                at += 4 * step
+                t += 4
+            }
+        }
+    }
+}

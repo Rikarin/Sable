@@ -75,6 +75,12 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
 #ifdef O_CLOEXEC
     mode |= O_CLOEXEC;
 #endif
+    if (flags & FILE_NO_LINK) {
+        mode |= O_NOFOLLOW;
+    }
+    if (flags & FILE_THROUGH) {
+        mode |= O_SYNC;
+    }
 
     int fd;
     do {
@@ -82,6 +88,11 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         file_failed(error);
+        struct stat link;
+        if (error->code == ELOOP && (flags & FILE_NO_LINK) && lstat(name, &link) == 0 && S_ISLNK(link.st_mode)) {
+            error->kind = FILE_ERROR_INVALID;
+        }
+
         return -1;
     }
 
@@ -723,6 +734,24 @@ static char *user_region(void) {
 static char *known_folder(int64_t which) {
     (void)which;
     return NULL;
+}
+
+static char *error_text(int64_t code) {
+    if (code <= 0) {
+        return NULL;
+    }
+
+    // GNU's strerror_r gives the text, POSIX's a number, the text in the
+    // buffer.
+    char buffer[256] = "";
+    __typeof__(strerror_r((int)code, buffer, sizeof buffer)) given = strerror_r((int)code, buffer, sizeof buffer);
+    const char *text = _Generic(given, char *: (const char *)(intptr_t)given, default: buffer);
+    // Of a code it does not know: glibc's, macOS' and bionic's words, and musl's.
+    if (text == NULL || *text == '\0' || strncmp(text, "Unknown error", 13) == 0 || strcmp(text, "No error information") == 0) {
+        return NULL;
+    }
+
+    return copy_text(text);
 }
 
 static int64_t page_size(void) {

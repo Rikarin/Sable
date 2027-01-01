@@ -559,10 +559,10 @@ fn theAsyncWriterToo() async throws {
     try await writer.end()
     let source = Pipe()
     try await source.writer.write([1, 2, 3])
-    await source.writer.complete()
+    source.writer.complete()
     try await writer.add("c", reading: source.reader)
     try await writer.finish()
-    await pipe.writer.complete()
+    pipe.writer.complete()
     var all: U8[] = []
     while true {
         let part = try await pipe.reader.read(upTo: 10_000)
@@ -782,7 +782,7 @@ fn anArchiveWhoseAsyncWriteFailedIsBrokenOff(_ failing: Int) async throws {
     expected.append(contentsOf: String[](repeating: brokenOff, count: 5))
     expect(said == expected)
     let source = Pipe()
-    await source.writer.complete()
+    source.writer.complete()
     expect(await problemAsync { try await writer.add("r", reading: source.reader) } == brokenOff)
     expect(await problemAsync { try await writer.addDirectory("d") } == brokenOff)
 }
@@ -1154,4 +1154,286 @@ fn anUntouchedEntryOfZip64SaysItNeedsIt(temp: TemporaryFiles) throws {
     try Zip.update(path) { $0.set("new.txt", [1]) }
     expect(firstVersions(try File.readBytes(path)) == [45, 0x032D, 0])
     expect((try ZipArchive.open(path)).entries[0].size == 1 << 32)
+}
+
+// An archive keeps its permissions as it is changed, and a new one has those
+// of any new file (#4862).
+@test(skip(if: Platform.operatingSystem == .Windows || Platform.operatingSystem == .Wasi, "a file's permissions are its directory's here"))
+fn anArchiveChangedKeepsItsPermissions() throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.zip")
+    fn mode(_ path: FilePath) throws -> Int => (try File.metadata(path)).permissions.mode
+    try Zip.update(path) { $0.set("a.txt", "one".utf8Bytes()) }
+    let any = temp.path.appending("any")
+    try File.writeBytes(any, [])
+    expect(try mode(path) == mode(any))
+    try File.setPermissions(path, FilePermissions(mode: 0o640))
+    try Zip.update(path) { $0.set("b.txt", "two".utf8Bytes()) }
+    expect(try mode(path) == 0o640 && ZipArchive.open(path).entries.count == 2)
+    expect(try Directory.list(temp.path) == ["a.zip", "any"])
+}
+
+/// A writer that keeps where the bytes it is given lie, and how many.
+final class PlaceWriter: Writer {
+    var places: (Int, Int)[] = []
+    var bytes: U8[] = []
+
+    fn take(_ given: U8[:]) {
+        places.append((given.withPointer { $0.address }, given.count))
+        bytes.append(contentsOf: given)
+    }
+
+    fn write(_ given: U8[:]) throws(IoError) {
+        self.take(given)
+    }
+
+    fn flush() throws(IoError) { }
+}
+
+final class AsyncPlaceWriter: AsyncWriter {
+    let sink: PlaceWriter = PlaceWriter()
+
+    fn write(_ given: U8[:]) async throws(IoError) {
+        sink.take(given)
+    }
+}
+
+@test
+fn aStoredEntryIsWrittenFromWhereItLies() async throws {
+    var options = ZipOptions()
+    options.method = .Store
+    let given = bytes(100_000)
+    let place = given.withPointer { $0.address }
+    let sink = PlaceWriter()
+    let writer = ZipWriter(sink)
+    try writer.add("a", given, options: options)
+    try writer.begin("b", options: options)
+    try writer.write(given[10...])
+    try writer.end()
+    try writer.finish()
+    expect(sink.places.contains { $0 == (place, 100_000) })
+    expect(sink.places.contains { $0 == (place + 10, 99_990) })
+
+    let later = AsyncPlaceWriter()
+    let asyncWriter = AsyncZipWriter(later)
+    try await asyncWriter.add("a", given, options: options)
+    try await asyncWriter.begin("b", options: options)
+    try await asyncWriter.write(given[10...])
+    try await asyncWriter.end()
+    try await asyncWriter.finish()
+    expect(later.sink.places.contains { $0 == (place, 100_000) })
+    expect(later.sink.places.contains { $0 == (place + 10, 99_990) })
+    for made in [sink.bytes, later.sink.bytes] {
+        let read = try ZipArchive(made)
+        expect((try read.read(read.entry(named: "a")!)) == given)
+        expect((try read.read(read.entry(named: "b")!)) == given[10...].toArray())
+    }
+}
+
+@test
+fn bothWritersMakeTheSameArchive() async throws {
+    var options = ZipOptions()
+    options.modified = UtcDateTime.of(year: 2024, month: 5, day: 6, hour: 7, minute: 8, second: 9)
+    let writer = ZipWriter(MemoryStream())
+    let sink = AsyncPlaceWriter()
+    let other = AsyncZipWriter(sink)
+    for method in [ZipMethod.Store, .Deflate, .Bzip2, .Lzma, .Zstd, .Xz] {
+        options.method = method
+        for count in [0, 10, 5000] {
+            try writer.add("\(method) \(count)", bytes(count), options: options)
+            try await other.add("\(method) \(count)", bytes(count), options: options)
+        }
+
+        try writer.begin("parts \(method)", options: options)
+        try await other.begin("parts \(method)", options: options)
+        for _ in 0..<3 {
+            try writer.write(bytes(3000))
+            try await other.write(bytes(3000))
+        }
+
+        try writer.end()
+        try await other.end()
+    }
+
+    options.comment = "a link"
+    try writer.addDirectory("d", options: options)
+    try await other.addDirectory("d", options: options)
+    try writer.addSymlink("d/link", to: "../Store 10", options: options)
+    try await other.addSymlink("d/link", to: "../Store 10", options: options)
+    try writer.finish(comment: "both")
+    try await other.finish(comment: "both")
+    expect(writer.inner.bytes == sink.sink.bytes)
+    let read = try ZipArchive(sink.sink.bytes)
+    let link = read.entry(named: "d/link")!
+    expect(link.isSymlink && link.comment == "a link" && (try read.read(link)) == "../Store 10".utf8Bytes())
+}
+
+@test
+fn everyKindOfChangeIsMade(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a.zip")
+    let large = temp.path.appending("large.bin")
+    // More than is read at once.
+    try File.writeBytes(large, U8[](repeating: 7, count: 1 << 24 | 5))
+    try File.write(temp.path.appending("small.txt"), "small")
+    var packed = ZipOptions()
+    packed.method = .Bzip2
+    packed.comment = "said"
+    try Zip.update(path) { changes in
+        expect(changes.entries.isEmpty && changes.comment.isEmpty)
+        changes.comment = "first"
+        changes.set("a.txt", bytes(5000), options: packed)
+        changes.set("b.txt", bytes(10))
+        changes.set("c.txt", bytes(20))
+    }
+
+    let before = try ZipArchive.open(path)
+    try Zip.update(path) { changes throws(IoError) in
+        expect(changes.entries.map { $0.name } == ["a.txt", "b.txt", "c.txt"] && changes.comment == "first")
+        changes.comment = "second"
+        for entry in changes.entries where entry.size == 20 {
+            changes.remove(entry.name)
+        }
+
+        try changes.rename("a.txt", to: "dé/a.txt")
+        changes.set("large.bin", from: large)
+        changes.set("small.txt", from: temp.path.appending("small.txt"))
+        changes.setDirectory("empty")
+        changes.setSymlink("link", to: "b.txt")
+    }
+
+    let read = try ZipArchive.open(path)
+    expect(read.entries.map { $0.name } == ["dé/a.txt", "b.txt", "large.bin", "small.txt", "empty/", "link"] && read.comment == "second")
+    let moved = read.entries[0]
+    expect(moved.method == .Bzip2 && moved.comment == "said" && moved.modified == before.entries[0].modified && moved.compressedSize == before.entries[0].compressedSize)
+    expect((try read.read(moved)) == bytes(5000) && (try read.read(read.entries[1])) == bytes(10))
+    expect(read.entries[2].size == (1 << 24 | 5) && read.entries[2].compressedSize < 100_000)
+    expect((try read.read(read.entries[2], limit: 1 << 25)) == (try File.readBytes(large)))
+    expect((try read.read(read.entries[3])) == "small".utf8Bytes())
+    let metadata = try File.metadata(temp.path.appending("small.txt"))
+    expect(read.entries[3].modified.secondsSinceEpoch == metadata.modified.secondsSinceEpoch)
+    expect(read.entries[4].isDirectory && read.entries[5].isSymlink && (try read.read(read.entries[5])) == "b.txt".utf8Bytes())
+}
+
+@test
+fn namesAreGivenInTheOrderSaid(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a.zip")
+    fn names(_ change: (inout ZipChanges) throws(IoError) -> ()) throws(IoError) -> String {
+        try? File.remove(path)
+        try Zip.update(path) { changes in
+            changes.set("a", [1])
+            changes.set("b", [2])
+            changes.setDirectory("d")
+        }
+
+        try Zip.update(path, change)
+        let read = try ZipArchive.open(path)
+        var all: String[] = []
+        for entry in read.entries {
+            let bytes = try read.read(entry)
+            all.append(bytes.isEmpty ? entry.name : "\(entry.name)=\(bytes[0])")
+        }
+
+        return all.joined(separator: " ")
+    }
+
+    // Exchanged, by a name between.
+    expect(try names { c throws(IoError) in
+        try c.rename("a", to: "x")
+        try c.rename("b", to: "a")
+        try c.rename("x", to: "b")
+    } == "b=1 a=2 d/")
+
+    // In the place of another, and back to its own.
+    expect(try names { c throws(IoError) in try c.rename("a", to: "b") } == "b=1 d/")
+    expect(try names { c throws(IoError) in
+        try c.rename("a", to: "x")
+        try c.rename("x", to: "a")
+        try c.rename("a", to: "a")
+    } == "a=1 b=2 d/")
+
+    // One put in, renamed, over one that is there; and what has its name after.
+    expect(try names { c throws(IoError) in
+        c.set("n", [3])
+        try c.rename("n", to: "a")
+        c.set("n", [4])
+        c.set("n", [5])
+        try c.rename("d/", to: "e/")
+    } == "b=2 e/ a=3 n=5")
+
+    expect(try names { c throws(IoError) in
+        try c.rename("a", to: "x")
+        c.remove("x")
+        c.set("a", [6])
+        c.remove("a")
+        c.remove("none")
+    } == "b=2 d/")
+
+    for (name, other, problem) in [
+        ("z", "y", IoError.NotFound(path: "z")),
+        ("a", "", IoError.InvalidInput(path: "")),
+        ("a", "/a", IoError.InvalidInput(path: "/a")),
+        ("a", "a/", IoError.InvalidInput(path: "a/")),
+        ("d/", "d", IoError.InvalidInput(path: "d")),
+    ] {
+        expectThrows(problem) { _ = try names { c throws(IoError) in try c.rename(name, to: other) } }
+    }
+
+    expectThrows(IoError.NotFound(path: "a")) {
+        _ = try names { c throws(IoError) in
+            c.remove("a")
+            try c.rename("a", to: "b")
+        }
+    }
+}
+
+@test
+fn aChangeThatFailsChangesNothing(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a.zip")
+    // Nor is one made where there was none.
+    expectThrows(IoError.UnexpectedEof) {
+        try Zip.update(path) { changes throws(IoError) in
+            changes.set("a", [1])
+            throw .UnexpectedEof
+        }
+    }
+
+    expect((try Directory.list(temp.path)).isEmpty)
+    try Zip.update(path) { $0.set("a", [1]) }
+    let was = try File.readBytes(path)
+    expectThrows(IoError.UnexpectedEof) {
+        try Zip.update(path) { changes throws(IoError) in
+            changes.remove("a")
+            changes.comment = "new"
+            throw .UnexpectedEof
+        }
+    }
+
+    // A file that is not there is found out as the archive is written.
+    expect(problem { try Zip.update(path) { $0.set("b", from: temp.path.appending("none")) } } != "")
+    expect((try File.readBytes(path)) == was && (try Directory.list(temp.path)) == ["a.zip"])
+}
+
+/// Setting and removing take as long however many were set before: no array of
+/// those before is made anew for each, which would be an allocation more.
+@test
+fn manyChangesAreMadeInTheTimeOfFew(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a.zip")
+    let count = 5000
+    let names = (0..<count).map { "entry \($0)" }
+    var taken = 0
+    try Zip.update(path) { changes in
+        let before = Runtime.allocationCount()
+        for name in names {
+            changes.set(name, [])
+        }
+
+        for i in 0..<count where i % 2 == 0 {
+            changes.remove(names[i])
+        }
+
+        taken = Runtime.allocationCount() - before
+    }
+
+    expect((try ZipArchive.open(path)).entries.count == count / 2)
+    expect(taken < 100, "\(taken)")
 }

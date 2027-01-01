@@ -1,0 +1,693 @@
+module Sable.IO.Compression
+
+/// The parse of a brotli meta-block of least bits, for what its symbols are
+/// thought to take: of every match of every place, the last distances and the
+/// dictionary's words, the least way to each place from the start.
+final class BrotliBestParse {
+    /// The matches of every place.
+    let found: ZstdBestParse
+
+    /// The least way to each place by a copy, in ten words: its price, in 256ths
+    /// of a bit, with the literals before the copy; how many bytes the copy
+    /// makes, 0 where there is none; how long it says it is, with bit 31 for a
+    /// word of the dictionary; its distance; how many literals are before it;
+    /// the last four distances, once it was looked at; and the next place, once
+    /// the way is known.
+    let nodes: Block
+
+    /// What the literals before each place take, a word each.
+    let sums: Block
+
+    /// The places from which the next copy's literals may begin, of least price
+    /// first, less what the literals before them take: the place, and that.
+    let starts: Block
+    var startCount: Int
+    let words: BrotliWordFinder
+
+    /// What a literal, a command and a distance cost, a word each; how many there
+    /// were of each; and as many again for the better of two.
+    let prices: Block
+    var isPriced: Bool
+
+    /// The extra bits of what was counted last.
+    var extraBits: Int
+
+    static var node: Int => 40
+
+    static var mostStarts: Int => 8
+
+    /// For parts of at most so many bytes.
+    init(part: Int, found: ZstdBestParse) {
+        self.found = found
+        nodes = Block(count: BrotliBestParse.node * (part + 2))
+        sums = Block(count: 4 * (part + 2))
+        starts = Block(count: 16 * (BrotliBestParse.mostStarts + 1))
+        startCount = 0
+        words = BrotliWordFinder()
+        prices = Block(count: 3 * 4096, zeroed: true)
+        isPriced = false
+        extraBits = 0
+    }
+
+    var literalPrices: Int => prices.address
+
+    var commandPrices: Int => prices.address + 1024
+
+    var distancePrices: Int => prices.address + 1024 + 2816
+
+    var counted: Int => prices.address + 4096
+
+    /// What another thinks its symbols take, to go on from.
+    fn take(_ other: BrotliBestParse) {
+        unsafe {
+            copyBytes(from: other.prices.address, to: prices.address, prices.count)
+        }
+
+        isPriced = other.isPriced
+    }
+
+    /// What the counts make each symbol cost.
+    unsafe fn price() {
+        let groups = [(0, 256), (256, 704), (960, 64)]
+        for (from, size) in groups {
+            let at = prices.address + 4 * from
+            var total = 0
+            var missing = 0
+            var i = 0
+            while i < size {
+                let count = load32(at + 4096 + 4 * i) unchecked as Int
+                total += count
+                missing += count == 0 ? 1 : 0
+                i += 1
+            }
+
+            // One that there was none of costs two bits more than one there was
+            // one of.
+            let whole = logWeight(total)
+            let unseen = logWeight(total + missing) + 512
+            i = 0
+            while i < size {
+                let count = load32(at + 4096 + 4 * i) unchecked as Int
+                let cost = count == 0 ? unseen : whole - logWeight(count)
+                store32((cost < 256 ? 256 : cost) unchecked as U32, at + 4 * i)
+                i += 1
+            }
+        }
+    }
+
+    /// What the symbols of a first part may cost: short copies and near
+    /// distances the least.
+    unsafe fn guess() {
+        var i = 0
+        while i < 704 {
+            store32(logWeight(11 + i) unchecked as U32, commandPrices + 4 * i)
+            i += 1
+        }
+
+        i = 0
+        while i < 64 {
+            store32(logWeight(20 + i) unchecked as U32, distancePrices + 4 * i)
+            i += 1
+        }
+    }
+
+    /// What the literals before each place of a first part take: by how often
+    /// each byte is among those around it, up to 2000 before and after.
+    unsafe fn guessLiterals(_ start: Int, _ count: Int) {
+        let half = 2000
+        fillBytes(counted, with: 0, 1024)
+        var last = 0
+        while last < half && last < count {
+            let slot = counted &+ 4 &* load8(start &+ last)
+            store32(load32(slot) &+ 1, slot)
+            last = last &+ 1
+        }
+
+        var first = 0
+        var sum: U32 = 0
+        var i = 0
+        while i < count {
+            store32(sum, sums.address &+ 4 &* i)
+            if i >= half {
+                let slot = counted &+ 4 &* load8(start &+ first)
+                store32(load32(slot) &- 1, slot)
+                first = first &+ 1
+            }
+
+            if last < count && i > 0 {
+                let slot = counted &+ 4 &* load8(start &+ last)
+                store32(load32(slot) &+ 1, slot)
+                last = last &+ 1
+            }
+
+            var cost = logWeight(last &- first) &- logWeight(load32(counted &+ 4 &* load8(start &+ i)) unchecked as Int) &+ 7
+            cost = cost < 256 ? cost / 2 &+ 128 : cost
+            // The code itself takes some, which the first bytes pay for.
+            cost = cost &+ (i < half ? 179 &- (half &- i) &* 90 / half : 0)
+            sum = sum &+ cost unchecked as U32
+            i = i &+ 1
+        }
+
+        store32(sum, sums.address &+ 4 &* count)
+    }
+
+    /// How many bits what was counted takes, about, in 256ths, with the codes.
+    unsafe fn countedBits() -> Int {
+        self.price()
+        var bits = extraBits << 8
+        var i = 0
+        while i < 1024 {
+            let count = load32(counted &+ 4 &* i) unchecked as Int
+            bits += count == 0 ? 0 : count * (load32(prices.address &+ 4 &* i) unchecked as Int) + 1024
+            i += 1
+        }
+
+        return bits
+    }
+
+    /// The symbols of a first part counted, as they would be if at each place the
+    /// copy worth the most were taken, or the next place's where that is better.
+    unsafe fn countGreedily(_ start: Int, _ count: Int, low: Int, last: (Int, Int, Int, Int), reach: Int) {
+        fillBytes(counted, with: 0, 4096)
+        let node = nodes.address
+        store32(last.0 unchecked as U32, node &+ 20)
+        store32(last.1 unchecked as U32, node &+ 24)
+        store32(last.2 unchecked as U32, node &+ 28)
+        store32(last.3 unchecked as U32, node &+ 32)
+        let end = start &+ count
+        var i = 0
+        var literals = 0
+        while i < count {
+            var copy = self.worthiest(i, start, end, low: low, reach: reach)
+            if copy.length > 0 && copy.length < 64 {
+                let next = self.worthiest(i &+ 1, start, end, low: low, reach: reach)
+                copy = next.worth > copy.worth &+ 175 ? BrotliCopy(length: 0, distance: 0, worth: 0) : copy
+            }
+
+            if copy.length == 0 {
+                self.countLiterals(start &+ i, start &+ i &+ 1)
+                literals = literals &+ 1
+                i = i &+ 1
+                continue
+            }
+
+            self.countCommand(literals, copy.length unchecked as U32, copy.distance, after: node)
+            if copy.distance unchecked as U32 != load32(node &+ 20) {
+                store32(load32(node &+ 28), node &+ 32)
+                store32(load32(node &+ 24), node &+ 28)
+                store32(load32(node &+ 20), node &+ 24)
+                store32(copy.distance unchecked as U32, node &+ 20)
+            }
+
+            i = i &+ copy.length
+            literals = 0
+        }
+    }
+
+    unsafe fn worthiest(_ i: Int, _ start: Int, _ end: Int, low: Int, reach: Int) -> BrotliCopy {
+        var best = BrotliCopy(length: 0, distance: 0, worth: BrotliDistances.least)
+        let at = start &+ i
+        if at &+ 4 > end {
+            return best
+        }
+
+        let held = at &- low < reach ? at &- low : reach
+        var symbol = 0
+        while symbol < 16 {
+            let distance = BrotliBestParse.near(symbol, of: nodes.address)
+            if distance > 0 && distance <= held && ((load32(at &- distance) ^ load32(at)) & 0xFF_FFFF) == 0 {
+                let length = matchEnd(at &- distance, at, end) &- at
+                let worth = BrotliDistances.worth(length, near: symbol)
+                best = worth > best.worth ? BrotliCopy(length: length, distance: distance, worth: worth) : best
+            }
+
+            symbol = symbol &+ 1
+        }
+
+        let last = load32(found.places.address &+ 4 &* (i &+ 1)) unchecked as Int
+        if last > load32(found.places.address &+ 4 &* i) unchecked as Int {
+            let entry = load64(found.matches.address &+ 8 &* (last &- 1))
+            let distance = (entry & 0xFFFF_FFFF) unchecked as Int
+            let length = (entry >> 32) unchecked as Int
+            let worth = BrotliDistances.worth(length, distance)
+            best = length > 3 && worth > best.worth ? BrotliCopy(length: length, distance: distance, worth: worth) : best
+        }
+
+        return best
+    }
+
+    /// The distance a symbol of the first sixteen says, after a place's last
+    /// four.
+    @inline(always)
+    unsafe static fn near(_ symbol: Int, of node: Int) -> Int {
+        if symbol < 4 {
+            return load32(node &+ 20 &+ 4 &* symbol) unchecked as Int
+        }
+
+        let base = load32(symbol < 10 ? node &+ 20 : node &+ 24) unchecked as Int
+        let off = (symbol < 10 ? symbol &- 2 : symbol &- 8) >> 1
+        return (symbol & 1) == 0 ? base &- off : base &+ off
+    }
+
+    /// What the literals before each place take, by what the codes of the last
+    /// parse were.
+    unsafe fn sumLiterals(_ start: Int, _ count: Int) {
+        var sum: U32 = 0
+        var i = 0
+        while i < count {
+            store32(sum, sums.address &+ 4 &* i)
+            sum = sum &+ load32(literalPrices &+ 4 &* load8(start &+ i))
+            i = i &+ 1
+        }
+
+        store32(sum, sums.address &+ 4 &* count)
+    }
+
+    /// The commands of the bytes from 'start' up to 'end', put at 'commands':
+    /// how many. Before them are 'pending' literals of no command yet, and after
+    /// them as many as is set there. 'known' is how many bytes of the stream are
+    /// before 'start', and 'last' the last four distances.
+    unsafe fn parse(
+        _ start: Int,
+        _ end: Int,
+        low: Int,
+        base: Int,
+        known: Int,
+        pending: inout Int,
+        last: inout (Int, Int, Int, Int),
+        parser: ZstdParser,
+        into commands: Int,
+    ) -> Int {
+        let count = end &- start
+        let isBest = parser.level.searchLog >= 7
+        let candidates = isBest ? 5 : 1
+        let longest = isBest ? 325 : 150
+        let reach = parser.level.reach
+        found.gather(start, end, low: low, base: base, least: parser.level.minMatch < 4 ? 3 : 4, parser: parser)
+        if !isPriced {
+            // The first is tried from two ends, as each finds what the other is
+            // too dear for to begin with.
+            var least = Int.max
+            for isGreedy in [false, true] {
+                if isGreedy {
+                    self.countGreedily(start, count, low: low, last: last, reach: reach)
+                    self.price()
+                    self.sumLiterals(start, count)
+                } else {
+                    self.guess()
+                    self.guessLiterals(start, count)
+                }
+
+                let to = self.findLeast(start, count, low: low, known: known, pending: pending, last: last, candidates: candidates, longest: longest, reach: reach)
+                self.link(to)
+                fillBytes(counted, with: 0, 4096)
+                self.count(start, count, to)
+                let bits = self.countedBits()
+                if bits < least {
+                    least = bits
+                    copyBytes(from: counted, to: counted &+ 4096, 4096)
+                }
+            }
+
+            copyBytes(from: counted &+ 4096, to: counted, 4096)
+            self.price()
+            isPriced = true
+        }
+
+        var passes = isBest ? 2 : 1
+        while true {
+            self.sumLiterals(start, count)
+            let to = self.findLeast(start, count, low: low, known: known, pending: pending, last: last, candidates: candidates, longest: longest, reach: reach)
+            self.link(to)
+            passes = passes &- 1
+            self.count(start, count, to)
+            self.price()
+            if passes == 0 {
+                return self.write(to, count, pending: &pending, last: &last, into: commands)
+            }
+        }
+    }
+
+    /// A place reached by a copy made one of those the next may begin from, if
+    /// the literals alone are no better; and its last distances known.
+    @inline(always)
+    unsafe fn look(_ i: Int) {
+        let node = nodes.address &+ BrotliBestParse.node &* i
+        let made = load32(node &+ 4) unchecked as Int
+        if made == 0 && i > 0 {
+            return
+        }
+
+        let gain = (load32(node) unchecked as Int) &- (load32(sums.address &+ 4 &* i) unchecked as Int)
+        if gain > 0 {
+            return
+        }
+
+        if i > 0 {
+            // The first's literals may be of the last part.
+            let back = made &+ (load32(node &+ 16) unchecked as Int)
+            let from = nodes.address &+ BrotliBestParse.node &* (back < i ? i &- back : 0)
+            let distance = load32(node &+ 12)
+            if (load32(node &+ 8) & 0x8000_0000) != 0 || distance == load32(from &+ 20) {
+                copy16(from: from &+ 20, to: node &+ 20)
+            } else {
+                store32(distance, node &+ 20)
+                store32(load32(from &+ 20), node &+ 24)
+                store64(load64(from &+ 24), node &+ 28)
+            }
+        }
+
+        // In its place among them.
+        var at = startCount
+        while at > 0 && (load64(starts.address &+ 16 &* at &- 8) unchecked as Int) > gain {
+            copy16(from: starts.address &+ 16 &* at &- 16, to: starts.address &+ 16 &* at)
+            at = at &- 1
+        }
+
+        store64(i unchecked as U64, starts.address &+ 16 &* at)
+        store64(gain unchecked as U64, starts.address &+ 16 &* at &+ 8)
+        startCount = startCount < BrotliBestParse.mostStarts ? startCount &+ 1 : startCount
+    }
+
+    /// A copy of one of the lengths from 'from' to 'to', or a word, of a distance
+    /// whose cost with the literals' is 'cost': the least way to what is after
+    /// it, if it is.
+    @inline(always)
+    unsafe fn relax(_ i: Int, _ insert: Int, _ from: Int, _ to: Int, distance: Int, cost: Int, free: Int, insertCode: Int, isLast: Bool) {
+        var length = from
+        while length <= to {
+            // All of one code cost the same.
+            let code = BrotliBlockWriter.copyCode(length)
+            let command = BrotliBlockWriter.commandCode(insertCode, code, last: isLast)
+            let entry = brotliCommands &+ 8 &* command
+            let extra = (load32(entry) >> 24 & 31) unchecked as Int
+            let least = load32(entry &+ 4) unchecked as Int
+            let all = (command < 128 ? free : cost) &+ (extra << 8) &+ (load32(commandPrices &+ 4 &* command) unchecked as Int)
+            let price = all unchecked as U32
+            let end = least &+ (1 << extra) &- 1 < to ? least &+ (1 << extra) &- 1 : to
+            var node = nodes.address &+ BrotliBestParse.node &* (i &+ length)
+            while length <= end {
+                if price < load32(node) {
+                    store32(price, node)
+                    store32(length unchecked as U32, node &+ 4)
+                    store32(length unchecked as U32, node &+ 8)
+                    store32(distance unchecked as U32, node &+ 12)
+                    store32(insert unchecked as U32, node &+ 16)
+                }
+
+                node = node &+ BrotliBestParse.node
+                length = length &+ 1
+            }
+        }
+    }
+
+    /// The least way to each place; the last it reaches by a copy, after which
+    /// literals are best.
+    unsafe fn findLeast(
+        _ start: Int,
+        _ count: Int,
+        low: Int,
+        known: Int,
+        pending: Int,
+        last: (Int, Int, Int, Int),
+        candidates: Int,
+        longest: Int,
+        reach: Int,
+    ) -> Int {
+        let nodes = self.nodes.address
+        let end = start &+ count
+        var i = 1
+        while i <= count {
+            store64(0xFFFF_FFFF, nodes &+ BrotliBestParse.node &* i)
+            i = i &+ 1
+        }
+
+        store64(0, nodes)
+        store32(last.0 unchecked as U32, nodes &+ 20)
+        store32(last.1 unchecked as U32, nodes &+ 24)
+        store32(last.2 unchecked as U32, nodes &+ 28)
+        store32(last.3 unchecked as U32, nodes &+ 32)
+        startCount = 0
+        i = 0
+        while i &+ 4 <= count {
+            self.look(i)
+            let long = self.findFrom(i, start, end, low: low, known: known, pending: pending, candidates: candidates, longest: longest, reach: reach)
+            i = i &+ 1
+            // One so long is taken, and nothing within it looked for.
+            var left = long >= longest ? long &- 1 : 0
+            while left > 0 && i < count {
+                self.look(i)
+                i = i &+ 1
+                left = left &- 1
+            }
+        }
+
+        while i <= count {
+            self.look(i)
+            i = i &+ 1
+        }
+
+        return load64(starts.address) unchecked as Int
+    }
+
+    /// The copies that begin at a place: the longest's length.
+    @inline(always)
+    unsafe fn findFrom(
+        _ i: Int,
+        _ start: Int,
+        _ end: Int,
+        low: Int,
+        known: Int,
+        pending: Int,
+        candidates: Int,
+        longest: Int,
+        reach: Int,
+    ) -> Int {
+        let at = start &+ i
+        let most = end &- at
+        let literals = load32(sums.address &+ 4 &* i) unchecked as Int
+        // How far back a copy may be, and where the dictionary begins.
+        let held = at &- low < reach ? at &- low : reach
+        let words = (known &+ i < reach ? known &+ i : reach) &+ 1
+        // No copy is so short that what it makes is reached for less already.
+        var least = 2
+        var lowest = literals &+ (load64(starts.address &+ 8) unchecked as Int) &+ 256
+        var step = 4
+        var next = 10
+        while least <= most && (load32(nodes.address &+ BrotliBestParse.node &* (i &+ least)) unchecked as Int) <= lowest {
+            least = least &+ 1
+            if least == next {
+                lowest = lowest &+ 256
+                next = next &+ step
+                step = 2 &* step
+            }
+        }
+
+        var long = 0
+        var which = 0
+        while which < candidates && which < startCount {
+            let from = load64(starts.address &+ 16 &* which) unchecked as Int
+            let gain = load64(starts.address &+ 16 &* which &+ 8) unchecked as Int
+            let insert = i &- from &+ (from == 0 ? pending : 0)
+            let insertCode = BrotliBlockWriter.insertCode(insert)
+            // The literals, and the extra bits of how many.
+            let extra = (load32(brotliCommands &+ 8 &* BrotliBlockWriter.commandCode(insertCode, 0, last: false)) >> 16 & 31) unchecked as Int
+            let before = literals &+ gain &+ (extra << 8)
+            let node = nodes.address &+ BrotliBestParse.node &* from
+            var best = least &- 1
+            var symbol = 0
+            while symbol < 16 && best < most {
+                let distance = BrotliBestParse.near(symbol, of: node)
+                if distance > 0 && distance <= held && load8(at &- distance &+ best) == load8(at &+ best) {
+                    let length = matchEnd(at &- distance, at, end) &- at
+                    if length > best {
+                        let cost = before &+ (load32(distancePrices &+ 4 &* symbol) unchecked as Int)
+                        self.relax(i, insert, best &+ 1, length, distance: distance, cost: cost, free: before, insertCode: insertCode, isLast: symbol == 0)
+                        best = length
+                    }
+                }
+
+                symbol = symbol &+ 1
+            }
+
+            long = best > long ? best : long
+            which = which &+ 1
+            if which > 2 {
+                // The matches are the same from each start: of the later, only
+                // the last distances.
+                continue
+            }
+
+            var length = least
+            var index = load32(found.places.address &+ 4 &* i) unchecked as Int
+            let lastMatch = load32(found.places.address &+ 4 &* (i &+ 1)) unchecked as Int
+            while index < lastMatch {
+                let entry = load64(found.matches.address &+ 8 &* index)
+                let distance = (entry & 0xFFFF_FFFF) unchecked as Int
+                let reached = (entry >> 32) unchecked as Int
+                if reached >= length {
+                    length = reached > longest ? reached : length
+                    self.relax(i, insert, length, reached, distance: distance, cost: before &+ self.distancePrice(distance), free: 0, insertCode: insertCode, isLast: false)
+                    length = reached &+ 1
+                }
+
+                index = index &+ 1
+            }
+
+            long = length &- 1 > long ? length &- 1 : long
+            // The dictionary's words, where they are longer than what was found.
+            if length <= BrotliWordFinder.most {
+                if which == 1 {
+                    self.words.clear()
+                    self.words.find(at, most: most)
+                }
+
+                length = length < 4 ? 4 : length
+                while length <= self.words.longest {
+                    let entry = load64(self.words.words.address &+ 8 &* length)
+                    if entry != 0 {
+                        let distance = words &+ ((entry & 0xFFFF_FFFF) unchecked as Int) &- 1
+                        let copy = (entry >> 32) unchecked as Int
+                        let command = BrotliBlockWriter.commandCode(insertCode, BrotliBlockWriter.copyCode(copy), last: false)
+                        let more = (load32(brotliCommands &+ 8 &* command) >> 24 & 31) unchecked as Int
+                        let price = (before &+ self.distancePrice(distance) &+ (more << 8) &+ (load32(commandPrices &+ 4 &* command) unchecked as Int)) unchecked as U32
+                        let reached = nodes.address &+ BrotliBestParse.node &* (i &+ length)
+                        if price < load32(reached) {
+                            store32(price, reached)
+                            store32(length unchecked as U32, reached &+ 4)
+                            store32((copy unchecked as U32) | 0x8000_0000, reached &+ 8)
+                            store32(distance unchecked as U32, reached &+ 12)
+                            store32(insert unchecked as U32, reached &+ 16)
+                        }
+                    }
+
+                    length = length &+ 1
+                }
+            }
+        }
+
+        return long
+    }
+
+    /// What a distance costs that is none of the last, with its extra bits.
+    @inline(always)
+    unsafe fn distancePrice(_ distance: Int) -> Int {
+        let value = distance &+ 3
+        let bits = 62 &- value.leadingZeroCount
+        let symbol = 16 &+ 2 &* (bits &- 1) &+ ((value >> bits) & 1)
+        return (load32(distancePrices &+ 4 &* symbol) unchecked as Int) &+ (bits << 8)
+    }
+
+    /// Of the way to a place, each place's next.
+    unsafe fn link(_ to: Int) {
+        let nodes = self.nodes.address
+        var at = to
+        store32(0, nodes &+ BrotliBestParse.node &* to &+ 36)
+        while at > 0 {
+            let node = nodes &+ BrotliBestParse.node &* at
+            let back = (load32(node &+ 4) unchecked as Int) &+ (load32(node &+ 16) unchecked as Int)
+            let from = back < at ? at &- back : 0
+            store32(at unchecked as U32, nodes &+ BrotliBestParse.node &* from &+ 36)
+            at = from
+        }
+    }
+
+    /// The symbols along the way counted, with a fourth of those before.
+    unsafe fn count(_ start: Int, _ count: Int, _ to: Int) {
+        var i = 0
+        while i < 1024 {
+            store32(load32(counted &+ 4 &* i) >> 2, counted &+ 4 &* i)
+            i = i &+ 1
+        }
+
+        extraBits = 0
+        let nodes = self.nodes.address
+        var at = 0
+        while at < to {
+            let before = nodes &+ BrotliBestParse.node &* at
+            let next = load32(before &+ 36) unchecked as Int
+            let node = nodes &+ BrotliBestParse.node &* next
+            let made = load32(node &+ 4) unchecked as Int
+            self.countLiterals(start &+ at, start &+ next &- made)
+            let copy = load32(node &+ 8)
+            self.countCommand(load32(node &+ 16) unchecked as Int, copy, load32(node &+ 12) unchecked as Int, after: before)
+            at = next
+        }
+
+        self.countLiterals(start &+ to, start &+ count)
+    }
+
+    /// A command counted, whose copy's length has bit 31 if it is a word, after a
+    /// place's last distances.
+    @inline(always)
+    unsafe fn countCommand(_ insert: Int, _ copy: U32, _ distance: Int, after node: Int) {
+        var symbol = -1
+        if (copy & 0x8000_0000) == 0 {
+            symbol = BrotliBlockWriter.nearSymbol(
+                distance,
+                load32(node &+ 20) unchecked as Int,
+                load32(node &+ 24) unchecked as Int,
+                load32(node &+ 28) unchecked as Int,
+                load32(node &+ 32) unchecked as Int,
+            )
+        }
+
+        if symbol < 0 {
+            let value = distance &+ 3
+            let bits = 62 &- value.leadingZeroCount
+            symbol = 16 &+ 2 &* (bits &- 1) &+ ((value >> bits) & 1)
+        }
+
+        let insertCode = BrotliBlockWriter.insertCode(insert)
+        let copyCode = BrotliBlockWriter.copyCode((copy & 0x7FFF_FFFF) unchecked as Int)
+        let command = BrotliBlockWriter.commandCode(insertCode, copyCode, last: symbol == 0)
+        let slot = counted &+ 1024 &+ 4 &* command
+        store32(load32(slot) &+ 1, slot)
+        let entry = load32(brotliCommands &+ 8 &* command)
+        extraBits = extraBits &+ ((entry >> 16 & 31) unchecked as Int) &+ ((entry >> 24 & 31) unchecked as Int)
+        if command >= 128 {
+            extraBits = symbol < 16 ? extraBits : extraBits &+ 1 &+ ((symbol &- 16) >> 1)
+            let ofDistance = counted &+ 1024 &+ 2816 &+ 4 &* symbol
+            store32(load32(ofDistance) &+ 1, ofDistance)
+        }
+    }
+
+    @inline(always)
+    unsafe fn countLiterals(_ from: Int, _ end: Int) {
+        var at = from
+        while at < end {
+            let slot = counted &+ 4 &* load8(at)
+            store32(load32(slot) &+ 1, slot)
+            at = at &+ 1
+        }
+    }
+
+    /// The commands along the way: how many.
+    unsafe fn write(_ to: Int, _ count: Int, pending: inout Int, last: inout (Int, Int, Int, Int), into commands: Int) -> Int {
+        let nodes = self.nodes.address
+        var made = 0
+        var at = 0
+        while at < to {
+            let next = load32(nodes &+ BrotliBestParse.node &* at &+ 36) unchecked as Int
+            let node = nodes &+ BrotliBestParse.node &* next
+            let copy = load32(node &+ 8)
+            let command = commands &+ 16 &* made
+            store32(load32(node &+ 16), command)
+            store32(copy & 0x7FFF_FFFF, command &+ 4)
+            store32(load32(node &+ 4) | (copy & 0x8000_0000), command &+ 8)
+            store32(load32(node &+ 12), command &+ 12)
+            made = made &+ 1
+            at = next
+        }
+
+        let node = nodes &+ BrotliBestParse.node &* to
+        last = (
+            load32(node &+ 20) unchecked as Int,
+            load32(node &+ 24) unchecked as Int,
+            load32(node &+ 28) unchecked as Int,
+            load32(node &+ 32) unchecked as Int,
+        )
+        pending = count &- to &+ (to == 0 ? pending : 0)
+        return made
+    }
+}

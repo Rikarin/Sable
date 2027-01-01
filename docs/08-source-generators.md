@@ -237,6 +237,7 @@ not the compiler's symbols:
 | `superclass` | A class's superclass, by name, or none |
 | `trigger` | The attribute that started this run, with its arguments (one written twice on a declaration starts two; a package generator is given the declaration once, with the first): an `AttributeUse` (Sable.Core's `Attribute` is the protocol an attribute type conforms to) |
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
+| `documentation` | Its doc comment's text, the lines without their `///`, or `""` for none. A `Field`, a `Case` and a `Member` have it too |
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |
 | `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes, whether it is `mutating` (`isMutating`) or `consuming` (`isConsuming`), what it says it throws (`thrown`) and its own generic parameters (`typeParameters`). With no initializer declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`); an initializer, operator or subscript it requires is among them, by its `keyword`, with its attributes |
@@ -354,6 +355,10 @@ output.add(file: "Views.sb", text, mappings: [
 ])
 ```
 
+A line of an input ends where an editor has it end: at `\n`, `\r\n` and
+`\r`, and nowhere else. `copied` finds an input's lines once, so that a
+mapping costs the same wherever in the input it is.
+
 A copied span (`copied: true`) is the input's text as it is: a diagnostic in
 it points at the input, its line and column there, and the language server's
 rename and references of a name in it edit and find it in the input. A span
@@ -363,6 +368,14 @@ those to be renamed by hand. Mappings are apart, in any order, and in the text:
 one that overlaps another or is past the text's end is S3234, at the attribute,
 and is left out. Sable.Syntax's `SourceText(mappings:)` reads
 the same `SourceMapping`.
+
+Text that comes from outside goes into what is written with
+`stringLiteral()`, a literal of it with its quotes, and a name with
+`keywordEscaped()`, which puts a keyword in backticks:
+
+```sable
+text.appendLine("    let \(field.name.keywordEscaped())Label = \(label.stringLiteral())")
+```
 
 A message is reported at the attribute that started the run, unless it says
 `at:` a declaration's, field's, case's or parameter's `location`. A package

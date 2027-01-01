@@ -15,6 +15,7 @@ import Sable.Serialize.Cbor
 /// let read = try! CoseEncrypt.parse(content.bytes)
 /// assert(try! read.decrypt(with: bob, algorithms: [.A128Gcm, .A256Kw]) == [1, 2, 3])
 /// ```
+@derive(Equatable)
 public struct CoseEncrypt {
     /// The header that is authenticated.
     public let protectedHeader: CoseHeader
@@ -49,14 +50,25 @@ public struct CoseEncrypt {
     /// unprotected header has one, or a Partial IV for the key's Base IV,
     /// which must be that of every key (`UnsuitableKey`), as each recipient
     /// joins the Partial IV to its own; external data is authenticated too if
-    /// given.
+    /// given. The recipients' own unprotected headers, one for each key, may
+    /// be given too: each gets the recipient's algorithm, and the key's id if
+    /// it says none.
     /// A critical header must be one the caller says it understands.
-    public static fn encrypt(_ plaintext: U8[:], for keys: (CoseKey, CoseAlgorithm)[:], algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = [], understood: CborValue[:] = []) throws(JoseError) -> CoseEncrypt {
+    ///
+    /// ```sable
+    /// import Sable.Serialize.Cbor
+    ///
+    /// let key = CoseKey(.Symmetric(.random(byteCount: 16)), keyId: [1])
+    /// let header = CoseHeader(entries: [CborEntry(key: .Text(value: "tenant"), value: .integer(7))])
+    /// let made = try! CoseEncrypt.encrypt([1, 2, 3], for: [(key, .A128Kw)], recipientHeaders: [header], algorithm: .A128Gcm)
+    /// assert(made.recipients[0].unprotectedHeader["tenant"] == .integer(7) && made.recipients[0].keyId! == [1])
+    /// ```
+    public static fn encrypt(_ plaintext: U8[:], for keys: (CoseKey, CoseAlgorithm)[:], recipientHeaders: CoseHeader[:] = [], algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = [], understood: CborValue[:] = []) throws(JoseError) -> CoseEncrypt {
         if !algorithm.encrypts {
             throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) does not encrypt")
         }
 
-        let (content, recipients) = try CoseRecipient.contentKey(for: keys, algorithm)
+        let (content, recipients) = try CoseRecipient.contentKey(for: keys, recipientHeaders, algorithm)
         var header = protectedHeader
         header[1] = .integer(algorithm.identifier)
         let baseIv = keys[0].0.baseIv
@@ -76,6 +88,17 @@ public struct CoseEncrypt {
     /// both say one) by an algorithm of those allowed, with the external
     /// data it was encrypted with.
     public fn decrypt(with key: CoseKey, algorithms: CoseAlgorithm[:], externalData: U8[:] = []) throws(JoseError) -> U8[] {
+        return try decrypt(with: CoseKeySet([key]), choosing: false, algorithms, externalData)
+    }
+
+    /// The plaintext, decrypted with the content key of the first recipient
+    /// that a key of the set is for: of the recipient's 'kid' (4) if it has
+    /// one, else any.
+    public fn decrypt(with keys: CoseKeySet, algorithms: CoseAlgorithm[:], externalData: U8[:] = []) throws(JoseError) -> U8[] {
+        return try decrypt(with: keys, choosing: true, algorithms, externalData)
+    }
+
+    fn decrypt(with keys: CoseKeySet, choosing: Bool, _ algorithms: CoseAlgorithm[:], _ externalData: U8[:]) throws(JoseError) -> U8[] {
         let what = "a COSE_Encrypt"
         let algorithm = try message.algorithm(what)
         if !algorithms.contains(algorithm) {
@@ -87,8 +110,15 @@ public struct CoseEncrypt {
         }
 
         let additional = CoseMessage.structure("Encrypt", message.signedProtected, externalData, [])
-        return try CoseRecipient.open(recipients, with: key, algorithms: algorithms, for: algorithm, what) { (content) throws(JoseError) in
+        return try CoseRecipient.open(recipients, with: keys, choosing: choosing, algorithms: algorithms, for: algorithm, what) { (content, key) throws(JoseError) in
             return try message.decrypt(ciphertext, content, baseIv: key.baseIv, algorithm, additional, what)
         }
+    }
+}
+
+extension CoseEncrypt: Debug {
+    /// Its headers, how long the ciphertext is, and the recipients.
+    public fn debugDescription() -> String {
+        return "CoseEncrypt(protectedHeader: \(protectedHeader:?), unprotectedHeader: \(unprotectedHeader:?), ciphertext: \(lengthText(ciphertext.count)), recipients: \(recipients:?))"
     }
 }

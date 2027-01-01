@@ -5,7 +5,8 @@ module Sable.IO.Compression
 /// 127 is followed by that many and one more bytes, as they are; one of 129
 /// to 255 by a byte to repeat 257 less that many times; 128 ends the data.
 /// PackBits, Apple's and TIFF's, is the same but for 128, which is no run at
-/// all: `decode(_:into:packBits:)` reads it.
+/// all, so that its data ends where its bytes do: with `packBits` it is read
+/// and written.
 ///
 /// ```sable
 /// let bytes: U8[] = [1, 2, 3, 9, 9, 9, 9]
@@ -28,10 +29,33 @@ public struct RunLength {
     ///     assert(error == .Truncated)
     /// }
     /// ```
-    public static fn decode(_ bytes: U8[:], limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[] {
+    ///
+    /// With `packBits` a length of 128 is passed over, and the data ends only
+    /// where the bytes do.
+    public static fn decode(_ bytes: U8[:], packBits: Bool = false, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[] {
+        var output = ByteBuffer()
+        try decode(bytes, into: &output, packBits: packBits, limits: limits)
+        return output.takeBytes()
+    }
+
+    /// The runs decoded at the buffer's end, as `decode(_:packBits:limits:)`
+    /// decodes them: `consumed` is where the data ends, after the end-of-data
+    /// byte, and what follows it is not looked at. The status is `.Finished`
+    /// where that byte was read, and `.NeedsInput` where the bytes ended
+    /// without one, which more may follow.
+    ///
+    /// ```sable
+    /// var output = ByteBuffer()
+    /// let step = try! RunLength.decode([0xFE, 7, 128, 0x51], into: &output)
+    /// assert(output.bytes == [7, 7, 7])
+    /// assert(step.consumed == 3 && step.produced == 3 && step.status == .Finished)
+    /// ```
+    @discardable
+    public static fn decode(_ bytes: U8[:], into output: inout ByteBuffer, packBits: Bool = false, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> CompressionProgress {
         // How many bytes the runs make, before any is made.
         var length = 0
         var at = 0
+        var ended = false
         let count = bytes.count
         while at < count {
             let n = Int(bytes[at])
@@ -50,17 +74,20 @@ public struct RunLength {
                 length += 257 - n
                 at += 2
             } else {
-                break
+                at += 1
+                if !packBits {
+                    ended = true
+                    break
+                }
             }
         }
 
-        if !limits.allows(written: length, read: count) {
+        if !limits.allows(written: length, read: at) {
             throw .LimitExceeded
         }
 
-        var output = U8[](repeating: 0, count: length)
-        RunLength.decode(bytes, into: &output)
-        return output
+        output.write(uncleared: length) { RunLength.decode(bytes[..<at], into: &$0[$1...], packBits: packBits) }
+        return CompressionProgress(consumed: at, produced: length, status: ended ? .Finished : .NeedsInput)
     }
 
     /// The runs decoded into the output, as much of them as it holds: how
@@ -118,17 +145,39 @@ public struct RunLength {
         return made
     }
 
-    /// The bytes encoded: runs of 2 to 128 equal bytes as repeats, what is
-    /// between as literals of up to 128, and 128 at the end.
+    /// The bytes encoded: runs of up to 128 equal bytes as repeats, what is
+    /// between as literals of up to 128, and 128 at the end, which PackBits
+    /// has not. Two equal bytes within a literal stay in it, as a repeat of
+    /// them would save nothing and the literal after it would cost a byte: so
+    /// n bytes never become more than n + n / 128 + 2.
     ///
     /// ```sable
     /// assert(RunLength.encode([]) == [128])
     /// assert(RunLength.encode(U8[](repeating: 0, count: 130)) == [129, 0, 255, 0, 128])
+    /// assert(RunLength.encode([1, 2, 2, 3]) == [3, 1, 2, 2, 3, 128])
+    /// assert(RunLength.encode([5, 5, 5], packBits: true) == [254, 5])
     /// ```
-    public static fn encode(_ bytes: U8[:]) -> U8[] {
-        var output: U8[] = []
-        output.reserveCapacity(bytes.count + bytes.count / 128 + 2)
+    public static fn encode(_ bytes: U8[:], packBits: Bool = false) -> U8[] {
+        var output = ByteBuffer()
+        encode(bytes, into: &output, packBits: packBits)
+        return output.takeBytes()
+    }
+
+    /// The bytes encoded at the buffer's end, as `encode(_:packBits:)` encodes
+    /// them: to how many.
+    ///
+    /// ```sable
+    /// var output = ByteBuffer()
+    /// for strip in [[1, 1, 1], [2, 3]] as U8[][] {
+    ///     RunLength.encode(strip, into: &output, packBits: true)
+    /// }
+    /// assert(output.bytes == [254, 1, 1, 2, 3])
+    /// ```
+    @discardable
+    public static fn encode(_ bytes: U8[:], into output: inout ByteBuffer, packBits: Bool = false) -> Int {
+        let before = output.count
         let count = bytes.count
+        output.reserveCapacity(before + count + count / 128 + 2)
         var literal = 0
         var i = 0
         while i < count {
@@ -137,10 +186,10 @@ public struct RunLength {
                 run += 1
             }
 
-            if run >= 2 {
+            if run >= 3 || run == 2 && i == literal {
                 RunLength.writeLiteral(bytes, from: literal, to: i, into: &output)
-                output.append(U8(257 - run))
-                output.append(bytes[i])
+                output.writeU8(U8(257 - run))
+                output.writeU8(bytes[i])
                 i += run
                 literal = i
             } else {
@@ -153,15 +202,18 @@ public struct RunLength {
         }
 
         RunLength.writeLiteral(bytes, from: literal, to: count, into: &output)
-        output.append(128)
-        return output
+        if !packBits {
+            output.writeU8(128)
+        }
+
+        return output.count - before
     }
 
     // The bytes from 'from' to 'to', no more than 128, as a literal run.
-    static fn writeLiteral(_ bytes: U8[:], from: Int, to: Int, into output: inout U8[]) {
+    static fn writeLiteral(_ bytes: U8[:], from: Int, to: Int, into output: inout ByteBuffer) {
         if to > from {
-            output.append(U8(to - from - 1))
-            output.append(contentsOf: bytes[from..<to])
+            output.writeU8(U8(to - from - 1))
+            output.write(bytes: bytes[from..<to])
         }
     }
 }

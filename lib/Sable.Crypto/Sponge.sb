@@ -88,9 +88,49 @@ struct Sponge: Sendable {
         return end
     }
 
+    /// The message ended where it is, the first bytes of its output, as many
+    /// as 'digest' has and no more than a block's, written into it, and
+    /// nothing absorbed again.
+    mutating fn finishAndRestart(into digest: inout U8[:]) {
+        let state = box.mutableAddress()
+        unsafe {
+            Sponge.end(state, rate: rate, suffix: suffix, buffered: buffered)
+            NativeMemory.copy(from: RawPtr(address: state), to: &digest, at: 0, byteCount: digest.count)
+            Native.zero(state, 400)
+        }
+
+        buffered = 0
+    }
+
+    /// The message's last block, after the state at an address and with so
+    /// many bytes buffered in it, ended and absorbed.
+    unsafe static fn end(_ state: Int, rate: Int, suffix: U8, buffered: Int) {
+        let block = state + 200
+        Native.zero(block &+ buffered, rate - buffered)
+        store8(suffix, block &+ buffered)
+        store8(load8(block &+ rate &- 1) | 0x80, block &+ rate &- 1)
+        Sponge.absorbBlock(state, rate: rate)
+    }
+
     /// The first bytes of the output.
     fn output(count: Int) -> U8[] {
         precondition(count >= 0, "\(count) bytes of output")
+        if count <= rate {
+            var bytes = U8[](repeating: 0, count: count)
+            let work = WorkMemory(count: 200 + rate)
+            defer {
+                work.done()
+            }
+
+            unsafe {
+                NativeMemory.copy(from: RawPtr<U8>(address: box.memory.address), to: RawPtr<U8>(address: work.address), byteCount: 200 + rate)
+                Sponge.end(work.address, rate: rate, suffix: suffix, buffered: buffered)
+                NativeMemory.copy(from: RawPtr(address: work.address), to: &bytes, at: 0, byteCount: count)
+            }
+
+            return bytes
+        }
+
         var reader = OutputReader(sponge: finish(), rate: rate)
         return reader.read(count: count)
     }
@@ -116,15 +156,64 @@ struct Sponge: Sendable {
         }
 
         let state = work.address
-        let block = state + 200
         unsafe {
             let buffered = Sponge.absorb(state, second, rate: rate, buffered: Sponge.absorb(state, first, rate: rate, buffered: 0))
-            Native.zero(block &+ buffered, rate - buffered)
-            store8(suffix, block &+ buffered)
-            let last = RawPtr<U8>(address: block).load(at: rate - 1)
-            store8(last | 0x80, block &+ rate &- 1)
-            Sponge.absorbBlock(state, rate: rate)
+            Sponge.end(state, rate: rate, suffix: suffix, buffered: buffered)
             NativeMemory.copy(from: RawPtr(address: state), to: &digest, at: 0, byteCount: digest.count)
+        }
+    }
+
+    /// HashFunction's 'hmac' of SHA-3: two hashes at once, the inner digest in
+    /// the frame.
+    static fn hmac(keyBlock pad: inout U8[:], _ message: U8[:], rate: Int, into code: inout U8[:], digest size: Int) {
+        var inner: U8[..64] = []
+        inner.append(repeating: 0, count: size)
+        xorAll(&pad, 0x36)
+        Sponge.hash(pad, message, rate: rate, suffix: 0x06, into: &inner)
+        xorAll(&pad, 0x36 ^ 0x5C)
+        Sponge.hash(pad, inner, rate: rate, suffix: 0x06, into: &code[0..<size])
+        inner.zeroSecurely()
+    }
+
+    /// HashFunction's 'iterateHmac' of SHA-3, whose two padded keys are a
+    /// block each: a digest and its padding absorbed into a copy of the one
+    /// state, and its digest into one of the other, in place.
+    static fn iterateHmac(inner: Sponge, outer: Sponge, first: U8[:], iterations: Int) -> U8[] {
+        let rate = inner.rate
+        let size = first.count
+        let work = WorkMemory(count: 200 + rate + size)
+        defer {
+            work.done()
+        }
+
+        let state = work.address
+        let block = state + 200
+        let sum = block + rate
+        unsafe {
+            store(first, at: block)
+            store(first, at: sum)
+            store8(0x06, block &+ size)
+            store8(0x80, block &+ rate &- 1)
+            var done = 1
+            while done < iterations {
+                NativeMemory.copy(from: RawPtr<U8>(address: inner.box.memory.address), to: RawPtr<U8>(address: state), byteCount: 200)
+                Sponge.absorbBlock(state, rate: rate)
+                NativeMemory.copy(from: RawPtr<U8>(address: state), to: RawPtr<U8>(address: block), byteCount: size)
+                NativeMemory.copy(from: RawPtr<U8>(address: outer.box.memory.address), to: RawPtr<U8>(address: state), byteCount: 200)
+                Sponge.absorbBlock(state, rate: rate)
+                NativeMemory.copy(from: RawPtr<U8>(address: state), to: RawPtr<U8>(address: block), byteCount: size)
+                var i = 0
+                while i < size {
+                    store64(load64(sum &+ i) ^ load64(block &+ i), sum &+ i)
+                    i += 8
+                }
+
+                done += 1
+            }
+
+            var key = U8[](repeating: 0, count: size)
+            NativeMemory.copy(from: RawPtr(address: sum), to: &key, at: 0, byteCount: size)
+            return key
         }
     }
 

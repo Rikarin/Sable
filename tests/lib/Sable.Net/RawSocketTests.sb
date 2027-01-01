@@ -166,7 +166,8 @@ fn aRawSocketNeedsPrivilege() async throws {
 fn withRawReply(_ socket: RawSocket) async throws(IoError) -> Bool {
     for _ in 0..<16 {
         let datagram = try await socket.receive()
-        expect(Ipv4Header.parse(datagram.bytes) != none)
+        // As it was on the wire, on macOS too, whose own order is another.
+        expect(Ipv4Header.parse(datagram.bytes)?.totalLength == datagram.bytes.count)
         if PingStatus.of(datagram.bytes, family: .V4, from: datagram.source.ip, identifier: 4242, sequence: 1) == .Success {
             return true
         }
@@ -352,4 +353,41 @@ fn anIpv4HeadersFragmentOffsetIsThirteenBits() {
 @test(traps: "precondition failed: an IPv4 header's time to live is from 0 to 255, and not 256")
 fn anIpv4HeadersTimeToLiveIsAByte() {
     _ = headerOfIpv4 { $0.timeToLive = 256 }.bytes()
+}
+
+// What macOS gives a raw socket, and a system that leaves the header's length
+// in: the length and the fragment's word with their bytes swapped.
+@test(arguments: [false, true], [0, 8])
+fn aHeaderInTheHostsOrderIsMadeTheWires(_ isWhole: Bool, _ optionBytes: Int) {
+    var header = Ipv4Header(ipProtocol: .udp, source: IpAddress(10, 0, 0, 1), destination: IpAddress(10, 0, 0, 2), payloadLength: 700, options: U8[](repeating: 1, count: optionBytes))
+    header.identification = 0x1234
+    header.moreFragments = true
+    header.fragmentOffset = 0x105
+    var wire = header.bytes()
+    wire.append(contentsOf: U8[](repeating: 7, count: 700))
+    var given = wire
+    let length = isWhole ? wire.count : 700
+    given[2] = U8(length & 0xFF)
+    given[3] = U8(length >> 8)
+    given.swapAt(6, 7)
+    Ipv4Header.restoreFromHostOrder(&given)
+    expect(given == wire)
+    let read = Ipv4Header.parse(given)!
+    expect(read.totalLength == wire.count && read.moreFragments && !read.dontFragment && read.fragmentOffset == 0x105)
+}
+
+@test
+fn whatHasNoIpv4HeaderIsLeftAsItCame() {
+    for bytes in [[], [0x45, 0, 1, 2], U8[](repeating: 0x60, count: 40)] as U8[][] {
+        var same = bytes
+        Ipv4Header.restoreFromHostOrder(&same)
+        expect(same == bytes)
+    }
+
+    // A length that none has, of a datagram cut short, is no more than its
+    // field holds.
+    var long = U8[](repeating: 0xFF, count: 30)
+    long[0] = 0x45
+    Ipv4Header.restoreFromHostOrder(&long)
+    expect(long[2] == 0xFF && long[3] == 0xFF)
 }

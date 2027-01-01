@@ -754,9 +754,141 @@ static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared) {
     return count;
 }
 
+#if defined(__APPLE__)
+// IOKit and CoreFoundation are found at run time, as the library's other
+// frameworks are, so that a program that never asks is not linked to them:
+// what is called of them, and their constants' values.
+typedef const void *SerialRef;
+
+typedef struct SerialCalls {
+    SerialRef (*matching)(const char *);
+    int (*services)(unsigned int, SerialRef, unsigned int *);
+    unsigned int (*next)(unsigned int);
+    SerialRef (*property)(unsigned int, SerialRef, SerialRef, unsigned int);
+    SerialRef (*search)(unsigned int, const char *, SerialRef, SerialRef, unsigned int);
+    int (*let_go)(unsigned int);
+    void (*release)(SerialRef);
+    SerialRef (*string)(SerialRef, const char *, uint32_t);
+    unsigned char (*text)(SerialRef, char *, long, uint32_t);
+    unsigned char (*number)(SerialRef, long, void *);
+    unsigned long (*type)(SerialRef);
+    unsigned long (*string_type)(void);
+    unsigned long (*number_type)(void);
+} SerialCalls;
+
+enum { SERIAL_UTF8 = 0x08000100, SERIAL_INT64 = 4, SERIAL_ABOVE = 1 | 2 };
+
+static bool serial_calls(SerialCalls *calls) {
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
+    void *kit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    if (cf == NULL || kit == NULL) {
+        return false;
+    }
+
+    struct { void **function; void *library; const char *name; } functions[] = {
+        {(void **)&calls->matching, kit, "IOServiceMatching"},
+        {(void **)&calls->services, kit, "IOServiceGetMatchingServices"},
+        {(void **)&calls->next, kit, "IOIteratorNext"},
+        {(void **)&calls->property, kit, "IORegistryEntryCreateCFProperty"},
+        {(void **)&calls->search, kit, "IORegistryEntrySearchCFProperty"},
+        {(void **)&calls->let_go, kit, "IOObjectRelease"},
+        {(void **)&calls->release, cf, "CFRelease"},
+        {(void **)&calls->string, cf, "CFStringCreateWithCString"},
+        {(void **)&calls->text, cf, "CFStringGetCString"},
+        {(void **)&calls->number, cf, "CFNumberGetValue"},
+        {(void **)&calls->type, cf, "CFGetTypeID"},
+        {(void **)&calls->string_type, cf, "CFStringGetTypeID"},
+        {(void **)&calls->number_type, cf, "CFNumberGetTypeID"},
+    };
+    for (size_t i = 0; i < sizeof functions / sizeof functions[0]; i++) {
+        *functions[i].function = dlsym(functions[i].library, functions[i].name);
+        if (*functions[i].function == NULL) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// A property of the port's ('above' false), or of the first above it that has
+// it: text into 'text', or a number into '*number'. False for none.
+static bool serial_property(const SerialCalls *calls, unsigned int port, const char *name, bool above, char *text, size_t room, int64_t *number) {
+    SerialRef key = calls->string(NULL, name, SERIAL_UTF8);
+    if (key == NULL) {
+        return false;
+    }
+
+    SerialRef value = above ? calls->search(port, "IOService", key, NULL, SERIAL_ABOVE) : calls->property(port, key, NULL, 0);
+    calls->release(key);
+    if (value == NULL) {
+        return false;
+    }
+
+    bool found = false;
+    if (text != NULL && calls->type(value) == calls->string_type()) {
+        found = calls->text(value, text, (long)room, SERIAL_UTF8) != 0;
+    } else if (number != NULL && calls->type(value) == calls->number_type()) {
+        found = calls->number(value, SERIAL_INT64, number) != 0;
+    }
+
+    calls->release(value);
+    return found;
+}
+
+// Each port of a USB device, by both its names, "/dev/cu." and "/dev/tty.".
+static char *serial_names(void) {
+    SerialCalls calls;
+    unsigned int ports = 0;
+    // (The matching is given away.)
+    if (!serial_calls(&calls) || calls.services(0, calls.matching("IOSerialBSDClient"), &ports) != 0) {
+        return NULL;
+    }
+
+    Buffer names = { 0 };
+    unsigned int port;
+    while ((port = calls.next(ports)) != 0) {
+        int64_t vendor = 0, product = 0;
+        if (serial_property(&calls, port, "idVendor", true, NULL, 0, &vendor) && serial_property(&calls, port, "idProduct", true, NULL, 0, &product)) {
+            static const char *const devices[] = { "IOCalloutDevice", "IODialinDevice" };
+            static const char *const texts[] = { "USB Serial Number", "USB Vendor Name", "USB Product Name" };
+            for (int i = 0; i < 2; i++) {
+                char text[1024];
+                if (!serial_property(&calls, port, devices[i], false, text, sizeof text, NULL)) {
+                    continue;
+                }
+
+                buffer_add(&names, text, strlen(text));
+                int length = snprintf(text, sizeof text, "\t%04x\t%04x", (unsigned)vendor & 0xFFFF, (unsigned)product & 0xFFFF);
+                buffer_add(&names, text, (size_t)length);
+                for (int j = 0; j < 3; j++) {
+                    buffer_add(&names, "\t", 1);
+                    if (serial_property(&calls, port, texts[j], true, text, sizeof text, NULL)) {
+                        for (char *at = text; *at != '\0'; at++) {
+                            if (*at == '\t' || *at == '\n') {
+                                *at = ' ';
+                            }
+                        }
+
+                        buffer_add(&names, text, strlen(text));
+                    }
+                }
+
+                buffer_add(&names, "\n", 1);
+            }
+        }
+
+        calls.let_go(port);
+    }
+
+    calls.let_go(ports);
+    buffer_add(&names, "", 1);
+    return names.bytes;
+}
+#else
 static char *serial_names(void) {
     return NULL;
 }
+#endif
 
 // A port's events: a descriptor of its own to the port, a pipe that ends a
 // wait, and what was seen last, to tell what changed. Linux counts each

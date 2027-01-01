@@ -7,6 +7,7 @@ import CryptoSupport
 import Sable.Collections
 import Sable.Crypto
 import Sable.Testing
+import Sable.Text
 
 @test
 fn aDigestIsWrittenInHexadecimal() {
@@ -87,4 +88,159 @@ fn aFunctionResetKeepsItsKeyAndLength() throws {
     resetsTo(try Blake2b(digestByteCount: 32, key: SymmetricKey([1, 2, 3])))
     resetsTo(try Blake3(key: SymmetricKey(U8[](repeating: 1, count: 32))))
     resetsTo(Blake3(derivingKeyFor: "a test"))
+}
+
+@test
+fn aDigestIsReadFromItsText() throws {
+    let digest = Sha256.hash(utf8: "abc")
+    expect(try Digest(hex: "\(digest)") == digest)
+    expect(try Digest(hex: "\(digest:X)") == digest)
+    expect(try Digest(hex: "aBcD").bytes == [0xAB, 0xCD])
+    expect(try Digest(hex: "").count == 0)
+    for text in ["abc", "a", "ag", "0x12", " ab", "ab ", "ab\n", "é"] {
+        expectThrows(CryptoError.InvalidEncoding(reason: "a digest that is not an even number of hexadecimal digits")) { _ = try Digest(hex: text) }
+    }
+}
+
+fn hashesText<H: HashFunction>(_ function: H.Type) {
+    for text in ["", "abc", "é", "a".repeated(100000)] {
+        let bytes = text.utf8Bytes()
+        assertEqual(H.hash(utf8: text), H.hash(bytes))
+        var hash = H()
+        hash.update(utf8: text)
+        hash.update(utf8: text)
+        var twice = H()
+        twice.update(bytes)
+        twice.update(bytes)
+        assertEqual(hash.finalize(), twice.finalize())
+    }
+}
+
+@test
+fn aTextIsHashedAsItsUtf8Bytes() {
+    hashesText(Sha256.self)
+    hashesText(Sha384.self)
+    hashesText(Sha512.self)
+    hashesText(Sha3_256.self)
+    hashesText(Blake2b.self)
+    hashesText(Blake3.self)
+    hashesText(Insecure.Md5.self)
+    hashesText(Insecure.Sha1.self)
+    let text = "a".repeated(100000)
+    expect(Shake128.hash(utf8: text, count: 32) == Shake128.hash(text.utf8Bytes(), count: 32))
+    let key = SymmetricKey(U8[](repeating: 1, count: 32))
+    var short = Kmac128(key: key)
+    short.update(utf8: text)
+    expect(short.finalize() == Kmac128.authenticationCode(for: text.utf8Bytes(), using: key))
+    var long = Kmac256(key: key)
+    long.update(utf8: text)
+    expect(long.finalize(count: 64) == Kmac256.authenticationCode(for: text.utf8Bytes(), using: key, count: 64))
+}
+
+// A text is hashed where it lies: no array is made of it.
+@test
+fn aTextIsNotCopiedToBeHashed() {
+    let text = "a".repeated(100000)
+    let bytes = text.utf8Bytes()
+    _ = Sha256.hash(utf8: text)
+    let before = Runtime.allocationCount()
+    _ = blackBox(Sha256.hash(bytes))
+    let between = Runtime.allocationCount()
+    _ = blackBox(Sha256.hash(utf8: text))
+    let after = Runtime.allocationCount()
+    expect(after - between == between - before)
+}
+
+/// The function writes its digest, and its HMAC in one call, into bytes
+/// given with nothing allocated.
+fn allocatesNothing<H: HashFunction>(_ function: H.Type, _ name: String) {
+    let message = message(300)
+    let key = SymmetricKey(message[..<32])
+    var digest = U8[](repeating: 0, count: 64)
+    var hash = H()
+    hash.update(message)
+    hash.finalizeAndReset(into: &digest[0...])
+    Hmac<H>.authenticationCode(for: message, using: key, into: &digest[0...])
+    let before = Runtime.allocationCount()
+    var turn = 0
+    while turn < 10 {
+        hash.update(message)
+        hash.finalizeAndReset(into: &digest[0...])
+        Hmac<H>.authenticationCode(for: message, using: key, into: &digest[0...])
+        turn += 1
+    }
+
+    let made = Runtime.allocationCount() - before
+    expect(made == 0, "\(name): \(made)")
+}
+
+@test
+fn aDigestWrittenIntoBytesGivenAllocatesNothing() {
+    allocatesNothing(Sha256.self, "SHA-256")
+    allocatesNothing(Sha384.self, "SHA-384")
+    allocatesNothing(Sha512.self, "SHA-512")
+    allocatesNothing(Sha3_256.self, "SHA3-256")
+    allocatesNothing(Sha3_384.self, "SHA3-384")
+    allocatesNothing(Sha3_512.self, "SHA3-512")
+    allocatesNothing(Blake2b.self, "BLAKE2b")
+    allocatesNothing(Blake3.self, "BLAKE3")
+    allocatesNothing(Insecure.Md5.self, "MD5")
+    allocatesNothing(Insecure.Sha1.self, "SHA-1")
+}
+
+/// What a function does in place, or at once, is what its parts come to.
+fn shortWaysAgree<H: HashFunction>(_ function: H.Type) {
+    for count in [0, 1, 63, 64, 65, 127, 128, 129, 136, 300, 5000] {
+        let message = message(count)
+        var hash = H()
+        hash.update(message[..<(count / 2)])
+        hash.update(message[(count / 2)...])
+        let digest = hash.finalize()
+        assertEqual(H.hash(message), digest)
+        var into = U8[](repeating: 0xA5, count: H.digestByteCount + 2)
+        hash.finalizeAndReset(into: &into[1...])
+        expect(into[1...H.digestByteCount] == digest.bytes[0...] && into[0] == 0xA5 && into[H.digestByteCount + 1] == 0xA5)
+        // RFC 2104, by hand.
+        let key = U8[](repeating: 0x0B, count: 20)
+        var inner = H()
+        inner.update(U8[](repeating: 0x0B ^ 0x36, count: 20))
+        inner.update(U8[](repeating: 0x36, count: H.blockByteCount - 20))
+        inner.update(message)
+        var outer = H()
+        outer.update(U8[](repeating: 0x0B ^ 0x5C, count: 20))
+        outer.update(U8[](repeating: 0x5C, count: H.blockByteCount - 20))
+        outer.update(inner.finalize().bytes)
+        let code = outer.finalize()
+        assertEqual(Hmac<H>.authenticationCode(for: message, using: SymmetricKey(key)), code)
+        var parts = Hmac<H>(key: SymmetricKey(key))
+        parts.update(message)
+        assertEqual(parts.finalize(), code)
+    }
+
+    // PBKDF2's loop.
+    let key = SymmetricKey(message(20))
+    var last = Hmac<H>.authenticationCode(for: [1, 2, 3, 0, 0, 0, 1], using: key).bytes
+    var sum = last
+    for _ in 1..<5 {
+        last = Hmac<H>.authenticationCode(for: last, using: key).bytes
+        for i in 0..<sum.count {
+            sum[i] ^= last[i]
+        }
+    }
+
+    expect((try! Pbkdf2<H>.deriveKey(from: key, salt: [1, 2, 3], iterations: 5, byteCount: sum.count)).bytes() == sum)
+}
+
+@test
+fn theShortWaysOfAFunctionAgreeWithItsParts() {
+    shortWaysAgree(Sha256.self)
+    shortWaysAgree(Sha384.self)
+    shortWaysAgree(Sha512.self)
+    shortWaysAgree(Sha3_256.self)
+    shortWaysAgree(Sha3_384.self)
+    shortWaysAgree(Sha3_512.self)
+    shortWaysAgree(Blake2b.self)
+    shortWaysAgree(Blake3.self)
+    shortWaysAgree(Insecure.Md5.self)
+    shortWaysAgree(Insecure.Sha1.self)
 }

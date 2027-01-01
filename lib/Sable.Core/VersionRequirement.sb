@@ -81,6 +81,60 @@ public struct VersionRequirement {
         return VersionRequirement(text: "=\(version)", alternatives: [bounds])
     }
 
+    /// The version and those up to the next change that may break: `^1.2.3`.
+    /// Its pre-releases match where the version is one.
+    ///
+    /// ```sable
+    /// let req = VersionRequirement.compatible(with: Version(1, 2, 3))
+    /// assert(req.toString() == "^1.2.3" && req.matches(Version(1, 9, 0)) && !req.matches(Version(2, 0, 0)))
+    /// assert(!VersionRequirement.compatible(with: Version(0, 2, 3)).matches(Version(0, 3, 0)))
+    /// ```
+    public static fn compatible(with version: Version) -> VersionRequirement {
+        let leading = version.major > 0 ? version.major : version.minor > 0 ? version.minor : version.patch
+        if leading < .max {
+            let next = version.major > 0 ? version.release.nextMajor : version.minor > 0 ? version.release.nextMinor : version.release.nextPatch
+            return .named("^\(version)", .range(version, next), version)
+        }
+
+        // No version has a larger number there: up to the next of the number
+        // before it, which '^' cannot write.
+        if version.major > 0 {
+            return .atLeast(version)
+        }
+
+        let next = version.minor > 0 ? Version(1, 0, 0) : Version(0, 1, 0)
+        return .named(">=\(version), <\(next)", .range(version, next), version)
+    }
+
+    /// The version and every one above it: `>=1.2.3`. Pre-releases match
+    /// where the version is one.
+    ///
+    /// ```sable
+    /// let req = VersionRequirement.atLeast(Version(1, 2, 3))
+    /// assert(req.toString() == ">=1.2.3" && req.matches(Version(4, 0, 0)) && !req.matches(Version(1, 2, 2)))
+    /// ```
+    public static fn atLeast(_ version: Version) -> VersionRequirement {
+        return .named(">=\(version)", .bounded(version, true, none, false), version)
+    }
+
+    /// Every version below this one: `<1.2.3`, which leaves out 1.2.3's own
+    /// pre-releases, as `VersionSet.below` does not. Pre-releases match where
+    /// the version is one.
+    ///
+    /// ```sable
+    /// let req = VersionRequirement.below(Version(2, 0, 0))
+    /// assert(req.toString() == "<2.0.0" && req.matches(Version(1, 9, 9)) && !req.matches(Version(2, 0, 0)))
+    /// assert(VersionRequirement.below(try! Version.parse("2.0.0-rc.1")).matches(try! Version.parse("2.0.0-beta")))
+    /// ```
+    public static fn below(_ version: Version) -> VersionRequirement {
+        return .named("<\(version)", .bounded(none, false, version.isPreRelease ? version : version.firstPreRelease, false), version)
+    }
+
+    // The requirement of one comparator, or two, that name the version.
+    static fn named(_ text: String, _ bounds: VersionBounds, _ version: Version) -> VersionRequirement {
+        return VersionRequirement(text: text, alternatives: [bounds.naming(version, npm: false).named(text)])
+    }
+
     /// Whether no version can match it: `>2, <1`, or npm's `<0.0.0`, below
     /// which are only pre-releases it does not let in.
     ///
@@ -671,6 +725,41 @@ public struct VersionRequirement {
     }
 }
 
+extension VersionRequirement: Hashable {
+    /// The same alternatives in the same order, each with the same versions
+    /// between its bounds and the same pre-releases let in, however they were
+    /// written: `^1.2` is `>=1.2.0, <2.0.0`. `versions` compares what
+    /// requirements of other alternatives hold.
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse("^1.2")) == (try! VersionRequirement.parse(">=1.2.0, <2.0.0")))
+    /// assert((try! VersionRequirement.parse("^1.2")) != (try! VersionRequirement.parse(">=1.2.0, <2.0.0-0")))
+    /// ```
+    public operator == (lhs: VersionRequirement, rhs: VersionRequirement) -> Bool {
+        if lhs.alternatives.count != rhs.alternatives.count {
+            return false
+        }
+
+        for i in 0..<lhs.alternatives.count {
+            if !lhs.alternatives[i].same(rhs.alternatives[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The bounds and the pre-releases let in: what '==' compares.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(alternatives.count)
+        for bounds in alternatives {
+            bounds.versions.hashVersions(into: &hasher)
+            hasher.combine(bounds.anyPreRelease)
+            hasher.combine(bounds.preReleases)
+        }
+    }
+}
+
 extension VersionRequirement: Parsable {
     /// The requirement the whole text writes, in Cargo's syntax:
     /// comparators joined by `,`, alternatives by `||`, white space allowed
@@ -766,6 +855,14 @@ struct VersionBounds {
     // The versions from 'low' up to, and not with, 'high' and its pre-releases.
     static fn range(_ low: Version, _ high: Version) -> VersionBounds {
         return .bounded(low, true, high.firstPreRelease, false)
+    }
+
+    // The versions between the bounds.
+    var versions: VersionInterval => VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive)
+
+    // The same versions between the bounds, and the same pre-releases let in.
+    fn same(_ other: VersionBounds) -> Bool {
+        return versions.same(other.versions) && anyPreRelease == other.anyPreRelease && preReleases == other.preReleases
     }
 
     // These bounds written as the text says.

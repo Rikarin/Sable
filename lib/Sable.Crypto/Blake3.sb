@@ -19,14 +19,10 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
     static var stackAt: Int => 128
 
     var box: SecretBox
-    let flags: U32
-    var buffered: Int
+    var part: Blake3Part
 
-    // How many blocks of the chunk are compressed, chunks done before it,
-    // and subtrees on the stack.
-    var blocks: Int
-    var chunks: U64
-    var depth: Int
+    /// How many bytes the memory has: the stack is of 54 chaining values.
+    static var memoryBytes: Int => 128 + 54 * 32
 
     /// A hash, with no key.
     public init() {
@@ -34,22 +30,23 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
     }
 
     init(flags: U32) {
-        let memory = SecretMemory(count: 128 + 54 * 32)
+        let memory = SecretMemory(count: Blake3.memoryBytes)
         unsafe {
-            var i = 0
-            while i < 32 {
-                store32(load32(blake3Constants &+ i), memory.address &+ i)
-                store32(load32(blake3Constants &+ i), memory.address &+ Blake3.chainAt &+ i)
-                i += 4
-            }
+            Blake3.begin(memory.address)
         }
 
         box = SecretBox(memory: memory)
-        self.flags = flags
-        buffered = 0
-        blocks = 0
-        chunks = 0
-        depth = 0
+        part = Blake3Part(flags: flags)
+    }
+
+    /// The memory at an address as it begins where there is no key.
+    unsafe static fn begin(_ memory: Int) {
+        var i = 0
+        while i < 32 {
+            store32(load32(blake3Constants &+ i), memory &+ i)
+            store32(load32(blake3Constants &+ i), memory &+ Blake3.chainAt &+ i)
+            i += 4
+        }
     }
 
     init(flags: U32, key: U8[:]) {
@@ -74,9 +71,7 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
             throw .InvalidParameter(reason: "a BLAKE3 key has 32 bytes, not \(key.byteCount)")
         }
 
-        var secret = key.bytes()
-        self.init(flags: BLAKE3_KEYED_HASH, key: secret)
-        secret.zeroSecurely()
+        self = key.withBytes { (secret) in Blake3(flags: BLAKE3_KEYED_HASH, key: secret) }
     }
 
     /// Derives keys for one use: what is hashed is the key material, and
@@ -156,7 +151,7 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
         var derivation = Blake3(derivingKeyFor: context)
         let derived = SecretMemory(count: byteCount)
         unsafe {
-            derivation.update(from: secret.memory.address, count: secret.byteCount)
+            derivation.part.update(derivation.box.mutableAddress(), from: secret.memory.address, count: secret.byteCount)
             var reader = derivation.output()
             reader.read(to: derived.address, count: byteCount)
         }
@@ -171,26 +166,141 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
     /// Hashes the text's UTF-8 bytes after those already given: its own, as
     /// both protocols give one.
     public mutating fn update(utf8 text: String) {
-        var bytes: U8[] = []
-        bytes.append(utf8: text)
-        self.update(bytes)
+        self.update(text.utf8Slice())
     }
 
     public mutating fn update(_ bytes: U8[:]) {
+        if !bytes.isEmpty {
+            unsafe {
+                part.update(box.mutableAddress(), bytes)
+            }
+        }
+    }
+
+    /// The digest of the bytes, at once, with no state of its own.
+    ///
+    /// ```sable
+    /// var hash = Blake3()
+    /// hash.update([1, 2, 3])
+    /// assert(Blake3.hash([1, 2, 3]) == hash.finalize())
+    /// ```
+    public static fn hash(_ bytes: U8[:]) -> Digest {
+        var digest = U8[](repeating: 0, count: 32)
+        Blake3.hash(bytes, [], into: &digest)
+        return Digest(taking: digest)
+    }
+
+    /// The digest of one run of bytes and then another, written at the start of
+    /// 'digest': the state in the thread's work memory, zeroed after, and
+    /// nothing allocated.
+    static fn hash(_ first: U8[:], _ second: U8[:], into digest: inout U8[:]) {
+        let work = WorkMemory(count: Blake3.memoryBytes)
+        defer {
+            work.done()
+        }
+
+        var part = Blake3Part(flags: 0)
+        unsafe {
+            Blake3.begin(work.address)
+            part.update(work.address, first)
+            part.update(work.address, second)
+            part.digest(work.address, into: &digest)
+        }
+    }
+
+    public static fn hmac(keyBlock: inout U8[:], _ message: U8[:], into code: inout U8[:]) {
+        var inner: U8[..32] = []
+        inner.append(repeating: 0, count: 32)
+        xorAll(&keyBlock, 0x36)
+        Blake3.hash(keyBlock, message, into: &inner)
+        xorAll(&keyBlock, 0x36 ^ 0x5C)
+        Blake3.hash(keyBlock, inner, into: &code)
+        inner.zeroSecurely()
+    }
+
+    public fn finalize() -> Digest {
+        var digest = U8[](repeating: 0, count: 32)
+        unsafe {
+            part.digest(box.memory.address, into: &digest)
+        }
+
+        return Digest(taking: digest)
+    }
+
+    /// The digest of every byte given so far, after which nothing has been:
+    /// what is hashed next is under the same key, or for the same context.
+    public mutating fn finalizeAndReset() -> Digest {
+        let digest = self.finalize()
+        self.restart()
+        return digest
+    }
+
+    public mutating fn finalizeAndReset(into digest: inout U8[:]) {
+        unsafe {
+            part.digest(box.memory.address, into: &digest)
+        }
+
+        self.restart()
+    }
+
+    mutating fn restart() {
+        let memory = box.mutableAddress()
+        unsafe {
+            Native.zero(memory + 32, Blake3.memoryBytes - 32)
+            NativeMemory.copy(from: RawPtr<U8>(address: memory), to: RawPtr<U8>(address: memory + Blake3.chainAt), byteCount: 32)
+        }
+
+        part = Blake3Part(flags: part.flags)
+    }
+
+    public fn reader() -> OutputReader {
+        return self.output()
+    }
+
+    /// The root's block, after the subtrees on the stack are merged.
+    fn output() -> OutputReader {
+        let root = SecretMemory(count: 160)
+        unsafe {
+            let (length, last) = part.root(box.memory.address, to: root.address)
+            return OutputReader(tree: root, length: length, flags: last | BLAKE3_ROOT)
+        }
+    }
+}
+
+/// How far a BLAKE3 is through its message, its state being in memory of
+/// whoever has this (Blake3 says what is where).
+struct Blake3Part: Sendable {
+    let flags: U32
+    var buffered: Int
+
+    // How many blocks of the chunk are compressed, chunks done before it,
+    // and subtrees on the stack.
+    var blocks: Int
+    var chunks: U64
+    var depth: Int
+
+    init(flags: U32) {
+        self.flags = flags
+        buffered = 0
+        blocks = 0
+        chunks = 0
+        depth = 0
+    }
+
+    /// Hashes the bytes after those already given.
+    unsafe mutating fn update(_ memory: Int, _ bytes: U8[:]) {
+        // The slice is not captured: one of a buffer in the frame would be
+        // moved out of it for the closure.
+        let count = bytes.count
         bytes.withPointer { from in
             unsafe {
-                update(from: from.address, count: bytes.count)
+                update(memory, from: from.address, count: count)
             }
         }
     }
 
     /// Hashes the bytes at an address after those already given.
-    unsafe mutating fn update(from input: Int, count: Int) {
-        if count == 0 {
-            return
-        }
-
-        let memory = box.mutableAddress()
+    unsafe mutating fn update(_ memory: Int, from input: Int, count: Int) {
         let chain = memory + Blake3.chainAt
         let block = memory + Blake3.blockAt
         var at = 0
@@ -242,7 +352,11 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
     /// state is between two chunks.
     unsafe mutating fn subtrees(_ memory: Int, _ input: Int, _ count: Int, first: Int) -> Int {
         let whole = (count - 1) / 1024
-        let work = SecretMemory(count: 32 * (whole < Blake3Tree.mostChunks ? whole : Blake3Tree.mostChunks))
+        let work = WorkMemory(count: 32 * (whole < Blake3Tree.mostChunks ? whole : Blake3Tree.mostChunks))
+        defer {
+            work.done()
+        }
+
         var next = first
         var done = 0
         while next >= 4 {
@@ -297,56 +411,40 @@ public struct Blake3: HashFunction, ExtendableOutputFunction {
         blocks = 0
     }
 
-    public fn finalize() -> Digest {
-        var output = self.output()
-        return Digest(taking: output.read(count: 32))
-    }
-
-    /// The digest of every byte given so far, after which nothing has been:
-    /// what is hashed next is under the same key, or for the same context.
-    public mutating fn finalizeAndReset() -> Digest {
-        let digest = self.finalize()
-        let memory = box.mutableAddress()
-        unsafe {
-            Native.zero(memory + 32, box.memory.count - 32)
-            NativeMemory.copy(from: RawPtr<U8>(address: memory), to: RawPtr<U8>(address: memory + Blake3.chainAt), byteCount: 32)
-        }
-
-        buffered = 0
-        blocks = 0
-        chunks = 0
-        depth = 0
-        return digest
-    }
-
-    public fn reader() -> OutputReader {
-        return self.output()
-    }
-
-    /// The root's block, after the subtrees on the stack are merged.
-    fn output() -> OutputReader {
-        let memory = box.memory.address
-        let root = SecretMemory(count: 160)
-        let chain = root.address
-        let block = root.address + 32
+    /// The root's block, after the subtrees on the stack are merged, at an
+    /// address: its chaining value, then its 64 bytes. How many of them are
+    /// the message's, and the flags, but for the root's own.
+    unsafe fn root(_ memory: Int, to chain: Int) -> (U32, U32) {
+        let block = chain + 32
         var length = buffered unchecked as U32
         var last = flags | startFlag | BLAKE3_CHUNK_END
         var counter = chunks
-        unsafe {
-            NativeMemory.copy(from: RawPtr<U8>(address: memory + Blake3.chainAt), to: RawPtr<U8>(address: chain), byteCount: 32)
-            NativeMemory.copy(from: RawPtr<U8>(address: memory + Blake3.blockAt), to: RawPtr<U8>(address: block), byteCount: buffered)
-            var left = depth
-            while left > 0 {
-                left -= 1
-                compressBlake3(chain, block, counter: counter, length: length, flags: last, to: block + 32, extended: false)
-                NativeMemory.copy(from: RawPtr<U8>(address: memory + Blake3.stackAt + 32 * left), to: RawPtr<U8>(address: block), byteCount: 32)
-                NativeMemory.copy(from: RawPtr<U8>(address: memory), to: RawPtr<U8>(address: chain), byteCount: 32)
-                length = 64
-                last = flags | BLAKE3_PARENT
-                counter = 0
-            }
+        NativeMemory.copy(from: RawPtr<U8>(address: memory + Blake3.chainAt), to: RawPtr<U8>(address: chain), byteCount: 32)
+        NativeMemory.copy(from: RawPtr<U8>(address: memory + Blake3.blockAt), to: RawPtr<U8>(address: block), byteCount: buffered)
+        var left = depth
+        while left > 0 {
+            left -= 1
+            compressBlake3(chain, block, counter: counter, length: length, flags: last, to: block + 32, extended: false)
+            NativeMemory.copy(from: RawPtr<U8>(address: memory + Blake3.stackAt + 32 * left), to: RawPtr<U8>(address: block), byteCount: 32)
+            NativeMemory.copy(from: RawPtr<U8>(address: memory), to: RawPtr<U8>(address: chain), byteCount: 32)
+            length = 64
+            last = flags | BLAKE3_PARENT
+            counter = 0
         }
 
-        return OutputReader(tree: root, length: length, flags: last | BLAKE3_ROOT)
+        return (length, last)
+    }
+
+    /// The first 32 bytes of the root's output, written at the start of
+    /// 'digest'. The state is left as it was.
+    unsafe fn digest(_ memory: Int, into digest: inout U8[:]) {
+        let work = WorkMemory(count: 96)
+        defer {
+            work.done()
+        }
+
+        let (length, last) = root(memory, to: work.address)
+        compressBlake3(work.address, work.address + 32, counter: 0, length: length, flags: last | BLAKE3_ROOT, to: work.address, extended: false)
+        NativeMemory.copy(from: RawPtr(address: work.address), to: &digest, at: 0, byteCount: 32)
     }
 }

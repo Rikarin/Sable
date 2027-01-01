@@ -1239,3 +1239,169 @@ fn aNulTypedIsCtrlSpaceOnWindows() async throws {
     expect((await run.finish()).success)
 }
 #endif
+
+// ---- Waited for by a task -------------------------------------------------------
+
+@test
+async fn aTaskWaitsForNoKeyOfWhatIsNoTerminal() {
+    if Console.isInputTerminal {
+        try! skip("standard input is a terminal")
+    }
+
+    await expectThrows(saying: IoError.Unsupported(what: "reading keys from standard input that is not a terminal").description()) {
+        _ = try await Console.nextKey()
+    }
+}
+
+// How the wait of a task canceled ended.
+async fn endOfCanceled<T: Sendable>(_ wait: @escaping @Sendable async () throws -> T) -> String {
+    let waiting = Task.spawn {
+        do {
+            _ = try await wait()
+            return "ended"
+        } catch {
+            return error.description()
+        }
+    }
+
+    // So that it waits by then, as a rule: canceled before, it ends the same.
+    try? await Task.sleep(for: .milliseconds(20))
+    waiting.cancel()
+    return await waiting.value
+}
+
+@test(skip(if: noPseudoterminal(), "no pseudoterminal: none before Windows 10 1809, nor on WASI or in the interpreter"))
+fn aKeyIsWaitedForByATaskThatHoldsNoWorker() async throws {
+    if isUnderTerminal() {
+        // One worker: a task that held it would keep the next from running.
+        try await Console.withRawMode { () async throws(IoError) in
+            let first = Task.spawn { (try? await Console.nextKey())?.description() ?? "none" }
+            let other = Task.spawn { Console.isKeyAvailable }
+            Console.writeLine("other \(await other.value)")
+            Console.writeLine("first \(await first.value) \(Console.isRawMode)")
+            Console.writeLine("then \(await endOfCanceled { try await Console.nextKey() }) \(Console.isRawMode)")
+            var names: String[] = []
+            for try await key in Console.keyEvents {
+                if key.key == .Escape {
+                    break
+                }
+
+                names.append(key.description())
+            }
+
+            Console.writeLine("keys \(names.joined(separator: " "))")
+            Console.writeLine("hidden \(try await Console.nextLine(echo: false) ?? "none")")
+            Console.writeLine("tabbed \((try await Console.nextLine(echo: false) ?? "none").replacing("\t", with: "|"))")
+            Console.writeLine("ended \(try await Console.nextLine(echo: false) ?? "none")")
+        }
+
+        Console.writeLine("cooked \(!Console.isRawMode)")
+        return
+    }
+
+    let run = try runUnderTerminal("ConsoleTests.aKeyIsWaitedForByATaskThatHoldsNoWorker", controlling: true, environment: ["SABLE_WORKERS": "1"])
+    expect(run.waitFor("other false"), "\(run.output:?)")
+    run.type("q")
+    expect(run.waitFor("first q true"), "\(run.output:?)")
+    expect(run.waitFor("then \(IoError.Canceled.description()) true"), "\(run.output:?)")
+    run.type([0x61, 0x1B, 0x5B, 0x41, 0x1B])
+    expect(run.waitFor("keys a Up"), "\(run.output:?)")
+    run.type("pazz")
+    run.type([0x7F, 0x7F])
+    run.type("ss\r")
+    expect(run.waitFor("hidden pass"), "\(run.output:?)")
+    // Ctrl+U takes what was typed; Ctrl+D ends the input where nothing was.
+    run.type([0x78, 0x15, 0x61, 0x09, 0x04, 0x62, 0x0D])
+    expect(run.waitFor("tabbed a|b"), "\(run.output:?)")
+    run.type([0x04])
+    expect(run.waitFor("ended none"), "\(run.output:?)")
+    expect(run.waitFor("cooked true"), "\(run.output:?)")
+    expect((await run.finish()).success)
+}
+
+@test(skip(if: noPseudoterminal(), "no pseudoterminal: none before Windows 10 1809, nor on WASI or in the interpreter"))
+fn aLineTypedIsWaitedForByATask() async throws {
+    if isUnderTerminal() {
+        Console.writeLine("first \(await endOfCanceled { try await Console.nextLine() })")
+        Console.writeLine("then \(try await Console.nextLine() ?? "none")")
+        Console.writeLine("last \(try Console.readLine() ?? "none")")
+        return
+    }
+
+    let run = try runUnderTerminal("ConsoleTests.aLineTypedIsWaitedForByATask", controlling: true, environment: ["SABLE_WORKERS": "1"])
+    expect(run.waitFor("first \(IoError.Canceled.description())"), "\(run.output:?)")
+    run.type("one\r")
+    expect(run.waitFor("then one"), "\(run.output:?)")
+    run.type("two\r")
+    expect(run.waitFor("last two"), "\(run.output:?)")
+    expect((await run.finish()).success)
+}
+
+@test(skip(if: Runtime.executablePath().isEmpty || Platform.os == "wasi", "no program to run again: the interpreter, or WASI"))
+fn aLineOfAPipeIsWaitedForByATask() async throws {
+    if Runtime.environment("SABLE_TEST_LINES") != none {
+        print("first \(await endOfCanceled { try await Console.nextLine() })")
+        try Console.flush()
+        while let line = try await Console.nextLine() {
+            print("line \(line.utf8Count) \(line.suffix(3))")
+        }
+
+        print("end \(try await Console.nextLine() == none)")
+        return
+    }
+
+    let child = try Command(Runtime.executablePath())
+        .arguments(["--run-test", "ConsoleTests.aLineOfAPipeIsWaitedForByATask"])
+        .environment("SABLE_TEST_LINES", "1")
+        .environment("SABLE_WORKERS", "1")
+        .stdin(.Piped)
+        .stdout(.Piped)
+        .spawn()
+    let input = child.stdin!
+    // A part of a line that comes while the first wait goes on is the next's.
+    try await input.write("he".utf8Bytes())
+    var output = ""
+    while !output.contains("first \(IoError.Canceled.description())") {
+        let bytes = try await child.stdout!.read(upTo: 256)
+        require(!bytes.isEmpty, output)
+        output += String.fromUtf8Lossy(bytes)
+    }
+
+    try await input.write("llo\r\n\n\("x".repeated(20_000))yz1\nlast".utf8Bytes())
+    input.close()
+    output += try await child.stdout!.readText()
+    _ = try await child.wait()
+    let lines = output.split(separator: '\n').map { $0.trimmed().toString() }.filter { $0.hasPrefix("line ") || $0.hasPrefix("end ") }
+    assertEqual(lines, ["line 5 llo", "line 0", "line 20003 yz1", "line 4 ast", "end true"])
+}
+
+// What was typed of a line before its wait ended begins the next line read.
+@test(skip(if: noPseudoterminal(), "no pseudoterminal: none before Windows 10 1809, nor on WASI or in the interpreter"))
+fn aLineBegunIsReadByTheNextWait(temp: TemporaryFiles) async throws {
+    if isUnderTerminal() {
+        let seen = Environment.variable("SABLE_TEST_SEEN")!
+        let waiting = Task.spawn { try? await Console.nextLine() }
+        Console.writeLine("ready")
+        // Until the test has seen it on the screen.
+        while !File.exists(seen) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        waiting.cancel()
+        _ = await waiting.value
+        Console.writeLine("|")
+        Console.writeLine("whole \(try await Console.nextLine() ?? "none")")
+        return
+    }
+
+    let seen = temp.path.appending("seen")
+    let run = try runUnderTerminal("ConsoleTests.aLineBegunIsReadByTheNextWait", controlling: true, environment: ["SABLE_WORKERS": "1", "SABLE_TEST_SEEN": "\(seen)"])
+    expect(run.waitFor("ready"), "\(run.output:?)")
+    run.type("beg")
+    expect(run.waitFor("beg"), "\(run.output:?)")
+    try File.write(seen, "")
+    expect(run.waitFor("|"), "\(run.output:?)")
+    run.type("un\r")
+    expect(run.waitFor("whole begun"), "\(run.output:?)")
+    expect((await run.finish()).success)
+}

@@ -437,7 +437,7 @@ parameter, `self` in a mutating member of `T[:]`, a range as a place
 (`fill(&files[0..<2])`). And the array cannot be changed while a slice of it
 is kept: a write to it, an `append` or a `removeLast()` then traps, "an array of
 @noncopy values changed while a slice of it is kept". Giving the variable
-another array, or `clear()`, leaves the elements to the slice.
+another array, or `removeAll()`, leaves the elements to the slice.
 
 The array is lent to a `for` over it for as long as the loop goes on: what
 changes a local one in the body, or one in `self` or an `inout` parameter,

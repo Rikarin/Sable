@@ -25,13 +25,18 @@ using System.IO.Hashing;
 [Benchmark("library/hashing", "xxh128", 1_048_576, 200)]
 [Benchmark("library/hashing", "xxh128", 256, 100_000)]
 [Benchmark("library/hashing", "xxh128", 16, 100_000)]
+[Benchmark("library/hashing", "xxh3seeded", 256, 100_000)]
+[Benchmark("library/hashing", "xxh3seeded", 1024, 100_000)]
+[Benchmark("library/hashing", "xxh128seeded", 256, 100_000)]
+[Benchmark("library/hashing", "xxh128seeded", 1024, 100_000)]
+[Benchmark("library/hashing", "xxh3parts", 1_048_576, 20)]
 static class LibraryHashing {
     public static Func<string> Setup(string name, int size, int rounds) {
         var input = Sample(size);
         return () => Run(name, input, rounds);
     }
 
-    static readonly string[] Names = ["crc32", "crc32c", "crc64", "crc64nvme", "adler32", "xxh32", "xxh64", "xxh3", "xxh128"];
+    static readonly string[] Names = ["crc32", "crc32c", "crc64", "crc64nvme", "adler32", "xxh32", "xxh64", "xxh3", "xxh128", "xxh3seeded", "xxh128seeded", "xxh3parts"];
 
     static ulong Once(int hash, byte[] bytes) =>
         hash switch {
@@ -43,8 +48,20 @@ static class LibraryHashing {
             5 => XxHash32.HashToUInt32(bytes),
             6 => XxHash64.HashToUInt64(bytes),
             7 => XxHash3.HashToUInt64(bytes),
-            _ => (ulong)XxHash128.HashToUInt128(bytes),
+            8 => (ulong)XxHash128.HashToUInt128(bytes),
+            9 => XxHash3.HashToUInt64(bytes, 7),
+            10 => (ulong)XxHash128.HashToUInt128(bytes, 7),
+            _ => InParts(bytes),
         };
+
+    static ulong InParts(byte[] bytes) {
+        var hash = new XxHash3();
+        for (var at = 0; at < bytes.Length; at += 300) {
+            hash.Append(bytes.AsSpan(at, Math.Min(300, bytes.Length - at)));
+        }
+
+        return hash.GetCurrentHashAsUInt64();
+    }
 
     static string Run(string name, byte[] input, int rounds) {
         checked {

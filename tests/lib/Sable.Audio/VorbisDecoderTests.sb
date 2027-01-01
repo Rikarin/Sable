@@ -1362,3 +1362,117 @@ fn aMissingPageOfAFileIsNoticed() throws(AudioError) {
     chain.append(contentsOf: bytes)
     expectThrows(AudioError.Corrupt("Ogg page 4 where page 3 of the stream should be")) { _ = try OggVorbisFile(parsing: chain) }
 }
+
+// A comment of Latin-1 among those of UTF-8, and a vendor: U+FFFD in place of
+// what is wrong, and every comment there.
+@test
+fn aCommentNotUtf8IsReadAndThoseAfterItKept() throws(AudioError) {
+    let setup = Setup()
+    for (vendor, comments, want) in [("test", ["A=1", "B=?", "C=3"], ["A=1", "B=\u{FFFD}", "C=3"]), ("te?t", ["A=1", "C=3"], ["A=1", "C=3"])] {
+        // The question mark is the byte that is wrong: an e with an acute
+        // accent.
+        let bytes = commentHeader(vendor, comments).map { $0 == 0x3F ? 0xE9 : $0 }.toArray()
+        let decoder = try VorbisDecoder(identification: identification(setup), comments: bytes, setup: setupHeader(setup))
+        assertEqual(decoder.vendor, vendor == "test" ? "test" : "te\u{FFFD}t")
+        assertEqual(decoder.comments, want)
+    }
+}
+
+// A tone of its own in each channel, by Vorbis's order; the file has them in a
+// WAV's.
+@test(arguments: [
+    (1, [0]),
+    (2, [0, 1]),
+    (3, [0, 2, 1]),
+    (4, [0, 1, 2, 3]),
+    (5, [0, 2, 1, 3, 4]),
+    // Left, right, center, LFE, back left, back right.
+    (6, [0, 2, 1, 5, 3, 4]),
+    (7, [0, 2, 1, 6, 5, 3, 4]),
+    (8, [0, 2, 1, 7, 5, 6, 3, 4]),
+    (9, [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+])
+fn aFilesChannelsAreInAWavsOrder(_ channels: Int, _ order: Int[]) throws(AudioError) {
+    var setup = shortSetup()
+    setup.channels = channels
+    var all: Block[] = []
+    for _ in 0..<4 {
+        var residues: Int[][] = []
+        for c in 0..<channels {
+            var tone = Int[](repeating: 0, count: 32)
+            tone[2 + 3 * c] = 1
+            residues.append(tone)
+        }
+
+        all.append(Block(long: false, previousLong: true, nextLong: true, floors: (Int, Int)?[](repeating: (255, 255), count: channels), residue: residues))
+    }
+
+    let packets = all.map { audioPacket(setup, $0) }.toArray()
+    let direct = try directly(setup, packets)
+    let buffer = try OggVorbisFile(parsing: oggStream(setup, packets, perPage: [4], granules: [96], serial: 7)).decode()
+    assertEqual(buffer.frameCount, 96)
+    expect(direct[0..<channels].contains { $0 != 0 })
+    var want: F32[] = []
+    for frame in 0..<96 {
+        for c in order {
+            want.append(direct[frame * channels + c])
+        }
+    }
+
+    expect(buffer.samples == want)
+}
+
+// What is left of a file, read in blocks of so many frames; `most` at most.
+fn readAll<R: AudioReader>(_ reader: inout R, by frames: Int, most: Int = Int.max) throws(AudioError) -> F32[] {
+    var all: F32[] = []
+    var block = F32[](repeating: 9, count: frames * reader.channels)
+    while all.count < most {
+        let before = reader.position
+        let got = try reader.read(into: &block[0..<block.count])
+        assertEqual(reader.position, before + got)
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: block[0..<got * reader.channels])
+    }
+
+    return all
+}
+
+@test
+fn aFileReadInBlocksIsTheFileDecoded() throws(AudioError) {
+    // Short and long blocks, a packet that is not audio among them, a first
+    // page whose beginning is cut and a last whose end is; then a second
+    // stream.
+    let setup = shortSetup()
+    let shapes = [(false, true, true), (true, false, true), (true, true, true), (true, true, false), (false, true, true), (false, true, true), (true, false, false), (false, true, true)]
+    var packets = blocks(setup, shapes).map { audioPacket(setup, $0) }.toArray()
+    packets.insert([0x01], at: 3)
+    let frames = try directly(setup, packets).count / 2
+    let first = try directly(setup, U8[][](packets[0..<5])).count / 2
+    var bytes = oggStream(setup, packets, perPage: [5, 4], granules: [first - 20, frames - 20 - 11], serial: 1)
+    bytes.append(contentsOf: oggStream(setup, packets, perPage: [9], granules: [frames], serial: 2))
+    let file = try OggVorbisFile(parsing: bytes)
+    let whole = try file.decode().samples
+    let count = whole.count / 2
+    assertEqual(count, 2 * frames - 31)
+    for size in [1, 33, 1000] {
+        var reader = try file.reader()
+        expect(reader.sampleRate == 44100 && reader.channels == 2)
+        expect(try readAll(&reader, by: size) == whole)
+    }
+
+    var reader = try file.reader()
+    for at in (0..<count).reversed() {
+        try reader.seek(toFrame: at)
+        assertEqual(reader.position, at)
+        expect(try readAll(&reader, by: 50, most: 200) == whole[at * 2..<(at * 2 + 200).min(other: whole.count)])
+    }
+
+    for past in [count, count + 1, Int.max] {
+        try reader.seek(toFrame: past)
+        assertEqual(reader.position, count)
+        expect(try readAll(&reader, by: 10).isEmpty)
+    }
+}

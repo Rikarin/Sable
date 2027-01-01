@@ -2,11 +2,13 @@ module Sable.Crypto.X509
 
 import Sable.Crypto
 import Sable.Serialize.Asn1
+import Sable.Text
 import Sable.Time
 
 /// Why a responder gives no answer (OCSP's response status, RFC 6960
-/// §4.2.1). It is not signed, and anyone on the way may have sent it: it
-/// says that nothing is known, and no more.
+/// §4.2.1): `CertificateError.ResponderRefused` has it where a refusal is
+/// read. It is not signed, and anyone on the way may have sent it: it says
+/// that nothing is known, and no more.
 ///
 /// ```sable
 /// assert(OcspRefusal.TryLater.der == [0x30, 0x03, 0x0A, 0x01, 0x03])
@@ -34,10 +36,32 @@ public enum OcspRefusal: Int {
     /// do {
     ///     _ = try OcspResponse.parse(der: OcspRefusal.TryLater.der)
     /// } catch {
-    ///     assert(error == .RevocationUnknown(reason: "the OCSP responder refused (status 3)"))
+    ///     // Worth another try, as an `InternalError` is, and the others are not.
+    ///     assert(error == .ResponderRefused(.TryLater))
     /// }
     /// ```
     public var der: U8[] => [0x30, 0x03, 0x0A, 0x01, (self as Int) unchecked as U8]
+
+    /// The refusal of a response's status; 0 is none, and 4 and what is after
+    /// 6 are nothing.
+    static fn of(_ status: Int) -> OcspRefusal? {
+        return match status {
+            case 1 => .MalformedRequest
+            case 2 => .InternalError
+            case 3 => .TryLater
+            case 5 => .SignatureRequired
+            case 6 => .Unauthorized
+            case _ => none
+        }
+    }
+
+    var description: String => match self {
+        case .MalformedRequest  => "malformed request"
+        case .InternalError     => "internal error"
+        case .TryLater          => "try later"
+        case .SignatureRequired => "signature required"
+        case .Unauthorized      => "unauthorized"
+    }
 }
 
 /// Whose key a responder says it signed with.
@@ -77,7 +101,7 @@ public union OcspResponderId: Sendable {
 /// let answer = try! response.check(root, issuer: root, nonce: request.nonce)
 /// assert(answer.status == .Good)
 /// ```
-public struct OcspResponse: Sendable {
+public struct OcspResponse: Hashable, Debug, Sendable {
     /// How far a responder's clock may be before the asker's.
     static let clockSkew: Int = 300
 
@@ -104,22 +128,18 @@ public struct OcspResponse: Sendable {
     /// the authority itself.
     public let certificates: Certificate[]
 
-    /// The response in DER, an OCSPResponse: HTTP's
-    /// `application/ocsp-response`.
-    public let der: U8[]
-
-    let signed: U8[]
-    let signatureAlgorithm: SignatureAlgorithm
-    let signature: U8[]
+    // The DER, and where in it the signed part and the signature are.
+    let envelope: SignedDer
     let unknownExtension: ObjectIdentifier?
 
     /// A responder's answer in DER. One that is a refusal is a
-    /// `RevocationUnknown` error.
+    /// `ResponderRefused` error, which has it.
     public static fn parse(der encoded: U8[:]) throws(CertificateError) -> OcspResponse {
+        let der = encoded.toArray()
         var status = 0
-        var basic: U8[] = []
+        var basic = 0..<0
         do {
-            var reader = AsnReader(encoded, rules: .Der)
+            var reader = AsnReader(der, rules: .Der)
             var outer = try reader.readSequence()
             try reader.finish()
             status = try outer.readEnumerated()
@@ -132,7 +152,8 @@ public struct OcspResponse: Sendable {
                     throw AsnError.Malformed(at: 0, reason: "a response of another kind: \(type)")
                 }
 
-                basic = (try typed.readOctetString()).toArray()
+                let count = try typed.readOctetString().count
+                basic = typed.position - count..<typed.position
                 try typed.finish()
                 try outer.finish()
             }
@@ -141,28 +162,27 @@ public struct OcspResponse: Sendable {
         }
 
         if status != 0 {
-            throw .RevocationUnknown(reason: "the OCSP responder refused (status \(status))")
+            guard let refusal = OcspRefusal.of(status) else {
+                throw .Malformed(reason: "not an OCSP response: a status of \(status)")
+            }
+
+            throw .ResponderRefused(refusal)
         }
 
         do {
-            return try OcspResponse(encoded, basic)
+            return try OcspResponse(der, basic)
         } catch {
             throw .Malformed(reason: "not an OCSP response: \(error.description())")
         }
     }
 
-    init(_ encoded: U8[:], _ basic: U8[:]) throws(AsnError) {
-        var reader = AsnReader(basic, rules: .Der)
+    /// The response of the DER, whose BasicOCSPResponse is there.
+    init(_ der: U8[], _ basic: Range<Int>) throws(AsnError) {
+        var reader = AsnReader(der[basic], rules: .Der)
         var outer = try reader.readSequence()
         try reader.finish()
-        let signed = try outer.peekEncoded()
-        var data = try outer.readSequence()
-        signatureAlgorithm = try SignatureAlgorithm(reading: &outer)
-        let bits = try outer.readBitString()
-        if bits.unusedBits != 0 {
-            throw .Malformed(at: outer.position, reason: "a signature that is not whole bytes")
-        }
-
+        var (signed, data) = try SignedDer.read(der, at: basic.lowerBound, &outer)
+        envelope = signed
         var certificates: Certificate[] = []
         if outer.isNext(.context(0)) {
             var tagged = try outer.readExplicit(.context(0))
@@ -223,10 +243,11 @@ public struct OcspResponse: Sendable {
         self.nonce = nonce
         unknownExtension = unknown
         self.certificates = certificates
-        self.signed = signed.toArray()
-        signature = bits.bytes.toArray()
-        der = encoded.toArray()
     }
+
+    /// The response in DER, an OCSPResponse: HTTP's
+    /// `application/ocsp-response`.
+    public var der: U8[] => envelope.der
 
     /// Whether it says something of the certificate, of the issuer.
     public fn covers(_ certificate: Certificate, issuer: Certificate) -> Bool {
@@ -333,7 +354,26 @@ public struct OcspResponse: Sendable {
             return false
         }
 
-        return signatureAlgorithm.isValid(signature, for: signed, key: key)
+        return envelope.isSigned(by: key)
+    }
+
+    /// Whether the two are the same bytes.
+    public operator == (lhs: OcspResponse, rhs: OcspResponse) -> Bool {
+        return lhs.der == rhs.der
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.write(der)
+    }
+
+    /// Who signed it, when, and of how many certificates it is.
+    public fn debugDescription() -> String {
+        let by = match responder {
+            case .Name(let name)    => "\(name)"
+            case .KeyHash(let hash) => "the key " + Hex.encode(hash)
+        }
+
+        return "OcspResponse(by \(by), \(producedAt), \(counted(answers.count, "answer")))"
     }
 
     /// An answer, signed: a responder's side. `signer` is the certificates'

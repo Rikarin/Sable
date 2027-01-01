@@ -299,3 +299,61 @@ fn aPatternThatCannotBeReadSaysWhatIsWrong(_ pattern: String, _ message: String,
     expectThrows(saying: message) { _ = try InMemoryFileSystem().watch(pattern) }
     expectThrows(saying: message) { _ = try DiskFileSystem().watch(pattern) }
 }
+
+let nameCharacters: Gen<Char> = .element(of: ['*', '?', '[', ']', '{', '}', ',', '\\', '!', '^', '-', 'a', 'B', '.', ' ', 'é', '€', '😀'] as Char[])
+
+// Whatever a name has in it, its escape matches it and nothing near it
+// (#4870).
+@test
+fn anEscapedNameMatchesItselfAlone() {
+    forAll(Gen.string(of: nameCharacters, count: 1...12)) { name in
+        let path = FilePath(name, style: .Posix)
+        let glob = try! Glob(Glob.escape(name))
+        expect(glob.matches(path), name)
+        expect(!glob.matches(FilePath("\(name)a", style: .Posix)) || name == "." || name == "..", name)
+        expect(try! Glob("{x,\(Glob.escape(name))}").matches(path), name)
+    }
+
+    expect(Glob.escape("a/b.c") == "a/b.c")
+}
+
+@test
+fn globsWrittenTheSameAreEqual() throws {
+    let glob = try Glob("*.{sb,c}")
+    let same = try Glob("*.{sb,c}")
+    expect(glob == same && glob.hashValue == same.hashValue)
+    expect(try glob != Glob("*.sb"))
+    expect(try glob != Glob("*.{sb,c}", caseSensitive: false))
+    expect(try glob != Glob("*.{sb,c}", matchesHidden: false))
+    expect("\(glob)" == "*.{sb,c}" && glob.caseSensitive && glob.matchesHidden)
+}
+
+// A name is matched as its bytes lie, a character as many as it is (#4888).
+@test
+fn aCharacterIsOneHoweverManyBytesItHas() throws {
+    try check("?", ["a", "é", "€", "😀"], ["", "ab", "éa", "a/b"])
+    try check("[à-ü]€*", ["é€", "ü€😀"], ["e€", "é", "é€/a"])
+    try check("*😀?", ["😀a", "é😀€", "😀😀😀"], ["😀", "a😀"])
+    expect(try Glob("É?", caseSensitive: false).matches("é€"))
+
+    // What is no text is matched as it is shown.
+    let broken = FilePath(bytes: [0x61, 0x2F, 0xFF, 0x62], style: .Posix)
+    expect(try Glob("a/?b").matches(broken) && Glob("a/\u{FFFD}b").matches(broken))
+    expect(try !Glob("a/b").matches(broken))
+}
+
+// However many parts a path has, a match allocates no more (#4888).
+@test
+fn aMatchAllocatesTheSameForEveryPath() throws {
+    let glob = try Glob("**/*.sb")
+    fn allocations(_ path: FilePath) -> Int {
+        _ = glob.matches(path)
+        let before = Runtime.allocationCount()
+        let matched = glob.matches(path)
+        let made = Runtime.allocationCount() - before
+        expect(matched)
+        return made
+    }
+
+    expect(allocations(FilePath("a/b/c/d/e/f/g/h/i/j.sb")) == allocations(FilePath("a.sb")))
+}

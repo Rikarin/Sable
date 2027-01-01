@@ -101,6 +101,14 @@ extension FunctionEmitter {
                 let indices = given(1)
                 trapIf(any(builder.compare(.UnsignedGreaterOrEqual, indices, everyLane(indices, first!.count))), "SIMD lane index out of range")
                 let type = LlvmEmitter.llvmType(builtin.type)
+                // LLVM 23 makes a 'tbl' of such a chain of bytes on ARM, and
+                // where the table and the indices are not of one size it may
+                // read the table from another register, or not end well.
+                if type.element == .i8 && builder.type(of: indices).element == .i8 && hasTable(first!.count, type.count) {
+                    define(builtin, lookup(vector, indices))
+                    return
+                }
+
                 var built = builder.poison(type)
                 for i in 0..<type.count {
                     let index = builder.lane(indices, at: i)
@@ -336,6 +344,13 @@ extension FunctionEmitter {
         return builder.shuffle(vector, builder.zero(type), mask)
     }
 
+    /// Whether ARM's 'tbl' looks up so many bytes in a table of so many.
+    fn hasTable(_ tableCount: Int, _ count: Int) -> Bool {
+        let tableFits = tableCount <= 16 || tableCount == 32 || tableCount == 64
+        let resultFits = count <= 16 || count == 32 || count == 64
+        return emitter.arch == "arm64" && tableFits && resultFits
+    }
+
     /// Each byte replaced by the table's entry it numbers, or zero where the
     /// table has none: NEON's tbl of up to four registers; on x86-64, in a
     /// function that has SSSE3, its pshufb ('shuffleLookup'); and elsewhere
@@ -349,9 +364,7 @@ extension FunctionEmitter {
         let type = builder.type(of: indices)
         let count = type.count
         let tableCount = builder.type(of: entries).count
-        let tableFits = tableCount <= 16 || tableCount == 32 || tableCount == 64
-        let resultFits = count <= 16 || count == 32 || count == 64
-        if emitter.arch == "arm64" && tableFits && resultFits {
+        if hasTable(tableCount, count) {
             if count < 16 {
                 // Fewer indices than a register's: looked up as 16, the
                 // lanes past them dropped.

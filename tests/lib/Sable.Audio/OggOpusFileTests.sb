@@ -328,3 +328,88 @@ fn aMissingPageIsNoticed() throws(AudioError) {
     twice.append(contentsOf: page([0xFC], segments: [1], type: 0, granule: 4800, serial: 0x1234, sequence: 4))
     expectThrows(AudioError.Corrupt("Ogg page 4 where page 5 of the stream should be")) { _ = try OggOpusFile(parsing: twice) }
 }
+
+// A stream recorded from a broadcast begins at any position.
+@test
+fn theEndIsCutRelativeToWhereThePositionsBegin() throws(AudioError) {
+    let packets = excerptPackets("celt")
+    let all = decodedDirectly(packets)
+    let frames = all.count / 2
+    let firstPage = decodedDirectly(U8[][](packets[0..<5])).count / 2
+
+    fn written(from start: Int, end: Int) -> U8[] {
+        var writer = OggWriter()
+        writer.write([head()], granule: 0, first: true)
+        writer.write([tags()], granule: 0)
+        writer.write(U8[][](packets[0..<5]), granule: start + firstPage)
+        writer.write(U8[][](packets[5..<packets.count]), granule: start + end, last: true)
+        return writer.bytes
+    }
+
+    for start in [0, 1, 60 * 48000, Int.max - frames] {
+        let buffer = try OggOpusFile(parsing: written(from: start, end: frames - 500)).decode()
+        expect(buffer.samples == all[2 * 312..<2 * (frames - 500)])
+    }
+
+    // One page alone says where it ends, and no more: it is whole.
+    let one = try OggOpusFile(parsing: file(packets, end: 60 * 48000)).decode()
+    assertEqual(one.frameCount, frames - 312)
+    // The last position before the first: nothing is left.
+    assertEqual(try OggOpusFile(parsing: written(from: 48000, end: -48000)).decode().frameCount, 0)
+}
+
+// What is left of a file, read in blocks of so many frames; `most` at most.
+fn readAll<R: AudioReader>(_ reader: inout R, by frames: Int, most: Int = Int.max) throws(AudioError) -> F32[] {
+    var all: F32[] = []
+    var block = F32[](repeating: 9, count: frames * reader.channels)
+    while all.count < most {
+        let before = reader.position
+        let got = try reader.read(into: &block[0..<block.count])
+        assertEqual(reader.position, before + got)
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: block[0..<got * reader.channels])
+    }
+
+    return all
+}
+
+@test(arguments: [("celt", 2), ("silk-nb", 1), ("hybrid", 2)])
+fn aFileReadInBlocksIsTheFileDecoded(_ name: String, _ channels: Int) throws(AudioError) {
+    let packets = excerptPackets(name)
+    let frames = decodedDirectly(packets, channels: channels).count / channels
+    // A pre-skip of more than a packet, a gain, and an end within one.
+    let file = try OggOpusFile(parsing: file(packets, head: head(channels: channels, preSkip: 3500, gain: 300), end: frames - 700, perPage: 9))
+    let whole = try file.decode().samples
+    assertEqual(whole.count, (frames - 700 - 3500) * channels)
+    for size in [1, 960, 7777] {
+        var reader = try file.reader()
+        expect(reader.sampleRate == 48000 && reader.channels == channels)
+        expect(try readAll(&reader, by: size) == whole)
+    }
+
+    let power = whole.reduce(0.0) { $0 + F64($1) * F64($1) } / F64(whole.count)
+    var reader = try file.reader()
+    let count = whole.count / channels
+    for at in [count - 1, 0, 100, 339, count / 2, count / 3 + 7, count - 5000] {
+        try reader.seek(toFrame: at)
+        assertEqual(reader.position, at)
+        let got = try readAll(&reader, by: 1000)
+        assertEqual(got.count, whole.count - at * channels)
+        // Exactly where the half second before reaches the file's start; else to a
+        // hundredth of how loud the file is.
+        var error = 0.0
+        for i in 0..<got.count {
+            let off = F64(got[i]) - F64(whole[at * channels + i])
+            error += off * off
+        }
+
+        expect(at + 3500 <= 24_000 ? error == 0 : error <= F64(got.count) * power * 0.0001)
+    }
+
+    try reader.seek(toFrame: .max)
+    assertEqual(reader.position, count)
+    expect(try readAll(&reader, by: 10).isEmpty)
+}

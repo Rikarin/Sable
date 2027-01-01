@@ -634,6 +634,7 @@ final class Http3ServerConnection: ServerConnection {
         bodyState.declared = declared
         let source = Http3RequestStream(reader, stream, self)
         source.declared = tunnel ? none : declared
+        source.isTunnel = tunnel
         let body = RequestBodyReader(HttpBody(stream: source, length: declared), bodyState, tunnel ? none : timer, id: stream.id)
         let outer = HttpBody(stream: body, length: declared, contentType: request.headers["content-type"])
         body.outer = outer
@@ -1091,6 +1092,10 @@ final class Http3RequestStream: AsyncReader {
     var inData: Bool = false
     weak var trailersTo: HttpBody? = none
 
+    /// Whether it is a tunnel's bytes, among which only DATA and the frames
+    /// of extensions may come (RFC 9114 §4.4).
+    var isTunnel: Bool = false
+
     init(_ reader: Http3FrameReader, _ stream: QuicStream, _ connection: Http3ServerConnection) {
         self.reader = reader
         self.stream = stream
@@ -1138,7 +1143,15 @@ final class Http3RequestStream: AsyncReader {
             throw fail()
         }
 
-        throw fail()
+        // Ended, and not reset: the frame is cut off.
+        throw await broke(.frameError, "a DATA frame is cut short")
+    }
+
+    /// The connection ended for a fault of the client's that is of more than
+    /// the request, and the error for the body's reader.
+    fn broke(_ code: Http3ErrorCode, _ why: String) async -> IoError {
+        await connection.end(code, why)
+        return fail()
     }
 
     /// Up to as many bytes as the slice has of the DATA frame being read,
@@ -1157,15 +1170,24 @@ final class Http3RequestStream: AsyncReader {
             throw fail()
         }
 
-        throw fail()
+        throw await broke(.frameError, "a DATA frame is cut short")
+    }
+
+    /// A trailer section that QPACK cannot read, which is the connection's
+    /// fault (RFC 9204 §6), or one too long, which is the request's.
+    fn undecoded(_ error: HttpError) async -> IoError {
+        if case .Http3(let code, _) = error, code == .excessiveLoad {
+            return fault(.excessiveLoad)
+        }
+
+        return await broke(.qpackDecompressionFailed, "a trailer section QPACK cannot read")
     }
 
     /// Throws for a frame of the type where it may not be on a request's
     /// stream, which ends the connection (RFC 9114 §4.1, §7.2).
     fn checkFrame(_ type: Int) async throws(IoError) {
         if !Http3Frame.isAllowedOnRequest(type) || type == Http3Frame.pushPromise {
-            await connection.end(.frameUnexpected, "frame \(type) on a request's stream")
-            throw fail()
+            throw await broke(.frameUnexpected, "frame \(type) on a request's stream")
         }
     }
 
@@ -1174,8 +1196,7 @@ final class Http3RequestStream: AsyncReader {
     fn endAfterTrailers() async throws {
         while let (type, _) = try await reader.nextHead() {
             if type == Http3Frame.data || type == Http3Frame.headers {
-                await connection.end(.frameUnexpected, "frame \(type) after a request's trailer section")
-                throw fail()
+                throw await broke(.frameUnexpected, "frame \(type) after a request's trailer section")
             }
 
             try await checkFrame(type)
@@ -1212,6 +1233,10 @@ final class Http3RequestStream: AsyncReader {
                 }
 
                 if type == Http3Frame.headers {
+                    if isTunnel {
+                        throw await broke(.frameUnexpected, "a header section in a tunnel")
+                    }
+
                     // Refused by its length, as the head is: no more than
                     // that is gathered.
                     if length > reader.maxFrameSize {
@@ -1222,14 +1247,14 @@ final class Http3RequestStream: AsyncReader {
                     while section.count < length {
                         let part = try await reader.readPayload(upTo: length - section.count)
                         if part.isEmpty {
-                            throw .UnexpectedEof
+                            throw HttpError.Http3(.frameError, "a frame is cut short")
                         }
 
                         section.append(contentsOf: part)
                     }
 
                     var decoder = QpackDecoder(maxFieldSectionSize: reader.maxFrameSize)
-                    let fields = try decoder.decode(section)
+                    let fields = try decoder.decode(section) catch { throw await undecoded(error) }
                     if !fields.areTrailers() {
                         throw fault(.messageError)
                     }
@@ -1242,6 +1267,10 @@ final class Http3RequestStream: AsyncReader {
                 try await checkFrame(type)
             }
         } catch {
+            if case .Http3(let code, let why)? = error as? HttpError, code == .frameError {
+                throw await broke(code, why)
+            }
+
             throw fail()
         }
 

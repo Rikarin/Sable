@@ -1050,3 +1050,335 @@ fn limbsOfEveryValueAreDividedByOneAndByMore() {
         }
     }
 }
+
+// A square is made by loops of its own, and a product of two numbers that are
+// not the same array by the product's: the two at the sizes around each
+// threshold of either, and where Toom-3's parts are at Karatsuba's.
+@test(arguments: [1, 2, 3, 7, 16, 47, 48, 54, 55, 56, 57, 58, 80, 110, 111, 112, 113, 165, 168, 200, 248, 249, 250, 251, 252, 500, 747, 750, 753, 1000])
+fn aSquareIsTheNumberTimesAnEqualOne(_ limbs: Int) {
+    var generator = SeededRandomNumberGenerator(seed: 4792)
+    for round in 0..<4 {
+        // 'randomBig' has one limb more than it is asked for.
+        let x = round == 0 ? (BigInt(1) << (limbs * 64)) - BigInt(1) : randomBig(limbs - 1, &generator)
+        let same = BigInt(bytes: x.toBytes())
+        let square = x * x
+        expect(square == x * same)
+        expect(square == productByLimbs(x, same))
+        expect(-x * -x == square && x.pow(2) == square)
+    }
+}
+
+@test
+fn aPowerIsItsProduct() {
+    var generator = SeededRandomNumberGenerator(seed: 4793)
+    for bits in [3, 64, 200] {
+        let x = BigInt(0) - randomBits(bits, &generator)
+        var product = BigInt(1)
+        for exponent in 0..<70 {
+            expect(x.pow(exponent) == product)
+            product = product * x
+        }
+    }
+}
+
+/// base^exponent modulo m, by nothing but products and remainders.
+fn powModByRemainders(_ base: BigInt, _ exponent: BigInt, _ m: BigInt) -> BigInt {
+    var result = BigInt(1) % m
+    var bit = exponent.bitLength - 1
+    while bit >= 0 {
+        result = result * result % m
+        if !((exponent >> bit) & BigInt(1)).isZero {
+            result = result * base % m
+        }
+
+        bit = bit - 1
+    }
+
+    return result < .zero ? result + m : result
+}
+
+@test(arguments: [1, 2, 63, 64, 65, 128, 129, 200, 512, 1024, 3100])
+fn powModIsTheRemainderOfEachProduct(_ bits: Int) {
+    var generator = SeededRandomNumberGenerator(seed: 4716)
+    for round in 0..<8 {
+        // An odd modulus is reduced by Montgomery's way, an even one divided.
+        let m = round < 4 ? randomBits(bits, &generator) | BigInt(1) : randomBits(bits, &generator)
+        let base = round % 2 == 0 ? randomBits(bits + 70, &generator) : -randomBits(bits, &generator)
+        for exponentBits in [1, 5, 24, 25, 60, 81, 241] {
+            let exponent = randomBits(exponentBits, &generator)
+            expect(base.powMod(exponent, m) == powModByRemainders(base, exponent, m))
+        }
+    }
+}
+
+// Window sizes change with the exponent's length, and a run of zeros or of
+// ones in it is where a window ends.
+@test
+fn powModTakesExponentsOfEveryShape() {
+    var generator = SeededRandomNumberGenerator(seed: 4717)
+    let odd = randomBits(192, &generator) | BigInt(1)
+    for m in [odd, odd + BigInt(1)] {
+        let base = randomBits(190, &generator)
+        for bits in [23, 24, 25, 79, 80, 81, 82, 239, 240, 241, 242, 1023, 1024, 1025, 1026] {
+            let top = BigInt(1) << (bits - 1)
+            for exponent in [top, top + BigInt(1), (top << 1) - BigInt(1), randomBits(bits, &generator)] {
+                expect(base.powMod(exponent, m) == powModByRemainders(base, exponent, m))
+            }
+        }
+    }
+}
+
+// Past 240 limbs a division is the recursive one, and past 300 an odd modulus
+// is divided by too.
+@test(arguments: [239, 240, 241, 263, 299, 300, 301])
+fn powModByALongModulusIsTheRemainderOfEachProduct(_ limbs: Int) {
+    var generator = SeededRandomNumberGenerator(seed: 4718)
+    let odd = randomBits(limbs * 64 - 7, &generator) | BigInt(1)
+    for m in [odd, odd - BigInt(1), (BigInt(1) << (limbs * 64)) - BigInt(1), BigInt(1) << (limbs * 64 - 1)] {
+        for base in [randomBits(limbs * 64 - 9, &generator), m - BigInt(1)] {
+            let exponent = BigInt(0b1011001)
+            expect(base.powMod(exponent, m) == powModByRemainders(base, exponent, m))
+        }
+    }
+}
+
+@test
+fn powModAllocatesAsOftenForALongExponentAsForAShortOne() {
+    var generator = SeededRandomNumberGenerator(seed: 4719)
+    for bits in [256, 1024] {
+        let odd = randomBits(bits, &generator) | BigInt(1)
+        for m in [odd, odd - BigInt(1)] {
+            let base = m - BigInt(5)
+            let short = randomBits(70, &generator)
+            let long = randomBits(bits, &generator)
+            let few = allocations(during: { _ = base.powMod(short, m) })
+            expect(few < 10)
+            expect(allocations(during: { _ = base.powMod(long, m) }) == few)
+        }
+    }
+
+    let exponent = randomBits(1000, &generator)
+    assertNoAllocations({ _ = BigInt(12345).powMod(exponent, BigInt(1000003)) })
+}
+
+// A value an I64 holds is not made an array to meet a larger one: the sum, the
+// product or the bits are all that is allocated.
+@test
+fn aSmallAndALargeOperandAllocateTheirResultAlone() {
+    let large = BigInt(7) << 250 | BigInt(12345)
+    let negative = -large
+    let other = BigInt(5) << 240 | BigInt(99)
+    let two = BigInt(2)
+    let few = BigInt(-7)
+    for make in [{ () in large + two }, { () in two + large }, { () in large - two }, { () in two - large }, { () in large * few }, { () in few * large }, { () in large & other }, { () in negative & other }, { () in negative | other }, { () in large ^ negative }, { () in large / few }, { () in large % other }] {
+        var made = BigInt.zero
+        expect(allocations(during: { made = make() }) <= 2)
+        expect(!made.isZero)
+    }
+
+    expect(allocations(during: { _ = large + two }) == 1)
+    expect(allocations(during: { _ = large * few }) == 1)
+    expect(allocations(during: { _ = large & other }) == 1)
+    expect(allocations(during: { _ = negative & other }) == 1)
+    assertNoAllocations({
+        _ = large % few
+        _ = two % large
+        _ = two / large
+        _ = large < two
+        _ = two > negative
+        _ = negative.bitLength
+    })
+}
+
+// At the ends of an I64 and of a limb, where a value goes from one form to the
+// other: against I128, which has room for all of them.
+@test
+fn smallAndLargeOperandsMeetAtTheEndsOfAnI64() {
+    let edges: I128[] = [0, 1, -1, 2, -2, 7, -7, 9223372036854775807, -9223372036854775807, -9223372036854775808, 9223372036854775808, -9223372036854775809, 18446744073709551615, 18446744073709551616, -18446744073709551615, -18446744073709551616, 36893488147419103231]
+    for a in edges {
+        let x = BigInt(a)
+        expect(I128.exactly(x) == a && x.bitLength == 128 - (a < 0 ? ~a : a).leadingZeroCount)
+        for b in edges {
+            let y = BigInt(b)
+            expect(x + y == BigInt(a + b) && x - y == BigInt(a - b))
+            expect((x < y) == (a < b) && (x == y) == (a == b))
+            expect((x & y) == BigInt(a & b) && (x | y) == BigInt(a | b) && (x ^ y) == BigInt(a ^ b))
+            if let product = a.checkedMul(b) {
+                expect(x * y == BigInt(product))
+            }
+
+            if b != 0 {
+                let (quotient, remainder) = x.divRem(y)
+                expect(quotient == BigInt(a / b) && remainder == BigInt(a % b))
+                expect(x / y == quotient && x % y == remainder)
+            }
+        }
+    }
+}
+
+// A limb takes a chunk of digits, and up to 20 chunks are one leaf: around
+// each size where there is one chunk, one leaf or one step of joining more.
+@test(arguments: [(10, 19), (3, 40), (36, 12), (7, 22), (16, 16), (2, 64), (8, 21), (32, 12)])
+fn textOfEveryLengthIsReadAsItsDigitsSay(_ radix: Int, _ width: Int) {
+    var generator = SeededRandomNumberGenerator(seed: 4715)
+    for chunks in [1, 2, 3, 19, 20, 21, 22, 40, 41, 43, 80, 81, 160, 161] {
+        for extra in [-1, 0, 1, width / 2] {
+            let digits = randomDigits(chunks * width + extra, radix, &generator)
+            let text = textOf(digits)
+            let value = valueOf(digits, radix)
+            expect(try! BigInt.parse(text, radix: radix) == value)
+            // With separators between its digits, and zeros before them.
+            let long = "-00" + text
+            expect(try! BigInt.parse(long, radix: radix) == -value)
+            let separated = textOf(digits[0..<1]) + "_" + textOf(digits[1...])
+            expect(try! BigInt.parse(separated + "_0", radix: radix, styles: .Any) == value * BigInt(radix))
+            expect(try! BigInt.parse("\(value:,)", radix: 10, styles: .Any) == value)
+        }
+    }
+}
+
+@test
+fn readingTextAllocatesItsResultAlone() {
+    let short = "-922337203685477580"
+    let middle = "123456789012345678901234567890"
+    let long = "1234567890".repeated(38)
+    let hex = "fedcba98".repeated(60)
+    assertNoAllocations({ _ = try! BigInt.parse(short) })
+    expect(allocations(during: { _ = try! BigInt.parse(middle) }) == 1)
+    expect(allocations(during: { _ = try! BigInt.parse(long) }) == 1)
+    expect(allocations(during: { _ = try! BigInt.parse(hex, radix: 16) }) == 1)
+    let longest = long.repeated(20)
+    expect(allocations(during: { _ = try! BigInt.parse(longest) }) == 2)
+}
+
+// An Int and the BigInt of its value are laid out by one rule.
+@test(arguments: [",", "*^15,", "015,", "#x", "#012x", "<12", "+", " ", "_x", "#_b", "+#020_X", "é^30,", "06", "o", "#o", "é>3", "1", "?"])
+fn aBigIntIsLaidOutAsAnIntIs(_ text: String) throws {
+    let spec = try FormatSpec.parse(text)
+    for value in [0, 1, -1, 12, 123, 1234, -1234, 999999, 1234567, -1234567, 4294967295, 281474976710655, Int.max, Int.min] {
+        expect(BigInt(value).format(spec) == value.format(spec), "\(value) as '\(text)'")
+    }
+
+    // And where no Int goes, as a U128.
+    for value in [18446744073709551616 as U128, 999999999999999999999, 340282366920938463463374607431768211455] {
+        expect(BigInt(value).format(spec) == value.format(spec), "\(value) as '\(text)'")
+    }
+}
+
+@test
+fn aLongNumberIsGroupedInABufferWhateverItsLength() throws {
+    for spec in [",", "+,", "#_x", "015,", "*^20000,", "+"] {
+        let spec = try FormatSpec.parse(spec)
+        let short = BigInt(10).pow(400)
+        let long = -BigInt(10).pow(16000)
+        let few = allocations(during: { _ = short.format(spec) })
+        expect(few <= 3 && allocations(during: { _ = long.format(spec) }) <= 3)
+    }
+
+    let grouped = "\(BigInt(10).pow(3000):,)"
+    expect(grouped == "1" + ",000".repeated(1000))
+}
+
+@test
+fn aFloatIsTheBigIntItsBitsSay() {
+    for (value, digits) in [
+        (0.0, "0"), (-0.0, "0"), (-3.0, "-3"), (9223372036854774784.0, "9223372036854774784"), (9223372036854775808.0, "9223372036854775808"),
+        (-9223372036854775808.0, "-9223372036854775808"), (1e22, "10000000000000000000000"), (-1e30, "-1000000000000000019884624838656"),
+    ] {
+        expect(BigInt.exactly(value)!.toString() == digits && BigInt.truncating(value)!.toString() == digits)
+    }
+
+    for value in [0.5, -2.5, 4503599627370495.5] {
+        expect(BigInt.exactly(value) == none && BigInt.truncating(value) == BigInt(Int.clamping(value)))
+    }
+
+    for value in [F64.nan, .infinity, -F64.infinity] {
+        expect(BigInt.exactly(value) == none && BigInt.truncating(value) == none)
+    }
+
+    var generator = SeededRandomNumberGenerator(seed: 3292)
+    for _ in 0..<2000 {
+        let value = F64.fromBits(generator.next())
+        if value.isFinite {
+            expect(F64.converting(BigInt.truncating(value)!) == value.truncated() || value.truncated() == 0.0)
+        }
+    }
+
+    let half: F16 = -65504
+    let brain: BF16 = .greatestFiniteMagnitude
+    let single: F32 = .greatestFiniteMagnitude
+    expect(BigInt.exactly(half) == BigInt(-65504))
+    expect(BigInt.exactly(brain) == BigInt(255) << 120)
+    expect(BigInt.exactly(single) == (BigInt(1) << 128) - (BigInt(1) << 104))
+}
+
+@test
+fn bitsAreCountedAndThePowerOfTwoFound() {
+    expect(BigInt(0).popCount == 0 && BigInt(255).popCount == 8)
+    expect((BigInt(5) << 300 | BigInt(1)).popCount == 3)
+    for (value, power) in [(BigInt(-9), BigInt(1)), (.zero, .one), (.one, .one), (BigInt(3), BigInt(4)), (BigInt(9223372036854775807), BigInt(1) << 63), (BigInt(1) << 130, BigInt(1) << 130), ((BigInt(1) << 130) + .one, BigInt(1) << 131), (-BigInt(1) << 130, .one)] {
+        expect(value.nextPowerOfTwo() == power)
+        expect(value.isPowerOfTwo == (value == power))
+    }
+
+    expectPanic { _ = BigInt(-1).popCount }
+    expectPanic { _ = (-BigInt(1) << 200).popCount }
+}
+
+@test
+fn aRandomBigIntIsInItsRangeAndAnyOfItIsDrawn() {
+    var generator = SeededRandomNumberGenerator(seed: 3293)
+    let wide = BigInt(1) << 200
+    var sum = 0.0
+    for _ in 0..<4000 {
+        let value = BigInt.random(in: -wide..<wide, using: &generator)
+        expect(value >= -wide && value < wide)
+        sum += F64.converting(value) / F64.converting(wide)
+    }
+
+    // The mean of 4000, each of deviation 0.577, is within six of its own.
+    expect((sum / 4000.0).abs() < 0.055)
+
+    var counts = Int[](repeating: 0, count: 7)
+    for _ in 0..<7000 {
+        counts[Int.exactly(BigInt.random(in: BigInt(-3)...BigInt(3), using: &generator) + BigInt(3))!] += 1
+    }
+
+    expect(counts.allSatisfy { $0 > 800 && $0 < 1200 })
+    let past = BigInt(1) << 64
+    expect(BigInt.random(in: past...past, using: &generator) == past && BigInt.random(in: past..<past + .one) == past)
+    expect(BigInt.random(in: past...past) == past)
+    expectPanic { _ = BigInt.random(in: past..<past) }
+}
+
+@test
+fn theIntegerFunctionsTakeBigInts() {
+    var product = BigInt(1)
+    for n in 0..<120 {
+        if n > 0 {
+            product = product * BigInt(n)
+        }
+
+        expect(factorial(BigInt(n)) == product)
+    }
+
+    expectPanic { _ = factorial(BigInt(-1)) }
+
+    // Pascal's triangle, and past 2^128.
+    for n in 1..<70 {
+        for k in -1...n + 1 {
+            expect(binomial(BigInt(n), BigInt(k)) == binomial(BigInt(n - 1), BigInt(k - 1)) + binomial(BigInt(n - 1), BigInt(k)))
+        }
+    }
+
+    let (n, k) = (BigInt(300), BigInt(140))
+    expect(binomial(n, k) == factorial(n) / factorial(k) / factorial(n - k))
+    expect(binomial(BigInt(-3), BigInt(1)) == .zero)
+
+    let (big, eight) = (BigInt(1) << 150, BigInt(8))
+    expect(alignUp(big + BigInt(1), to: eight) == big + eight && alignDown(big + BigInt(7), to: eight) == big)
+    expect(alignUp(-big - BigInt(1), to: eight) == -big && alignDown(BigInt(-13), to: eight) == BigInt(-16))
+    expect(alignUp(.zero, to: eight) == .zero && roundToMultiple(-big - BigInt(4), of: eight) == -big - eight)
+    expect(roundToMultiple(big + BigInt(3), of: eight) == big)
+    expectPanic { _ = alignUp(big, to: BigInt(-8)) }
+}

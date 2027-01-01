@@ -71,7 +71,7 @@ fn bytesReadShareTheSegments() {
     try! reader.skip(1)
     let middle = try! reader.readBytes(4)
     expect(middle.toArray() == [2, 3, 4, 5])
-    expect(middle.segmentCount == 3)
+    expect(middle.segments.count == 3)
     expect(reader.unread.toArray() == [6])
 }
 
@@ -125,7 +125,7 @@ fn whatIsReadGoesOnFromTheReadersPlace(_ size: Int) {
     around.append([9])
     let whole = ByteSequence(segments: around)
     let sequence = whole.slice(from: 2, count: bytes.count)
-    expect(sequence.toArray() == bytes && sequence.segmentCount == segments.count)
+    expect(sequence.toArray() == bytes && sequence.segments.count == segments.count)
     expect(whole.slice(from: 1, count: bytes.count + 1).toArray()[1...].toArray() == bytes)
     var reader = ByteSequenceReader(sequence)
     for i in 0..<40 {
@@ -137,7 +137,7 @@ fn whatIsReadGoesOnFromTheReadersPlace(_ size: Int) {
             let run = reader.read(until: 0xFF)!
             var inner = ByteSequenceReader(run)
             expect(try! inner.readVarUInt() == U64(i) * 1000)
-            expect(inner.isAtEnd && inner.unread.isEmpty && inner.unread.segmentCount == 0)
+            expect(inner.isAtEnd && inner.unread.isEmpty && inner.unread.segments.count == 0)
         }
 
         expect(try! reader.readU16() == U16(i))
@@ -149,8 +149,8 @@ fn whatIsReadGoesOnFromTheReadersPlace(_ size: Int) {
 @test
 fn aSearchAndASegmentStayInTheSequence() {
     let bytes = ByteSequence(segments: [[1, 2, 3], [], [4, 5], [6, 7, 1]]).slice(from: 1, count: 6)
-    expect(bytes.segmentCount == 3)
-    expect(bytes.segment(0).toArray() == [2, 3] && bytes.segment(1).toArray() == [4, 5] && bytes.segment(2).toArray() == [6, 7])
+    expect(bytes.segments.count == 3)
+    expect(bytes.segments[0].toArray() == [2, 3] && bytes.segments[1].toArray() == [4, 5] && bytes.segments[2].toArray() == [6, 7])
     expect(bytes.firstIndex(of: 1) == none && bytes.firstIndex(of: 2) == 0 && bytes.firstIndex(of: 7) == 5)
     var reader = ByteSequenceReader(bytes)
     expect(reader.read(until: 1) == none && reader.position == 0)
@@ -169,4 +169,89 @@ fn aNegativeCountThrowsAndMovesNothing() {
     expectThrows(ByteReadError.NegativeCount(at: 1, count: -1)) { try reader.skip(-1) }
     expectThrows(ByteReadError.NegativeCount(at: 1, count: -2)) { _ = try reader.readBytes(-2) }
     expect(reader.position == 1)
+}
+
+// Each type of two bytes and more, cut at every place in it (#4814).
+@test
+fn eachTypeIsReadCutAnywhere() throws {
+    for endian in [Endian.Little, .Big] {
+        for cut in 0...16 {
+            fn cutting(_ write: (inout ByteBuffer) -> Void) -> ByteSequenceReader {
+                var buffer = ByteBuffer(endian: endian)
+                write(&buffer)
+                let bytes = buffer.takeBytes()
+                return ByteSequenceReader(split(bytes, at: [cut.min(other: bytes.count)]), endian: endian)
+            }
+
+            var reader = cutting { $0.writeU16(0x0102) }
+            expect(try reader.readU16() == 0x0102 && reader.isAtEnd)
+            reader = cutting { $0.writeI16(-2) }
+            expect(try reader.readI16() == -2 && reader.isAtEnd)
+            reader = cutting { $0.writeU32(0x0102_0304) }
+            expect(try reader.readU32() == 0x0102_0304 && reader.isAtEnd)
+            reader = cutting { $0.writeI32(-3) }
+            expect(try reader.readI32() == -3 && reader.isAtEnd)
+            reader = cutting { $0.writeU64(0x0102_0304_0506_0708) }
+            expect(try reader.readU64() == 0x0102_0304_0506_0708 && reader.isAtEnd)
+            reader = cutting { $0.writeI64(-4) }
+            expect(try reader.readI64() == -4 && reader.isAtEnd)
+            reader = cutting { $0.writeU128(0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10) }
+            expect(try reader.readU128() == 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10 && reader.isAtEnd)
+            reader = cutting { $0.writeI128(I128.min + 5) }
+            expect(try reader.readI128() == I128.min + 5 && reader.isAtEnd)
+            reader = cutting { $0.writeF16(-1.5) }
+            expect(try reader.readF16() == -1.5 && reader.isAtEnd)
+            reader = cutting { $0.writeF32(0.1) }
+            expect(try reader.readF32() == 0.1 && reader.isAtEnd)
+            reader = cutting { $0.writeF64(0.1) }
+            expect(try reader.readF64() == 0.1 && reader.isAtEnd)
+        }
+    }
+
+    var short = ByteSequenceReader(split(U8[](repeating: 1, count: 15), at: [9]))
+    let error = require(expectThrows(ByteReadError.self) { _ = try short.readU128() })
+    expect(error.description() == ByteReadError.EndOfData(at: 0, needed: 16, remaining: 15).description())
+    expect(short.position == 0)
+}
+
+@test(arguments: [[], [1], [3, 4, 5], [2, 9]])
+fn theSegmentsAreGoneThroughAndCopied(_ cuts: Int[]) throws {
+    let bytes: U8[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let sequence = split(bytes, at: cuts).slice(from: 1, count: 8)
+    var joined: U8[] = []
+    for segment in sequence.segments {
+        expect(!segment.isEmpty)
+        joined.append(contentsOf: segment)
+    }
+
+    expect(joined == bytes[1..<9])
+    var room = U8[](repeating: 99, count: 10)
+    sequence.copy(into: &room[1...])
+    expect(room == [99, 2, 3, 4, 5, 6, 7, 8, 9, 99])
+    for count in 0...8 {
+        expect(sequence.starts(with: bytes[1..<1 + count]))
+        expect(!sequence.starts(with: bytes[0..<count + 1]))
+    }
+
+    expect(!sequence.starts(with: bytes[1..<10]))
+
+    var reader = ByteSequenceReader(sequence)
+    expect(!reader.skip(prefix: [2, 4]) && reader.position == 0)
+    expect(reader.skip(prefix: [2, 3]) && reader.position == 2)
+    try reader.read(into: &room[0..<3])
+    expect(room[0..<4] == [4, 5, 6, 4] && reader.remaining == 3)
+    expect(expectThrows(ByteReadError.self) { try reader.read(into: &room[0..<4]) } != none && reader.remaining == 3)
+    expect(reader.skip(prefix: [7, 8, 9]) && reader.isAtEnd && reader.skip(prefix: []) && !reader.skip(prefix: [9]))
+}
+
+// The segments are a collection: gone through by index, from either end.
+@test
+fn theSegmentsAreGoneThroughByIndex() {
+    let segments = ByteSequence(segments: [[1, 2], [], [3], [4, 5, 6]]).segments
+    expect(segments.startIndex == 0 && segments.endIndex == 3 && segments.distance(from: 0, to: 3) == 3)
+    let second = segments.index(after: segments.startIndex)
+    assertEqual(segments[second].toArray(), [3])
+    assertEqual(segments[segments.index(before: segments.endIndex)].toArray(), [4, 5, 6])
+    assertEqual(segments[segments.index(second, offsetBy: -1)].toArray(), [1, 2])
+    assertEqual(segments.reversed().map { $0.count }.toArray(), [3, 1, 2])
 }

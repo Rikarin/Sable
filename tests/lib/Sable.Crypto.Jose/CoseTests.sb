@@ -828,3 +828,60 @@ fn aKeyForAnUnknownAlgorithmIsReadAndUsedForNone() throws {
     expect(secret.algorithmIdentifier == 1)
     _ = try CoseEncrypt.encrypt([1], for: [(secret, .Direct)], algorithm: .A128Gcm)
 }
+
+// RFC 9053 §2.1: ES256, ES384 and ES512 are of any of the three curves, which
+// the signature's length is by, and ESP256 and its likes of one (RFC 9864).
+@test(arguments: [(CoseAlgorithm.Es256, CoseAlgorithm.Esp256, 0), (.Es384, .Esp384, 1), (.Es512, .Esp512, 2)])
+fn anEcdsaAlgorithmTakesAKeyOfEachCurve(_ algorithm: CoseAlgorithm, _ ofOneCurve: CoseAlgorithm, _ own: Int) throws {
+    let keys = [(EcdsaPrivateKey<P256>.generate().anyKey, 64), (EcdsaPrivateKey<P384>.generate().anyKey, 96), (EcdsaPrivateKey<P521>.generate().anyKey, 132)]
+    for i in 0..<3 {
+        let key = CoseKey(.Private(keys[i].0), keyId: [U8(i)])
+        let one = try CoseSign1.parse(try CoseSign1.sign([1, 2], with: key, algorithm: algorithm).bytes)
+        assertEqual(one.signature.count, keys[i].1)
+        try one.verify(with: key.publicKey!, algorithms: [algorithm])
+        let many = try CoseSign.parse(try CoseSign.sign([1, 2], with: [(key, algorithm)]).bytes)
+        try many.verify(with: key.publicKey!, algorithms: [algorithm])
+
+        // Not by a key of another curve, another hash or a changed payload.
+        for other in 0..<3 {
+            if other != i {
+                expectThrows(JoseError.InvalidSignature) { try one.verify(with: CoseKey(.Public(keys[other].0.publicKey)), algorithms: [algorithm]) }
+            }
+        }
+
+        for (hash, number) in [(CoseAlgorithm.Es256, -7), (.Es384, -35), (.Es512, -36)] {
+            if hash != algorithm {
+                let encoded = CoseHeader(entries: [CborEntry(key: .integer(1), value: .integer(number))])
+                let changed = CborValue.Array(items: [.Bytes(value: try CborValue.Map(entries: encoded.entries).bytes()), .Map(entries: []), .Bytes(value: [1, 2]), .Bytes(value: one.signature)])
+                expectThrows(JoseError.InvalidSignature) { try CoseSign1.parse(try changed.bytes()).verify(with: key, algorithms: [hash]) }
+            }
+        }
+
+        // One curve alone of the algorithm that says it, by the message or
+        // by the key.
+        let pinned = CoseKey(key.material, algorithm: ofOneCurve)
+        if i == own {
+            try one.verify(with: pinned, algorithms: [algorithm])
+            _ = try CoseSign1.sign([1], with: key, algorithm: ofOneCurve)
+        } else {
+            expectThrows(JoseError.self) { try one.verify(with: pinned, algorithms: [algorithm]) }
+            expectThrows(JoseError.self) { _ = try CoseSign1.sign([1], with: key, algorithm: ofOneCurve) }
+            expectThrows(JoseError.self) { _ = try CoseSign1.sign([1], with: CoseKey(key.material, algorithm: algorithm), algorithm: ofOneCurve) }
+        }
+    }
+
+    // No other curve, and no key of another kind.
+    for key in [EcdsaPrivateKey<Secp256k1>.generate().anyKey, EcdsaPrivateKey<BrainpoolP256r1>.generate().anyKey, Ed25519PrivateKey.generate().anyKey] {
+        expectThrows(JoseError.self) { _ = try CoseSign1.sign([1], with: CoseKey(.Private(key)), algorithm: algorithm) }
+    }
+}
+
+// JOSE's algorithms of those names are of one curve each (RFC 7518 §3.4).
+@test
+fn aJwsIsOfItsAlgorithmsCurveStill() {
+    let key = JsonWebKey(EcdsaPrivateKey<P384>.generate().anyKey)
+    for algorithm in [JwsAlgorithm.Es256, .Es512] {
+        var message = JsonWebSignature(payload: [1])
+        expectThrows(JoseError.self) { try message.sign(with: key, algorithm: algorithm) }
+    }
+}

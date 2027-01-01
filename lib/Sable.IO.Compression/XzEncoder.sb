@@ -12,9 +12,11 @@ import Sable.IO.Hashing
 ///
 /// With 'threads' (`xz -T`), or a 'blockSize', the stream is of blocks of
 /// that many bytes, each compressed on its own, so several at a time: a
-/// little larger, as no block sees what is before it, and held until a
-/// block for each thread is full, or a flush or the end. Each is the same
-/// whatever the threads, so the stream is too.
+/// little larger, as no block sees what is before it. What is given is held
+/// until a block for each thread is full, or a flush or the end, and those
+/// are written before more is taken, so that no more than they is held
+/// however much is given at once. Each is the same whatever the threads, so
+/// the stream is too.
 ///
 /// ```sable
 /// let encoder = XzEncoder(level: 1)
@@ -51,12 +53,12 @@ public final class XzEncoder: Compressor {
     var isFinished: Bool
 
     /// Where the stream is of blocks: how many are compressed at once, and
-    /// how large; what waits for its block, and each block's sizes, for the
-    /// index.
+    /// how large; the blocks that wait, no more than there are threads, all
+    /// but the last full; and each block's sizes, for the index.
     let threads: Int
     let blockSize: Int
     let levelNumber: Int
-    var pending: U8[]
+    var pending: U8[][]
     var records: (Int, Int)[]
 
     /// At level 6, as `xz` is by default.
@@ -158,9 +160,21 @@ public final class XzEncoder: Compressor {
         }
 
         if isBlocked {
-            pending.append(contentsOf: source)
-            if pending.count >= blockSize * threads {
-                self.compressBlocks(all: false, into: &output)
+            var at = 0
+            while at < source.count {
+                if pending.isEmpty || pending[pending.count - 1].count == blockSize {
+                    var block: U8[] = []
+                    block.reserveCapacity((source.count - at).min(other: blockSize))
+                    pending.append(block)
+                }
+
+                let last = pending.count - 1
+                let n = (source.count - at).min(other: blockSize - pending[last].count)
+                pending[last].append(contentsOf: source[at..<at + n])
+                at += n
+                if pending.count == threads && pending[last].count == blockSize {
+                    self.compressBlocks(into: &output)
+                }
             }
 
             return
@@ -287,35 +301,17 @@ public final class XzEncoder: Compressor {
         written += bytes.count
     }
 
-    /// The blocks of what is pending compressed, a thread each, and written
-    /// in their order: all of them, or those that are full.
-    fn compressBlocks<W: BufferWriter>(all: Bool, into output: inout W) {
-        var parts: U8[][] = []
-        var at = 0
-        while pending.count - at >= blockSize || all && at < pending.count {
-            let end = pending.count - at < blockSize ? pending.count : at + blockSize
-            parts.append(pending[at..<end].toArray())
-            at = end
-        }
-
-        pending = pending[at...].toArray()
+    /// The blocks that wait compressed, a thread each, and written in their
+    /// order.
+    fn compressBlocks<W: BufferWriter>(into output: inout W) {
+        let parts = pending
+        pending = []
         let level = levelNumber
         let check = self.check
         let filters = filterList
-        let degree = threads
-        var done: (U8[], Int, Int)[] = []
-        var i = 0
-        while i < parts.count {
-            let batch = parts[i..<(parts.count - i < degree ? parts.count : i + degree)].toArray()
-            if batch.count == 1 {
-                done.append(XzEncoder.block(batch[0], level, check, filters))
-            } else {
-                done.append(contentsOf: batch.parallel.withDegree(degree).map { XzEncoder.block($0, level, check, filters) })
-            }
-
-            i += batch.count
-        }
-
+        let done = parts.count < 2
+            ? parts.map { XzEncoder.block($0, level, check, filters) }
+            : parts.parallel.withDegree(threads).map { XzEncoder.block($0, level, check, filters) }
         for (bytes, unpadded, length) in done {
             output.write(bytes: bytes)
             written += bytes.count
@@ -337,7 +333,7 @@ public final class XzEncoder: Compressor {
     public fn flush<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "flushing after the end of the stream")
         if isBlocked {
-            self.compressBlocks(all: true, into: &output)
+            self.compressBlocks(into: &output)
             return
         }
 
@@ -353,7 +349,7 @@ public final class XzEncoder: Compressor {
         }
 
         if isBlocked {
-            self.compressBlocks(all: true, into: &output)
+            self.compressBlocks(into: &output)
         } else if let record = self.endBlock(into: &output) {
             records.append(record)
         }

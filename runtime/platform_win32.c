@@ -1311,24 +1311,17 @@ static void platform_at_thread_exit(void *value) {
 
 // What the system says of an error. Some of its messages have a place for a
 // file's name, '%1', which the caller says itself: 'the file' is put there.
-// The one a file that is no library gives, '%1 is not a valid Win32
-// application.', is said better here.
-static char *windows_error(DWORD code) {
-    if (code == ERROR_BAD_EXE_FORMAT) {
-        return copy_text("it is not a library for this processor");
-    }
-
+static char *error_text(int64_t code) {
     wchar_t *text = NULL;
-    DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-        NULL, code, 0, (wchar_t *)&text, 0, NULL);
-    while (length > 0 && (text[length - 1] == L'\n' || text[length - 1] == L'\r' || text[length - 1] == L' ')) {
+    DWORD length = code == 0 ? 0 : FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, (DWORD)code, 0, (wchar_t *)&text, 0, NULL);
+    while (length > 0 && (text[length - 1] == L'\n' || text[length - 1] == L'\r' || text[length - 1] == L' ' || text[length - 1] == L'.')) {
         text[--length] = L'\0';
     }
 
     if (length == 0) {
-        char number[48];
-        snprintf(number, sizeof number, "the system's error %lu", (unsigned long)code);
-        return copy_text(number);
+        LocalFree(text);
+        return NULL;
     }
 
     // 'the file' for each place, four times as long as it.
@@ -1345,7 +1338,8 @@ static char *windows_error(DWORD code) {
             written += sizeof file / sizeof *file - 1;
             i++;
         } else {
-            named[written++] = text[i];
+            // A message of more than one line is said in one.
+            named[written++] = text[i] == L'\r' || text[i] == L'\n' ? L' ' : text[i];
         }
     }
 
@@ -1354,6 +1348,23 @@ static char *windows_error(DWORD code) {
     free(named);
     LocalFree(text);
     return message;
+}
+
+// The error's text, or its number. The one a file that is no library gives,
+// '%1 is not a valid Win32 application', is said better here.
+static char *windows_error(DWORD code) {
+    if (code == ERROR_BAD_EXE_FORMAT) {
+        return copy_text("it is not a library for this processor");
+    }
+
+    char *text = error_text((int64_t)code);
+    if (text != NULL) {
+        return text;
+    }
+
+    char number[48];
+    snprintf(number, sizeof number, "the system's error %lu", (unsigned long)code);
+    return copy_text(number);
 }
 
 // The program, as a library: its symbols are looked for in every module loaded.
@@ -1787,6 +1798,14 @@ static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64
     (void)room;
     *count = 0;
     *lost = false;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
+static int64_t socket_send_memory(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    (void)address;
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
@@ -2536,70 +2555,11 @@ static bool append_file(const char *name, const char *bytes, size_t length) {
     return ok && written == length;
 }
 
-static DWORD attributes_of(const char *name) {
+static bool is_directory(const char *name) {
     wchar_t *wide = to_wide_path(name);
     DWORD attributes = GetFileAttributesW(wide);
     free(wide);
-    return attributes;
-}
-
-static bool file_exists(const char *name) {
-    return attributes_of(name) != INVALID_FILE_ATTRIBUTES;
-}
-
-static bool is_directory(const char *name) {
-    DWORD attributes = attributes_of(name);
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-}
-
-static bool remove_file(const char *name) {
-    wchar_t *wide = to_wide_path(name);
-    bool removed = DeleteFileW(wide) || RemoveDirectoryW(wide);
-    free(wide);
-    return removed;
-}
-
-static bool make_directory(const char *name) {
-    wchar_t *wide = to_wide_path(name);
-    bool made = CreateDirectoryW(wide, NULL) != FALSE;
-    free(wide);
-    return made;
-}
-
-static bool list_directory(const char *name, NameList *list) {
-    size_t length = strlen(name);
-    char *pattern = malloc(length + 3);
-    if (pattern == NULL) {
-        sable_trap("out of memory");
-    }
-
-    memcpy(pattern, name, length);
-    if (length > 0 && pattern[length - 1] != '/' && pattern[length - 1] != '\\') {
-        pattern[length++] = '\\';
-    }
-
-    pattern[length++] = '*';
-    pattern[length] = '\0';
-    wchar_t *wide = to_wide_path(pattern);
-    free(pattern);
-    WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW(wide, &found);
-    free(wide);
-    // A directory has '.' at least: nothing at all is no directory.
-    if (search == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    do {
-        if (wcscmp(found.cFileName, L".") == 0 || wcscmp(found.cFileName, L"..") == 0) {
-            continue;
-        }
-
-        name_list_add(list, from_wide(found.cFileName));
-    } while (FindNextFileW(search, &found));
-
-    FindClose(search);
-    return true;
 }
 
 static char *environment_variable(const char *name) {
@@ -2627,13 +2587,6 @@ static char *current_directory(void) {
     char *result = from_wide(path);
     free(path);
     return result;
-}
-
-static bool change_directory(const char *name) {
-    wchar_t *wide = to_wide(name);
-    bool changed = SetCurrentDirectoryW(wide) != FALSE;
-    free(wide);
-    return changed;
 }
 
 static int64_t process_id(void) {
@@ -2748,6 +2701,55 @@ static bool handle_set_length(HANDLE file, int64_t length, bool opening) {
     return false;
 }
 
+// Whether there is a link at the path (platform_fs_win32.c).
+static bool link_at(const wchar_t *name);
+
+// The file that was opened to go as it closes stays after all, where it
+// was opened so.
+static void file_spare(HANDLE file, DWORD how) {
+    // FileDispositionInfoEx's FILE_DISPOSITION_FLAG_ON_CLOSE with no
+    // FILE_DISPOSITION_FLAG_DELETE, which older headers have not.
+    DWORD spared = 0x8;
+    if (how & FILE_FLAG_DELETE_ON_CLOSE) {
+        SetFileInformationByHandle(file, (FILE_INFO_BY_HANDLE_CLASS)21, &spared, sizeof spared);
+    }
+}
+
+// The file opened with FILE_FLAG_OPEN_REPARSE_POINT, or INVALID_HANDLE_VALUE
+// where it is a link. One that the system keeps another way (a cloud's, a
+// compressed one) is opened again to be read through that, and must be the
+// file it was.
+static HANDLE file_past_link(HANDLE file, const wchar_t *name, DWORD access, DWORD share, DWORD how, FileError *error) {
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof tag) || !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return file;
+    }
+
+    BY_HANDLE_FILE_INFORMATION first, second;
+    bool known = !IsReparseTagNameSurrogate(tag.ReparseTag) && GetFileInformationByHandle(file, &first) != FALSE;
+    file_spare(file, how);
+    CloseHandle(file);
+    if (known) {
+        file = CreateFileW(name, access, share, NULL, OPEN_EXISTING, how, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            file_failed(error);
+            return file;
+        }
+
+        if (GetFileInformationByHandle(file, &second) && first.dwVolumeSerialNumber == second.dwVolumeSerialNumber
+            && first.nFileIndexHigh == second.nFileIndexHigh && first.nFileIndexLow == second.nFileIndexLow) {
+            return file;
+        }
+
+        file_spare(file, how);
+        CloseHandle(file);
+    }
+
+    error->kind = FILE_ERROR_INVALID;
+    error->code = ERROR_STOPPED_ON_SYMLINK;
+    return INVALID_HANDLE_VALUE;
+}
+
 static PlatformFile file_open(const char *name, int flags, int permissions, FileError *error) {
     (void)permissions;
     if (flags & FILE_DIRECTORY) {
@@ -2780,16 +2782,26 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     // hidden or a system file, and TRUNCATE_EXISTING one opened to append.
     DWORD disposition = flags & FILE_CREATE_NEW ? CREATE_NEW : flags & FILE_CREATE ? OPEN_ALWAYS : OPEN_EXISTING;
 
+    DWORD share = (flags & FILE_DENY_READ ? 0 : FILE_SHARE_READ) | (flags & FILE_DENY_WRITE ? 0 : FILE_SHARE_WRITE)
+                  | (flags & FILE_DENY_REMOVE ? 0 : FILE_SHARE_DELETE);
+    DWORD how = FILE_ATTRIBUTE_NORMAL | (flags & FILE_THROUGH ? FILE_FLAG_WRITE_THROUGH : 0) | (flags & FILE_DOOMED ? FILE_FLAG_DELETE_ON_CLOSE : 0);
     wchar_t *wide = to_wide_path(name);
-    HANDLE file = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disposition,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE file = CreateFileW(wide, access, share, NULL, disposition, how | (flags & FILE_NO_LINK ? FILE_FLAG_OPEN_REPARSE_POINT : 0), NULL);
     bool there = disposition == OPEN_EXISTING || (disposition == OPEN_ALWAYS && GetLastError() == ERROR_ALREADY_EXISTS);
+    if (file != INVALID_HANDLE_VALUE && (flags & FILE_NO_LINK)) {
+        file = file_past_link(file, wide, access, share, how, error);
+        if (file == INVALID_HANDLE_VALUE) {
+            free(wide);
+            return -1;
+        }
+    }
+
     if (file == INVALID_HANDLE_VALUE) {
         file_failed(error);
         // A directory refuses access as a file: say what it is.
         DWORD attributes = GetFileAttributesW(wide);
         if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            error->kind = FILE_ERROR_IS_DIRECTORY;
+            error->kind = (flags & FILE_NO_LINK) && link_at(wide) ? FILE_ERROR_INVALID : FILE_ERROR_IS_DIRECTORY;
         }
         free(wide);
         return -1;
@@ -2799,6 +2811,7 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     // (A device or a pipe, NUL, has no length to cut.)
     if ((flags & FILE_TRUNCATE) && there && GetFileType(file) == FILE_TYPE_DISK && !handle_set_length(file, 0, true)) {
         file_failed(error);
+        file_spare(file, flags & FILE_DOOMED ? FILE_FLAG_DELETE_ON_CLOSE : 0);
         CloseHandle(file);
         return -1;
     }

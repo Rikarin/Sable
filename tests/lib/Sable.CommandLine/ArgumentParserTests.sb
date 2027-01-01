@@ -530,7 +530,7 @@ fn aCommandsHelpMayBeWrittenOut() {
     expectThrows(ArgumentParseError.HelpRequested(text: "usage: cc fmt [paths...]")) {
         _ = try driver().parse(["fmt", "-h"])
     }
-    expectThrows(ArgumentParseError.HelpRequested(text: "Usage: cc tool [options]\n\nOptions:\n  -h, --help         Show this help\n\nGlobal options:\n  -v, --verbose\n  -j, --jobs <jobs>\n")) {
+    expectThrows(ArgumentParseError.HelpRequested(text: "Usage: cc tool [options]\n\nOptions:\n  -h, --help         Show this help\n\nGlobal options:\n  -v, --verbose\n  -j, --jobs <jobs>\n  -V, --version      Show the version\n")) {
         _ = try driver().parse(["tool", "x", "--help"])
     }
     expect(driven(["fmt", "--check"]) == "fmt check")
@@ -918,6 +918,81 @@ fn aSubcommandsUsageHasWhatItsParentsRequire() {
 }
 
 // ---- What a command takes ----------------------------------------------------
+
+@test
+fn aSubcommandGivesItsOwnVersionOrItsParents() {
+    let tool = ArgumentParser("tool").version("1", short: 'V')
+        .subcommand(ArgumentParser("go").version("2").subcommand(ArgumentParser("far")))
+        .subcommand(ArgumentParser("stop"))
+        .subcommand(ArgumentParser("watch").flag("vv", short: 'V'))
+    for (arguments, version) in [(["--version"], "1\n"), (["-V"], "1\n"), (["go", "--version"], "2\n"), (["go", "-V"], "2\n"), (["go", "far", "--version"], "2\n"), (["stop", "-V"], "1\n"), (["watch", "--version"], "1\n")] {
+        expectThrows(ArgumentParseError.VersionRequested(text: version)) { _ = try tool.parse(arguments) }
+    }
+
+    expect(helped(tool, ["go"]).contains("Options:\n  -h, --help     Show this help\n  -V, --version  Show the version\n"))
+    expect(helped(tool, ["stop"]).contains("Global options:\n  -V, --version  Show the version\n"))
+    expect(helped(tool, ["watch"]).contains("Global options:\n      --version  Show the version\n"))
+    expect(tool.subcommands[0].switches() == ["--help", "-h", "--version"])
+    expect(tool.subcommands[1].switches() == ["--help", "-h"])
+    // None of its parents has one.
+    let plain = ArgumentParser("tool").subcommand(ArgumentParser("go").version("2"))
+    expectThrows(ArgumentParseError.UnknownOption(option: "--version", suggestion: none)) { _ = try plain.parse(["--version", "go"]) }
+    expectThrows(ArgumentParseError.VersionRequested(text: "2\n")) { _ = try plain.parse(["go", "--version"]) }
+}
+
+@test
+fn aLetterIsListedOnceForWhatItGives() throws {
+    let ping = ArgumentParser("ping").option("host", short: 'h', help: "The host").version("1", short: 'V').flag("vv", short: 'V')
+    assertEqual(ping.help(), """
+        Usage: ping [options]
+
+        Options:
+          -h, --host <host>  The host
+          -V, --vv
+              --help         Show this help
+              --version      Show the version
+
+        """)
+    expect(ping.switches() == ["--host", "-h", "--vv", "-V", "--help", "--version"])
+    expect(try ping.parse(["-h", "x"]).value("host") == "x")
+    expect(ping.completionScript(for: .Bash).contains("words='--host -h --vv -V --help --version'"))
+    expect(ping.completionScript(for: .Zsh).contains("'-V' '--help:Show this help' '--version:Show the version')"))
+    expect(ping.completionScript(for: .Fish).contains("-l 'help' -d 'Show this help'"))
+    expect(ping.completionScript(for: .PowerShell).contains("'-V', '-V', '--help', 'Show this help', '--version', 'Show the version' }"))
+    // Each of the help's names may be an option's, or both.
+    let own = ArgumentParser("own").option("help").version("1", short: 'h')
+    expect(own.switches() == ["--help", "-h", "--version"])
+    expect(own.completionScript(for: .Fish).contains("is own' -s 'h' -d 'Show this help'"))
+    let all = ArgumentParser("all").option("help", short: 'h')
+    expect(all.switches() == ["--help", "-h"] && !all.help().contains("Show this help"))
+}
+
+@test
+fn whatAnAliasHidesIsNeitherNeededNorFilledInNorShown() throws {
+    let sub = ArgumentParser("sub").option("directory", aliases: ["dir", "level"])
+    let tool = ArgumentParser("tool")
+        .option("dir", isRequired: true)
+        .option("level", environment: "TOOL_LEVEL", defaultValue: "1")
+        .option("other", aliases: ["directory", "rest"])
+        .subcommand(sub)
+    let parsed = try tool.parse(["sub", "--dir", "x"], environment: ["TOOL_LEVEL": "2"])
+    expect(parsed.value("directory") == "x" && !parsed.contains("dir") && !parsed.contains("level"))
+    expect(try tool.parse(["--dir", "y", "sub"]).value("dir") == "y")
+    // What is left of an option: its name, and the alias no nearer one has.
+    assertEqual(helped(tool, ["sub"]), """
+        Usage: tool sub [options]
+
+        Options:
+              --directory <directory>  [aliases: --dir, --level]
+          -h, --help                   Show this help
+
+        Global options:
+              --other <other>          [aliases: --rest]
+
+        """)
+    expect(tool.completionScript(for: .Bash).contains("'tool sub') words='--directory --other --help -h' ;;"))
+    expectThrows(ArgumentParseError.MissingCommand(command: "tool")) { _ = try tool.parse([]) }
+}
 
 @test
 fn aDefaultMakesAnOptionOptional() throws {

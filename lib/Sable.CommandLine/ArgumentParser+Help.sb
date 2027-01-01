@@ -18,14 +18,14 @@ extension ArgumentParser {
     /// assert(cc.help().contains("-D, --define <define>..."))
     /// ```
     public fn usage() -> String {
-        return usage(path: [name])
+        return ArgumentParser.usage(of: [self])
     }
 
     /// The help `--help` gives: what the command does, its usage, then its
     /// subcommands, arguments and options, each with its help, the
     /// options' defaults, environment variables, choices and aliases; what
     /// is hidden is left out. `--help` after a subcommand gives its parents'
-    /// options too, which it takes as its own. Styled for a stream that shows
+    /// options too, and their version, which it takes as its own. Styled for a stream that shows
     /// `support`, as clap's: the headings bold and underlined, the names of
     /// commands and options bold. `parseOrExit` and `run` give `--help` so,
     /// as their standard output shows.
@@ -52,51 +52,47 @@ extension ArgumentParser {
     /// assert(styled.contains("  \u{1B}[1m-o, --output\u{1B}[0m <output>  Where to write"))
     /// ```
     public fn help(for support: ColorSupport = .None) -> String {
-        return help(path: [name], colors: support)
+        return ArgumentParser.help(of: [self], colors: support)
     }
 
-    fn usage(path: String[], inherited: (option: OptionSpec, short: Char?)[] = [], colors: ColorSupport = .None) -> String {
+    // The usage of the last of the levels, with what its parents require.
+    static fn usage(of levels: ArgumentParser[], colors: ColorSupport = .None) -> String {
+        let last = levels.last!
         // There is always --help.
         let heading = Style().bold().underlined()
         let literal = Style().bold()
-        var parts = [heading.apply(to: "Usage:", for: colors), literal.apply(to: path.joined(separator: " "), for: colors), "[options]"]
-        for option in options {
-            if option.isRequired {
-                parts.append("--\(option.name) " + option.shownValue)
-            }
+        var parts = [heading.apply(to: "Usage:", for: colors), literal.apply(to: levels.map({ $0.name }).joined(separator: " "), for: colors), "[options]"]
+        for taken in ArgumentParser.taken(by: levels) where taken.option.isRequired {
+            parts.append("--\(taken.option.name) " + taken.option.shownValue)
         }
 
-        for (option, _) in inherited {
-            if option.isRequired {
-                parts.append("--\(option.name) " + option.shownValue)
-            }
-        }
-
-        if !commands.isEmpty {
+        if !last.commands.isEmpty {
             parts.append("<command>")
         }
 
-        for positional in positionals {
+        for positional in last.positionals {
             let shown = positional.repeats ? "<\(positional.name)>..." : "<\(positional.name)>"
             parts.append(positional.isRequired ? shown : "[\(shown)]")
         }
 
-        if let passed = passedName {
+        if let passed = last.passedName {
             parts.append("[-- <\(passed)>...]")
         }
 
         return parts.joined(separator: " ")
     }
 
-    fn help(path: String[], inherited: (option: OptionSpec, short: Char?)[] = [], colors: ColorSupport) -> String {
-        if let written = writtenHelp {
+    // The help of the last of the levels, with what its parents give it.
+    static fn help(of levels: ArgumentParser[], colors: ColorSupport) -> String {
+        let last = levels.last!
+        if let written = last.writtenHelp {
             return written
         }
 
         // Each row: its name, bold, and what follows the name, plain; then
         // its help.
         var rows: (String, String, String)[][] = [[], [], [], []]
-        for command in commands {
+        for command in last.commands {
             if !command.isHiddenCommand {
                 var text = command.about
                 if !command.aliasNames.isEmpty {
@@ -107,7 +103,7 @@ extension ArgumentParser {
             }
         }
 
-        for positional in positionals {
+        for positional in last.positionals {
             var text = positional.help
             if let fallback = positional.defaultValue {
                 text = ArgumentParser.joined(text, "[default: \(fallback)]")
@@ -116,18 +112,17 @@ extension ArgumentParser {
             rows[1].append(("<\(positional.name)>", "", text))
         }
 
-        for option in options where !option.isHidden {
-            rows[2].append(ArgumentParser.row(option, short: option.short))
+        for taken in ArgumentParser.taken(by: levels) where !taken.option.isHidden {
+            rows[taken.isOwn ? 2 : 3].append(ArgumentParser.row(taken))
         }
 
-        for (option, short) in inherited where !option.isHidden {
-            rows[3].append(ArgumentParser.row(option, short: short))
+        let helping = ArgumentParser.helpSwitch(in: levels)
+        if !helping.written.isEmpty {
+            rows[2].append((helping.shown, "", "Show this help"))
         }
 
-        let hasHelp = ArgumentParser.isNamed("help", among: options) || ArgumentParser.isNamed("help", among: inherited.map({ $0.option }))
-        rows[2].append((hasHelp ? "-h" : "-h, --help", "", "Show this help"))
-        if versionText != none && path.count == 1 && !ArgumentParser.isNamed("version", among: options) {
-            rows[2].append((versionShort == none ? "    --version" : "-\(versionShort!), --version", "", "Show the version"))
+        if let version = ArgumentParser.version(in: levels), !version.given.written.isEmpty {
+            rows[version.isOwn ? 2 : 3].append((version.given.shown, "", "Show the version"))
         }
 
         // The names' column is as wide as the widest, in a terminal's
@@ -144,8 +139,8 @@ extension ArgumentParser {
 
         let heading = Style().bold().underlined()
         let literal = Style().bold()
-        var text = about.isEmpty ? "" : about + "\n\n"
-        text += usage(path: path, inherited: inherited, colors: colors) + "\n"
+        var text = last.about.isEmpty ? "" : last.about + "\n\n"
+        text += ArgumentParser.usage(of: levels, colors: colors) + "\n"
         let titles = ["Commands:", "Arguments:", "Options:", "Global options:"]
         for (k, section) in rows.enumerated() {
             if section.isEmpty {
@@ -165,8 +160,9 @@ extension ArgumentParser {
     }
 
     // An option's row in the help.
-    static fn row(_ option: OptionSpec, short letter: Char?) -> (String, String, String) {
-        let short = letter == none ? "    " : "-\(letter!), "
+    static fn row(_ taken: TakenOption) -> (String, String, String) {
+        let option = taken.option
+        let short = taken.short == none ? "    " : "-\(taken.short!), "
         let written = "\(short)--\(option.isInvertible ? "[no-]" : "")\(option.name)"
         var value = ""
         if option.implicitValue != none {
@@ -188,43 +184,18 @@ extension ArgumentParser {
             text = ArgumentParser.joined(text, "[env: \(variable)]")
         }
 
-        if !option.aliases.isEmpty {
-            text = ArgumentParser.joined(text, "[aliases: \(option.aliases.map({ "--" + $0 }).joined(separator: ", "))]")
+        if !taken.aliases.isEmpty {
+            text = ArgumentParser.joined(text, "[aliases: \(taken.aliases.map({ "--" + $0 }).joined(separator: ", "))]")
         }
 
         return (written, value, text)
     }
 
-    // The help of the last of the levels, with what its parents give it.
-    static fn help(of levels: ArgumentParser[], path: String[], colors: ColorSupport) -> String {
-        return levels.last!.help(path: path, inherited: ArgumentParser.inherited(by: levels), colors: colors)
-    }
-
-    // The options the last of the levels takes from its parents, the
-    // nearest's first, each with its short name if no nearer option has it:
-    // those no nearer option has the name of.
-    static fn inherited(by levels: ArgumentParser[]) -> (option: OptionSpec, short: Char?)[] {
-        var nearer = levels.last!.options
-        var found: (option: OptionSpec, short: Char?)[] = []
-        for level in levels.dropLast(1).reversed() {
-            for option in level.options {
-                if !ArgumentParser.isNamed(option.name, among: nearer) {
-                    let isTaken = nearer.contains(where: { $0.short != none && $0.short == option.short })
-                    found.append((option: option, short: isTaken ? none : option.short))
-                }
-            }
-
-            nearer.append(contentsOf: level.options)
-        }
-
-        return found
-    }
-
     /// Every switch the command takes and shows, as it is written, for a shell's
     /// completions: each option's and flag's long name and short name, an
     /// option with an implicit value and choices with each choice joined to
-    /// it (`-O2`), then `--help`, `-h` and the version's. Its subcommands'
-    /// are theirs.
+    /// it (`-O2`), then `--help`, `-h` and the version's, where no option has
+    /// them. Its subcommands' are theirs.
     ///
     /// ```sable
     /// let parser = ArgumentParser("cc").version("1.0", short: 'V')
@@ -234,9 +205,10 @@ extension ArgumentParser {
     /// ```
     public fn switches() -> String[] {
         var switches: String[] = []
-        for option in options where !option.isHidden {
+        for taken in ArgumentParser.taken(by: [self]) where !taken.option.isHidden {
+            let option = taken.option
             switches.append("--" + option.name)
-            if let letter = option.short {
+            if let letter = taken.short {
                 switches.append("-\(letter)")
                 if option.implicitValue != none {
                     for choice in option.choices {
@@ -246,27 +218,9 @@ extension ArgumentParser {
             }
         }
 
-        if !ArgumentParser.isNamed("help", among: options) {
-            switches.append("--help")
-        }
-
-        switches.append("-h")
-        if versionText != none {
-            if !ArgumentParser.isNamed("version", among: options) {
-                switches.append("--version")
-            }
-
-            if let letter = versionShort {
-                switches.append("-\(letter)")
-            }
-        }
-
+        switches.append(contentsOf: ArgumentParser.helpSwitch(in: [self]).written)
+        switches.append(contentsOf: ArgumentParser.version(in: [self])?.given.written ?? [])
         return switches
-    }
-
-    // Whether one of the options has the long name.
-    static fn isNamed(_ name: String, among options: OptionSpec[]) -> Bool {
-        return options.contains(where: { $0.name == name || $0.aliases.contains(name) })
     }
 
     static fn joined(_ text: String, _ more: String) -> String {

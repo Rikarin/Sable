@@ -31,7 +31,7 @@ extension ArgumentParser {
     /// ```
     public fn completionScript(for shell: CompletionShell) -> String {
         var levels: CompletionLevel[] = []
-        collectCompletions(path: [name], inherited: [], into: &levels)
+        ArgumentParser.collectCompletions([self], into: &levels)
         let function = ArgumentParser.identifier(name)
         match shell {
             case .Bash       => return ArgumentParser.bashScript(name, function, levels)
@@ -41,54 +41,35 @@ extension ArgumentParser {
         }
     }
 
-    // This command's level, then its subcommands', depth first.
-    fn collectCompletions(path: String[], inherited: OptionSpec[], into levels: inout CompletionLevel[]) {
-        var taken = options
-        for option in inherited {
-            if !taken.contains(where: { $0.name == option.name }) {
-                taken.append(option)
-            }
-        }
-
+    // The level of the last of the commands, each a subcommand of the one
+    // before it, then its subcommands', depth first.
+    static fn collectCompletions(_ commands: ArgumentParser[], into levels: inout CompletionLevel[]) {
+        let last = commands.last!
         var switches: CompletionSwitch[] = []
-        var shorts: Char[] = []
-        for option in taken {
-            // A parent's short name the command's own option has is the
-            // command's.
-            var short = option.short
-            if let letter = short {
-                if shorts.contains(letter) {
-                    short = none
-                } else {
-                    shorts.append(letter)
-                }
-            }
-
+        for taken in ArgumentParser.taken(by: commands) {
+            let option = taken.option
             var joined: String[] = []
-            if let letter = short, option.implicitValue != none {
+            if let letter = taken.short, option.implicitValue != none {
                 for choice in option.choices {
                     joined.append("-\(letter)" + choice)
                 }
             }
 
             let takesValue = !option.isFlag && (option.implicitValue == none || option.takesFollowingValue)
-            switches.append(CompletionSwitch(long: option.name, short: short, help: option.help, takesValue: takesValue, choices: option.choices, joined: joined, isHidden: option.isHidden))
+            switches.append(CompletionSwitch(long: option.name, short: taken.short, help: option.help, takesValue: takesValue, choices: option.choices, joined: joined, isHidden: option.isHidden))
             if option.isInvertible {
                 switches.append(CompletionSwitch(long: "no-" + option.name, short: none, help: "Not --" + option.name, takesValue: false, choices: [], joined: [], isHidden: option.isHidden))
             }
         }
 
-        // An option of the name is listed already.
-        if !ArgumentParser.isNamed("help", among: taken) {
-            switches.append(CompletionSwitch(long: "help", short: 'h', help: "Show this help", takesValue: false, choices: [], joined: [], isHidden: false))
-        }
-
-        if versionText != none && path.count == 1 && !ArgumentParser.isNamed("version", among: taken) {
-            switches.append(CompletionSwitch(long: "version", short: versionShort, help: "Show the version", takesValue: false, choices: [], joined: [], isHidden: false))
+        for (given, help) in [(ArgumentParser.helpSwitch(in: commands), "Show this help"), (ArgumentParser.version(in: commands)?.given ?? TakenSwitch(long: none, short: none), "Show the version")] {
+            if !given.written.isEmpty {
+                switches.append(CompletionSwitch(long: given.long, short: given.short, help: help, takesValue: false, choices: [], joined: [], isHidden: false))
+            }
         }
 
         var names: (name: String, about: String, target: String, offered: Bool)[] = []
-        for command in commands {
+        for command in last.commands {
             names.append((name: command.name, about: command.about, target: command.name, offered: !command.isHiddenCommand))
             for other in command.aliasNames {
                 names.append((name: other, about: command.about, target: command.name, offered: false))
@@ -96,15 +77,15 @@ extension ArgumentParser {
         }
 
         levels.append(CompletionLevel(
-            path: path.joined(separator: " "),
+            path: commands.map({ $0.name }).joined(separator: " "),
             commands: names,
             switches: switches,
-            takesArguments: !positionals.isEmpty || passedName != none || keptName != none
+            takesArguments: !last.positionals.isEmpty || last.passedName != none || last.keptName != none
         ))
-        for command in commands {
-            var below = path
-            below.append(command.name)
-            command.collectCompletions(path: below, inherited: taken, into: &levels)
+        for command in last.commands {
+            var below = commands
+            below.append(command)
+            collectCompletions(below, into: &levels)
         }
     }
 
@@ -304,7 +285,11 @@ extension ArgumentParser {
             }
 
             for option in level.switches where !option.isHidden {
-                var entry = "complete -c \(name) \(condition) -l \(fishQuoted(option.long))"
+                var entry = "complete -c \(name) \(condition)"
+                if let long = option.long {
+                    entry += " -l \(fishQuoted(long))"
+                }
+
                 if let letter = option.short {
                     entry += " -s \(fishQuoted("\(letter)"))"
                 }
@@ -462,7 +447,8 @@ struct CompletionLevel {
 
 // An option or a flag as a completion script offers it.
 struct CompletionSwitch {
-    let long: String
+    // Its long name, unless an option has it (`--help`'s, `--version`'s).
+    let long: String?
     let short: Char?
     let help: String
 
@@ -478,14 +464,5 @@ struct CompletionSwitch {
     let isHidden: Bool
 
     // `--long`, then `-s`.
-    var written: String[] {
-        get {
-            var written = ["--" + long]
-            if let letter = short {
-                written.append("-\(letter)")
-            }
-
-            return written
-        }
-    }
+    var written: String[] => TakenSwitch(long: long, short: short).written
 }

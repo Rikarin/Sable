@@ -7380,7 +7380,10 @@ the usage and a pointer to `--help` to the standard error with 2.
 - **Syntax.** `--name value`, `--name=value`, `-n value`, `-nvalue`,
   flags bundled (`-vq`, `-vv` counted), `--` ending the options, and a
   negative number taken as a value. A subcommand's options are added to
-  its parents'. An option that `repeats` keeps each occurrence's value;
+  its parents', and hide those of theirs whose name one of them has, as its
+  name or an alias: such a one is then neither required, filled in nor
+  shown. `--version` gives the version of the innermost command that has one.
+  An option that `repeats` keeps each occurrence's value;
   one that `takesSeveral` takes every value after one occurrence, up to the
   next option or `--` (`-D A B`, clap's `num_args(1..)`), and its help
   writes it `<define>...`. A subcommand's help lists its parents' options

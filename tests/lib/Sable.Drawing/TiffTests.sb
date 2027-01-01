@@ -191,11 +191,11 @@ fn orientationIsTheIfds() throws(ImageError) {
 
 @test
 fn thePredictorOfRgbaIsUndoneAlongEachRow() throws(ImageError) {
-    // 2 by 2 of RGBA, 8 bits, uncompressed: each sample after the first
-    // pixel of its row the difference from the one before it, wrapping.
-    let data: U8[] = [10, 20, 30, 40, 1, 2, 3, 4, 5, 6, 7, 8, 250, 250, 250, 250]
+    // 2 by 2 of RGBA, 8 bits, Deflate: each sample after the first pixel
+    // of its row the difference from the one before it, wrapping.
+    let data = Zlib.compress([10, 20, 30, 40, 1, 2, 3, 4, 5, 6, 7, 8, 250, 250, 250, 250])
     let start = 8 + 2 + 12 * 10 + 4
-    let entries = [(256, 3, 1, 2), (257, 3, 1, 2), (258, 3, 1, 8), (259, 3, 1, 1), (262, 3, 1, 2), (273, 4, 1, start), (277, 3, 1, 4),
+    let entries = [(256, 3, 1, 2), (257, 3, 1, 2), (258, 3, 1, 8), (259, 3, 1, 8), (262, 3, 1, 2), (273, 4, 1, start), (277, 3, 1, 4),
         (279, 4, 1, data.count), (317, 3, 1, 2), (338, 3, 1, 2)]
     let img = try Tiff.decode(tiff(false, entries, data)) as Image<Rgba8>
     expect(img[1, 0] == Rgba8(r: 11, g: 22, b: 33, a: 44))
@@ -220,8 +220,6 @@ fn packBitsRunsAndLiterals() throws(ImageError) {
     ((262, 3, 1, 8), .Unsupported("photometric interpretation 8")),
     ((258, 3, 1, 12), .Unsupported("12 bits a sample")),
     ((284, 3, 1, 3), .Corrupt("planar configuration 3")),
-    ((317, 3, 1, 3), .Unsupported("the floating-point predictor")),
-    ((317, 3, 1, 9), .Corrupt("predictor 9")),
     ((266, 3, 1, 3), .Corrupt("fill order 3")),
     ((256, 3, 1, 0), .Corrupt("a size of 0 by 2")),
     ((277, 3, 1, 0), .Corrupt("0 samples a pixel")),
@@ -408,8 +406,9 @@ fn aTileIsUnpackedOnlyAsFarDownAsTheImageReaches() throws(ImageError) {
 
     let twice = (0..<32).map { row[$0 % 16] }
     // The last row of tiles, of which one row is in the image; and the limit
-    // is on what is unpacked, not on the whole tile.
-    let two = try Tiff.decode(tiles(16, 3, 16, 2, compression: 1, twice), limits: ImageLimits(maximumBytes: 48)) as Image<L8>
+    // is on what is unpacked, not on the whole tile: 48 bytes of samples, 32
+    // of a tile, two tiles' places and 48 of pixels.
+    let two = try Tiff.decode(tiles(16, 3, 16, 2, compression: 1, twice), limits: ImageLimits(maximumBytes: 48 + 32 + 2 * 16 + 48)) as Image<L8>
     expect((0..<48).allSatisfy { two[$0 % 16, $0 / 16].value == row[$0 % 16] })
 }
 
@@ -433,9 +432,11 @@ fn whatTilesHavePastTheRightEdgeIsBoundedTogether() throws(ImageError) {
     expectThrows(ImageError.TooLarge(width: 1, height: 1)) { _ = try Tiff.decodeAnimation(pages, limits: ImageLimits(maximumBytes: 3001)) as Animation<L8> }
 
     // A tile wider than the image only to be a multiple of 16 counts for
-    // nothing, so an image that just fits the limit still does.
+    // nothing, so an image that just fits the limit still does: 2,000 bytes
+    // of samples and as many of pixels, a tile of 512 and seven tiles' places.
     let narrow = tiles(20, 100, 32, 16, compression: 1, U8[](repeating: 9, count: 512))
-    expect((try Tiff.decode(narrow, limits: ImageLimits(maximumBytes: 2000)) as Image<L8>)[19, 99].value == 9)
+    expect((try Tiff.decode(narrow, limits: ImageLimits(maximumBytes: 4624)) as Image<L8>)[19, 99].value == 9)
+    expectThrows(ImageError.TooLarge(width: 20, height: 100)) { _ = try Tiff.decode(narrow, limits: ImageLimits(maximumBytes: 4623)) as Image<L8> }
 }
 
 /// Codes of 9 bits, the high bit first.
@@ -453,4 +454,112 @@ struct BitsOfNine {
             U8((0..<8).reduce(0) { v, i in v * 2 + (8 * b + i < bits.count ? bits[8 * b + i] : 0) })
         }
     }
+}
+
+/// The byte with its bits the other way round.
+fn mirrored(_ byte: U8) -> U8 => (0..<8).reduce(0 as U8) { v, i in v << 1 | (byte >> U8(i) & 1) }
+
+@test(arguments: [(1, 1), (5, 1), (5, 2), (8, 1), (8, 2), (32946, 2), (32773, 1)])
+fn fillOrderTwoIsOfTheBytesAsTheyAreStored(_ compression: Int, _ predictor: Int) throws(ImageError) {
+    // Pixels of 10, 20, 30 and 40, or their differences along each row.
+    let row: U8[] = predictor == 2 ? [10, 10, 30, 10] : [10, 20, 30, 40]
+    var stored = row
+    if compression == 5 {
+        var lzw = BitsOfNine()
+        lzw.add(256)
+        for v in row {
+            lzw.add(Int(v))
+        }
+
+        lzw.add(257)
+        stored = lzw.bytes()
+    } else if compression == 32773 {
+        stored = [3, 10, 20, 30, 40]
+    } else if compression != 1 {
+        stored = Zlib.compress(row)
+    }
+
+    let entries = [(266, 3, 1, 2), (317, 3, 1, predictor)]
+    let img = try Tiff.decode(gray(false, entries, compression: compression, data: stored.map { mirrored($0) })) as Image<L8>
+    expect(img.pixels.map { $0.value } == [10, 20, 30, 40])
+    let plain = try Tiff.decode(gray(false, [(317, 3, 1, predictor)], compression: compression, data: stored)) as Image<L8>
+    expect(plain == img)
+}
+
+@test
+fn thePredictorIsOfLzwAndDeflateAlone() throws(ImageError) {
+    // What the tag says is passed over in data of no compression and of
+    // PackBits, as libtiff does, though it be of no predictor there is.
+    for predictor in [2, 3, 9] {
+        for (compression, data) in [(1, [10, 20, 30, 40]), (32773, [3, 10, 20, 30, 40])] as (Int, U8[])[] {
+            let bytes = gray(false, [(317, 3, 1, predictor)], compression: compression, data: data)
+            let img = try Tiff.decode(bytes) as Image<L8>
+            expect(img.pixels.map { $0.value } == [10, 20, 30, 40], "predictor \(predictor), compression \(compression)")
+            expect(try ImageInfo.read(bytes).bitDepth == 8)
+        }
+    }
+
+    // One bit a sample: no predictor is of fewer than 8.
+    expect((try Tiff.decode(gray(false, [(258, 3, 1, 1), (317, 3, 1, 2)], data: [0x40, 0x80])) as Image<L8>).pixels.map { $0.value } == [0, 255, 255, 0])
+    for compression in [5, 8, 32946] {
+        for (entries, error) in [
+            ([(317, 3, 1, 3)], ImageError.Unsupported("the floating-point predictor")),
+            ([(317, 3, 1, 9)], .Corrupt("predictor 9")),
+            ([(258, 3, 1, 1), (317, 3, 1, 2)], .Unsupported("the horizontal predictor at 1 bits")),
+        ] {
+            expectThrows(error) { _ = try Tiff.decode(gray(false, entries, compression: compression)) as Image<L8> }
+            expectThrows(error) { _ = try ImageInfo.read(gray(false, entries, compression: compression)) }
+        }
+    }
+}
+
+@test
+fn whatIsHeldTogetherIsWithinTheLimit() throws(ImageError) {
+    fn decodes<P: Pixel>(_ bytes: U8[], _ limit: Int, _ kind: P, applyOrientation: Bool = true) throws(ImageError) {
+        let image: Image<P> = try Tiff.decode(bytes, limits: ImageLimits(maximumBytes: limit), applyOrientation: applyOrientation)
+        expect(image == Image(width: 64, height: 64, fill: kind))
+        expectThrows(ImageError.TooLarge(width: 64, height: 64)) { _ = try Tiff.decode(bytes, limits: ImageLimits(maximumBytes: limit - 1), applyOrientation: applyOrientation) as Image<P> }
+    }
+
+    fn page(_ entries: (Int, Int, Int, Int)[], _ data: U8[]) -> U8[] {
+        let start = 8 + 2 + 12 * (entries.count + 6) + 4
+        var all = [(256, 3, 1, 64), (257, 3, 1, 64), (258, 3, 1, 8), (273, 4, 1, start), (277, 3, 1, 1), (279, 4, 1, data.count)]
+        all.append(contentsOf: entries)
+        return tiff(false, all.sorted { $0.0 < $1.0 }, data)
+    }
+
+    // 4,096 bytes of samples in a strip, as many of pixels, and its place.
+    let plain = U8[](repeating: 7, count: 4096)
+    let deflated = Zlib.compress(plain)
+    let gray = L8(value: 7)
+    try decodes(page([(259, 3, 1, 1), (262, 3, 1, 1)], plain), 4096 + 16 + 4096, gray)
+    try decodes(page([(259, 3, 1, 8), (262, 3, 1, 1)], deflated), 4096 + 16 + 4096, gray)
+    // Pixels of four bytes, which a turned image has twice, without the
+    // samples.
+    let sideways = page([(259, 3, 1, 8), (262, 3, 1, 1), (274, 3, 1, 6)], deflated)
+    try decodes(sideways, 4096 + 16 + 4 * 4096, Rgba8(r: 7, g: 7, b: 7), applyOrientation: false)
+    try decodes(sideways, 2 * 4 * 4096, Rgba8(r: 7, g: 7, b: 7))
+    // Two tiles of 64 by 48, of 3,072 bytes each: one is held as well.
+    try decodes(tiles(64, 64, 64, 48, compression: 8, Zlib.compress(plain[0..<3072])), 4096 + 3072 + 2 * 16 + 4096, gray)
+}
+
+@test
+fn aTiffKeepsItsOrientationAndItsProfile() throws(ImageError) {
+    let gray = Image(width: 9, height: 5) { x, y in L8(value: U8(x * 20 + y)) }
+    let color = Image(width: 9, height: 5) { x, y in Rgba16(r: U16(x * 7000), g: U16(y * 9000), b: 3, a: U16(65535 - x)) }
+    for n in [0, 1, 3, 4, 5, 6, 3001] {
+        let profile = (0..<n).map { U8($0 % 251) }.toArray()
+        for exif in 1...8 {
+            let orientation = ImageOrientation.fromExif(exif)!
+            let bytes = Tiff.encode(gray, compression: n % 2 == 0 ? .None : .Deflate, orientation: orientation, iccProfile: profile)
+            expect(try ImageInfo.read(bytes) == ImageInfo(width: 9, height: 5, format: .Tiff, bitDepth: 8, hasAlpha: false, orientation: orientation, iccProfile: profile), "\(n), \(orientation)")
+            expect(try Tiff.decode(bytes, applyOrientation: false) as Image<L8> == gray)
+            expect(try Tiff.decode(bytes) as Image<L8> == gray.oriented(orientation))
+            let deep = Tiff.encode(color, orientation: orientation, iccProfile: profile)
+            expect(try ImageInfo.read(deep).iccProfile == profile)
+            expect(try Tiff.decode(deep) as Image<Rgba16> == color.oriented(orientation))
+        }
+    }
+
+    expect(Tiff.encode(gray, orientation: .Normal, iccProfile: []) == Tiff.encode(gray))
 }

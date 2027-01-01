@@ -1575,3 +1575,305 @@ fn aFontForgetsThePlansOfManyLookups() {
         expect(shaper(k % 40).shape("\u{11}", font: font).map { Int($0.glyph.value) } == [33])
     }
 }
+
+/// A GPOS whose `kern` adds 100 to glyph 1's advance.
+fn widening() -> U8[] => gposOf(1, 0x6B65_726E, words([1, 8, 4, 100, 1, 1, 1]))
+
+@test(arguments: [("GDEF", [1, 0, 0, 0, 0, 0]), ("GDEF", [1, 0, 0, 0, 0, 500]), ("GDEF", [2, 0, 0, 0, 0, 0]), ("GDEF", [1]), ("GSUB", [9, 0, 10, 10, 10, 0, 0]), ("GSUB", [1, 0, 10, 10, 500, 0, 0])])
+fn aMalformedLayoutTableLeavesTheOthers(_ name: String, _ table: Int[]) {
+    let bytes = withTables(fontBytesOf([0x41]), [(Feature(name).tag, words(table)), (0x4750_4F53, widening())])
+    let font = try! Font(bytes)
+    expect(OpenTypeShaper().shape("A", font: font)[0].xAdvance == 600)
+}
+
+@test
+fn aMalformedGposLeavesTheGsub() {
+    // Glyph 1 made glyph 2 by `test`, with a GPOS of no version known.
+    let gsub = gsubOf([(1, words([1, 6, 1, 1, 1, 1]))], feature: [0])
+    var gpos = widening()
+    gpos[1] = 7
+    let font = try! Font(withTables(fontBytesOf([0x41, 0x42]), [(0x4753_5542, gsub), (0x4750_4F53, gpos)]))
+    expectThrows(FontError.Corrupt("a GPOS table of no version known")) { _ = try OpenTypeLayout(font) }
+    let shaped = OpenTypeShaper(features: [Feature("test"): 1]).shape("A", font: font)
+    expect(shaped.map { $0.glyph } == [GlyphID(2)] && shaped[0].xAdvance == 500)
+}
+
+/// A mark attachment subtable (GPOS types 4 and 6) that puts the glyph, its
+/// anchor at (0, 0), on each of the others at a place.
+fn marksOn(_ mark: Int, _ others: (Int, Int, Int)[:]) -> U8[] {
+    let count = others.count
+    let marks = 22 + 2 * count
+    let bases = marks + 12
+    var t = [1, 12, 18, 1, marks, bases, 1, 1, mark, 1, count].toArray()
+    t.append(contentsOf: others.map { $0.0 })
+    t.append(contentsOf: [1, 0, 6, 1, 0, 0, count])
+    for k in 0..<count {
+        t.append(2 + 2 * count + 6 * k)
+    }
+
+    for (_, x, y) in others {
+        t.append(contentsOf: [1, x, y])
+    }
+
+    return words(t)
+}
+
+/// A GDEF of the classes of the glyphs from 1.
+fn classesOf(_ classes: Int[:]) -> U8[] {
+    var t = [1, 0, 12, 0, 0, 0, 1, 1, classes.count].toArray()
+    t.append(contentsOf: classes)
+    return words(t)
+}
+
+/// A font of glyphs 1, 2 and so on for the letters, of the GDEF classes, a
+/// GSUB or none, and a GPOS of the lookups in one feature `mark`; `gdef` is
+/// given where it has more than classes.
+fn marking(_ letters: String, _ classes: Int[:], gsub: U8[]? = none, _ lookups: (Int, U8[])[:], gdef: U8[]? = none) -> Font {
+    var gpos = gsubOf(lookups, feature: (0..<lookups.count).toArray())
+    gpos.writeU32(0x6D61_726B, at: 32, endian: .Big)
+    // Hebrew is positioned only by a GPOS of its own script.
+    if letters.hasPrefix("\u{5D0}") {
+        gpos.writeU32(0x6865_6272, at: 12, endian: .Big)
+    }
+
+    var tables = [(0x4744_4546 as U32, gdef ?? classesOf(classes)), (0x4750_4F53, gpos)].toArray()
+    if let g = gsub {
+        tables.append((0x4753_5542, g))
+    }
+
+    return try! Font(withTables(fontBytesOf(letters.scalars.map { $0.codePoint }.toArray()), tables))
+}
+
+@test(arguments: [("abc", false), ("\u{5D0}\u{5D1}\u{5D2}", true)])
+fn marksAreOnTheNearestBaseBeforeThem(_ letters: String, _ backward: Bool) {
+    // The second letter on the first at (200, 50), on the third at (300,
+    // 60); a lookup for each, so that the second goes through the text again
+    // from its start.
+    let font = marking(letters, [1, 3, 1], [(4, marksOn(2, [(1, 200, 50)])), (4, marksOn(2, [(3, 300, 60)]))])
+    let order = [2, 1, 2, 2, 3, 2, 1, 2, 3, 2]
+    let all = letters.scalars.toArray()
+    var text = ""
+    for glyph in order {
+        text += "\(all[glyph - 1])"
+    }
+
+    // Where each glyph is drawn, in the order of the text.
+    let drawn = OpenTypeShaper().shape(text, font: font)
+    var pen = 0
+    var places = Int[](repeating: 0, count: 10)
+    for (k, g) in drawn.enumerated() {
+        places[backward ? 9 - k : k] = pen + g.xOffset
+        pen += g.xAdvance
+    }
+
+    var base = -1
+    for (k, glyph) in order.enumerated() {
+        if glyph != 2 {
+            base = k
+        } else if base >= 0 {
+            expect(places[k] == places[base] + (order[base] == 1 ? 200 : 300), "\(k): \(places)")
+        }
+    }
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"), arguments: ["ab", "\u{5D0}\u{5D1}"])
+fn manyMarksOfOneBaseAreShapedInProportion(_ letters: String) {
+    let font = marking(letters, [1, 3], [(4, marksOn(2, [(1, 200, 50)]))])
+    let all = letters.scalars.toArray()
+    fn text(_ marks: Int) -> String => "\(all[0])" + "\(all[1])".repeated(marks)
+    let (small, large) = (text(5000), text(40000))
+    let short = effort { _ = OpenTypeShaper().shape(small, font: font) }
+    let long = effort { _ = OpenTypeShaper().shape(large, font: font) }
+    expect(long < 12 * short, "\(short) for 5,000 marks, \(long) for 40,000")
+    let shaped = OpenTypeShaper().shape(large, font: font)
+    let last = all[0] == 'a' ? shaped[40000] : shaped[0]
+    expect(last.yOffset == 50 && last.xOffset == (all[0] == 'a' ? 200 - 500 : 200))
+}
+
+/// A ligature substitution of the glyphs to the one.
+fn ligatureOf(_ from: Int[:], _ to: Int) -> U8[] {
+    var t = [1, 8, 1, 14, 1, 1, from[0], 1, 4, to, from.count].toArray()
+    t.append(contentsOf: from[1..<from.count])
+    return words(t)
+}
+
+/// The lookups with the flags, in the table `gsubOf` makes of them.
+fn withFlags(_ table: U8[], _ flags: Int[:]) -> U8[] {
+    var t = table
+    let list = Int(t.readU16(at: 8, endian: .Big))
+    for (k, flag) in flags.enumerated() {
+        let lookup = list + Int(t.readU16(at: list + 2 + 2 * k, endian: .Big))
+        t.writeU16(U16(flag), at: lookup + 2, endian: .Big)
+    }
+
+    return t
+}
+
+/// A GSUB of the lookups in `ccmp`, with their flags.
+fn composing(_ lookups: (Int, U8[])[:], _ flags: Int[:]) -> U8[] {
+    var t = withFlags(gsubOf(lookups, feature: (0..<lookups.count).toArray()), flags)
+    t.writeU32(0x6363_6D70, at: 32, endian: .Big)
+    return t
+}
+
+@test(arguments: ["adbd", "addb", "add"])
+fn aBaseAndAMarkMadeOneGlyphAreABase(_ text: String) {
+    // a and b are made c, d between them passed over (b and d are marks, of
+    // attachment classes 1 and 2); d is on a and c, and 70 lower on d.
+    var gdef = classesOf([1, 3, 1, 3]).toArray()
+    gdef.writeU16(U16(gdef.count), at: 10, endian: .Big)
+    gdef.append(contentsOf: words([1, 1, 4, 0, 1, 0, 2]))
+    let font = marking("abcd", [1, 3, 1, 3], gsub: composing([(4, ligatureOf([1, 2], 3))], [0x100]), [(4, marksOn(4, [(1, 100, 0), (3, 100, 0)])), (6, marksOn(4, [(4, 0, -70)]))], gdef: gdef)
+    let shaped = OpenTypeShaper().shape(text, font: font)
+    expect(shaped.map { $0.yOffset } == [0, 0, -70], "\(shaped)")
+}
+
+@test
+fn marksOfALigaturesComponentMadeOneGlyphStayOnIt() {
+    // a and c are made the ligature e, each mark between on its component;
+    // then b and d, on the first, are made f, which is on it still.
+    let font = marking("abcdef", [1, 3, 1, 3, 2, 3], gsub: composing([(4, ligatureOf([1, 3], 5)), (4, ligatureOf([2, 4], 6))], [0x8, 0]), [(5, markOnLigature(6, 5, [(100, 10), (900, 20)]))])
+    expect(OpenTypeShaper().shape("abdc", font: font).map { $0.yOffset } == [0, 10])
+    expect(OpenTypeShaper().shape("acbd", font: font).map { $0.yOffset } == [0, 20])
+}
+
+/// A GPOS subtable of type 5 that puts the mark on the ligature's components
+/// at the places.
+fn markOnLigature(_ mark: Int, _ ligature: Int, _ places: (Int, Int)[:]) -> U8[] {
+    var t = [1, 12, 18, 1, 24, 36, 1, 1, mark, 1, 1, ligature, 1, 0, 6, 1, 0, 0, 1, 4, places.count].toArray()
+    for k in 0..<places.count {
+        t.append(2 + 2 * places.count + 6 * k)
+    }
+
+    for (x, y) in places {
+        t.append(contentsOf: [1, x, y])
+    }
+
+    return words(t)
+}
+
+@test
+fn aBaseAndAMarkMadeOneGlyphAreABaseWithoutClasses() {
+    // No GDEF: a and the acute are made glyph 3, and a lookup that passes
+    // over ligatures adds 100 to its advance.
+    let gpos = withFlags(gposOf(1, 0x6B65_726E, words([1, 8, 4, 100, 1, 1, 3])), [0x4])
+    let bytes = withTables(fontBytesOf([0x61, 0x301, 0x62]), [(0x4753_5542, composing([(4, ligatureOf([1, 2], 3))], [0])), (0x4750_4F53, gpos)])
+    let shaped = OpenTypeShaper().shape("a\u{301}", font: try! Font(bytes))
+    expect(shaped.map { $0.glyph } == [GlyphID(3)] && shaped[0].xAdvance == 600)
+}
+
+@test
+fn aFontsLanguagesAreListedAndFoundByEitherName() {
+    let layout = try! OpenTypeLayout(shapingFont("6991b13ce889466be6de3f66e891de2bc0f117ee.ttf"))
+    let languages = layout.languages(script: "hani")
+    expect(languages.contains(element: "ZHT "), "\(languages)")
+    expect(languages.filter { $0 == "ZHT " }.toArray().count == 1)
+    let features = layout.features(script: "hani", language: "ZHT")
+    expect(features == [Feature("locl")] && layout.features(script: "hani", language: "ZHT ") == features)
+    for name in ["zh-TW", "zh-Hant", "zh_tw"] {
+        expect(layout.features(script: "hani", language: name) == features, name)
+    }
+
+    expect(layout.features(script: "hani") != features && layout.features(script: "hani", language: "xx-nowhere") == layout.features(script: "hani"))
+    expect((try! OpenTypeLayout(sans())).languages(script: "latn").isEmpty)
+}
+
+/// A GPOS of the scripts in order, each of a default language system of the
+/// required feature (0xFFFF for none) and the features, all `kern`, whose
+/// lookups of their own add so much to glyph 1's advance.
+fn kerningScripts(_ scripts: (String, Int, Int[])[:], _ kerns: Int[:]) -> U8[] {
+    var list = [scripts.count].toArray()
+    var systems: Int[] = []
+    for (tag, required, features) in scripts {
+        let t = Int(Feature(tag).tag)
+        list.append(contentsOf: [t >> 16, t & 0xFFFF, 2 + 6 * scripts.count + 2 * systems.count])
+        systems.append(contentsOf: [4, 0, 0, required, features.count])
+        systems.append(contentsOf: features)
+    }
+
+    list.append(contentsOf: systems)
+    var features = [kerns.count].toArray()
+    for k in 0..<kerns.count {
+        features.append(contentsOf: [0x6B65, 0x726E, 2 + 6 * kerns.count + 6 * k])
+    }
+
+    for k in 0..<kerns.count {
+        features.append(contentsOf: [0, 1, k])
+    }
+
+    var lookups = [kerns.count].toArray()
+    for k in 0..<kerns.count {
+        lookups.append(2 + 2 * kerns.count + 22 * k)
+    }
+
+    for kern in kerns {
+        lookups.append(contentsOf: [1, 0, 1, 8, 1, 8, 4, kern, 1, 1, 1])
+    }
+
+    var t = [1, 0, 10, 10 + 2 * list.count, 10 + 2 * (list.count + features.count)].toArray()
+    t.append(contentsOf: list)
+    t.append(contentsOf: features)
+    t.append(contentsOf: lookups)
+    return words(t)
+}
+
+@test(arguments: [(0, [1], 610), (0, [0], 600), (0xFFFF, [1, 0], 510), (0, [], 600)])
+fn aRequiredFeatureIsAppliedWithAListedOneOfItsTag(_ required: Int, _ listed: Int[], _ advance: Int) {
+    let font = try! Font(withTables(fontBytesOf([0x41]), [(0x4750_4F53, kerningScripts([("latn", required, listed)], [100, 10]))]))
+    expect(OpenTypeShaper().shape("A", font: font)[0].xAdvance == advance)
+    expect(OpenTypeShaper().shape("A", font: font, direction: .RightToLeft)[0].xAdvance == advance)
+    // One turned off is not listed, and the required one is applied still, to
+    // the whole of the text.
+    let off = required == 0xFFFF ? 500 : 600
+    expect(OpenTypeShaper(features: [Feature("kern"): 0]).shape("A", font: font, direction: .RightToLeft)[0].xAdvance == off)
+    expect(OpenTypeShaper(ranges: [(Feature("kern"), 0, 0..<1)]).shape("A", font: font)[0].xAdvance == off)
+}
+
+@test(arguments: [(0x212B, 0xC5, [0x41, 0x30A]), (0x1F71, 0x3AC, [0x3B1, 0x301]), (0x1F79, 0x3CC, [0x3BF, 0x301]), (0x2126, 0x3A9, [0x4F])])
+fn aCharacterIsDrawnByTheEqualOneTheFontHas(_ code: Int, _ equal: Int, _ parts: Int[]) {
+    let text = "\(Char.fromCodePoint(value: code)!)"
+    // By the plain path and the full one, with the letter alone, and with its
+    // marks too: the equal one is nearer than they are.
+    var all = [equal].toArray()
+    all.append(contentsOf: parts)
+    for codes in [[equal], [parts[0], equal], all] {
+        let font = fontOf(codes)
+        let wanted = font.glyph(for: Char.fromCodePoint(value: equal)!)!
+        for shaper in [OpenTypeShaper(), OpenTypeShaper(size: 1000)] {
+            expect(shaper.shape(text, font: font).map { $0.glyph } == [wanted], "\(codes)")
+        }
+    }
+
+    // With the parts alone they draw it.
+    expect(OpenTypeShaper().shape(text, font: fontOf(parts)).count == (parts.count == 1 ? 1 : 2))
+}
+
+@test
+fn anIndicScriptsShaperDrawsACharacterByTheEqualOneTheFontHas() {
+    // Its shapers decompose a character as far as the font has the parts: in
+    // Devanagari's run, U+212B is U+00C5 without them.
+    let angstrom = Char.fromCodePoint(value: 0x212B)!
+    let font = fontOf([0xC5])
+    expect(OpenTypeShaper(script: "dev2").shape("\(angstrom)", font: font).map { $0.glyph } == [GlyphID(1)])
+    // With them it is decomposed and composed again, to the equal one.
+    expect(OpenTypeShaper(script: "dev2").shape("\(angstrom)", font: fontOf([0xC5, 0x41, 0x30A])).map { $0.glyph } == [GlyphID(1)])
+}
+
+@test
+fn theKernTableKernsTheScriptsGposDoesNot() {
+    let bytes = try! File.readBytes(drawingData("fonts/SableTestSans.ttf"))
+    let plain = sans()
+    let latin = OpenTypeShaper().shape("AV", font: plain)
+    let cyrillic = "\u{410}\u{423}\u{422}\u{410}"
+    for kerns in [[(0x41, 0x56), (0x56, 0x41)], [(0x410, 0x423), (0x422, 0x410)]] {
+        // Each text has a pair that the font's table kerns.
+        expect(kerns.contains { plain.kerning(plain.glyph(for: Char.fromCodePoint(value: $0.0)!)!, plain.glyph(for: Char.fromCodePoint(value: $0.1)!)!) != 0 })
+    }
+
+    let font = try! Font(withTables(bytes, [(0x4750_4F53, kerningScripts([("cyrl", 0xFFFF, [0]), ("latn", 0xFFFF, [])], [0]))]))
+    expect(OpenTypeShaper().shape("AV", font: font) == latin)
+    expect(latin[0].xAdvance != plain.advance(of: latin[0].glyph))
+    for g in OpenTypeShaper().shape(cyrillic, font: font) {
+        expect(g.xAdvance == font.advance(of: g.glyph) && g.xOffset == 0)
+    }
+}

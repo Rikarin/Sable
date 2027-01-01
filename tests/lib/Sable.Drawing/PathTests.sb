@@ -494,7 +494,12 @@ fn pathDataIsRead(_ data: String, _ expected: String) {
     expect(describe(path) == expected, "\(data) is \(describe(path))")
 }
 
-@test(arguments: ["X", "1 2", "M 1", "M 1 2 L", "M 1 2 Z 3 4", "M 0 0 A 1 1 0 2 0 1 1", "M 0 0 C 1 1 2", "M 1 2 Q 1 x"])
+@test(arguments: ["X", "1 2", "M 1", "M 1 2 L", "M 1 2 Z 3 4", "M 0 0 A 1 1 0 2 0 1 1", "M 0 0 C 1 1 2", "M 1 2 Q 1 x",
+    // A comma is one, and between two numbers of a command; a vertical tab
+    // is no white space; and a number ends in a digit.
+    ",M,1,,2,", ",M1 2", "M,1 2", "M1,,2", "M1 , , 2", "M1 2,", "M1 2 , ", "M1 2,L3 4", "M1 2L,3 4", "M1 2L3 4,", "M1 2L3 4,,5 6", "M1 2Z,", "M1 2,Z", "M1 2H,3", "M1 2C1 2,3 4,,5 6",
+    "M0 0A5 5 0 0,,1 4 4", "M0 0A5 5 0,,0 1 4 4", "M0 0A,5 5 0 0 1 4 4", "M1 2\u{B}L3 4", "M1\u{B}2", "M1 2\u{A0}L3 4", "M1. 2L3 4",
+])
 fn malformedPathDataIsRefused(_ data: String) {
     expect(Path2D.parse(data) == none)
 }
@@ -1154,4 +1159,83 @@ fn aPixelWhereThePathCrossesItselfIsTheSumOfItsParts(_ data: String, _ coverage:
     let fine = Mask(filling: path, width: 200, height: 200, transform: Matrix3x2(scale: Vector2(200, 200)))
     let mean = fine.values.reduce(0) { $0 + Int($1) } / fine.values.count
     expect((mean - Int(area)).abs() <= 1, "\(mean)")
+}
+
+@test(arguments: [F32.nan, .infinity, -F32.infinity])
+fn anArcOfWhatIsNotFiniteIsNothing(_ odd: F32) {
+    var path = Path2D()
+    path.moveTo(PointF(x: 1, y: 2))
+    path.lineTo(PointF(x: 3, y: 4))
+    let before = path
+    let center = PointF(x: 5, y: 5)
+    for backward in [false, true] {
+        path.arc(center: PointF(x: odd, y: 0), radius: 1, from: 0, to: 1, counterclockwise: backward)
+        path.arc(center: PointF(x: 0, y: odd), radius: 1, from: 0, to: 1, counterclockwise: backward)
+        path.arc(center: center, radius: odd, from: 0, to: 1, counterclockwise: backward)
+        path.arc(center: center, radius: 1, from: odd, to: 1, counterclockwise: backward)
+        path.arc(center: center, radius: 1, from: 0, to: odd, counterclockwise: backward)
+        path.arc(center: center, radiusX: odd, radiusY: 1, rotation: 0, from: 0, to: 1, counterclockwise: backward)
+        path.arc(center: center, radiusX: 1, radiusY: odd, rotation: 0, from: 0, to: 1, counterclockwise: backward)
+        path.arc(center: center, radiusX: 1, radiusY: 1, rotation: odd, from: 0, to: 1, counterclockwise: backward)
+    }
+
+    path.arcTo(PointF(x: odd, y: 0), PointF(x: 1, y: 1), radius: 4)
+    path.arcTo(PointF(x: 9, y: odd), PointF(x: 1, y: 1), radius: 4)
+    path.arcTo(center, PointF(x: odd, y: 1), radius: 4)
+    path.arcTo(center, PointF(x: 1, y: odd), radius: 4)
+    path.arcTo(center, PointF(x: 1, y: 1), radius: odd)
+    expect(path == before)
+    // From a point that is not finite there is no direction to turn from.
+    path.lineTo(PointF(x: odd, y: 0))
+    path.arcTo(center, PointF(x: 1, y: 1), radius: 4)
+    expect(path.elements.count == 4 && path.currentPoint == center)
+}
+
+@test
+fn anArcOfFiniteNumbersOfAnySizeIsDrawn() {
+    let sizes = [0, 1e-45, -1e-20, 0.5, -3, 1e9, -1e19, 1e30, -3e38, .greatestFiniteMagnitude] as F32[]
+    for a in sizes {
+        for b in sizes {
+            for backward in [false, true] {
+                var path = Path2D()
+                path.arc(center: .zero, radius: 10, from: a, to: b, counterclockwise: backward)
+                expect(path.flattened().elements.allSatisfy { step in
+                    if case .LineTo(let p) = step {
+                        return near(p.vector.length, 10, 0.02)
+                    }
+
+                    return true
+                }, "\(a) to \(b)")
+
+                path.arcTo(PointF(x: a, y: b), PointF(x: b, y: 1), radius: b)
+                path.arcTo(PointF(x: b, y: a), PointF(x: 1, y: a), radius: 2)
+            }
+        }
+    }
+
+    // A corner of any size is turned alike.
+    for scale in [1e-25, 1, 1e25] as F32[] {
+        var path = Path2D()
+        path.arcTo(PointF(x: 10 * scale, y: 0), PointF(x: 10 * scale, y: 10 * scale), radius: 4 * scale)
+        expect(path.elements.count == 3 && near(path.currentPoint!.x / scale, 10) && near(path.currentPoint!.y / scale, 4))
+    }
+}
+
+@test(arguments: [
+    ("\t\n\u{C}\r M\t1\n,\r2\u{C}3 , 4 ", "M1,2L3,4"),
+    ("M1,2,3,4,5,6", "M1,2L3,4L5,6"),
+    ("M0 0h1,2 3v1,2", "M0,0L1,0L3,0L6,0L6,1L6,3"),
+    ("M0,0C1,1,2,1,3,0,4,-1,5,-1,6,0", "M0,0C1,1,2,1,3,0C4,-1,5,-1,6,0"),
+    ("M0 0A0,5,0,01,4,4,0,5,0,1,1,5,5", "M0,0L4,4L5,5"),
+])
+fn aCommaIsReadBetweenTwoNumbers(_ data: String, _ expected: String) {
+    expect(Path2D.parse(data).map { describe($0) } == expected)
+}
+
+// SVG draws path data up to its first error.
+@test(arguments: [("M1 1H9V9,H1z", 32), ("M1 1H9V9H1,z", 64), ("M1 1H9V9H1z,", 64), ("M1 1H9V9,,H1z", 32), ("M1 1H9V9L1 9,,5 5", 64), (",M1 1H9V9H1z", 0), ("M,1 1H9V9H1z", 0)])
+fn pathDataInErrorIsDrawnUpToTheError(_ data: String, _ area: Int) {
+    let image = (try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><path d='\(data)'/></svg>")).rasterize()
+    let sum = image.pixels.reduce(0) { $0 + Int($1.a) }
+    expect((sum - area * 255).abs() <= 16 * 255 / 100, "\(F64(sum) / 255)")
 }

@@ -12,14 +12,17 @@ in Docker.
   `martenseemann/quic-network-simulator-endpoint`, built by the pinned
   released `sable` from this checkout's `lib/` and `runtime/`.
 - `results.py`: the runner's results (its `-j` files) as a Markdown
-  table of each pair Sable is one side of, failing unless every case asked
+  table of each pair Sable is one side of, with the rate of a measurement
+  (goodput, crosstraffic), failing unless every case asked
   for passed both ways with each peer, but for those it explains (below).
 - `run.py self`: the endpoint against itself over loopback, without
   Docker, for each case below: the files fetched whole, and what the case
   checks of the client (resumed, early data taken, the version, the suite,
-  the preferred address moved to), and of its qlog traces what the runner
-  reads from its pcaps (the connections made, the Retry answered, the bytes
-  in 0-RTT packets, the new path challenged).
+  the preferred address moved to, its ECN marks counted), and of its qlog
+  traces what the runner reads from its pcaps (the connections made, the
+  Retry answered, the bytes in 0-RTT and in 1-RTT packets, the key phase, the
+  new path challenged). In zerortt a relay holds the server's answer back
+  until the requests are out, as the runner's network does by its round trip.
 
 ```bash
 python3 -I tools/conformance/quic/run.py self [case ...]

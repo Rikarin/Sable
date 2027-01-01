@@ -52,8 +52,9 @@ SKIPPED_CASES = {
     "structure/svg/zero-size": "resvg's harness does not run it: an invalid size",
     "structure/svg/not-UTF-8-encoding": "resvg's harness does not run it: an invalid encoding",
     "paint-servers/radialGradient/focal-point-correction": "resvg's harness does not run it: SIMD rounding differs by machine",
-    "painting/fill/rgba-0-127-0-50percent": "resvg reads CSS 4's mixed numbers and percentages as no color",
-    "painting/fill/rgba-0-50percent-0-0.5": "resvg reads CSS 4's mixed numbers and percentages as no color",
+    "painting/mix-blend-mode/hue": "resvg clamps a channel under 0 in the non-separable modes, which W3C's ClipColor does not",
+    "painting/mix-blend-mode/saturation": "resvg clamps a channel under 0 in the non-separable modes, which W3C's ClipColor does not",
+    "painting/fill/rgba-0-127-0-50percent": "resvg reads an alpha in percent beside numbers as no color, which CSS 4 allows",
 }
 
 # What may be off: a 400th of the pixels.

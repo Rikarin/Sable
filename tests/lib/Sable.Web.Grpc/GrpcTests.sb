@@ -17,6 +17,7 @@ import Sable.Net.Grpc
 import Sable.Net.Http
 import Sable.Serialize.Protobuf
 import Sable.Testing
+import Sable.Text
 import Sable.Time
 import Sable.Web
 import Sable.Web.Grpc
@@ -915,8 +916,8 @@ fn application(_ method: GrpcMethod, _ gone: CancellationToken = .never) -> WebA
 }
 
 /// A call of it whose one request is the number 1.
-fn asked(timeout: String? = none) -> HttpServerRequest {
-    var headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+fn asked(_ type: String = "application/grpc", timeout: String? = none) -> HttpServerRequest {
+    var headers = HttpHeaders([HttpField("content-type", type)])
     if let timeout {
         headers.add("grpc-timeout", timeout)
     }
@@ -1531,4 +1532,345 @@ fn aCallAnInterceptorKeepsToItselfHasAnInternalError() async throws {
         .post, "/demo.Calculator/Echo", headers: HttpHeaders([HttpField("content-type", "application/grpc")]),
         body: HttpBody(bytes: GrpcFrame.encode(message: number(1)), contentType: "application/grpc")))
     expect(response.headers["grpc-status"] == "13")
+}
+
+/// A service of a scope, made the how many-eth, which says when it is
+/// disposed.
+final class Numbered: Disposable {
+    let number: Int
+    let over: Channel<Int>
+
+    init(_ number: Int, _ over: Channel<Int>) {
+        self.number = number
+        self.over = over
+    }
+
+    fn dispose() {
+        over.trySend(number)
+    }
+}
+
+/// Asks for the scope's before and after its call ends, whose canceling it
+/// does not notice: the numbers are what `after` is sent.
+async fn number(_ context: GrpcContext, _ reached: Oneshot<Bool>, _ answered: Oneshot<Bool>, _ after: Oneshot<Int[]>) throws {
+    let first = try context.request.service(Numbered.self).number
+    reached.send(true)
+    // On a task of its own, which nothing cancels.
+    _ = await Task.detached { await answered.receive() }.value
+    after.send([first, try context.request.service(Numbered.self).number])
+}
+
+/// A scope of services is one task's at a time: where a method runs on beside
+/// the middlewares, past its call's end or its response's head, it is the
+/// method's, and theirs is another.
+@test(timeout: .seconds(60), arguments: ["unary", "client's stream", "both ways", "both ways, unsent"])
+fn aMethodThatRunsOnSharesNoScopeWithTheMiddlewares(_ kind: String) async throws {
+    let gone = CancellationTokenSource()
+    let (reached, answered, after) = (Oneshot<Bool>(), Oneshot<Bool>(), Oneshot<Int[]>())
+    let over = Channel<Int>(capacity: 4)
+    let method: GrpcMethod = match kind {
+        case "unary" => .unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+            try await number(context, reached, answered, after)
+            return request
+        })
+        case "client's stream" => .clientStreaming("/demo.Given/Run", { (_requests: GrpcRequests<Demo.Number>, context: GrpcContext) throws in
+            try await number(context, reached, answered, after)
+            return number(1)
+        })
+        default => .duplex("/demo.Given/Run", { (_requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            if kind == "both ways" {
+                try await responses.send(number(1))
+            }
+
+            try await number(context, reached, answered, after)
+        })
+    }
+
+    let made = Atomic(0)
+    var services = ServiceCollection()
+    services.addScoped(Numbered.self) { _ in Numbered(made.add(1) + 1, over) }
+    let app = WebApplication(services: try services.build())
+    app.use { context, next in
+        context.cancellation = gone.token
+        let before = try context.service(Numbered.self).number
+        let response = try await next.run(context)
+        let later = try context.service(Numbered.self).number
+        let again = try context.service(Numbered.self).number
+        expect([before, later, again] == [1, 2, 2])
+        return response
+    }
+
+    app.mapGrpcService(Given(method: method))
+    let call = Task.detached {
+        let response = await app.handle(asked())
+        _ = try? await response.body.bytes()
+        return response.headers["grpc-status"] ?? response.body.trailers["grpc-status"]
+    }
+
+    _ = await reached.receive()
+    gone.cancel()
+    expect(await call.value == "1")
+    // The middlewares' ends with the request, the method's with the method.
+    expect(await over.receive() == 2)
+    answered.send(true)
+    expect(await after.receive() == [1, 1])
+    expect(await over.receive() == 1)
+}
+
+/// Hands on what a call it made ended with.
+fn handOn(_ context: GrpcContext) {
+    for name in ["grpc-status", "Grpc-Message", "grpc-status-details-bin"] {
+        context.responseHeaders.add(name, "7")
+        context.responseTrailers.add(name, "7")
+    }
+
+    context.responseTrailers.add("x-kept", "1")
+}
+
+/// A call has one status, its own, whatever the method set: one that hands on
+/// the fields of a call it made sets that one's too.
+@test(arguments: ["unary", "unary, thrown", "stream", "stream, thrown", "stream, thrown first"], [false, true])
+fn aCallHasOneStatusWhateverItsMethodSets(_ kind: String, _ web: Bool) async throws {
+    let method: GrpcMethod = kind.hasPrefix("unary")
+        ? .unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+            handOn(context)
+            if kind != "unary" {
+                throw GrpcStatus(.notFound, "none")
+            }
+
+            return request
+        })
+        : .serverStreaming("/demo.Given/Run", { (request: Demo.Number, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            handOn(context)
+            if kind != "stream, thrown first" {
+                try await responses.send(request)
+            }
+
+            if kind != "stream" {
+                throw GrpcStatus(.notFound, "none")
+            }
+        })
+
+    let response = await application(method).handle(asked(web ? "application/grpc-web" : "application/grpc"))
+    let bytes = try await response.body.bytes()
+    let isThrown = kind.contains("thrown")
+    let isHeadAlone = kind == "unary, thrown" || kind == "stream, thrown first"
+    let trailers = isHeadAlone ? response.headers : response.body.trailers
+    if web && !isHeadAlone {
+        let text = String.fromUtf8Lossy(bytes[GrpcFrame.encode(message: number(1)).count...].toArray())
+        expect(text.split("grpc-status").count == 2 && text.contains("grpc-status: \(isThrown ? 5 : 0)\r\n") && text.contains("x-kept"), text)
+        return
+    }
+
+    expect(trailers.values(for: "grpc-status") == [isThrown ? "5" : "0"])
+    expect(trailers.values(for: "grpc-message") == (isThrown ? ["none"] : []))
+    expect(!trailers.contains("grpc-status-details-bin") && trailers["x-kept"] == "1")
+    expect(isHeadAlone || !response.headers.contains("grpc-status") && !response.headers.contains("grpc-message"))
+}
+
+/// A method's head sent before it has a response, of each kind: the client
+/// has it before it has sent a message, where the method waits for one, and
+/// the status is in the trailers.
+@test(timeout: .seconds(60), arguments: ["both ways", "client's stream", "client's stream, thrown"])
+fn aHeadIsSentBeforeAnyMessage(_ kind: String) async throws {
+    let path = "/demo.Given/Run"
+    let method: GrpcMethod = kind == "both ways"
+        ? .duplex(path, { (requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            context.responseHeaders.add("x-session", "7f3a")
+            try context.sendHeaders()
+            // Neither the head sent again nor a field set late is sent.
+            context.responseHeaders.add("x-late", "1")
+            try context.sendHeaders()
+            for try await request in requests {
+                try await responses.send(request)
+            }
+        })
+        : .clientStreaming(path, { (requests: GrpcRequests<Demo.Number>, context: GrpcContext) throws in
+            context.responseHeaders.add("x-session", "7f3a")
+            try context.sendHeaders()
+            context.responseHeaders.add("x-late", "1")
+            var total = Demo.Number()
+            for try await request in requests {
+                total.value += request.value
+            }
+
+            if kind != "client's stream" {
+                throw GrpcStatus(.notFound, "none")
+            }
+
+            return total
+        })
+
+    let app = WebApplication()
+    app.mapGrpcService(Given(method: method))
+    let served = try await serve(raw: ClosureHandler({ request in await app.handle(request) }))
+    let channel = channel(served)
+    let call = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, path)
+    let headers = try await call.headers()
+    expect(headers["x-session"] == "7f3a" && headers["x-late"] == none && headers["grpc-status"] == none)
+    try await call.send(number(3))
+    await call.complete()
+    if kind == "client's stream, thrown" {
+        let thrown = await expectThrows(GrpcStatus.self) { _ = try await call.receive() }
+        expect(thrown?.code == .notFound && thrown?.message == "none")
+    } else {
+        expect(try await call.receive() == number(3))
+        expect(try await call.receive() == none)
+        expect(call.status?.code == .ok)
+    }
+
+    channel.close()
+    await served.stop()
+}
+
+/// The same of a unary call, over gRPC and gRPC-Web, compressed or not: its
+/// response follows its head, whose encoding is as it was when it was sent.
+@test(arguments: ["application/grpc", "application/grpc-web", "application/grpc-web-text"], [false, true])
+fn aUnaryCallSendsItsHeadBeforeItsResponse(_ type: String, _ compressed: Bool) async throws {
+    let go = Oneshot<Bool>()
+    let app = application(.unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+        context.compressResponses = compressed
+        context.responseHeaders.add("x-head", "1")
+        try context.sendHeaders()
+        _ = await go.receive()
+        context.responseTrailers.add("x-trailer", "1")
+        return request
+    }))
+
+    let frame = GrpcFrame.encode(message: number(1))
+    let body = type == "application/grpc-web-text" ? Base64.encode(frame).utf8Bytes() : frame
+    let headers = HttpHeaders([HttpField("content-type", type), HttpField("grpc-accept-encoding", "gzip")])
+    let response = await app.handle(HttpServerRequest(.post, "/demo.Given/Run", headers: headers, body: HttpBody(bytes: body, contentType: type)))
+    // The method has not gone on: its head alone is here.
+    expect(response.headers["x-head"] == "1" && response.headers["content-type"]?.hasPrefix(type) == true)
+    expect(response.headers["grpc-encoding"] == (compressed ? "gzip" : none))
+    go.send(true)
+    let bytes = try await response.body.bytes()
+    if type == "application/grpc" {
+        expect(bytes == GrpcFrame.encode(message: number(1), compressed: compressed))
+        expect(response.body.trailers["grpc-status"] == "0" && response.body.trailers["x-trailer"] == "1")
+    } else if type == "application/grpc-web" {
+        let text = String.fromUtf8Lossy(bytes)
+        expect(text.contains("grpc-status: 0\r\n") && text.contains("x-trailer: 1\r\n"))
+    } else {
+        expect(!bytes.isEmpty)
+    }
+}
+
+/// Once the call has ended the head is not sent: its status is thrown.
+@test
+fn aHeadSentOnceTheCallHasEndedThrowsItsStatus() async throws {
+    let (reached, answered, after) = (Oneshot<Bool>(), Oneshot<Bool>(), Oneshot<GrpcStatusCode>())
+    let gone = CancellationTokenSource()
+    let app = application(.unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+        reached.send(true)
+        // On a task of its own, which nothing cancels.
+        _ = await Task.detached { await answered.receive() }.value
+        do {
+            try context.sendHeaders()
+            after.send(.ok)
+        } catch {
+            after.send(error.code)
+        }
+
+        return request
+    }), gone.token)
+
+    let call = Task.detached { await app.handle(asked()).headers["grpc-status"] }
+    _ = await reached.receive()
+    gone.cancel()
+    expect(await call.value == "1")
+    answered.send(true)
+    expect(await after.receive() == .canceled)
+}
+
+/// Waits for the call's token to end before it lets the call go on: it runs
+/// though the deadline pass before the method is begun.
+struct UntilItsEnd: GrpcServerInterceptor {
+    let seen: Oneshot<Bool>
+
+    fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws {
+        let (token, own) = (context.cancellation, context.request.cancellation)
+        // On a task of its own, which the deadline does not cancel.
+        _ = await Task.detached { await token.cancellationRequested() }.value
+        seen.send(own == token && context.timeRemaining == .zero)
+    }
+}
+
+/// The call's token ends at the deadline, though its client has not gone:
+/// what is given it is canceled, and nothing of the deadline is left. The
+/// request's own token goes on.
+@test(timeout: .seconds(60), arguments: ["unary", "both ways"])
+fn theCallsTokenEndsAtItsDeadline(_ kind: String) async throws {
+    let method: GrpcMethod = kind == "unary"
+        ? .unary("/demo.Given/Run", { (request: Demo.Number, _: GrpcContext) throws in request })
+        : .duplex("/demo.Given/Run", { (_: GrpcRequests<Demo.Number>, _: GrpcResponseWriter<Demo.Number>, _: GrpcContext) throws in })
+    let (seen, client) = (Oneshot<Bool>(), CancellationTokenSource())
+    let app = application(method, client.token)
+    app.use(UntilItsEnd(seen: seen))
+    let response = await app.handle(asked(timeout: "1n"))
+    expect(response.headers["grpc-status"] == "4")
+    expect(await seen.receive() == true)
+    expect(!client.isCancellationRequested)
+}
+
+/// What is left of a deadline is the timeout of a call made within it.
+@test
+fn theTimeRemainingIsHandedOn() async throws {
+    let left = Mutex<Duration?[]>([])
+    let app = application(.unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+        let options = GrpcCallOptions(timeout: context.timeRemaining)
+        let again = context.timeRemaining
+        left.withLock { $0 = [options.timeout, again] }
+        return request
+    }))
+
+    _ = await app.handle(asked(timeout: "1H"))
+    let (first, second) = left.withLock { ($0[0]!, $0[1]!) }
+    expect(first <= .hours(1) && second <= first && second > .zero)
+    _ = await app.handle(asked())
+    expect(left.withLock { $0 } == [none, none])
+}
+
+/// A call of the health service at the path, of the service "x".
+fn asked(_ health: GrpcHealthService, _ path: String) async -> HttpResponse {
+    let app = WebApplication()
+    app.mapGrpcService(health)
+    let headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+    let body = HttpBody(bytes: GrpcFrame.encode(message: GrpcHealthCheckRequest(service: "x")), contentType: "application/grpc")
+    return await app.handle(HttpServerRequest(.post, path, headers: headers, body: body))
+}
+
+/// One who watches "x" is told that it was forgotten, that every service is
+/// shut down, whatever is set, and what was set last once they are resumed.
+@test(timeout: .seconds(60))
+fn theHealthServiceForgetsAndShutsDownAndResumes() async throws {
+    let health = GrpcHealthService()
+    health.setStatus("x", .Serving)
+    let response = await asked(health, "/grpc.health.v1.Health/Watch")
+    var frames = GrpcFrameReader(response.body, maxMessageSize: 100, encoding: none)
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .Serving)
+    health.removeStatus("x")
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .ServiceUnknown)
+    expect(await asked(health, "/grpc.health.v1.Health/Check").headers["grpc-status"] == "5")
+    expect(health.statuses == ["": .Serving])
+    health.setStatus("x", .Serving)
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .Serving)
+    health.shutDown()
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .NotServing)
+    // What is set now is held back, of a service not known before too.
+    health.setStatus("x", .Serving)
+    health.setStatus("y", .Serving)
+    expect(health.statuses == ["": .NotServing, "x": .NotServing, "y": .NotServing])
+    let check = await asked(health, "/grpc.health.v1.Health/Check")
+    var answer = GrpcFrameReader(check.body, maxMessageSize: 100, encoding: none)
+    expect(try GrpcHealthCheckResponse.parse(try await answer.next()!).status == .NotServing)
+    // Still unknown, not shut down, once forgotten.
+    health.removeStatus("x")
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .ServiceUnknown)
+    health.setStatus("x", .Serving)
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .NotServing)
+    health.resume()
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .Serving)
+    expect(health.statuses == ["": .Serving, "x": .Serving, "y": .Serving])
 }

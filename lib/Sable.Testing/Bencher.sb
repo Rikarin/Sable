@@ -98,9 +98,15 @@ public class Bencher {
     }
 
     /// Runs the body over and over, as the settings say, and gives what it
-    /// returned last.
+    /// returned last. An error the body throws ends the measuring, and is
+    /// passed on.
+    ///
+    /// ```sable
+    /// let b = Bencher("parse", .quick)
+    /// assertEqual(try! b.iterate { try Int.parse("12") }, 12)
+    /// ```
     @discardable
-    public fn iterate<R>(_ body: @escaping () -> R) -> R {
+    public fn iterate<R, E: Error>(_ body: @escaping () throws(E) -> R) throws(E) -> R {
         let body = blackBox(body)
         let empty = blackBox({ })
         var last: R? = none
@@ -112,11 +118,16 @@ public class Bencher {
                     blackBox(empty())
                 }
             } else {
-                for _ in 1..<count {
-                    _ = blackBox(body())
-                }
+                do {
+                    for _ in 1..<count {
+                        _ = blackBox(try body())
+                    }
 
-                last = blackBox(body())
+                    last = blackBox(try body())
+                } catch {
+                    abandon()
+                    throw error
+                }
             }
 
             end()
@@ -128,18 +139,23 @@ public class Bencher {
     /// As 'iterate', for a body that awaits: each iteration is awaited
     /// before the next, and the time it spends suspended is part of its time.
     @discardable
-    public async fn iterateAsync<R>(_ body: @escaping async () -> R) -> R {
+    public async fn iterateAsync<R, E: Error>(_ body: @escaping async () throws(E) -> R) throws(E) -> R {
         let body = blackBox(body)
         var last: R? = none
         while schedule.phase != .Done {
             let count = schedule.iterations
             begin()
             if schedule.phase != .Overhead {
-                for _ in 1..<count {
-                    _ = blackBox(await body())
-                }
+                do {
+                    for _ in 1..<count {
+                        _ = blackBox(try await body())
+                    }
 
-                last = blackBox(await body())
+                    last = blackBox(try await body())
+                } catch {
+                    abandon()
+                    throw error
+                }
             }
 
             end()
@@ -153,7 +169,9 @@ public class Bencher {
     /// values are made 'batch' at a time, all of them alive at once: fewer
     /// for large ones. Where a setup takes much longer than the body, a
     /// sample has fewer iterations, so that the benchmark ends in a time
-    /// (`BenchSettings.budgetNanoseconds`), and the report says so.
+    /// (`BenchSettings.budgetNanoseconds`), and the report says so. An error
+    /// of the body's ends the measuring and is passed on, 'cleanup' given the
+    /// values made.
     ///
     /// ```sable
     /// let b = Bencher("sorted", .quick)
@@ -162,12 +180,12 @@ public class Bencher {
     /// assert(b.measurement != none)
     /// ```
     @discardable
-    public fn iterate<T, R>(
+    public fn iterate<T, R, E: Error>(
         setup: () -> T,
-        _ body: @escaping (inout T) -> R,
+        _ body: @escaping (inout T) throws(E) -> R,
         batch: Int = 16,
         cleanup: (inout T) -> Void = { (value: inout T) in }
-    ) -> R {
+    ) throws(E) -> R {
         let body = blackBox(body)
         let empty = blackBox({ (value: inout T) in })
         var last: R? = none
@@ -190,11 +208,20 @@ public class Bencher {
                         empty(&values[i])
                     }
                 } else {
-                    for i in 1..<count {
-                        _ = blackBox(body(&values[i - 1]))
-                    }
+                    do {
+                        for i in 1..<count {
+                            _ = blackBox(try body(&values[i - 1]))
+                        }
 
-                    last = blackBox(body(&values[count - 1]))
+                        last = blackBox(try body(&values[count - 1]))
+                    } catch {
+                        abandon()
+                        for i in 0..<count {
+                            cleanup(&values[i])
+                        }
+
+                        throw error
+                    }
                 }
 
                 pause()
@@ -212,12 +239,12 @@ public class Bencher {
     /// As 'iterateAsync', each iteration given a value of its own, as
     /// 'iterate(setup:)' gives it.
     @discardable
-    public async fn iterateAsync<T, R>(
+    public async fn iterateAsync<T, R, E: Error>(
         setup: @escaping async () -> T,
-        _ body: @escaping async (T) -> R,
+        _ body: @escaping async (T) throws(E) -> R,
         batch: Int = 16,
         cleanup: @escaping async (T) -> Void = { (value: T) in }
-    ) -> R {
+    ) throws(E) -> R {
         let body = blackBox(body)
         var last: R? = none
         while schedule.phase != .Done {
@@ -235,8 +262,17 @@ public class Bencher {
 
                 begin()
                 if !overhead {
-                    for i in 0..<count {
-                        last = blackBox(await body(values[i]))
+                    do {
+                        for i in 0..<count {
+                            last = blackBox(try await body(values[i]))
+                        }
+                    } catch {
+                        abandon()
+                        for value in values {
+                            await cleanup(value)
+                        }
+
+                        throw error
                     }
                 }
 
@@ -296,6 +332,16 @@ public class Bencher {
     fn end() {
         pause()
         finish()
+    }
+
+    // A run an error ended, in the middle of a part of it.
+    fn abandon() {
+        pause()
+        wall = 0
+        processor = 0
+        instructions = 0
+        cycles = 0
+        memoryTotal = BenchMemory()
     }
 
     // Of this process and of those it has waited for.

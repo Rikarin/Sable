@@ -397,3 +397,113 @@ fn aBoxWithoutAnEndIsTestedAsOneFarLonger() {
     let everything = BoundingBox(Vector3(repeating: -F32.infinity), Vector3(repeating: .infinity))
     expect(isVisited(everything, .zero, .unitX, .unitY))
 }
+
+// #5788: as `aRayAllButAlongAFaceMeetsTheBox` of the volumes' tests.
+@test(arguments: [0, 1e-45, 1e-39, 1e-38, 1e-30])
+fn aRayAllButAlongTheTreesFaceMeetsIt(_ inward: F32) {
+    let square = TriangleTree(vertices: [.zero, Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(0, 1, 0)], indices: [0, 1, 2, 0, 2, 3], leafSize: 1)
+    for (x, step) in [(0, inward), (1, -inward), (0.25, inward)] as (F32, F32)[] {
+        let hit = square.raycast(Ray(Vector3(x, 0.5, 1), Vector3(step, 0.1, -1)))
+        expect(nearEqual(hit?.distance ?? -1, 1.0049876), "\(hit:?) at \(x)")
+        expect(square.intersects(Ray(Vector3(x, 0.5, 1), Vector3(step, 0.1, -1))))
+    }
+
+    expect(square.raycast(Ray(Vector3(1.5, 0.5, 1), Vector3(inward, 0.1, -1))) == none)
+}
+
+// #5814: the products were of three lengths, and left F32's range.
+@test(arguments: [1e-37, 1e-30, 1e-24, 1e-21, 1e-16, 1e-13, 1e-9, 1, 1e9, 1e12, 1e13, 1e16, 1e20, 1e30, 1e37])
+fn aTriangleOfAnySizeIsMetInItsTreeToo(_ size: F32) {
+    let turn = Quaternion(0.1, -0.2, 0.3, 0.9).normalized()
+    for rotation in [.identity, turn] {
+        let (a, b, c) = (Vector3.zero, rotation.transform(.unitX) * size, rotation.transform(.unitY) * size)
+        let tree = TriangleTree(vertices: [a, b, c], indices: [0, 1, 2])
+        let normal = rotation.transform(.unitZ)
+        for (away, weights) in [(5, Vector3(0.5, 0.25, 0.25)), (0.01, Vector3(0.125, 0.75, 0.125)), (0.5, Vector3(0.25, 0.25, 0.5))] as (F32, Vector3)[] {
+            let place = b * weights.y + c * weights.z
+            for side in [1, -1] as F32[] {
+                let ray = Ray(place + normal * (side * away * size), normal * -side)
+                let alone = ray.intersection(withTriangle: a, b, c)
+                expect(nearEqual((alone ?? -1) / size, away), "\(alone:?) for \(away * size)")
+                guard let hit = tree.raycast(ray) else {
+                    fail("none of \(size)")
+                    continue
+                }
+
+                expect(nearEqual(hit.distance / size, away), "\(hit.distance) for \(away * size)")
+                expect(hit.barycentric.nearEqual(weights), "\(hit.barycentric) for \(weights)")
+                expect(hit.isBackface == (side < 0) && tree.intersects(ray))
+                // The other way, and past an edge.
+                expect(tree.raycast(Ray(ray.origin, normal * side)) == none)
+                expect(Ray(ray.origin, normal * side).intersection(withTriangle: a, b, c) == none)
+                let beside = Ray(ray.origin - b, ray.direction)
+                expect(tree.raycast(beside) == none && beside.intersection(withTriangle: a, b, c) == none)
+            }
+        }
+    }
+}
+
+@test
+fn aTriangleFarOutIsMetFromFarOff() {
+    // No product of the edges is out of range here, but those with the way are.
+    let (a, b, c) = (Vector3.zero, Vector3(1e10, 0, 0), Vector3(0, 1e10, 0))
+    let tree = TriangleTree(vertices: [a, b, c], indices: [0, 1, 2])
+    for away in [1e10, 1e18, 1e25, 1e30, 1e37] as F32[] {
+        let ray = Ray(Vector3(2e9, 3e9, away), .forward)
+        expect(nearEqual((ray.intersection(withTriangle: a, b, c) ?? -1) / away, 1), "\(away)")
+        expect(nearEqual((tree.raycast(ray)?.distance ?? -1) / away, 1), "\(away)")
+        expect(Ray(Vector3(8e9, 3e9, away), .forward).intersection(withTriangle: a, b, c) == none)
+    }
+
+    expect(Ray(Vector3(.nan, 0, 1), .forward).intersection(withTriangle: a, b, c) == none)
+    expect(Ray(Vector3(1, 1, 1), .forward).intersection(withTriangle: a, b, Vector3(0, .nan, 0)) == none)
+}
+
+@test
+fn aHitsSideIsThatOfTheNormal() {
+    let numbers = Gen.float(in: -1.0...1.0).map { F32($0) }.array(count: 15...15)
+    var backs = 0
+    forAll(numbers, cases: 2000) { n in
+        let (a, b, c) = (Vector3(n[0], n[1], n[2]), Vector3(n[3], n[4], n[5]), Vector3(n[6], n[7], n[8]))
+        let inside = (a + b + c) / 3
+        let origin = Vector3(n[9], n[10], n[11]) * 3
+        let ray = Ray(origin, inside - origin)
+        let normal = (Vector3D(b) - Vector3D(a)).cross(Vector3D(c) - Vector3D(a)).normalized()
+        let facing = normal.dot(Vector3D(ray.direction))
+        // Not where the ray is all but in the triangle's plane.
+        if facing.abs() < 0.001 {
+            return
+        }
+
+        guard let hit = TriangleTree(vertices: [a, b, c], indices: [0, 1, 2]).raycast(ray) else {
+            fail("the ray misses the middle of \(a) \(b) \(c)")
+            return
+        }
+
+        expect(hit.isBackface == (facing > 0))
+        expect(nearEqual(hit.distance, origin.distance(to: inside), tolerance: 0.0001 / F32(facing.abs())))
+        backs += hit.isBackface ? 1 : 0
+    }
+
+    expect(backs > 0)
+}
+
+// #5802.
+@test(arguments: [1e-30, 1e-24, 1, 1e20, 1e30])
+fn aSphereOfAnySizeMeetsTheTrianglesItReaches(_ size: F32) {
+    let one = TriangleTree(vertices: [.zero, .unitX * size, .unitY * size], indices: [0, 1, 2])
+    var seen = 0
+    expect(one.visit(overlapping: BoundingSphere(Vector3(size * 0.25, size * 0.25, size), size * 1.1)) { _ in
+        seen += 1
+        return true
+    })
+
+    expect(seen == 1)
+    // It reaches the triangle's box alone.
+    expect(one.visit(overlapping: BoundingSphere(Vector3(size, size, 0), size * 0.5)) { _ in
+        seen += 1
+        return true
+    })
+
+    expect(seen == 1)
+}

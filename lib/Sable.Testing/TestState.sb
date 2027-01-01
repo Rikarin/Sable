@@ -17,6 +17,13 @@ struct KeptState {
     var isAlone: Bool = true
     var quiet: Bool = false
 
+    // The innermost property whose cases are run.
+    var property: PropertyRun? = none
+
+    // How many death tests of each kind it has come to: what tells one from
+    // another when the test is run again for one of them.
+    var deathTests: Dictionary<String, Int> = [:]
+
     // The text of the trap the test must end in; none for any other test.
     var trapWanted: String? = none
 }
@@ -29,9 +36,8 @@ struct TestState {
     // How many expectations failed: any task of the test's may fail one.
     static let failed: Atomic<Int> = Atomic(0)
 
-    // How many death tests and properties it has come to: what tells one
-    // from another when the test is run again for one of them.
-    static let deathTests: Atomic<Int> = Atomic(0)
+    // How many properties it has come to: what tells one from another when
+    // the test is run again for one of them.
     static let properties: Atomic<Int> = Atomic(0)
 
     // The test's name, and the '@test(arguments:)' case's with it, for
@@ -170,6 +176,18 @@ struct TestState {
         }
     }
 
+    static var property: PropertyRun? {
+        get {
+            // Its cases are run by one task, whose the property is.
+            return unsafe {
+                kept.withLock { $0.property }
+            }
+        }
+        set {
+            kept.withLock { $0.property = unsafe { newValue } }
+        }
+    }
+
     static var trapWanted: String? {
         get {
             return kept.withLock { $0.trapWanted }
@@ -250,13 +268,20 @@ struct TestState {
             return none
         }
 
-        guard let output = Runtime.run(program, ["--run-test", name, "--seed", "\(seed)", "--cases-scale", scaleText(), "--role", role], input) else {
+        // It has what is left of this one's time, and ends with no grace: so
+        // it is over before this one is ended, and none outlives the test.
+        var arguments = ["--run-test", name, "--seed", "\(seed)", "--cases-scale", scaleText(), "--role", role]
+        if let left = timeLeft {
+            arguments.append(contentsOf: ["--timeout", "\(F64(left) / 1e9)", "--grace", "0"])
+        }
+
+        guard let output = Runtime.run(program, arguments, input) else {
             return none
         }
 
         // What it came to, this test did.
         let status = Runtime.lastExitStatus()
-        var errors = Runtime.lastErrorOutput()
+        var errors = Runtime.lastErrorOutput().replacing(timedOutMark, with: "\nthe test's time was up\n")
         for path in takeSnapshots(&errors) {
             saySnapshot(path)
         }
@@ -264,17 +289,44 @@ struct TestState {
         return (status: status, output: output, errors: errors)
     }
 
+    /// What is left of the test's time, in nanoseconds, and at least a
+    /// little; none where it has no limit, as under a debugger.
+    static var timeLeft: Int? {
+        get {
+            let deadline = context.deadline
+            if deadline == 0 || isDebuggerAttached() {
+                return none
+            }
+
+            let left = deadline - Runtime.monotonicNanoseconds()
+            return left < 1_000_000 ? 1_000_000 : left
+        }
+    }
+
+    /// Whether the test's time is up, by which its process may be ended.
+    static var isTimeUp: Bool {
+        get {
+            let deadline = context.deadline
+            return deadline != 0 && Runtime.monotonicNanoseconds() >= deadline && !isDebuggerAttached()
+        }
+    }
+
     static fn begin(_ test: TestCase) {
-        let limit = test.timeLimit > 0 ? test.timeLimit : timeLimit
+        // One started again for a part of a test is told what is left of it.
+        let limit = test.timeLimit > 0 && role.isEmpty ? test.timeLimit : timeLimit
         name = test.name
         function = test.function
         context = TestContext(test.name, test.location, test.tags, attempt: attempt, deadline: limit > 0 ? Runtime.monotonicNanoseconds() + limit : 0)
         scope.suite = test.suite
         scope.collection = test.fixtureCollection
         failed.store(0)
-        deathTests.store(0)
         properties.store(0)
-        kept.withLock { $0.snapshots = SnapshotNames() }
+        kept.withLock { state in
+            state.snapshots = SnapshotNames()
+            state.deathTests = [:]
+            state.property = none
+        }
+
         quiet = false
         trapWanted = test.traps
         TestFailures.begin()

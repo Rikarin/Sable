@@ -125,22 +125,23 @@ extension PiecewiseCubic {
     /// ```
     public var length: F32 {
         get {
-            var total: F32 = 0
+            // In F64, so that a path of many segments does not drift.
+            var total = 0.0
             for i in 0..<segmentCount {
-                let piece = segment(i)
-                for quarter in 0..<4 {
-                    total += arcLength(piece, from: F32(quarter) * 0.25, to: F32(quarter + 1) * 0.25)
-                }
+                total += arcLength(segment(i))
             }
 
-            return total
+            return F32(total)
         }
     }
 
     /// The point of the curve, over `0...segmentCount`, nearest the other
-    /// point, and its parameter: each sample along a segment that is nearer
-    /// than its neighbors, made exact by Newton's method, and the nearest of
-    /// those. A point as near two places of the curve gets either.
+    /// point, and its parameter. A point as near two places of the curve gets
+    /// either. The curve's start where a number is NaN.
+    ///
+    /// Each segment has up to three places that are nearer than those about
+    /// them, besides its ends: they are roots of a polynomial, told apart by
+    /// its coefficients, so that none is missed however near another it is.
     ///
     /// ```sable
     /// let line = CubicBezier(.zero, Vector2(1, 0), Vector2(2, 0), Vector2(3, 0))
@@ -148,35 +149,24 @@ extension PiecewiseCubic {
     /// assert(nearest.point.nearEqual(Vector2(1.5, 0), tolerance: 0.0001))
     /// ```
     public fn closestPoint(to target: Point) -> (parameter: F32, point: Point) {
-        var bestParameter: F32 = 0
-        var bestPoint = segment(0).start
-        var bestDistance = F32.infinity
-        let step = 1 / F32(closestPointSamples)
+        var found = (segment: 0, parameter: 0 as F32)
+        var best = F64.infinity
         for i in 0..<segmentCount {
             let piece = segment(i)
-            // Each sample nearer than both its neighbors is in a basin of
-            // its own, and is refined; the nearest of what they come to wins.
-            var before = F32.infinity
-            var here = (piece.start - target).lengthSquared
-            for k in 0...closestPointSamples {
-                let after = k == closestPointSamples ? .infinity : (piece.point(at: F32(k + 1) * step) - target).lengthSquared
-                if here <= before && here <= after {
-                    let t = refinedClosest(piece, target, k == closestPointSamples ? 1 : F32(k) * step)
-                    let p = piece.point(at: t)
-                    let distance = (p - target).lengthSquared
-                    if distance < bestDistance {
-                        bestDistance = distance
-                        bestParameter = F32(i) + t
-                        bestPoint = p
-                    }
-                }
+            // The curve is within the box of its four points: none of it is
+            // nearer than that.
+            if leastSquaredDistance(piece, target) > best {
+                continue
+            }
 
-                before = here
-                here = after
+            let (parameter, squared) = SquaredDistance(piece, from: target).least()
+            if squared < best {
+                best = squared
+                found = (segment: i, parameter: parameter)
             }
         }
 
-        return (parameter: bestParameter, point: bestPoint)
+        return (parameter: F32(found.segment) + found.parameter, point: segment(found.segment).point(at: found.parameter))
     }
 }
 
@@ -191,9 +181,20 @@ extension CubicBezier: PiecewiseCubic {
     }
 }
 
-// How many samples along a segment closestPoint starts from: a cubic has at
-// most two turns of distance in a segment, and this keeps each apart.
-const closestPointSamples = 16
+// The square of how far the point is from the box of the segment's four.
+@inline(always)
+fn leastSquaredDistance<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ target: Point) -> F64 {
+    let least = piece.start.min(piece.control1).min(piece.control2.min(piece.end))
+    let greatest = piece.start.max(piece.control1).max(piece.control2.max(piece.end))
+    var squared = 0.0
+    for i in 0..<Point.componentCount {
+        let at = F64(target[i])
+        let away = (F64(least[i]) - at).maximum(at - F64(greatest[i])).maximum(0)
+        squared += away * away
+    }
+
+    return squared
+}
 
 // Five points of Gauss and Legendre's rule over -1...1, and their weights.
 const gaussNode1: F32 = 0.5384693101056831
@@ -201,30 +202,6 @@ const gaussNode2: F32 = 0.9061798459386640
 const gaussWeight0: F32 = 0.5688888888888889
 const gaussWeight1: F32 = 0.4786286704993665
 const gaussWeight2: F32 = 0.2369268850561891
-
-// Newton's method on (C(t) - q)·C'(t), the derivative of half the squared
-// distance, from a sample, held within the segment; the sample itself where
-// that comes to nothing nearer.
-fn refinedClosest<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ target: Point, _ sample: F32) -> F32 {
-    var t = sample
-    for _ in 0..<8 {
-        let offset = piece.point(at: t) - target
-        let velocity = piece.derivative(at: t)
-        let slope = velocity.lengthSquared + offset.dot(piece.secondDerivative(at: t))
-        if !(slope > 0) {
-            break
-        }
-
-        let next = (t - offset.dot(velocity) / slope).maximum(0).minimum(1)
-        if next == t {
-            break
-        }
-
-        t = next
-    }
-
-    return (piece.point(at: t) - target).lengthSquared <= (piece.point(at: sample) - target).lengthSquared ? t : sample
-}
 
 // A component of the segment's velocity and acceleration, in F64.
 @inline(always)
@@ -244,8 +221,74 @@ fn motion<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ i: Int, _ t: F6
 fn arcLength<Point: EuclideanVector>(_ piece: CubicBezier<Point>, from a: F32, to b: F32) -> F32 {
     let half = (b - a) * 0.5
     let middle = a + half
-    let speed0 = piece.derivative(at: middle).lengthSquared.squareRoot()
-    let speed1 = piece.derivative(at: middle - half * gaussNode1).lengthSquared.squareRoot() + piece.derivative(at: middle + half * gaussNode1).lengthSquared.squareRoot()
-    let speed2 = piece.derivative(at: middle - half * gaussNode2).lengthSquared.squareRoot() + piece.derivative(at: middle + half * gaussNode2).lengthSquared.squareRoot()
-    return half * (gaussWeight0 * speed0 + gaussWeight1 * speed1 + gaussWeight2 * speed2)
+    let (one, two) = (half * gaussNode1, half * gaussNode2)
+    var at = SIMD<F32, 4>(repeating: middle)
+    at += SIMD([-two, -one, one, two])
+    let around = speeds(piece, at) * SIMD([gaussWeight2, gaussWeight1, gaussWeight1, gaussWeight2])
+    let sum = gaussWeight0 * piece.derivative(at: middle).lengthSquared.squareRoot() + around.reduceAdd()
+    return unlikely(isOut(sum, leastSpeedSum, .infinity)) ? wideArcLength(piece, middle, half) : half * sum
+}
+
+// The length of the whole segment: of its four quarters at once.
+fn arcLength<Point: EuclideanVector>(_ piece: CubicBezier<Point>) -> F64 {
+    let middles = SIMD<F32, 4>([0.125, 0.375, 0.625, 0.875])
+    let (one, two) = (0.125 * gaussNode1, 0.125 * gaussNode2)
+    let speeds0 = speeds(piece, middles) * gaussWeight0
+    let speeds1 = (speeds(piece, middles - one) + speeds(piece, middles + one)) * gaussWeight1
+    let speeds2 = (speeds(piece, middles - two) + speeds(piece, middles + two)) * gaussWeight2
+    let sum = (speeds0 + speeds1 + speeds2).reduceAdd()
+    if !isOut(sum, leastSpeedSum, .infinity) {
+        return F64(sum) * 0.125
+    }
+
+    var total = 0.0
+    for quarter in 0..<4 {
+        total += F64(wideArcLength(piece, F32(quarter) * 0.25 + 0.125, 0.125))
+    }
+
+    return total
+}
+
+// The segment's speeds at four parameters: the roots of their squares, which
+// F32 may have lost bits of, or be too narrow for.
+@inline(always)
+fn speeds<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ t: SIMD<F32, 4>) -> SIMD<F32, 4> {
+    let s = 1 - t
+    let (first, second, third) = (s * s * 3, s * t * 6, t * t * 3)
+    let (from, along, to) = (piece.control1 - piece.start, piece.control2 - piece.control1, piece.end - piece.control2)
+    var squares = SIMD<F32, 4>.zero
+    for i in 0..<Point.componentCount {
+        let velocity = first * from[i] + second * along[i] + third * to[i]
+        squares += velocity * velocity
+    }
+
+    return squares.squareRoot()
+}
+
+// What a sum of speeds must be at the least to be right: a speed whose square
+// F32 has lost bits of, one under 1e-19, is nothing beside it.
+const leastSpeedSum: F32 = 1e-12
+
+// The same in F64, for a curve so small or so large that the speeds' squares
+// are not in F32's range; and for one that stands still.
+@inline(never)
+fn wideArcLength<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ middle: F32, _ half: F32) -> F32 {
+    let (at, reach) = (F64(middle), F64(half))
+    let far1 = reach * F64(gaussNode1)
+    let far2 = reach * F64(gaussNode2)
+    var sum = F64(gaussWeight0) * speed(piece, at)
+    sum += F64(gaussWeight1) * (speed(piece, at - far1) + speed(piece, at + far1))
+    sum += F64(gaussWeight2) * (speed(piece, at - far2) + speed(piece, at + far2))
+    return F32(reach * sum)
+}
+
+// The segment's speed, in F64.
+fn speed<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ t: F64) -> F64 {
+    var squared = 0.0
+    for i in 0..<Point.componentCount {
+        let velocity = motion(piece, i, t).velocity
+        squared += velocity * velocity
+    }
+
+    return squared.squareRoot()
 }

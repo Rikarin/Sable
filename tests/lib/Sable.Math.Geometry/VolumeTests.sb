@@ -250,8 +250,6 @@ fn theFrustumsCornersAreWhereItsPlanesMeet() {
     expect(corners[2].nearEqual(Vector3(1, 1, -1), tolerance: 0.01))
     expect(corners[4].nearEqual(Vector3(-100, -100, -100), tolerance: 0.01))
     expect(corners[6].nearEqual(Vector3(100, 100, -100), tolerance: 0.01))
-    let plane = Plane(.up, 0)
-    assertEqual(BoundingFrustum.intersection(plane, plane, Plane(.unitX, 0)), .zero)
 }
 
 @test
@@ -553,4 +551,372 @@ fn aMovedSphereHoldsWhatItHeld() {
     // Lengths whose squares F32 does not have.
     expect(nearEqual(BoundingSphere(.zero, 1).transformed(by: Matrix4x4(scale: Vector3(repeating: 1e-25))).radius / 1e-25, 1))
     expect(nearEqual(BoundingSphere(.zero, 1).transformed(by: Matrix4x4(scale: Vector3(repeating: 1e25))).radius / 1e25, 1))
+}
+
+// ---- Of the ends of F32's range -----------------------------------------------
+
+/// Whether the ray meets the sphere, and how far along, in F64.
+fn wideMeeting(_ ray: Ray, _ sphere: BoundingSphere) -> F64? {
+    let way = Vector3D(ray.direction).normalized()
+    let toCenter = Vector3D(sphere.center) - Vector3D(ray.origin)
+    let radius = F64(sphere.radius)
+    if toCenter.length <= radius {
+        return 0
+    }
+
+    let along = toCenter.dot(way)
+    let across = (toCenter - way * along).length
+    return along < 0 || across > radius ? none : along - ((radius - across) * (radius + across)).squareRoot()
+}
+
+// #5787: the squares were 0 or infinite, and the ray said to begin inside.
+@test
+fn aSphereOfAnySizeIsMetWhereItIs() {
+    let along = Ray(.zero, .unitX)
+    let back = Ray(.zero, -Vector3.unitX)
+    for k in [1e-37, 1e-30, 1e-24, 1e-20, 1e-15, 1e-10, 1, 1e10, 1e18, 1e20, 1e30, 1e37] as F32[] {
+        let sphere = BoundingSphere(Vector3(10 * k, 0, 0), k)
+        expect(nearEqual((along.intersection(with: sphere) ?? -1) / k, 9), "\(k): \(along.intersection(with: sphere):?)")
+        assertEqual(back.intersection(with: sphere), none)
+        assertEqual(along.intersection(with: BoundingSphere(Vector3(10 * k, 1.001 * k, 0), k)), none)
+        assertEqual(along.intersection(with: BoundingSphere(Vector3(0.5 * k, 0, 0), k)), 0)
+    }
+
+    // A small one far off, a point, and one as large as there is.
+    expect(along.intersection(with: BoundingSphere(Vector3(1, 1e-23, 0), 1e-24)) == none)
+    assertEqual(along.intersection(with: BoundingSphere(Vector3(1, 0, 0), 1e-24)), 1)
+    assertEqual(along.intersection(with: BoundingSphere(.unitX, 0)), 1)
+    assertEqual(along.intersection(with: BoundingSphere(.zero, 0)), 0)
+    assertEqual(along.intersection(with: BoundingSphere(.unitX, .infinity)), 0)
+    assertEqual(Ray(.zero, .zero).intersection(with: BoundingSphere(Vector3(1e30, 0, 0), 1)), none)
+    // From one end of F32's range to the other.
+    let end: F32 = 3e38
+    expect(nearEqual(Ray(Vector3(-end, 0, 0), .unitX).intersection(with: BoundingSphere(Vector3(0.1 * end, 0, 0), 0.5 * end))! / end, 0.6))
+    assertEqual(Ray(Vector3(-end, 0, 0), .unitX).intersection(with: BoundingSphere(Vector3(end, 100, 0), 1)), none)
+    assertEqual(Ray(Vector3(-end, 0, 0), .unitY).intersection(with: BoundingSphere(Vector3(end, 100, 0), 1)), none)
+    // No number is met by none.
+    assertEqual(along.intersection(with: BoundingSphere(Vector3(.nan, 0, 0), 1)), none)
+    assertEqual(along.intersection(with: BoundingSphere(.unitX, .nan)), none)
+
+    let sizes = Gen.float(in: -36.0...36.0).map { F32(F64.pow(10, $0)) }
+    forAll(unitVectors, unitVectors, sizes, cases: 3000) { (way, across, size) in
+        let ray = Ray(way * size, across - way)
+        let sphere = BoundingSphere(across * size + Vector3(0.3 * size, 0, 0), 0.4 * size)
+        let right = wideMeeting(ray, sphere)
+        let hit = ray.intersection(with: sphere)
+        // Where it all but grazes, F32 may tell either.
+        let grazes = (wideMeeting(ray, BoundingSphere(sphere.center, sphere.radius * 1.00001)) != none) != (wideMeeting(ray, BoundingSphere(sphere.center, sphere.radius * 0.99999)) != none)
+        if !grazes {
+            expect((hit != none) == (right != none), "\(ray) \(sphere)")
+        }
+
+        if let h = hit, let r = right {
+            expect((F64(h) - r).abs() <= 0.001 * F64(size), "\(h) \(r)")
+        }
+    }
+}
+
+// #5788: 0 × ∞ was made of a step whose inverse is infinite, not of 0 alone.
+@test(arguments: [0, 1e-45, 1e-39, 3e-39, 1e-38, 1e-30])
+fn aRayAllButAlongAFaceMeetsTheBox(_ inward: F32) {
+    let box = BoundingBox(Vector3(0, -1, -1), Vector3(1, 1, 1))
+    // Along either face, and the middle; and past either.
+    for (x, step) in [(0, inward), (1, -inward), (0.5, inward), (0.5, -inward)] as (F32, F32)[] {
+        assertEqual(Ray(Vector3(x, 0, -5), Vector3(step, 0, 1)).intersection(with: box), 4)
+        assertEqual(Ray(Vector3(x, 1, -5), Vector3(step, -inward, 1)).intersection(with: box), 4)
+        assertEqual(Ray(Vector3(x, 0, 5), Vector3(step, 0, -1)).intersection(with: box), 4)
+    }
+
+    for x in [-0.001, 1.001] as F32[] {
+        assertEqual(Ray(Vector3(x, 0, -5), Vector3(inward, 0, 1)).intersection(with: box), none)
+    }
+}
+
+// #5801: several tests did not ask whether there is anything to meet.
+@test
+fn nothingEmptyIsMetOrContained() {
+    let all = BoundingBox(Vector3(repeating: -F32.infinity), Vector3(repeating: .infinity))
+    let boxes = [BoundingBox(Vector3(repeating: -10), Vector3(repeating: 10)), BoundingBox(Vector3(repeating: 4), Vector3(repeating: 4)), all]
+    // The box of nothing, and those with corners the wrong way about, on all
+    // the axes and on one alone.
+    let swapped = [
+        BoundingBox(Vector3(5, 5, 5), Vector3(3, 3, 3)), BoundingBox(Vector3(5, 3, 3), Vector3(3, 5, 5)),
+        BoundingBox(Vector3(3, 5, 3), Vector3(5, 3, 5)), BoundingBox(Vector3(3, 3, 5), Vector3(5, 5, 3)), .empty
+    ]
+    let spheres = [BoundingSphere(.zero, 10), BoundingSphere(Vector3(repeating: 4), 0), BoundingSphere(.zero, .infinity)]
+    let hollow = [BoundingSphere.empty, BoundingSphere(Vector3(repeating: 4), -1), BoundingSphere(Vector3(0, 0, -50), -1)]
+    let frustum = BoundingFrustum(camera(.Reversed))
+    let planes = [Plane(.up, 0), Plane(.up, 1000), Plane(.up, -1000), Plane(.zero, 1), frustum.near, frustum.left]
+    for empty in swapped {
+        expect(empty.isEmpty)
+        expect(!frustum.intersects(empty) && frustum.contains(empty) == .Disjoint, "\(empty)")
+        for box in ([boxes, swapped].flatMap { $0 }) {
+            expect(!box.intersects(empty) && !empty.intersects(box), "\(box) \(empty)")
+            expect(box.contains(empty) == .Disjoint && empty.contains(box) == .Disjoint, "\(box) \(empty)")
+        }
+
+        for sphere in ([spheres, hollow].flatMap { $0 }) {
+            expect(!sphere.intersects(empty) && !empty.intersects(sphere), "\(sphere) \(empty)")
+            expect(sphere.contains(empty) == .Disjoint && empty.contains(sphere) == .Disjoint, "\(sphere) \(empty)")
+        }
+
+        for plane in planes {
+            expect(empty.side(of: plane) == .Back)
+        }
+    }
+
+    for empty in hollow {
+        expect(empty.isEmpty)
+        expect(!frustum.intersects(empty) && frustum.contains(empty) == .Disjoint, "\(empty)")
+        for box in boxes {
+            expect(!box.intersects(empty) && !empty.intersects(box), "\(box) \(empty)")
+            expect(box.contains(empty) == .Disjoint && empty.contains(box) == .Disjoint, "\(box) \(empty)")
+        }
+
+        for sphere in ([spheres, hollow].flatMap { $0 }) {
+            expect(!sphere.intersects(empty) && !empty.intersects(sphere), "\(sphere) \(empty)")
+            expect(sphere.contains(empty) == .Disjoint && empty.contains(sphere) == .Disjoint, "\(sphere) \(empty)")
+        }
+
+        for plane in planes {
+            expect(empty.side(of: plane) == .Back)
+        }
+    }
+
+    // What is not empty is met still, a box and a sphere of one point too.
+    expect(boxes[0].contains(boxes[1]) == .Contains && all.contains(boxes[0]) == .Contains && spheres[0].contains(spheres[1]) == .Contains)
+}
+
+// #5802: the squares of what is so small or so large are 0 or infinite.
+@test(arguments: [1e-37, 1e-30, 1e-24, 1e-20, 1e-15, 1e-8, 1, 1e8, 1e15, 1e19, 1e20, 1e30, 1e37])
+fn aSphereOfAnySizeHoldsWhatItHolds(_ size: F32) {
+    let numbers = Gen.float(in: -1.0...1.0).map { F32($0) }.array(count: 15...15)
+    forAll(numbers, cases: 200) { n in
+        let points = (0..<5).map { Vector3(n[3 * $0], n[3 * $0 + 1], n[3 * $0 + 2]) * size }
+        let sphere = BoundingSphere(containing: points)
+        for point in points {
+            expect(sphere.contains(point), "\(sphere) \(point)")
+        }
+
+        // No larger than the sphere of the points' box.
+        let box = BoundingBox(containing: points)
+        expect(sphere.radius <= BoundingSphere(containing: box).radius * 1.000001, "\(sphere)")
+
+        // What it says of others is what their distance in F64 does, but where
+        // it is within a millionth of the bound.
+        let small = BoundingSphere(points[0], n[3].abs() * 0.5 * size)
+        let away = Vector3D(points[0]).distance(to: Vector3D(points[1]))
+        let radius = F64(small.radius)
+        if (away - radius).abs() > 0.000001 * radius {
+            expect(small.contains(points[1]) == (away < radius), "\(small) \(points[1])")
+        }
+
+        let other = BoundingSphere(points[1], n[4].abs() * 0.5 * size)
+        let reach = radius + F64(other.radius)
+        if (away - reach).abs() > 0.000001 * reach {
+            expect(small.intersects(other) == (away < reach) && other.intersects(small) == (away < reach), "\(small) \(other)")
+        }
+
+        let far = BoundingBox(containing: [points[2], points[3]])
+        let nearest = Vector3D(points[0].clamped(lower: far.minimum, upper: far.maximum))
+        let gap = Vector3D(points[0]).distance(to: nearest)
+        if (gap - radius).abs() > 0.000001 * radius {
+            expect(far.intersects(small) == (gap < radius) && small.intersects(far) == (gap < radius), "\(small) \(far)")
+        }
+    }
+}
+
+@test
+fn aSphereAtTheEndsOfTheRange() {
+    let end: F32 = 3e38
+    let two = [Vector3(end, end, 0), Vector3(end, end * 0.9, 0)]
+    let sphere = BoundingSphere(containing: two)
+    expect(sphere.contains(two[0]) && sphere.contains(two[1]) && nearEqual(sphere.radius, 1.5e37, tolerance: 0.00001), "\(sphere)")
+    // A point's sphere is the least there is, and holds it and no other.
+    let point = BoundingSphere(.one, 0)
+    expect(point.contains(.one) && !point.contains(Vector3(1, 1, (1 as F32).nextUp)) && point.intersects(point))
+    expect(BoundingSphere(.zero, .infinity).contains(Vector3(end, end, end)))
+    expect(!BoundingSphere(Vector3(.nan, 0, 0), 1).contains(.zero) && !BoundingSphere(.zero, .nan).contains(.zero))
+    expect(!BoundingSphere(.zero, .infinity).contains(Vector3(.nan, 0, 0)))
+}
+
+// #5810: planes that do not meet gave the origin, as those that meet there.
+@test
+fn threePlanesMeetInOnePointOrInNone() {
+    assertEqual(Plane(.unitX, 0).intersection(with: Plane(.unitY, 0), Plane(.unitZ, 0)), .zero)
+    assertEqual(Plane(.unitX, -1).intersection(with: Plane(.unitY, -2), Plane(.unitZ, 3)), Vector3(1, 2, -3))
+    // Parallel, one plane twice, and turned about.
+    assertEqual(Plane(.unitX, -1).intersection(with: Plane(.unitX, -2), Plane(.unitZ, 0)), none)
+    assertEqual(Plane(.unitX, -1).intersection(with: Plane(.unitX, -1), Plane(.unitZ, 0)), none)
+    assertEqual(Plane(.unitX, -1).intersection(with: Plane(.unitZ, 0), Plane(-Vector3.unitX, -2)), none)
+    assertEqual(Plane(.unitX, -1).intersection(with: Plane(.unitX, -2), Plane(.unitX, -3)), none)
+    // No plane at all, and no numbers.
+    assertEqual(Plane(.zero, 1).intersection(with: Plane(.unitX, 0), Plane(.unitZ, 0)), none)
+    assertEqual(Plane(Vector3(.nan, 0, 0), 1).intersection(with: Plane(.unitX, 0), Plane(.unitZ, 0)), none)
+    assertEqual(Plane(.unitX, -3e38).intersection(with: Plane(Vector3(0, 1e-30, 0), -3e38), Plane(.unitZ, 0)), none)
+}
+
+@test
+fn threePlanesThroughOneLineMeetInNoPoint() {
+    let numbers = Gen.float(in: -1.0...1.0).map { F32($0) }.array(count: 12...12)
+    forAll(numbers, cases: 2000) { n in
+        let along = Vector3(n[0], n[1], n[2]).normalized()
+        // Their normals are at right angles to one direction, as far as F32
+        // can say, and at any angles to one another.
+        let planes = (0..<3).map { Plane(Vector3(n[3 * $0 + 3], n[3 * $0 + 4], n[3 * $0 + 5]).cross(along).normalized(), n[$0]) }
+        assertEqual(planes[0].intersection(with: planes[1], planes[2]), none)
+        let across = Plane(along, n[0])
+        let angle = planes[0].normal.cross(planes[1].normal).length
+        if angle > 0.001 {
+            expect(planes[0].intersection(with: planes[1], across) != none)
+        }
+    }
+}
+
+@test(arguments: [1, 0.1, 0.01, 0.001, 0.0009])
+fn planesAtASmallAngleMeetWhereTheyDo(_ angle: F32) {
+    let numbers = Gen.float(in: -1.0...1.0).map { F32($0) }.array(count: 9...9)
+    forAll(numbers, cases: 500) { n in
+        let at = Vector3(n[0], n[1], n[2])
+        let turn = Quaternion(n[3], n[4], n[5], 1).normalized()
+        let normals = [Vector3.up, Vector3(angle, 1, 0), Vector3(0, 1, angle)].map { turn.transform($0) * (1.5 + n[6]) }
+        let planes = normals.map { Plane($0, -$0.dot(at)) }
+        guard let met = planes[0].intersection(with: planes[1], planes[2]) else {
+            fail("the planes at \(at) do not meet")
+            return
+        }
+
+        // What the rounding of the coefficients makes of it, over the angle.
+        expect(met.distance(to: at) <= 0.000003 / angle, "\(met) for \(at)")
+    }
+}
+
+@test
+fn theFarCornersOfAnEndlessFrustumAreInfinitelyFar() {
+    let infinity = F32.infinity
+    let ahead = BoundingFrustum(.perspectiveFieldOfView(F32.pi / 2, aspectRatio: 1, near: 1, far: .infinity))
+    expect(ahead.corners[0].nearEqual(Vector3(-1, -1, -1)) && ahead.corners[2].nearEqual(Vector3(1, 1, -1)))
+    let ends = [Vector3(-infinity, -infinity, -infinity), Vector3(infinity, -infinity, -infinity), Vector3(infinity, infinity, -infinity), Vector3(-infinity, infinity, -infinity)]
+    expect(ahead.corners.suffix(4).toArray() == ends)
+    // An edge that goes along no more than one axis keeps the rest of its corner.
+    let sides = (left: Plane(.unitX, 1), bottom: Plane(.unitY, 1))
+    var straight = ahead
+    straight.left = sides.left
+    straight.bottom = sides.bottom
+    expect(straight.corners[4] == Vector3(-1, -1, -infinity))
+}
+
+// Boxes whose corners' sum, or their difference, is past F32's range, or near
+// its other end; each component of its own kind.
+let boxesAtTheEnds = [
+    BoundingBox(Vector3(repeating: 2e38), Vector3(repeating: 3e38)),
+    BoundingBox(Vector3(repeating: -3.4e38), Vector3(repeating: -3.3e38)),
+    BoundingBox(Vector3(repeating: -3e38), Vector3(repeating: 3e38)),
+    BoundingBox(Vector3(repeating: -F32.greatestFiniteMagnitude), Vector3(repeating: .greatestFiniteMagnitude)),
+    BoundingBox(Vector3(-3e38, 2e38, -1), Vector3(1e38, 3.1e38, 2)),
+    BoundingBox(Vector3(3e38, 1e-45, 3e-45), Vector3(3.4e38, 1e-45, 7e-45)),
+    BoundingBox(Vector3(repeating: 1e-45), Vector3(repeating: 3e-45)),
+    BoundingBox(Vector3(-4e-45, 1e-39, -1e-38), Vector3(4e-45, 3e-39, 2e-38)),
+]
+
+// #6789: the middle and how far the faces are from it, as F64 has them, in
+// which the sum and the difference of two F32s are not rounded so that it
+// would show; but for a rounding of each half of a subnormal corner.
+@test
+fn aBoxOfAnySizeHasItsMiddle() {
+    for box in boxesAtTheEnds {
+        for i in 0..<3 {
+            let (low, high) = (F64(box.minimum[i]), F64(box.maximum[i]))
+            let (middle, half) = ((low + high) / 2, (high - low) / 2)
+            if low.abs().minimum(high.abs()) > 2.4e-38 {
+                expect(box.center[i] == F32(middle), "the middle of \(box)")
+                expect(box.extent[i] == F32(half), "the extent of \(box)")
+            } else {
+                // Two roundings of half F32's least number, and their sum's.
+                expect((F64(box.center[i]) - middle).abs() <= 1e-7 * middle.abs() + 1.5e-45, "the middle of \(box)")
+                expect((F64(box.extent[i]) - half).abs() <= 1e-7 * half + 1.5e-45, "the extent of \(box)")
+            }
+        }
+
+        expect(box.center.isFinite && box.extent.isFinite)
+    }
+
+    expect(BoundingBox(Vector3(repeating: 2e38), Vector3(repeating: 3e38)).center == Vector3(repeating: 2.5e38))
+    // A size of its own in each axis, which no other's changes.
+    let long = BoundingBox(Vector3(1, 2, 3e38), Vector3(2, 4, 3.2e38))
+    expect(long.center == Vector3(1.5, 3, 3.1e38))
+}
+
+@test
+fn aBoxOfAnySizeIsOnItsSideOfAPlane() {
+    let normals = [Vector3.unitX, -Vector3.unitX, .unitY, -Vector3.unitZ, Vector3(1, 1, 1).normalized(), Vector3(0.6, -0.8, 0), Vector3(-1, 2, -2).normalized()]
+    var sides = [0, 0, 0]
+    for box in boxesAtTheEnds {
+        let size = F64(box.minimum.abs().max(box.maximum.abs()).maxComponent)
+        if size < 1e-38 {
+            // A product with a part of a unit normal is rounded to so few bits
+            // that the side is not its.
+            continue
+        }
+
+        for normal in normals {
+            for part in [-2, -1.1, -0.9, -0.3, 0, 0.2, 0.95, 1.05, 1.9] {
+                // By the corners, each in F64.
+                let d = F32(part * size)
+                let distances = box.corners.map { Vector3D($0).dot(Vector3D(normal)) + F64(d) }
+                let side = box.side(of: Plane(normal, d))
+                let (least, most) = (distances.min()!, distances.max()!)
+                if !d.isFinite || least.abs() < 1e-6 * size || most.abs() < 1e-6 * size {
+                    continue
+                }
+
+                let expected: PlaneIntersectionType = least > 0 ? .Front : most < 0 ? .Back : .Intersecting
+                sides[least > 0 ? 0 : most < 0 ? 1 : 2] += 1
+                expect(side == expected, "\(box), \(normal) and \(d): \(side), not \(expected)")
+            }
+        }
+    }
+
+    expect(sides.allSatisfy { $0 > 40 }, "\(sides)")
+    // One that touches is across.
+    let box = boxesAtTheEnds[0]
+    assertEqual(box.side(of: Plane(.unitX, -3e38)), .Intersecting)
+    assertEqual(box.side(of: Plane(.unitX, -2e38)), .Intersecting)
+    assertEqual(boxesAtTheEnds[3].side(of: Plane(.unitY, .greatestFiniteMagnitude)), .Intersecting)
+}
+
+// Wherever it is moved to within F32's range.
+@test
+fn aBoxOfAnySizeIsMoved() {
+    var compared = 0
+    let moves = [Matrix4x4.identity, Matrix4x4(translation: Vector3(1e38, -1e38, 0)), Matrix4x4(scale: Vector3(0.5, -0.25, 1)),
+        Matrix4x4(rotationX: 2) * Matrix4x4(scale: Vector3(repeating: 0.125)), Matrix4x4(scale: Vector3(repeating: 0.5)) * Matrix4x4(rotationZ: 0.5)]
+    for box in boxesAtTheEnds {
+        for matrix in moves {
+            // The box of the corners, each moved in F64.
+            var least = Vector3D(repeating: .infinity)
+            var most = Vector3D(repeating: -F64.infinity)
+            for corner in box.corners {
+                let moved = Vector3D(matrix.row1.xyz) * F64(corner.x) + Vector3D(matrix.row2.xyz) * F64(corner.y)
+                    + Vector3D(matrix.row3.xyz) * F64(corner.z) + Vector3D(matrix.row4.xyz)
+                least = least.min(moved)
+                most = most.max(moved)
+            }
+
+            if !least.toF32.isFinite || !most.toF32.isFinite {
+                continue
+            }
+
+            compared += 1
+            let moved = box.transformed(by: matrix)
+            for i in 0..<3 {
+                let size = least[i].abs().maximum(most[i].abs())
+                for (got, want) in [(moved.minimum[i], least[i]), (moved.maximum[i], most[i])] {
+                    expect((F64(got) - want).abs() <= 1e-6 * size + 1e-44, "\(box) by \(matrix): \(got), not \(want)")
+                }
+            }
+        }
+    }
+
+    expect(compared >= 30, "\(compared)")
 }

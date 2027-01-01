@@ -93,3 +93,74 @@ fn aTableHasAStepASegmentAtLeast() {
         _ = ArcLengthTable(uneven, stepsPerSegment: 0)
     }
 }
+
+// #5785: the sum of so many lengths was in F32, and 0.13% off.
+@test(arguments: [1000, 100000])
+fn aStraightPathOfManySegmentsIsAsLongAsItIs(_ count: Int) {
+    let through = (0...count).map { Vector2(F32($0) * 0.1, 0) }
+    let path = CatmullRomSpline(through)
+    let end = through[count].x
+    expect(nearEqual(path.length, end, tolerance: 0.000001), "\(path.length) for \(end)")
+    let table = ArcLengthTable(path, stepsPerSegment: 2)
+    expect(nearEqual(table.length, end, tolerance: 0.000001), "\(table.length) for \(end)")
+    for k in 1..<8 {
+        let distance = end * F32(k) / 8
+        expect(nearEqual(table.point(atDistance: distance).x, distance, tolerance: 0.000002), "\(table.point(atDistance: distance)) at \(distance)")
+        expect(nearEqual(table.distance(atParameter: F32(count) * F32(k) / 8), distance, tolerance: 0.000002))
+    }
+}
+
+// #5804: four steps of Newton's method are too few where the curve is at rest.
+@test
+fn aDistanceIsFoundWhereTheCurveIsAtRest() {
+    let start = CubicBezier(Vector2(0, 0), Vector2(0, 0), Vector2(10, 0), Vector2(10, 0))
+    // At rest at its start alone, at its end alone, and more so at both.
+    let curves = [
+        start, CubicBezier(Vector2(0, 0), Vector2(0, 0), Vector2(5, 0), Vector2(10, 0)),
+        CubicBezier(Vector2(0, 0), Vector2(5, 0), Vector2(10, 0), Vector2(10, 0)),
+        CubicBezier(Vector2(0, 0), Vector2(0, 0), Vector2(0, 0), Vector2(10, 0)),
+        CubicBezier(Vector2(0, 0), Vector2(10, 0), Vector2(10, 0), Vector2(10, 0))
+    ]
+    for curve in curves {
+        for steps in [1, 3, 8, 64] {
+            let table = ArcLengthTable(curve, stepsPerSegment: steps)
+            for distance in [0.0000001, 0.00001, 0.0001, 0.001, 0.01, 0.1, 1, 5] as F32[] {
+                let near = table.point(atDistance: distance).x
+                expect((near - distance).abs() < 0.00001, "\(near) at \(distance) of \(curve:?)")
+                let far = table.point(atDistance: 10 - distance).x
+                expect((far - (10 - distance)).abs() < 0.00001, "\(far) at \(10 - distance) of \(curve:?)")
+            }
+        }
+    }
+}
+
+@test
+fn aDistanceIsTheLengthToItsParameter() {
+    let numbers = Gen.float(in: -1.0...1.0).map { F32($0) }.array(count: 9...9)
+    forAll(numbers, cases: 500) { n in
+        let curve = CubicBezier(Vector2(n[0], n[1]), Vector2(n[2], n[3]), Vector2(n[4], n[5]), Vector2(n[6], n[7]))
+        let table = ArcLengthTable(curve)
+        let distance = n[8].abs() * table.length
+        let back = table.distance(atParameter: table.parameter(atDistance: distance))
+        expect(nearEqual(back, distance, tolerance: 0.000002), "\(back) for \(distance) of \(curve:?)")
+    }
+}
+
+// #5805: a NaN parameter stopped the program.
+@test
+fn whatIsNoPlaceOfTheCurveIsHeldToItsEnds() {
+    let path = CatmullRomSpline([Vector2(0, 0), Vector2(1, 2), Vector2(3, 1), Vector2(4, 4)])
+    let table = ArcLengthTable(path)
+    let ends: (F32, F32)[] = [(.nan, 0), (-.nan, 0), (-F32.infinity, 0), (-1, 0), (-0.0, 0), (0, 0)]
+    for (at, expected) in ends {
+        assertEqual(table.distance(atParameter: at), expected)
+        assertEqual(table.parameter(atDistance: at), expected)
+    }
+
+    for at in [.infinity, 1000] as F32[] {
+        assertEqual(table.distance(atParameter: at), table.length)
+        assertEqual(table.parameter(atDistance: at), 3)
+    }
+
+    assertEqual(table.distance(atParameter: 3), table.length)
+}

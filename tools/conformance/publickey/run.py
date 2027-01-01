@@ -18,7 +18,13 @@ CURVES = {"secp256r1", "secp384r1", "secp521r1", "P-256", "P-384", "P-521", "P-2
 NAMES = {"P-256": "secp256r1", "P-256K": "secp256k1", "P-384": "secp384r1", "P-521": "secp521r1"}
 HASHES = {"SHA-1", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-384", "SHA3-512"}
 
-# What the library has nothing for; the symmetric ones are crypto/run.py's.
+# What crypto/run.py and ciphers/run.py have, or the library nothing for: passed
+# over here, as the directory holds all of Wycheproof.
+SYMMETRIC = {
+    "AeadTest", "DaeadTest", "FpeListTest", "FpeStrTest", "HkdfTest", "IndCpaTest", "KeywrapTest", "MacTest", "MacWithIvTest", "PbeTest", "PbkdfTest",
+}
+
+# What the library has nothing for, or another script has.
 OTHERS = {
     "DsaVerify": "DSA", "DsaP1363Verify": "DSA", "EcdsaBitcoinVerify": "Bitcoin's rule that s is the lower of the two", "JsonWebSignature": "jose/run.py's", "JsonWebKey": "jose/run.py's",
     "JsonWebCrypto": "jose/run.py's", "JsonWebEncryption": "jose/run.py's", "HpkeTest": "HPKE", "HpkeEncapTest": "HPKE", "HpkeSequenceTest": "HPKE",
@@ -134,6 +140,8 @@ def group(file, kind, group):
             expect(part, f"rsadecrypt {'oaep' if oaep else 'pkcs1'} {sha} {mask} {group['privateKeyPkcs8']} {test.get('label') or '-'} {test['msg'] or '-'} {test['ct'] or '-'}", test, f"{file} {test['tcId']}")
     elif kind in OTHERS:
         skip(kind, tests, OTHERS[kind])
+    elif kind not in SYMMETRIC:
+        skip(str(kind), tests, "not known to this script")
 
 
 def skip(part, tests, reason):

@@ -2913,12 +2913,12 @@ Full design in [05-toolchain.md](05-toolchain.md).
 ### `sable test` and `sable bench`, as implemented
 
 - **The attributes.** `@test` marks a function that takes nothing and returns
-  nothing; it may `throws(E)`, and an error it throws fails it. `@bench`
-  marks one that takes nothing (its whole body is timed) or one
-  `Sable.Testing.Bencher` (it times what it hands `b.iterate { … }`, set-up
+  nothing; it may `throws(E)`, and an error it throws fails it, as it does a
+  benchmark. `@bench` marks one that takes nothing (its whole body is timed) or
+  one `Sable.Testing.Bencher` (it times what it hands `b.iterate { … }`, set-up
   outside). Either is a module's function or a static method of a non-generic
   type; neither is generic or async. The checks run in every build, so a
-  malformed test fails `sable build` too: S3100–S3110
+  malformed test fails `sable build` too: S3100–S3109
   (`Compilation.Testing.cs`, reported by each file's semantic model). In an
   ordinary build the functions are dead code like any other.
 - **Assertions** live in a new library module, `lib/Sable.Testing`, with no
@@ -3037,10 +3037,12 @@ Full design in [05-toolchain.md](05-toolchain.md).
   tags, and last how many were left out. `#expression`
   (`Binder.Expressions.cs`) binds the call as a match on a new capture whose
   one arm is the call, its first argument's parts each put through `note`. A
-  death test is `--run-test <name> --role death:<n>`: the test again, its nth
-  body run and no other. A property's case in a process of its own is `--role
+  death test is `--run-test <name> --role death:<which>:<n>`: the test again,
+  the body run of its nth death test at that place that wants the same, and no
+  other. A property's case in a process of its own is `--role
   property:<n>:<size>`, its choices on standard input; the trap hook starts
-  those, as the process that trapped ends. `TestReport.cs` writes JUnit and TRX.
+  those, as the process that trapped ends. Either is given what is left of the
+  test's time, and no grace, so that none outlives it. `TestReport.cs` writes JUnit and TRX.
 - **Suites, fixtures and the run (#107).** A process is started with
   `--run-tests`, and the tests it is to run named on its standard input; it says
   of each on standard error when it begins (`\n\u{1}test begun <name>`, and on

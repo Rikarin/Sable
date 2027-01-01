@@ -139,7 +139,6 @@ extension SvgRender {
         let chunks = textChunks(items, styles, positions, &fonts)
         let vertical = style.text.isVertical
         var spans: SvgLaidSpan[] = []
-        var charOffset = 0
         var lastX: F32 = 0
         var lastY: F32 = 0
         var box: RectF? = none
@@ -170,29 +169,30 @@ extension SvgRender {
             let glyphs = line.glyphs
             var clusters = line.clusters
             if clusters.isEmpty {
-                charOffset += chunk.scalars
                 continue
             }
 
-            // Each byte's scalar's index in the chunk.
-            var scalarAt: Int[] = []
-            var n = 0
-            var b = 0
-            while b < chunk.bytes.count {
-                let (_, length) = decodeUtf8(chunk.bytes, b)
-                for _ in 0..<length {
-                    scalarAt.append(n)
-                }
+            // The number of each byte's character in the `<text>`.
+            var characterAt: Int[] = []
+            for span in chunk.spans {
+                var n = span.character
+                var b = span.start
+                while b < span.end {
+                    let (_, length) = decodeUtf8(chunk.bytes, b)
+                    for _ in 0..<length {
+                        characterAt.append(n)
+                    }
 
-                b += length
-                n += 1
+                    b += length
+                    n += 1
+                }
             }
 
             var position = (F32(0), F32(0))
             if let flow = chunk.flow {
-                position = placeOnPath(chunk, flow, charOffset, scalarAt, positions, rotations, vertical, fonts, &clusters)
+                position = placeOnPath(chunk, flow, characterAt, positions, rotations, vertical, fonts, &clusters)
             } else {
-                position = placeInLine(chunk, charOffset, scalarAt, positions, rotations, vertical, style.text.isRightToLeft, &clusters)
+                position = placeInLine(chunk, characterAt, positions, rotations, vertical, style.text.isRightToLeft, &clusters)
             }
 
             var textTs = Matrix3x2.identity
@@ -245,7 +245,6 @@ extension SvgRender {
                 }
             }
 
-            charOffset += chunk.scalars
             if vertical && chunk.flow == none {
                 position = (position.1, position.0)
             }
@@ -285,7 +284,7 @@ extension SvgRender {
     fn applyLetterSpacing(_ chunk: SvgTextChunk, _ clusters: inout SvgCluster[]) {
         var spaced = false
         for s in chunk.spans {
-            if !nearZero(s.letterSpacing) {
+            if s.isSpaced {
                 spaced = true
             }
         }
@@ -460,7 +459,7 @@ extension SvgRender {
 
     /// Each cluster's `dx` and `dy` summed in logical order (which a
     /// right-to-left run reverses), and that order.
-    fn relativeShifts(_ chunk: SvgTextChunk, _ offset: Int, _ scalarAt: Int[], _ positions: SvgCharPosition[], _ clusters: SvgCluster[]) -> (Vector2[], Int[]) {
+    fn relativeShifts(_ characterAt: Int[], _ positions: SvgCharPosition[], _ clusters: SvgCluster[]) -> (Vector2[], Int[]) {
         var order: Int[] = []
         for i in 0..<clusters.count {
             order.append(i)
@@ -475,7 +474,7 @@ extension SvgRender {
         var sx: F32 = 0
         var sy: F32 = 0
         for i in order {
-            let cp = offset + scalarAt[clusters[i].byteIndex]
+            let cp = characterAt[clusters[i].byteIndex]
             if cp < positions.count {
                 sx += positions[cp].dx ?? 0
                 sy += positions[cp].dy ?? 0
@@ -490,8 +489,8 @@ extension SvgRender {
     /// Puts the chunk's clusters on a line from its start: anchored, moved
     /// by `dx` and `dy`, rotated. The end of the line, which is its left end
     /// from right to left.
-    fn placeInLine(_ chunk: SvgTextChunk, _ offset: Int, _ scalarAt: Int[], _ positions: SvgCharPosition[], _ rotations: F32[], _ vertical: Bool, _ rightToLeft: Bool, _ clusters: inout SvgCluster[]) -> (F32, F32) {
-        var (shifts, order) = relativeShifts(chunk, offset, scalarAt, positions, clusters)
+    fn placeInLine(_ chunk: SvgTextChunk, _ characterAt: Int[], _ positions: SvgCharPosition[], _ rotations: F32[], _ vertical: Bool, _ rightToLeft: Bool, _ clusters: inout SvgCluster[]) -> (F32, F32) {
+        var (shifts, order) = relativeShifts(characterAt, positions, clusters)
         let first = order[0]
         let last = order[order.count - 1]
         if vertical {
@@ -520,7 +519,7 @@ extension SvgRender {
         var x = shifts[first].x - left + anchorOffset(chunk.anchor, right - left)
         let start = x
         for i in 0..<clusters.count {
-            let cp = offset + scalarAt[clusters[i].byteIndex]
+            let cp = characterAt[clusters[i].byteIndex]
             clusters[i].transform = preTranslate(clusters[i].transform, x + shifts[i].x, shifts[i].y)
             if cp < rotations.count && !nearZero(rotations[cp]) {
                 clusters[i].transform = preRotate(clusters[i].transform, rotations[cp])
@@ -536,8 +535,8 @@ extension SvgRender {
     /// Puts the chunk's clusters along its path: each turned to the path's
     /// normal at its middle, those past the path's ends hidden. The last
     /// place.
-    mutating fn placeOnPath(_ chunk: SvgTextChunk, _ flow: SvgTextFlow, _ offset: Int, _ scalarAt: Int[], _ positions: SvgCharPosition[], _ rotations: F32[], _ vertical: Bool, _ fonts: SvgTextFonts, _ clusters: inout SvgCluster[]) -> (F32, F32) {
-        let (shifts, _) = relativeShifts(chunk, offset, scalarAt, positions, clusters)
+    mutating fn placeOnPath(_ chunk: SvgTextChunk, _ flow: SvgTextFlow, _ characterAt: Int[], _ positions: SvgCharPosition[], _ rotations: F32[], _ vertical: Bool, _ fonts: SvgTextFonts, _ clusters: inout SvgCluster[]) -> (F32, F32) {
+        let (shifts, _) = relativeShifts(characterAt, positions, clusters)
         let chunkOffset = vertical ? (chunk.y ?? 0) : (chunk.x ?? 0)
         var length: F32 = 0
         for c in clusters {
@@ -559,7 +558,7 @@ extension SvgRender {
             let half = clusters[i].width / 2
             var t = preTranslate(.identity, normal.x - half, normal.y)
             t = preRotateAt(t, normal.angle, half, 0)
-            let cp = offset + scalarAt[clusters[i].byteIndex]
+            let cp = characterAt[clusters[i].byteIndex]
             var shift: F32 = 0
             let span = chunk.spans[clusters[i].span]
             if span.font >= 0 {

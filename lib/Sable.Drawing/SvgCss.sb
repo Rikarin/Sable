@@ -92,313 +92,726 @@ struct CssAttributeTest {
     var value: String?
 }
 
-/// The bytes without their comments.
-fn cssWithoutComments(_ bytes: U8[]) -> U8[] {
-    var result: U8[] = []
-    var i = 0
-    while i < bytes.count {
-        if bytes[i] == 0x2F && i + 1 < bytes.count && bytes[i + 1] == 0x2A {
-            i += 2
-            while i + 1 < bytes.count && !(bytes[i] == 0x2A && bytes[i + 1] == 0x2F) {
-                i += 1
-            }
+fn isCssSpace(_ b: U8) -> Bool => b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
 
-            i += 2
-            continue
-        }
+/// What a token of CSS is (CSS Syntax 3, 4), as far as SVG's reader asks.
+enum CssKind {
+    End
+    Space
+    Ident
 
-        result.append(bytes[i])
-        i += 1
-    }
+    /// A name and its `(`.
+    Function
 
-    return result
+    /// `@` and a name, and `#` and a name; one that is no identifier (`#1`)
+    /// is a `HashNumber`.
+    AtWord
+    Hash
+    HashNumber
+    String
+
+    /// An unquoted `url(…)`.
+    Url
+
+    /// A string with a line break in it, or an unquoted URL in error.
+    Bad
+    Number
+    Percentage
+
+    /// A number and its unit.
+    Dimension
+
+    /// `<!--` or `-->`.
+    Wrapping
+
+    /// Any other character: its byte.
+    Other
 }
 
-fn isCssSpace(_ b: U8) -> Bool => b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
+/// A token: its bytes, and of a name, a string or a URL the bytes of what it
+/// says, escapes in them.
+struct CssToken {
+    var kind: CssKind
+    var start: Int
+    var end: Int
+    var from: Int = 0
+    var to: Int = 0
+
+    /// Of an `Other`, the character; of a string or a URL that ends with the
+    /// text and not where it says, 1.
+    var byte: U8 = 0
+}
+
+/// Reads CSS a token at a time, as CSS Syntax 3 has them: a style sheet, a
+/// `style` attribute, and the values of properties in either and in
+/// presentation attributes. Comments are passed over.
+///
+/// ```sable
+/// var reader = CssReader("/* x */ 'a, b' , c\\,d")
+/// _ = reader.next()
+/// assert(reader.text(reader.next()) == "a, b")
+/// _ = (reader.next(), reader.next(), reader.next())
+/// assert(reader.text(reader.next()) == "c,d" && reader.next().kind == .End)
+/// ```
+struct CssReader {
+    let bytes: U8[]
+    var at: Int
+
+    /// Whether a comment was passed over.
+    var sawComment: Bool = false
+
+    /// What closes each bracket open, innermost last (`skipOpened`).
+    var open: U8[] = []
+
+    init(_ text: String) {
+        self.init(text.utf8Bytes(), at: 0)
+    }
+
+    init(_ bytes: U8[], at: Int) {
+        self.bytes = bytes
+        self.at = at
+    }
+
+    /// The byte so many on; 0 past the end, which no text of XML has.
+    private fn peek(_ ahead: Int) -> U8 => at + ahead < bytes.count ? bytes[at + ahead] : 0
+
+    /// Whether an escape is there: a backslash and what is no line break.
+    private fn isEscape(_ ahead: Int) -> Bool {
+        let after = peek(ahead + 1)
+        return peek(ahead) == 0x5C && at + ahead + 1 < bytes.count && after != 0x0A && after != 0x0D && after != 0x0C
+    }
+
+    private fn startsIdent(_ ahead: Int) -> Bool {
+        if peek(ahead) == 0x2D {
+            return peek(ahead + 1) == 0x2D || isCssNameStart(peek(ahead + 1)) || isEscape(ahead + 1)
+        }
+
+        return isCssNameStart(peek(ahead)) || isEscape(ahead)
+    }
+
+    private fn startsNumber(_ ahead: Int) -> Bool {
+        let first = peek(ahead)
+        let k = first == 0x2B || first == 0x2D ? ahead + 1 : ahead
+        return isCssDigit(peek(k)) || (peek(k) == 0x2E && isCssDigit(peek(k + 1)))
+    }
+
+    /// Passes over a name.
+    private mutating fn name() {
+        while at < bytes.count {
+            let b = bytes[at]
+            if isCssNameStart(b) || isCssDigit(b) || b == 0x2D {
+                at += 1
+            } else if isEscape(0) {
+                escape()
+            } else {
+                return
+            }
+        }
+    }
+
+    /// Passes over an escape: a character, up to six hexadecimal digits and a
+    /// white space after them, or in a string a line break.
+    private mutating fn escape() {
+        at += 1
+        var digits = 0
+        while digits < 6 && at < bytes.count && hexDigit(bytes[at]) != none {
+            at += 1
+            digits += 1
+        }
+
+        if digits > 0 && !isCssSpace(peek(0)) {
+            return
+        }
+
+        at = (at + (peek(0) == 0x0D && peek(1) == 0x0A ? 2 : 1)).min(bytes.count)
+    }
+
+    private mutating fn number() {
+        if peek(0) == 0x2B || peek(0) == 0x2D {
+            at += 1
+        }
+
+        digits()
+        if peek(0) == 0x2E && isCssDigit(peek(1)) {
+            at += 1
+            digits()
+        }
+
+        if (peek(0) | 0x20) == 0x65 {
+            let k = peek(1) == 0x2B || peek(1) == 0x2D ? 2 : 1
+            if isCssDigit(peek(k)) {
+                at += k
+                digits()
+            }
+        }
+    }
+
+    private mutating fn digits() {
+        while isCssDigit(peek(0)) {
+            at += 1
+        }
+    }
+
+    /// The next token, a comment before it passed over.
+    mutating fn next() -> CssToken {
+        while peek(0) == 0x2F && peek(1) == 0x2A {
+            sawComment = true
+            at += 2
+            while at < bytes.count && !(bytes[at] == 0x2A && peek(1) == 0x2F) {
+                at += 1
+            }
+
+            at = (at + 2).min(bytes.count)
+        }
+
+        let start = at
+        guard at < bytes.count else { return CssToken(kind: .End, start: start, end: start) }
+        let b = bytes[at]
+        if isCssSpace(b) {
+            while at < bytes.count && isCssSpace(bytes[at]) {
+                at += 1
+            }
+
+            return CssToken(kind: .Space, start: start, end: at)
+        }
+
+        if b == 0x22 || b == 0x27 {
+            return string(b)
+        }
+
+        if startsNumber(0) {
+            number()
+            if peek(0) == 0x25 {
+                at += 1
+                return CssToken(kind: .Percentage, start: start, end: at)
+            }
+
+            if startsIdent(0) {
+                name()
+                return CssToken(kind: .Dimension, start: start, end: at)
+            }
+
+            return CssToken(kind: .Number, start: start, end: at)
+        }
+
+        if b == 0x2D && peek(1) == 0x2D && peek(2) == 0x3E {
+            at += 3
+            return CssToken(kind: .Wrapping, start: start, end: at)
+        }
+
+        if startsIdent(0) {
+            name()
+            let end = at
+            guard peek(0) == 0x28 else { return CssToken(kind: .Ident, start: start, end: end, from: start, to: end) }
+            at += 1
+            if end - start == 3 && (bytes[start] | 0x20) == 0x75 && (bytes[start + 1] | 0x20) == 0x72 && (bytes[start + 2] | 0x20) == 0x6C {
+                return url(start)
+            }
+
+            return CssToken(kind: .Function, start: start, end: at, from: start, to: end)
+        }
+
+        if b == 0x3C && peek(1) == 0x21 && peek(2) == 0x2D && peek(3) == 0x2D {
+            at += 4
+            return CssToken(kind: .Wrapping, start: start, end: at)
+        }
+
+        if b == 0x23 && (isCssNameStart(peek(1)) || isCssDigit(peek(1)) || peek(1) == 0x2D || isEscape(1)) {
+            let kind = startsIdent(1) ? CssKind.Hash : .HashNumber
+            at += 1
+            name()
+            return CssToken(kind: kind, start: start, end: at, from: start + 1, to: at)
+        }
+
+        if b == 0x40 && startsIdent(1) {
+            at += 1
+            name()
+            return CssToken(kind: .AtWord, start: start, end: at, from: start + 1, to: at)
+        }
+
+        at += 1
+        return CssToken(kind: .Other, start: start, end: at, byte: b)
+    }
+
+    /// The next token that is no white space.
+    mutating fn nextWord() -> CssToken {
+        // More than one may follow each other, comments between them.
+        var token = next()
+        while token.kind == .Space {
+            token = next()
+        }
+
+        return token
+    }
+
+    private mutating fn string(_ quote: U8) -> CssToken {
+        let start = at
+        at += 1
+        while at < bytes.count {
+            let b = bytes[at]
+            if b == quote {
+                at += 1
+                return CssToken(kind: .String, start: start, end: at, from: start + 1, to: at - 1)
+            }
+
+            if b == 0x0A || b == 0x0D || b == 0x0C {
+                return CssToken(kind: .Bad, start: start, end: at)
+            }
+
+            if b == 0x5C {
+                escape()
+            } else {
+                at += 1
+            }
+        }
+
+        return CssToken(kind: .String, start: start, end: at, from: start + 1, to: at, byte: 1)
+    }
+
+    /// The rest of a `url(` that starts there: a function where a string
+    /// follows.
+    private mutating fn url(_ start: Int) -> CssToken {
+        let inside = at
+        while isCssSpace(peek(0)) {
+            at += 1
+        }
+
+        if peek(0) == 0x22 || peek(0) == 0x27 {
+            at = inside
+            return CssToken(kind: .Function, start: start, end: at, from: start, to: start + 3)
+        }
+
+        let from = at
+        var isBad = false
+        var to = at
+        while at < bytes.count && bytes[at] != 0x29 {
+            let b = bytes[at]
+            if isCssSpace(b) {
+                at += 1
+                continue
+            }
+
+            // White space is at the ends alone.
+            isBad = isBad || b == 0x22 || b == 0x27 || b == 0x28 || (b == 0x5C && !isEscape(0)) || (to > from && to < at)
+            if isEscape(0) {
+                escape()
+            } else {
+                at += 1
+            }
+
+            to = at
+        }
+
+        let isClosed = at < bytes.count
+        at = (at + 1).min(bytes.count)
+        return CssToken(kind: isBad ? .Bad : .Url, start: start, end: at, from: from, to: to, byte: isClosed ? 0 : 1)
+    }
+
+    /// What a name, a string or a URL says, its escapes read.
+    fn text(_ token: CssToken) -> String {
+        var k = token.from
+        while k < token.to && bytes[k] != 0x5C {
+            k += 1
+        }
+
+        if k == token.to {
+            return .fromUtf8Lossy(bytes[token.from..<token.to])
+        }
+
+        var found = bytes[token.from..<k].toArray()
+        while k < token.to {
+            if bytes[k] != 0x5C {
+                found.append(bytes[k])
+                k += 1
+                continue
+            }
+
+            k += 1
+            var code = 0
+            var digits = 0
+            while digits < 6 && k < token.to {
+                guard let digit = hexDigit(bytes[k]) else { break }
+                code = code * 16 + Int(digit)
+                digits += 1
+                k += 1
+            }
+
+            // A hexadecimal escape takes one white space after it, and in a
+            // string an escaped line break is nothing.
+            if digits > 0 {
+                appendUtf8(code == 0 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) ? 0xFFFD : code, &found)
+            }
+
+            if k < token.to && (digits > 0 ? isCssSpace(bytes[k]) : bytes[k] == 0x0A || bytes[k] == 0x0D || bytes[k] == 0x0C) {
+                k += bytes[k] == 0x0D && k + 1 < token.to && bytes[k + 1] == 0x0A ? 2 : 1
+            } else if digits == 0 && k < token.to {
+                found.append(bytes[k])
+                k += 1
+            }
+        }
+
+        return .fromUtf8Lossy(found)
+    }
+
+    /// The bytes of the token as they are.
+    fn source(_ token: CssToken) -> String => .fromUtf8Lossy(bytes[token.start..<token.end])
+
+    /// Whether the token is the word, in any case.
+    fn isWord(_ token: CssToken, _ word: String) -> Bool => token.kind == .Ident && text(token).equalsIgnoringAsciiCase(word)
+
+    /// Where the token opens a bracket or a function, passes over what is in
+    /// it and what closes it, brackets in it too.
+    mutating fn skipOpened(_ token: CssToken) {
+        guard let close = cssClosing(token) else { return }
+        open.append(close)
+        while !open.isEmpty {
+            let inner = next()
+            if inner.kind == .End {
+                open = []
+            } else if inner.kind == .Other && inner.byte == open[open.count - 1] {
+                open.removeLast()
+            } else if let more = cssClosing(inner) {
+                open.append(more)
+            }
+        }
+    }
+}
+
+fn isCssDigit(_ b: U8) -> Bool => b >= 0x30 && b <= 0x39
+
+/// Whether a name may start with the byte: a letter, `_` or any character
+/// past ASCII.
+fn isCssNameStart(_ b: U8) -> Bool => ((b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A) || b == 0x5F || b >= 0x80
+
+/// What closes what the token opens; none where it opens nothing.
+fn cssClosing(_ token: CssToken) -> U8? {
+    if token.kind == .Function {
+        return 0x29
+    }
+
+    if token.kind != .Other {
+        return none
+    }
+
+    return token.byte == 0x28 ? 0x29 : (token.byte == 0x5B ? 0x5D : (token.byte == 0x7B ? 0x7D : none))
+}
 
 /// The style sheet's rules, added to those there are, their order after
 /// theirs.
 fn parseStyleSheet(_ text: String, into rules: inout CssRule[]) {
-    let bytes = cssWithoutComments(text.utf8Bytes())
-    var i = 0
-    while i < bytes.count {
-        while i < bytes.count && (isCssSpace(bytes[i]) || bytes[i] == 0x3C || bytes[i] == 0x21 || bytes[i] == 0x2D || bytes[i] == 0x3E) {
-            // Spaces, and the <!-- --> a sheet may be wrapped in.
-            i += 1
-        }
-
-        if i >= bytes.count {
-            return
-        }
-
-        if bytes[i] == 0x40 {
-            // An at-rule: to its ';', or over its block.
-            while i < bytes.count && bytes[i] != 0x3B && bytes[i] != 0x7B {
-                i += 1
-            }
-
-            if i < bytes.count && bytes[i] == 0x7B {
-                i = cssBlockEnd(bytes, i)
-            }
-
-            i += 1
-            continue
-        }
-
-        let start = i
-        while i < bytes.count && bytes[i] != 0x7B {
-            i += 1
-        }
-
-        if i >= bytes.count {
-            return
-        }
-
-        let prelude = String.fromUtf8Lossy(bytes[start..<i])
-        let end = cssBlockEnd(bytes, i)
-        let body = String.fromUtf8Lossy(bytes[i + 1..<(end < bytes.count ? end : bytes.count)])
-        i = end + 1
-        let declarations = parseDeclarations(body)
-        for part in prelude.split(",") {
-            if let (selector, specificity) = parseSelector(String(part)) {
-                rules.append(CssRule(selector: selector, declarations: declarations, specificity: specificity, order: rules.count))
+    var reader = CssReader(text)
+    while true {
+        let start = reader.at
+        let token = reader.nextWord()
+        match token.kind {
+            case .End => return
+            // The <!-- --> a sheet may be wrapped in.
+            case .Wrapping => continue
+            case .AtWord   => reader.skipAtRule(nested: false)
+            case _ => {
+                reader.at = start
+                let first = rules.count
+                guard reader.selectors(into: &rules) else { return }
+                let declarations = reader.declarations(nested: true)
+                for k in first..<rules.count {
+                    rules[k].declarations = declarations
+                }
             }
         }
     }
 }
 
-/// Where the block that opens at `start` closes, nested blocks within it.
-fn cssBlockEnd(_ bytes: U8[], _ start: Int) -> Int {
-    var depth = 0
-    var i = start
-    while i < bytes.count {
-        if bytes[i] == 0x7B {
-            depth += 1
-        } else if bytes[i] == 0x7D {
-            depth -= 1
-            if depth == 0 {
-                return i
-            }
-        }
-
-        i += 1
-    }
-
-    return bytes.count
-}
-
-/// The declarations of a block or a `style` attribute: `name: value`, each
-/// ended by `;`, a `;` in parentheses or quotes not an end. Names are made
-/// lower case; a value has `!important` taken off it.
+/// The declarations of a `style` attribute: `name: value`, each ended by
+/// `;`, a `;` in brackets, quotes or a URL not an end. Names are made lower
+/// case; a value has `!important` and comments taken out of it. One in error
+/// is left out.
 ///
 /// ```sable
 /// let svg = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg'><rect width='2' height='2' style='FILL: blue ; stroke:none' fill='red'/></svg>")
 /// assert(svg.rasterize()[1, 1] == Rgba8(r: 0, g: 0, b: 255))
 /// ```
 fn parseDeclarations(_ text: String) -> CssDeclaration[] {
-    let bytes = text.utf8Bytes()
-    var found: CssDeclaration[] = []
-    var start = 0
-    var depth = 0
-    var quote: U8 = 0
-    var i = 0
-    while i <= bytes.count {
-        let end = i == bytes.count
-        if !end {
-            let b = bytes[i]
-            if quote != 0 {
-                if b == quote {
-                    quote = 0
-                }
-            } else if b == 0x22 || b == 0x27 {
-                quote = b
-            } else if b == 0x28 {
-                depth += 1
-            } else if b == 0x29 && depth > 0 {
-                depth -= 1
-            }
-        }
-
-        if end || (bytes[i] == 0x3B && depth == 0 && quote == 0) {
-            if let d = parseDeclaration(bytes[start..<i]) {
-                found.append(d)
-            }
-
-            start = i + 1
-        }
-
-        i += 1
-    }
-
-    return found
+    var reader = CssReader(text)
+    return reader.declarations(nested: false)
 }
 
-fn parseDeclaration(_ bytes: U8[:]) -> CssDeclaration? {
-    var colon = -1
-    for i in 0..<bytes.count {
-        if bytes[i] == 0x3A {
-            colon = i
-            break
-        }
-    }
-
-    if colon < 0 {
-        return none
-    }
-
-    let name = String.fromUtf8Lossy(bytes[0..<colon]).trimmed().lowercased()
-    var value = String.fromUtf8Lossy(bytes[colon + 1..<bytes.count]).trimmed()
-    var important = false
-    if let bang = value.firstIndex(of: "!") {
-        let rest = String(value[bang..<value.endIndex]).replacing(" ", with: "").lowercased()
-        if rest == "!important" {
-            important = true
-            value = String(value[value.startIndex..<bang]).trimmed()
-        }
-    }
-
-    if name == "" || value == "" {
-        return none
-    }
-
-    return CssDeclaration(name: name, value: value, important: important)
-}
-
-/// A selector and its specificity: ids × 10000 + classes, attributes and
-/// pseudo-classes × 100 + types; none for what is not supported.
-fn parseSelector(_ text: String) -> (CssSelector, Int)? {
-    let bytes = text.utf8Bytes()
-    var compounds: CssCompound[] = []
-    var current = CssCompound()
-    var empty = true
-    var child = false
-    var ids = 0
-    var classes = 0
-    var types = 0
-    var i = 0
-    while i < bytes.count {
-        let b = bytes[i]
-        if isCssSpace(b) || b == 0x3E {
-            if !empty {
-                compounds.append(current)
-                current = CssCompound()
-                empty = true
+extension CssReader {
+    /// Passes over the rest of an at-rule: to its `;`, or over its block. In
+    /// a block, the end of that ends it.
+    mutating fn skipAtRule(nested: Bool) {
+        while true {
+            let start = at
+            let token = next()
+            if token.kind == .End || (token.kind == .Other && token.byte == 0x3B) {
+                return
             }
 
-            if b == 0x3E {
-                if compounds.isEmpty {
-                    return none
+            if nested && token.kind == .Other && token.byte == 0x7D {
+                at = start
+                return
+            }
+
+            skipOpened(token)
+            if token.kind == .Other && token.byte == 0x7B {
+                return
+            }
+        }
+    }
+
+    /// The declarations up to the `}` of the block (`nested`) or to the end.
+    /// Rules within are passed over.
+    mutating fn declarations(nested: Bool) -> CssDeclaration[] {
+        var found: CssDeclaration[] = []
+        while true {
+            let token = nextWord()
+            if token.kind == .End || (nested && token.kind == .Other && token.byte == 0x7D) {
+                return found
+            }
+
+            if token.kind == .Other && token.byte == 0x3B {
+                continue
+            }
+
+            if token.kind == .AtWord {
+                skipAtRule(nested: nested)
+                continue
+            }
+
+            if token.kind == .Ident {
+                let after = at
+                let colon = nextWord()
+                if colon.kind == .Other && colon.byte == 0x3A {
+                    if let d = declaration(text(token).lowercased(), nested: nested) {
+                        found.append(d)
+                    }
+
+                    continue
                 }
 
-                child = true
+                at = after
+            } else {
+                skipOpened(token)
+                if token.kind == .Other && token.byte == 0x7B {
+                    continue
+                }
             }
 
-            i += 1
-            continue
+            // In error, or a rule: it ends as an at-rule does.
+            skipAtRule(nested: nested)
+        }
+    }
+
+    /// The rest of a declaration, after its `:`, and its `;`; none where it
+    /// is in error.
+    private mutating fn declaration(_ name: String, nested: Bool) -> CssDeclaration? {
+        sawComment = false
+        var valid = true
+        // The value's bytes, up to where a `!` is and without it; how much
+        // of `!important` was read.
+        var start = -1
+        var end = 0
+        var bang = 0
+        while true {
+            let before = at
+            let token = next()
+            if token.kind == .End || (token.kind == .Other && token.byte == 0x3B) {
+                break
+            }
+
+            if nested && token.kind == .Other && token.byte == 0x7D {
+                at = before
+                break
+            }
+
+            if token.kind == .Space {
+                continue
+            }
+
+            if token.kind == .Other && token.byte == 0x21 {
+                valid = valid && bang == 0
+                bang = 1
+                continue
+            }
+
+            if bang == 1 && isWord(token, "important") {
+                bang = 2
+                continue
+            }
+
+            // No value has a `!`, or a bracket that closes nothing.
+            valid = valid && bang == 0 && token.kind != .Bad && !(token.kind == .Other && (token.byte == 0x29 || token.byte == 0x5D || token.byte == 0x7D))
+            skipOpened(token)
+            if token.kind == .Other && token.byte == 0x7B {
+                // A rule within, whose selector has a `:`.
+                return none
+            }
+
+            start = start < 0 ? token.start : start
+            end = at
         }
 
-        if b == 0x2B || b == 0x7E {
+        if !valid || bang == 1 || start < 0 {
             return none
         }
 
-        if empty {
-            current.child = child
-            child = false
-            empty = false
+        return CssDeclaration(name: name, value: sawComment ? withoutComments(start, end) : .fromUtf8Lossy(bytes[start..<end]), important: bang == 2)
+    }
+
+    /// The bytes with a space for each comment.
+    private fn withoutComments(_ start: Int, _ end: Int) -> String {
+        var reader = CssReader(bytes, at: start)
+        var found: U8[] = []
+        while reader.at < end {
+            let token = reader.next()
+            if reader.sawComment {
+                reader.sawComment = false
+                found.append(0x20)
+            }
+
+            found.append(contentsOf: bytes[token.start.min(end)..<token.end.min(end)])
         }
 
-        if b == 0x2A {
-            current.type = "*"
-            i += 1
-        } else if b == 0x23 || b == 0x2E {
-            let (name, next) = cssName(bytes, i + 1)
-            if name == "" {
-                return none
+        return .fromUtf8Lossy(found)
+    }
+
+    // ---- Selectors ------------------------------------------------------------
+
+    /// Adds a rule without declarations for each selector of the list up to
+    /// the `{`, which is read; one of what is not supported is left out.
+    /// False where the sheet ends before it.
+    mutating fn selectors(into rules: inout CssRule[]) -> Bool {
+        while true {
+            let (found, specificity) = selector()
+            // To the end of the selector, past what is not supported.
+            var token = next()
+            while !(token.kind == .End || (token.kind == .Other && (token.byte == 0x2C || token.byte == 0x7B))) {
+                skipOpened(token)
+                token = next()
             }
 
-            if b == 0x23 {
-                current.id = name
-                ids += 1
-            } else {
-                current.classes.append(name)
-                classes += 1
+            if token.kind == .End {
+                return false
             }
 
-            i = next
-        } else if b == 0x5B {
-            var close = i + 1
-            while close < bytes.count && bytes[close] != 0x5D {
-                close += 1
+            if let selector = found {
+                rules.append(CssRule(selector: selector, declarations: [], specificity: specificity, order: rules.count))
             }
 
-            if close >= bytes.count {
-                return none
+            if token.byte == 0x7B {
+                return true
+            }
+        }
+    }
+
+    /// A selector and its specificity: ids × 10000 + classes, attributes and
+    /// pseudo-classes × 100 + types; none for what is not supported, or what
+    /// nothing matches. It ends before a `,`, a `{` or the end.
+    private mutating fn selector() -> (CssSelector?, Int) {
+        var compounds: CssCompound[] = []
+        var current = CssCompound()
+        var empty = true
+        var child = false
+        var specificity = 0
+        while true {
+            let before = at
+            let token = next()
+            if token.kind == .End || (token.kind == .Other && (token.byte == 0x2C || token.byte == 0x7B)) {
+                at = before
+                break
             }
 
-            let inner = String.fromUtf8Lossy(bytes[i + 1..<close])
-            if let (name, value) = inner.splitOnce("=") {
-                var v = String(value).trimmed()
-                if v.hasPrefix("\"") || v.hasPrefix("'") {
-                    v = String(v.utf8Bytes().count >= 2 ? .fromUtf8Lossy(v.utf8Bytes()[1..<v.utf8Bytes().count - 1]) : "")
+            let isChild = token.kind == .Other && token.byte == 0x3E
+            if token.kind == .Space || isChild {
+                if !empty {
+                    compounds.append(current)
+                    current = CssCompound()
+                    empty = true
                 }
 
-                let n = String(name).trimmed()
-                if n.hasSuffix("~") || n.hasSuffix("|") || n.hasSuffix("^") || n.hasSuffix("$") || n.hasSuffix("*") {
-                    return none
+                if isChild {
+                    if compounds.isEmpty || child {
+                        return (none, 0)
+                    }
+
+                    child = true
                 }
 
-                current.attributes.append(CssAttributeTest(name: n, value: v))
+                continue
+            }
+
+            let isFirst = empty
+            if empty {
+                current.child = child
+                child = false
+                empty = false
+            }
+
+            if isFirst && token.kind == .Ident {
+                current.type = text(token)
+                specificity += 1
+            } else if isFirst && token.kind == .Other && token.byte == 0x2A {
+                current.type = "*"
+            } else if token.kind == .Hash {
+                // An element has one id: none has another too.
+                let id = text(token)
+                if current.id != "" && current.id != id {
+                    return (none, 0)
+                }
+
+                current.id = id
+                specificity += 10000
+            } else if token.kind == .Other && (token.byte == 0x2E || token.byte == 0x3A) {
+                let name = next()
+                if token.byte == 0x2E && name.kind == .Ident {
+                    current.classes.append(text(name))
+                } else if token.byte == 0x3A && isWord(name, "first-child") {
+                    current.firstChild = true
+                } else {
+                    at = before
+                    return (none, 0)
+                }
+
+                specificity += 100
+            } else if token.kind == .Other && token.byte == 0x5B {
+                guard let test = attributeTest() else {
+                    at = before
+                    return (none, 0)
+                }
+
+                current.attributes.append(test)
+                specificity += 100
             } else {
-                current.attributes.append(CssAttributeTest(name: inner.trimmed(), value: none))
+                at = before
+                return (none, 0)
             }
+        }
 
-            classes += 1
-            i = close + 1
-        } else if b == 0x3A {
-            let (name, next) = cssName(bytes, i + 1)
-            if name != "first-child" {
+        if !empty {
+            compounds.append(current)
+        }
+
+        return (compounds.isEmpty || child ? none : CssSelector(compounds: compounds), specificity)
+    }
+
+    /// The rest of `[name]` or `[name=value]`, the value a name or a string.
+    private mutating fn attributeTest() -> CssAttributeTest? {
+        let name = nextWord()
+        if name.kind != .Ident {
+            return none
+        }
+
+        var value: String? = none
+        var token = nextWord()
+        if token.kind == .Other && token.byte == 0x3D {
+            token = nextWord()
+            if token.kind != .Ident && token.kind != .String {
                 return none
             }
 
-            current.firstChild = true
-            classes += 1
-            i = next
-        } else {
-            let (name, next) = cssName(bytes, i)
-            if name == "" {
-                return none
-            }
-
-            current.type = name
-            types += 1
-            i = next
+            value = text(token)
+            token = nextWord()
         }
+
+        return token.kind == .Other && token.byte == 0x5D ? CssAttributeTest(name: text(name), value: value) : none
     }
-
-    if !empty {
-        compounds.append(current)
-    }
-
-    if compounds.isEmpty || child {
-        return none
-    }
-
-    return (CssSelector(compounds: compounds), ids * 10000 + classes * 100 + types)
-}
-
-/// A CSS identifier from `start`, and where it ends.
-fn cssName(_ bytes: U8[], _ start: Int) -> (String, Int) {
-    var i = start
-    while i < bytes.count {
-        let b = bytes[i]
-        let letter = (b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A
-        let digit = b >= 0x30 && b <= 0x39
-        if letter || digit || b == 0x2D || b == 0x5F || b >= 0x80 {
-            i += 1
-        } else {
-            break
-        }
-    }
-
-    return (.fromUtf8Lossy(bytes[start..<i]), i)
 }

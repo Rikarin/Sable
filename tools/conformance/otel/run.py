@@ -25,7 +25,6 @@ import difflib
 import json
 import pathlib
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -74,25 +73,6 @@ service:
       receivers: [otlp]
       exporters: [file/logs, debug]
 """
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def wait_until_listening(port, process, seconds=60):
-    """Waits, a bounded number of times, for the collector to listen."""
-    for _ in range(seconds * 10):
-        if process.poll() is not None:
-            sys.exit(f"the collector ended with {process.returncode} before it listened")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return
-        except OSError:
-            time.sleep(0.1)
-    sys.exit(f"nothing listened on {port}")
 
 
 def wait_until_written(out, seconds=30):
@@ -189,25 +169,15 @@ def main():
     debug_dir = HERE / "debug"
     for protocol in PROTOCOLS:
         with tempfile.TemporaryDirectory(prefix="sable-otel-") as out:
-            grpc, http = free_port(), free_port()
+            grpc, http = common.free_ports(2)
             config = pathlib.Path(out) / "config.yaml"
             config.write_text(CONFIG.format(grpc=grpc, http=http, out=pathlib.Path(out).as_posix()), encoding="utf-8")
             log_path = pathlib.Path(out) / "collector.log"
             with open(log_path, "wb") as log:
-                process = subprocess.Popen([collector, f"--config={config}"], stdout=log, stderr=subprocess.STDOUT)
-                try:
-                    wait_until_listening(grpc, process)
-                    wait_until_listening(http, process)
+                with common.serving([collector, f"--config={config}"], [grpc, http], "the collector", stdout=log, stderr=subprocess.STDOUT):
                     endpoint = f"http://127.0.0.1:{grpc if protocol == 'grpc' else http}"
                     subprocess.run([str(sample), endpoint, protocol], check=True, timeout=120)
                     wait_until_written(out)
-                finally:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=60)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
             said = log_path.read_text(encoding="utf-8", errors="replace")
             for signal in SIGNALS:
                 path = pathlib.Path(out) / f"{signal}.json"

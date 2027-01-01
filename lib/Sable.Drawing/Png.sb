@@ -15,12 +15,14 @@ import Sable.Text
 ///
 /// What the pixels are made of is held to its checks: a wrong CRC in a
 /// critical chunk (IHDR, PLTE, IDAT, IEND), an unknown critical chunk, a
-/// missing row, a wrong filter or a wrong checksum of the image data is an
-/// error. What is beside them is passed over where it is faulty, as libpng
-/// does: an ancillary chunk (tRNS and the color chunks among them) with a
-/// wrong CRC or a malformed content is taken as not there, and what follows
-/// the last row, in the zlib stream or after it, is ignored. The stream's
-/// checksum is still checked where it ends within 64 KiB of the last row.
+/// second palette, one after the image data or image data in chunks that are
+/// apart, a missing row, a wrong filter or a wrong checksum of the image
+/// data is an error. What is beside them is passed over where it is faulty,
+/// as libpng does: an ancillary chunk (tRNS and the color chunks among them)
+/// with a wrong CRC or a malformed content is taken as not there, and what
+/// follows the last row, in the zlib stream or after it, is ignored. The
+/// stream's checksum is still checked where it ends within 64 KiB of the
+/// last row.
 /// An animation is refused for a fault in any of its own chunks, though not
 /// its default image.
 ///
@@ -180,7 +182,8 @@ public struct Png {
     /// spaces at its ends or two together (`Title`, `Author`, `Description`,
     /// `Copyright` and `Comment` are some PNG gives a meaning to). A profile
     /// says what the samples are: with one of RGB a gray image is written as
-    /// RGB, and with one of gray a gray image is without a palette.
+    /// RGB, and with one of gray a gray image is without a palette. The
+    /// image must have a pixel each way at least.
     ///
     /// ```sable
     /// let two = Image<Rgb8>(width: 64, height: 64) { x, y in (x + y) % 2 == 0 ? Rgb8(r: 255, g: 0, b: 0) : Rgb8(r: 0, g: 0, b: 255) }
@@ -192,6 +195,7 @@ public struct Png {
     /// assert(titled.png!.texts == ["Title": "Two colors"])
     /// ```
     public static fn encode<P: Pixel>(_ image: Image<P>, level: Int = 6, iccProfile: U8[:] = [], resolution: ImageResolution? = none, texts: [String: String] = [:]) -> U8[] {
+        precondition(image.width >= 1 && image.height >= 1, "a PNG of \(image.width) by \(image.height)")
         let source = image.unpremultiplied()
         let layout = PngLayout.choose([source], iccProfile)
         var output = ByteBuffer(endian: .Big)
@@ -205,9 +209,14 @@ public struct Png {
     /// reader of PNG that knows nothing of APNG shows. Each later frame is
     /// written as the rectangle in which it differs from the one before it.
     /// The frames are written in one layout, as `encode` chooses for them
-    /// all; each delay as the fraction of the fewest sixty-five-thousandths
-    /// that is equal to it, or else as near as thousandths are. The profile,
-    /// the resolution and the texts are written as `encode` does.
+    /// all, which must be of one size, a pixel each way at least. The
+    /// profile, the resolution and the texts are written as `encode` does.
+    ///
+    /// A delay is a fraction of two numbers of 16 bits: the one of the
+    /// smallest denominator that is equal to it, or else the nearest of the
+    /// largest denominator up to 1000 that it can have. So one up to 65.535
+    /// seconds is within half a thousandth of a second, a longer one within
+    /// a part in 65,535 of it, and none longer than 65,535 seconds.
     ///
     /// ```sable
     /// let frames = (0..<3).map { k in AnimationFrame(image: Image<L8>(width: 4, height: 4) { x, y in L8(value: x == k ? (255 as U8) : 0) }, delay: 0.25) }
@@ -216,11 +225,11 @@ public struct Png {
     /// assert(read.frames == frames && (try! Png.decode(bytes) as Image<L8>) == frames[0].image)
     /// ```
     public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, level: Int = 6, iccProfile: U8[:] = [], resolution: ImageResolution? = none, texts: [String: String] = [:]) -> U8[] {
-        precondition(!animation.frames.isEmpty, "an animation of no frames")
-        precondition(animation.loopCount >= 0 && animation.loopCount <= 0x7FFF_FFFF, "an animation played \(animation.loopCount) times")
+        animation.checkForWriting()
         let images = animation.frames.map { $0.image.unpremultiplied() }
         let width = images[0].width
         let height = images[0].height
+        precondition(width >= 1 && height >= 1, "a PNG of \(width) by \(height)")
         for image in images {
             precondition(image.width == width && image.height == height, "a frame of \(image.width) by \(image.height) in an animation of \(width) by \(height)")
         }
@@ -230,7 +239,8 @@ public struct Png {
         layout.writeHeader(&output, width, height, iccProfile, resolution, texts)
         var actl = ByteBuffer(endian: .Big)
         actl.writeU32(U32(images.count))
-        actl.writeU32(U32(animation.loopCount))
+        // A number of PNG's is at most 2^31 - 1.
+        actl.writeU32(U32(animation.loopCount.min(0x7FFF_FFFF)))
         writeChunk(&output, [0x61, 0x63, 0x54, 0x4C], actl.bytes)
         var sequence: U32 = 0
         for (index, image) in images.enumerated() {
@@ -294,9 +304,8 @@ fn changed<P: Pixel>(_ a: Image<P>, _ b: Image<P>) -> Rect {
 }
 
 /// A delay in seconds as an fcTL's fraction: the smallest denominator that
-/// gives it exactly, or else thousandths.
+/// gives it exactly, or else the largest up to 1000 whose numerator fits.
 fn delayFraction(_ seconds: F64) -> (U16, U16) {
-    precondition(seconds >= 0 && seconds.isFinite, "a delay of \(seconds) seconds")
     if seconds >= 65535 {
         return (65535, 1)
     }
@@ -311,8 +320,12 @@ fn delayFraction(_ seconds: F64) -> (U16, U16) {
         denominator += 1
     }
 
-    let thousandths = (seconds * 1000).rounded()
-    return thousandths <= 65535 ? (U16(thousandths), 1000) : (U16((seconds * 100).rounded().minimum(65535)), 100)
+    denominator = 1000
+    while (seconds * F64(denominator)).rounded() > 65535 {
+        denominator -= 1
+    }
+
+    return (U16((seconds * F64(denominator)).rounded()), U16(denominator))
 }
 
 /// A color as one number.
@@ -963,6 +976,8 @@ struct PngHeader {
         var at = 8
         var first = true
         var seenData = false
+        // Whether a chunk of another kind came after the image data's.
+        var dataEnded = false
         var ended = false
         while !ended {
             if bytes.count - at < 12 {
@@ -992,6 +1007,7 @@ struct PngHeader {
                 throw .Corrupt("\(name) before IHDR")
             }
 
+            dataEnded = dataEnded || (seenData && name != "IDAT")
             if !intact {
                 if name == "acTL" || name == "fcTL" || name == "fdAT" {
                     header.sawAnimationControl = header.sawAnimationControl || name == "acTL"
@@ -1012,6 +1028,11 @@ struct PngHeader {
                 case "PLTE" => {
                     if length % 3 != 0 || length == 0 || length / 3 > 256 || header.colorType == 0 || header.colorType == 4 {
                         throw .Corrupt("a palette of \(length) bytes")
+                    }
+
+                    // One, before the image data (PNG's third edition, §5.6).
+                    if !header.palette.isEmpty || seenData {
+                        throw .Corrupt(seenData ? "a PLTE after IDAT" : "a second PLTE")
                     }
 
                     for i in 0..<length / 3 {
@@ -1048,6 +1069,10 @@ struct PngHeader {
                 }
                 case "tEXt", "zTXt", "iTXt" => header.textData.append((kind: kind[0], range: at - 4 - length..<at - 4))
                 case "IDAT" => {
+                    if dataEnded {
+                        throw .Corrupt("an IDAT apart from those before it")
+                    }
+
                     seenData = true
                     header.data.append(at - 4 - length..<at - 4)
                 }
@@ -1343,12 +1368,14 @@ struct PngHeader {
     }
 
     /// tRNS, passed over where it does not fit the image: of a wrong length,
-    /// or in an image that has alpha.
+    /// or in an image that has alpha. Of a sample only the low bits count,
+    /// as many as the image's have (PNG's third edition, §11.3.1.1).
     mutating fn readTransparency(_ data: U8[:]) {
+        let mask = U16((1 << depth) - 1)
         if colorType == 0 && data.count == 2 {
-            key = [readU16BigEndian(data, 0)]
+            key = [readU16BigEndian(data, 0) & mask]
         } else if colorType == 2 && data.count == 6 {
-            key = [readU16BigEndian(data, 0), readU16BigEndian(data, 2), readU16BigEndian(data, 4)]
+            key = [readU16BigEndian(data, 0) & mask, readU16BigEndian(data, 2) & mask, readU16BigEndian(data, 4) & mask]
         } else if colorType == 3 && data.count <= palette.count {
             for i in 0..<data.count {
                 palette[i].a = data[i]

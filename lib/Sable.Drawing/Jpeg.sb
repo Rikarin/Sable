@@ -44,14 +44,33 @@ module Sable.Drawing
 public struct Jpeg {
     /// The image the bytes hold, each pixel converted to the kind asked for
     /// through `init(rgba8:)`, and turned as its EXIF orientation says unless
-    /// `applyOrientation` is false. Throws `.TooLarge` where it, or what the
-    /// decoder holds while it decodes, is larger than the limits, before any
-    /// pixel is made.
-    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
+    /// `applyOrientation` is false. A component may be sent in a scan of its
+    /// own: where the bytes end between two scans, one that no scan has sent
+    /// is 128 everywhere, which of Cb and Cr is no color. Throws `.TooLarge`
+    /// where it, or what the decoder holds while it decodes, is larger than
+    /// the limits, before any pixel is made.
+    ///
+    /// With `atLeast`, for a thumbnail, it is made at a half, a quarter or an
+    /// eighth of its size (each side rounded up), the smallest that is no
+    /// narrower and no lower than that once it is turned, and whole where a
+    /// half is too small. Each pixel is the mean of those it stands for, made
+    /// from the coefficients without them, as libjpeg's `scale_denom` does.
+    /// The limits are then on the smaller image, and on what is held to make
+    /// it: of a progressive image that is its coefficients too, but at an
+    /// eighth not those of a component sent at full size, whose scans of AC
+    /// are passed over unread, damaged or cut short as they may be.
+    ///
+    /// ```sable
+    /// let photo = Image<Rgb8>(width: 640, height: 480) { x, y in Rgb8(r: U8(x / 3), g: U8(y / 2), b: 90) }
+    /// let small: Image<Rgb8> = try! Jpeg.decode(Jpeg.encode(photo), atLeast: Size(width: 100, height: 100))
+    /// assert(small.size == Size(width: 160, height: 120))
+    /// ```
+    public static fn decode<P: Pixel>(_ bytes: U8[:], atLeast size: Size? = none, limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
         var decoder = JpegDecoder()
+        decoder.least = size
+        decoder.turns = applyOrientation
         try decoder.read(bytes, limits: limits, pixelSize: MemoryLayout<P>.stride, headersOnly: false)
-        let image: Image<P> = decoder.output()
-        return applyOrientation ? image.oriented(decoder.orientation) : image
+        return decoder.output(applyOrientation ? decoder.orientation : .Normal)
     }
 
     /// The samples of the bytes' components, as the file has them: of a CMYK
@@ -121,16 +140,29 @@ struct JpegComponent {
     var dc: Int = 0
     var ac: Int = 0
 
+    /// How many samples a side its blocks are made: 8, or fewer of an image
+    /// made smaller.
+    var size: Int = 8
+
     /// Its samples a row and a column: the image's, divided as it is
-    /// subsampled, rounded up.
+    /// subsampled and made smaller, rounded up.
     var width: Int = 0
     var height: Int = 0
 
     /// Where its plane starts in the planes, and how many samples a row of
-    /// it is: whole blocks of whole MCUs. A progressive image's
-    /// coefficients are at the same places, a block's 64 together.
+    /// it is: whole blocks of whole MCUs.
     var offset: Int = 0
     var stride: Int = 0
+
+    /// Where a progressive image's coefficients of it start, and how many of
+    /// each block are kept, together: 64, or its DC alone where a block is
+    /// made one sample.
+    var place: Int = 0
+    var kept: Int = 64
+
+    /// Its blocks a row and a column, without those that fill the MCUs.
+    var across: Int => (width + size - 1) / size
+    var down: Int => (height + size - 1) / size
 
     /// Whether its quantization table is latched: a progressive image's
     /// is, at the component's first scan, as libjpeg does.
@@ -250,8 +282,18 @@ let maximumJpegScans: Int = 500
 let maximumCoefficientScans: U8 = 32
 
 struct JpegDecoder {
+    // The image's size, and that of the image made of it, whose blocks are
+    // of `size` samples a side.
     var width: Int = 0
     var height: Int = 0
+    var outputWidth: Int = 0
+    var outputHeight: Int = 0
+    var size: Int = 8
+
+    /// The size that is enough, where the image may be made smaller, and
+    /// whether that is of the image turned as its orientation says.
+    var least: Size? = none
+    var turns: Bool = false
     var precision: Int = 8
     var components: JpegComponent[] = []
     var hMax: Int = 1
@@ -295,6 +337,8 @@ struct JpegDecoder {
     var iccChunks: U8[][] = []
     var iccCount: Int = 0
     var planes: U8[] = []
+    var planeBytes: Int = 0
+    var coefficientCount: Int = 0
 
     /// A progressive image's coefficients, in natural order, until its last
     /// scan; and its components' quantization tables, latched at their
@@ -388,6 +432,12 @@ struct JpegDecoder {
                     return
                 }
 
+                // EXIF may come after the frame header, and says which side
+                // is which.
+                if scans == 0 && frameSeen && least != none {
+                    try layOut(limits, pixelSize)
+                }
+
                 if scans == maximumJpegScans {
                     throw .Corrupt("more than \(maximumJpegScans) scans")
                 }
@@ -449,7 +499,6 @@ struct JpegDecoder {
             throw .Corrupt("a frame header of \(s.count) bytes for \(n) components")
         }
 
-        let pixelSize = size ?? n
         progressive = marker == 0xC2
         frameMarker = marker
         if marker == 0xC6 {
@@ -508,27 +557,58 @@ struct JpegDecoder {
             }
         }
 
-        try limits.check(width: width, height: height, bytesPerPixel: pixelSize)
+        if least == none {
+            try layOut(limits, size)
+        }
+    }
+
+    /// The size the image is made at, and where each component's samples and
+    /// coefficients go; `.TooLarge` where what they take is.
+    mutating fn layOut(_ limits: ImageLimits, _ pixelBytes: Int?) throws(ImageError) {
+        let pixelSize = pixelBytes ?? components.count
+        if let wanted = least {
+            let turned = turns && orientation.swapsSides
+            let least = turned ? Size(width: wanted.height, height: wanted.width) : wanted
+            size = 1
+            while size < 8 && ((width * size + 7) / 8 < least.width || (height * size + 7) / 8 < least.height) {
+                size *= 2
+            }
+        }
+
+        outputWidth = (width * size + 7) / 8
+        outputHeight = (height * size + 7) / 8
+        try limits.check(width: outputWidth, height: outputHeight, bytesPerPixel: pixelSize)
         mcusX = (width + 8 * hMax - 1) / (8 * hMax)
         mcusY = (height + 8 * vMax - 1) / (8 * vMax)
-        var total = 0
+        planeBytes = 0
+        coefficientCount = 0
         for i in 0..<components.count {
-            components[i].width = (width * components[i].h + hMax - 1) / hMax
-            components[i].height = (height * components[i].v + vMax - 1) / vMax
-            components[i].stride = mcusX * components[i].h * 8
-            components[i].offset = total
-            total += components[i].stride * mcusY * components[i].v * 8
+            var c = components[i]
+            // A subsampled component of a smaller image is made larger by
+            // the inverse DCT, not upsampled, as far as both of its sides
+            // are, as libjpeg does (jdmaster.c).
+            c.size = size
+            while c.size < 8 && hMax * size % (c.h * c.size * 2) == 0 && vMax * size % (c.v * c.size * 2) == 0 {
+                c.size *= 2
+            }
+
+            c.width = (width * c.h * c.size + hMax * 8 - 1) / (hMax * 8)
+            c.height = (height * c.v * c.size + vMax * 8 - 1) / (vMax * 8)
+            c.stride = mcusX * c.h * c.size
+            c.offset = planeBytes
+            planeBytes += c.stride * mcusY * c.v * c.size
+            c.kept = c.size == 1 ? 1 : 64
+            c.place = coefficientCount
+            coefficientCount += mcusX * c.h * mcusY * c.v * c.kept
+            components[i] = c
         }
 
         // The planes are held with the pixels made of them, and a
         // progressive image's coefficients, two bytes each, with the
         // planes.
-        if progressive {
-            total = total > limits.maximumBytes / 3 ? limits.maximumBytes + 1 : total * 3
-        }
-
-        if total > limits.maximumBytes || width * height > (limits.maximumBytes - total) / pixelSize {
-            throw .TooLarge(width: width, height: height)
+        let total = planeBytes + (progressive ? 2 * coefficientCount : 0)
+        if total > limits.maximumBytes || outputWidth * outputHeight > (limits.maximumBytes - total) / pixelSize {
+            throw .TooLarge(width: outputWidth, height: outputHeight)
         }
     }
 
@@ -838,15 +918,15 @@ struct JpegDecoder {
         }
 
         if planes.isEmpty {
-            let last = components[components.count - 1]
-            planes = U8[](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+            // What no scan sends stays 128, as of coefficients of 0.
+            planes = U8[](repeating: 128, count: planeBytes)
         }
 
         var bits = JpegBits(data: bytes, at: start)
         let single = n == 1
         let first = components[scan[0]]
-        let across = single ? (first.width + 7) / 8 : mcusX
-        let down = single ? (first.height + 7) / 8 : mcusY
+        let across = single ? first.across : mcusX
+        let down = single ? first.down : mcusY
         var predictions = Int[](repeating: 0, count: n)
         var block = Int[64](repeating: 0)
         var work = Int[64](repeating: 0)
@@ -873,9 +953,14 @@ struct JpegDecoder {
                     let v = single ? 1 : c.v
                     for by in 0..<v {
                         for bx in 0..<h {
+                            let at = c.offset + ((my * v + by) * c.stride + (mx * h + bx)) * c.size
+                            if c.size == 1 {
+                                planes[at] = jpegSample(try decodeDc(&bits, c.dc, 4 + c.ac, &predictions[i], c.quant * 64))
+                                continue
+                            }
+
                             try decodeBlock(&bits, c.dc, 4 + c.ac, &predictions[i], c.quant * 64, &block)
-                            let at = c.offset + ((my * v + by) * c.stride + (mx * h + bx)) * 8
-                            jpegIdct(&block, &work, &planes, at, c.stride)
+                            jpegInverse(c.size, &block, &work, &planes, at, c.stride)
                         }
                     }
                 }
@@ -894,8 +979,7 @@ struct JpegDecoder {
     /// of them by one. Where the data after it starts.
     mutating fn decodeProgressiveScan(_ bytes: U8[:], _ start: Int, _ scan: Int[], _ ss: Int, _ se: Int, _ ah: Int, _ al: Int) throws(ImageError) -> Int {
         if coefficients.isEmpty {
-            let last = components[components.count - 1]
-            coefficients = I16[](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+            coefficients = I16[](repeating: 0, count: coefficientCount)
             latchedQuant = Int[](repeating: 0, count: 64 * components.count)
             coefficientScans = U8[](repeating: 0, count: 64 * components.count)
         }
@@ -917,12 +1001,18 @@ struct JpegDecoder {
             }
         }
 
+        // AC of blocks that are made of their DC alone: `read` goes past it to
+        // the next marker.
+        if ss > 0 && components[scan[0]].kept == 1 {
+            return start
+        }
+
         let n = scan.count
         var bits = JpegBits(data: bytes, at: start)
         let single = n == 1
         let first = components[scan[0]]
-        let across = single ? (first.width + 7) / 8 : mcusX
-        let down = single ? (first.height + 7) / 8 : mcusY
+        let across = single ? first.across : mcusX
+        let down = single ? first.down : mcusY
         var predictions = Int[](repeating: 0, count: n)
         var eobRun = 0
         // Held here while the scan is read, so that what is read of self
@@ -952,7 +1042,7 @@ struct JpegDecoder {
                     let v = single ? 1 : c.v
                     for by in 0..<v {
                         for bx in 0..<h {
-                            let at = c.offset + ((my * v + by) * (c.stride / 8) + (mx * h + bx)) * 64
+                            let at = c.place + ((my * v + by) * mcusX * c.h + (mx * h + bx)) * c.kept
                             if ss == 0 {
                                 if ah == 0 {
                                     let size = try decodeHuffman(&bits, c.dc)
@@ -1083,22 +1173,27 @@ struct JpegDecoder {
     /// A progressive image's coefficients, after its last scan,
     /// dequantized and made samples in the planes.
     mutating fn finishProgressive() {
-        let last = components[components.count - 1]
-        var samples = U8[](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+        var samples = U8[](repeating: 0, count: planeBytes)
         let coefs = Memory.replace(&coefficients, with: [])
         let steps = latchedQuant
         var block = Int[64](repeating: 0)
         var work = Int[64](repeating: 0)
         for (i, c) in components.enumerated() {
             let q = i * 64
-            for by in 0..<(c.height + 7) / 8 {
-                for bx in 0..<(c.width + 7) / 8 {
-                    let at = c.offset + (by * (c.stride / 8) + bx) * 64
+            for by in 0..<c.down {
+                for bx in 0..<c.across {
+                    let at = c.place + (by * mcusX * c.h + bx) * c.kept
+                    let target = c.offset + (by * c.stride + bx) * c.size
+                    if c.size == 1 {
+                        samples[target] = jpegSample(Int(coefs[at]) * steps[q])
+                        continue
+                    }
+
                     for k in 0..<64 {
                         block[k] = Int(coefs[at + k]) * steps[q + k]
                     }
 
-                    jpegIdct(&block, &work, &samples, c.offset + by * 8 * c.stride + bx * 8, c.stride)
+                    jpegInverse(c.size, &block, &work, &samples, target, c.stride)
                 }
             }
         }
@@ -1182,24 +1277,72 @@ struct JpegDecoder {
         }
     }
 
-    /// The pixels of the planes, each component upsampled to the image's
-    /// size and the color converted to RGB.
-    fn output<P: Pixel>() -> Image<P> {
+    /// A block's DC decoded and dequantized, its AC read and dropped.
+    fn decodeDc(_ bits: inout JpegBits, _ dc: Int, _ ac: Int, _ prediction: inout Int, _ q: Int) throws(ImageError) -> Int {
+        let size = try decodeHuffman(&bits, dc)
+        prediction += receive(&bits, size)
+        var k = 1
+        while k < 64 {
+            let rs = try decodeHuffman(&bits, ac)
+            let s = rs & 15
+            if s == 0 && rs != 0xF0 {
+                break
+            }
+
+            k += rs >> 4
+            if s != 0 {
+                if k > 63 {
+                    throw .Corrupt("a block of more than 64 coefficients")
+                }
+
+                if bits.count < s {
+                    bits.fill()
+                }
+
+                bits.count -= s
+            }
+
+            k += 1
+        }
+
+        return Int(prediction unchecked as I16) * quant[q]
+    }
+
+    /// The pixels of the planes, each component upsampled to the size made
+    /// and the color converted to RGB.
+    fn output<P: Pixel>(_ orientation: ImageOrientation) -> Image<P> {
+        let width = outputWidth
+        let height = outputHeight
         let kind = color
         let n = components.count
-        let rowLength = mcusX * hMax * 8
+        let rowLength = mcusX * hMax * size
         var rows = U8[](repeating: 0, count: rowLength * n)
-        var pixels = P[](repeating: P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 255)), count: width * height)
+        let black = P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 255))
+        var pixels = P[](repeating: black, count: width * height)
+        // Of an image to turn, a row is made apart and put where it is shown.
+        let turned = orientation != .Normal
+        let places = orientation.places(width: width, height: height)
+        var line = P[](repeating: black, count: turned ? width : 0)
         for y in 0..<height {
             for c in 0..<n {
                 upsample(components[c], y, &rows[c * rowLength..<(c + 1) * rowLength])
             }
 
-            let base = y * width
-            jpegConvert(kind, rows, rowLength, n, &pixels[base..<base + width])
+            if turned {
+                jpegConvert(kind, rows, rowLength, n, &line[0..<width])
+                var to = places.first + y * places.down
+                for x in 0..<width {
+                    pixels[to] = line[x]
+                    to += places.right
+                }
+            } else {
+                let base = y * width
+                jpegConvert(kind, rows, rowLength, n, &pixels[base..<base + width])
+            }
         }
 
-        return Image(width: width, height: height, pixels: pixels)
+        let swapped = orientation.swapsSides
+        return Image(width: swapped ? height : width, height: swapped ? width : height, pixels: pixels)
     }
 
     /// The samples of the planes, each component upsampled to the image's
@@ -1209,8 +1352,9 @@ struct JpegDecoder {
         let n = components.count
         let kind = color
         let converts = n > 1 && (transform ?? (kind == .YCbCr || kind == .Ycck))
-        let rowLength = mcusX * hMax * 8
-        let w = width
+        let rowLength = mcusX * hMax * size
+        let w = outputWidth
+        let height = outputHeight
         var rows = U8[](repeating: 0, count: rowLength * n)
         var bytes = U8[](repeating: 0, count: w * height * n)
         for y in 0..<height {
@@ -1247,11 +1391,13 @@ struct JpegDecoder {
         return JpegSamples(width: w, height: height, components: n, bytes: bytes)
     }
 
-    /// The component's samples of the image's row `y`, at the image's
-    /// resolution: as libjpeg's upsampling makes them.
+    /// The component's samples of the row `y` made, at the resolution made:
+    /// as libjpeg's upsampling makes them, which at an eighth is without
+    /// interpolation.
     fn upsample(_ c: JpegComponent, _ y: Int, _ target: inout U8[:]) {
-        let hr = hMax / c.h
-        let vr = vMax / c.v
+        let hr = hMax * size / (c.h * c.size)
+        let vr = vMax * size / (c.v * c.size)
+        let fancy = size > 1
         let w = c.width
         let row = y / vr
         let at = c.offset + row * c.stride
@@ -1263,7 +1409,7 @@ struct JpegDecoder {
             return
         }
 
-        if vr == 2 && (hr == 1 || (hr == 2 && w > 2)) {
+        if fancy && vr == 2 && (hr == 1 || (hr == 2 && w > 2)) {
             // The nearer row thrice and the further once: the row above for
             // the upper of the two rows made, below for the lower, the
             // first and the last row standing for what is past them.
@@ -1298,7 +1444,7 @@ struct JpegDecoder {
         }
 
         let line = planes[at..<at + w]
-        if hr == 2 && vr == 1 && w > 2 {
+        if fancy && hr == 2 && vr == 1 && w > 2 {
             target[0] = line[0]
             target[1] = U8((Int(line[0]) * 3 + Int(line[1]) + 2) >> 2)
             for x in 1..<w - 1 {
@@ -1416,6 +1562,97 @@ let jpegZigzag: U8[64] = [
     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ]
+
+/// The one sample of a block made of its DC alone, its samples' mean.
+@inline(always)
+fn jpegSample(_ dc: Int) -> U8 => jpegClamp(((dc + 4) >> 3) + 128)
+
+/// The inverse DCT of 8, 4 or 2 samples a side.
+@inline(always)
+fn jpegInverse(_ size: Int, _ block: inout Int[64], _ work: inout Int[64], _ target: inout U8[], _ at: Int, _ stride: Int) {
+    if size == 8 {
+        jpegIdct(&block, &work, &target, at, stride)
+    } else if size == 4 {
+        jpegIdct4(&block, &work, &target, at, stride)
+    } else {
+        jpegIdct2(&block, &work, &target, at, stride)
+    }
+}
+
+/// The inverse DCT of 4 samples a side, each the mean of 2 by 2 of the
+/// block's (libjpeg's `jpeg_idct_4x4`): the coefficients 4 of a row or a
+/// column cancel out. Passes, fractions and what is left of the block are as
+/// `jpegIdct`'s.
+fn jpegIdct4(_ block: inout Int[64], _ work: inout Int[64], _ target: inout U8[], _ at: Int, _ stride: Int) {
+    for col in 0..<8 {
+        if col == 4 {
+            continue
+        }
+
+        let (a, b, c, d) = jpegIdct4Pass(block[col], block[8 + col], block[16 + col], block[24 + col], block[40 + col], block[48 + col], block[56 + col])
+        let round = 1 << 11
+        work[col] = (a + round) >> 12
+        work[8 + col] = (b + round) >> 12
+        work[16 + col] = (c + round) >> 12
+        work[24 + col] = (d + round) >> 12
+    }
+
+    for row in 0..<4 {
+        let w = row * 8
+        let place = at + row * stride
+        let (a, b, c, d) = jpegIdct4Pass(work[w], work[w + 1], work[w + 2], work[w + 3], work[w + 5], work[w + 6], work[w + 7])
+        let round = (1 << 18) + (128 << 19)
+        target[place] = jpegClamp((a + round) >> 19)
+        target[place + 1] = jpegClamp((b + round) >> 19)
+        target[place + 2] = jpegClamp((c + round) >> 19)
+        target[place + 3] = jpegClamp((d + round) >> 19)
+    }
+
+    for k in 0..<64 {
+        block[k] = 0
+    }
+}
+
+/// Four samples of the coefficients 0 to 3 and 5 to 7, 14 bits up.
+@inline(always)
+fn jpegIdct4Pass(_ d0: Int, _ d1: Int, _ d2: Int, _ d3: Int, _ d5: Int, _ d6: Int, _ d7: Int) -> (Int, Int, Int, Int) {
+    let dc = d0 << 14
+    let even = d2 * 15137 - d6 * 6270
+    let outer = d1 * 20995 + d3 * 7373 - d5 * 4926 - d7 * 4176
+    let inner = d1 * 8697 - d3 * 17799 + d5 * 11893 - d7 * 1730
+    return (dc + even + outer, dc - even + inner, dc - even - inner, dc + even - outer)
+}
+
+/// The inverse DCT of 2 samples a side, each the mean of 4 by 4 of the
+/// block's (libjpeg's `jpeg_idct_2x2`): of the coefficients of a row or a
+/// column, 0 and the odd ones are left.
+fn jpegIdct2(_ block: inout Int[64], _ work: inout Int[64], _ target: inout U8[], _ at: Int, _ stride: Int) {
+    for col in 0..<8 {
+        if col == 2 || col == 4 || col == 6 {
+            continue
+        }
+
+        let dc = block[col] << 15
+        let odd = block[8 + col] * 29692 - block[24 + col] * 10426 + block[40 + col] * 6967 - block[56 + col] * 5906
+        let round = 1 << 12
+        work[col] = (dc + odd + round) >> 13
+        work[8 + col] = (dc - odd + round) >> 13
+    }
+
+    for row in 0..<2 {
+        let w = row * 8
+        let place = at + row * stride
+        let dc = work[w] << 15
+        let odd = work[w + 1] * 29692 - work[w + 3] * 10426 + work[w + 5] * 6967 - work[w + 7] * 5906
+        let round = (1 << 19) + (128 << 20)
+        target[place] = jpegClamp((dc + odd + round) >> 20)
+        target[place + 1] = jpegClamp((dc - odd + round) >> 20)
+    }
+
+    for k in 0..<64 {
+        block[k] = 0
+    }
+}
 
 /// libjpeg's accurate integer inverse DCT (`jpeg_idct_islow`, after Loeffler,
 /// Ligtenberg and Moschytz): 13 bits of fraction to the constants, 2 more

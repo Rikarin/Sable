@@ -4,14 +4,15 @@
         --peers quiche,quinn sable-server.json sable-client.json
 
 Reads the files the runner writes with -j (quic-interop-runner's
-interop.py, _export_results: "clients" and "servers", and "results", a list
-of a pair's results for each client, then each server, in that order), and
-prints a table of each pair Sable is one side of with each peer, a column a
-case: passed, failed, unsupported, or not run (no result: the pair was not
-run, or the runner skipped it when an endpoint did not end an unknown case
-with 127). Every case asked for must have passed for each pair, both ways,
-but for those of EXPLAINED, whose reason is printed under the table; anything
-else, unsupported included, fails it. Exits with 1 if any did not."""
+interop.py, _export_results: "clients" and "servers", and "results" and
+"measurements", each a list of a pair's for each client, then each server, in
+that order: goodput and crosstraffic are measurements), and prints a table of
+each pair Sable is one side of with each peer, a column a case: passed (and
+the rate a measurement came to), failed, unsupported, or not run (no result:
+the pair was not run, or the runner skipped it when an endpoint did not end an
+unknown case with 127). Every case asked for must have passed for each pair,
+both ways, but for those of EXPLAINED, whose reason is printed under the
+table; anything else, unsupported included, fails it. Exits with 1 if any did not."""
 
 import argparse
 import json
@@ -37,7 +38,8 @@ MARKS = {"succeeded": "passed", "failed": "**failed**", "unsupported": "**unsupp
 
 
 def read(paths):
-    """Each pair's results, {(server, client): {case: result}}, of every file."""
+    """Each pair's results, {(server, client): {case: (result, details)}}, of
+    every file: a measurement's details are its rate, a test has none."""
     results = {}
     for path in paths:
         if not pathlib.Path(path).exists():
@@ -46,11 +48,10 @@ def read(paths):
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         names = {abbreviation: test["name"] for abbreviation, test in data["tests"].items()}
-        rows = iter(data["results"])
-        for client in data["clients"]:
-            for server in data["servers"]:
-                row = next(rows)
-                results.setdefault((server, client), {}).update({names.get(each["abbr"], each["name"]): each["result"] for each in row})
+        pairs = [(server, client) for client in data["clients"] for server in data["servers"]]
+        for rows in (data["results"], data.get("measurements") or [[]] * len(pairs)):
+            for pair, row in zip(pairs, rows, strict=True):
+                results.setdefault(pair, {}).update({names.get(each["abbr"], each["name"]): (each["result"], each.get("details")) for each in row})
     return results
 
 
@@ -76,9 +77,11 @@ def main():
         row = results.get((server, client), {})
         cells = []
         for case in cases:
-            result = row.get(case)
+            result, details = row.get(case, (None, None))
             expected, reason = EXPLAINED.get((server, client, case), (None, None))
             mark = MARKS.get(result, result)
+            if result == "succeeded" and details:
+                mark += f", {details}"
             if reason and result == expected:
                 notes.append(f"{server} and {client}, {case}: {reason}.")
                 mark = f"{result} ({len(notes)})"
@@ -86,7 +89,7 @@ def main():
                 failed += 1
             elif reason:
                 notes.append(f"{server} and {client}, {case}: passes now; take it out of results.py's EXPLAINED.")
-                mark = f"passed ({len(notes)})"
+                mark += f" ({len(notes)})"
             cells.append(mark)
         print(f"| {server} | {client} | " + " | ".join(cells) + " |")
     print()

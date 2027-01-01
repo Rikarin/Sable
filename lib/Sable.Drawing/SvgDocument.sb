@@ -53,6 +53,9 @@ let svgNotInherited = [
     "transform-origin",
 ]
 
+/// The inherited properties that are lengths.
+let svgLengthsInherited = ["font-size", "letter-spacing", "stroke-dasharray", "stroke-dashoffset", "stroke-width", "word-spacing"]
+
 /// The value `inherit` stands for where nothing has the property, as
 /// resvg has them; none for a property it lists none for.
 fn svgInitialValue(_ name: String) -> String? {
@@ -141,14 +144,8 @@ public struct SvgDocument {
     /// The document of the text, which must be XML whose root element is
     /// `<svg>` (in SVG's namespace, or in none).
     public static fn parse(_ text: String, _ options: SvgOptions = SvgOptions()) throws(SvgError) -> SvgDocument {
-        var xml: XmlDocument
-        do {
-            xml = try Xml.parse(text, options.xml)
-        } catch {
-            throw .NotXml(error.description())
-        }
-
-        return try SvgDocument(xml, options, decompressed: 0)
+        var left = SvgReadingLeft(options)
+        return try read(XmlReader(text, options.xml), options, &left)
     }
 
     /// The document of the bytes, UTF-8 (or as the XML declaration says),
@@ -160,33 +157,58 @@ public struct SvgDocument {
     /// assert(svg.size.width == SvgLength(100, .Percent) && svg.size.pixels == SizeF(width: 8, height: 4))
     /// ```
     public static fn parse(bytes: U8[], _ options: SvgOptions = SvgOptions()) throws(SvgError) -> SvgDocument {
+        var left = SvgReadingLeft(options)
+        return try read(bytes, options, &left)
+    }
+
+    /// The document of the bytes, the options no more than what is left, and
+    /// what it takes of that taken from it, of one in error too.
+    static fn read(_ bytes: U8[], _ options: SvgOptions, _ left: inout SvgReadingLeft) throws(SvgError) -> SvgDocument {
         var text = bytes
-        var decompressed = 0
         if isGzip(bytes) {
             do {
                 text = try Gzip.decompress(bytes, limits: DecompressionLimits(maximumLength: options.maxDecompressedLength))
-                decompressed = text.count
+                left.decompressed -= text.count
             } catch {
+                // How far it came is not told: no byte stands for more than
+                // 1032 (RFC 1951's longest match, in two bits).
+                left.decompressed = error == .LimitExceeded ? -1 : (left.decompressed - bytes.count * 1032).max(0)
                 throw .NotXml("gzip: \(error.description())")
             }
         }
 
-        return try parse(text, options, decompressed: decompressed)
-    }
-
-    /// The document of the bytes, so many of them as decompressed.
-    static fn parse(_ text: U8[], _ options: SvgOptions, decompressed: Int) throws(SvgError) -> SvgDocument {
-        var xml: XmlDocument
+        var reader: XmlReader? = none
         do {
-            xml = try Xml.parse(bytes: text, options.xml)
+            reader = try XmlReader(bytes: text, options.xml)
         } catch {
             throw .NotXml(error.description())
         }
 
-        return try SvgDocument(xml, options, decompressed: decompressed)
+        return try read(reader!, options, &left)
     }
 
-    init(_ xml: XmlDocument, _ options: SvgOptions, decompressed: Int) throws(SvgError) {
+    static fn read(_ reader: XmlReader, _ options: SvgOptions, _ left: inout SvgReadingLeft) throws(SvgError) -> SvgDocument {
+        defer {
+            left.expansion -= reader.entityExpansion
+        }
+
+        var xml: XmlDocument
+        do {
+            xml = try .read(from: reader)
+        } catch {
+            throw .NotXml(error.description())
+        }
+
+        var after = left
+        after.expansion -= reader.entityExpansion
+        let document = try SvgDocument(xml, options, &after)
+        left.elements = after.elements
+        return document
+    }
+
+    /// The document of the XML; `left` what reading it left of the limits,
+    /// from which its elements are taken.
+    init(_ xml: XmlDocument, _ options: SvgOptions, _ left: inout SvgReadingLeft) throws(SvgError) {
         let root = xml.root
         if root.localName != "svg" || !(root.namespace == svgNamespace || root.namespace == "") {
             throw .NotSvg("the root element is <\(root.name)>, not <svg>")
@@ -204,7 +226,7 @@ public struct SvgDocument {
         let width = parseRootLength(top.props["width"])
         let height = parseRootLength(top.props["height"])
         let aspect = parseAspect(top.props["preserveAspectRatio"])
-        let left = SvgReadingLeft(elements: options.maxElements - builder.elements, decompressed: options.maxDecompressedLength - decompressed)
+        left.elements -= builder.elements
         let reading = SvgReading(options, left, isCut: builder.isCut)
         self.init(nodes: builder.nodes, ids: builder.ids, size: SvgSize(width: width, height: height, viewBox: viewBox, preserveAspectRatio: aspect), reading: reading)
     }
@@ -333,79 +355,91 @@ fn parseNumbers(_ text: String) -> F32[] {
     return found
 }
 
-/// The words of the `font` shorthand that are a weight, and a stretch.
-let fontWeightWords = ["bold", "bolder", "lighter", "100", "200", "300", "400", "500", "600", "700", "800", "900"]
-
-let fontStretchWords = [
-    "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "semi-expanded", "expanded", "extra-expanded",
-    "ultra-expanded",
-]
-
 /// The properties CSS's `font` shorthand sets, each it does not name set
-/// back to its initial value, or none where the shorthand is in error.
+/// back to its initial value, or none where the shorthand is in error (CSS
+/// Fonts 4, 2.7): a number from 1 to 1000 is a weight, never a size, which
+/// has a unit unless it is 0.
 ///
 /// ```sable
-/// let props = fontShorthand("bold 50px 'Noto Sans'")!
-/// assert(props.contains(where: { $0.0 == "font-weight" && $0.1 == "bold" }))
-/// assert(fontShorthand("'Noto Sans'") == none)
+/// let props = fontShorthand("650 50px 'Noto Sans'")!
+/// assert(props.contains(where: { $0.0 == "font-weight" && $0.1 == "650" }))
+/// assert(props.contains(where: { $0.0 == "font-size" && $0.1 == "50px" }))
+/// assert(fontShorthand("'Noto Sans'") == none && fontShorthand("50 'Noto Sans'") == none)
 /// ```
 fn fontShorthand(_ text: String) -> (String, String)[]? {
-    var reader = PathDataReader(bytes: text.utf8Bytes())
+    var reader = CssReader(text)
     var style = "normal"
     var variant = "normal"
     var weight = "normal"
     var stretch = "normal"
-    reader.skipWhite()
-    var mark = reader.at
-    var known = true
-    var round = 0
-    while known && round < 4 {
-        round += 1
-        let word = reader.asciiIdent()
-        if word == "small-caps" {
-            variant = word
-        } else if word == "italic" || word == "oblique" {
-            style = word
-        } else if fontWeightWords.contains(word) {
-            weight = word
-        } else if fontStretchWords.contains(word) {
-            stretch = word
-        } else if word != "normal" {
-            known = false
-        }
-
-        if known {
-            reader.skipWhite()
-            mark = reader.at
+    var token = reader.nextWord()
+    var words = 0
+    while words < 4 {
+        let word = token.kind == .Ident ? reader.text(token).lowercased() : ""
+        if reader.fontWeight(token) != none {
+            weight = reader.source(token)
         } else {
-            reader.at = mark
+            match word {
+                case "normal"     => { }
+                case "small-caps" => { variant = word }
+                case "italic"     => { style = word }
+                case "oblique" => {
+                    style = word
+                    // An angle may follow.
+                    let after = reader.at
+                    let angle = reader.nextWord()
+                    let unit = reader.source(angle).lowercased()
+                    if angle.kind != .Dimension || !(unit.hasSuffix("deg") || unit.hasSuffix("rad") || unit.hasSuffix("turn")) {
+                        reader.at = after
+                    }
+                }
+                case "bold", "bolder", "lighter"                                                                                                          => { weight = word }
+                case "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded" => { stretch = word }
+                case _                                                                                                                                    => break
+            }
         }
+
+        words += 1
+        token = reader.nextWord()
     }
 
-    guard reader.at < reader.bytes.count else { return none }
-    if reader.bytes[reader.at] >= 0x30 && reader.bytes[reader.at] <= 0x39 {
-        guard reader.length() != none else { return none }
+    // The size, and a line height, which SVG has no use for.
+    var size = reader.source(token)
+    if token.kind == .Ident {
+        size = reader.text(token).lowercased()
+        guard svgFontSizes.contains(size) else { return none }
     } else {
-        let word = reader.asciiIdent()
-        let sizes = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "larger", "smaller"]
-        guard sizes.contains(word) else { return none }
+        guard reader.isLength(token) else { return none }
     }
 
-    let size = String.fromUtf8Lossy(reader.bytes[mark..<reader.at])
-    reader.skipWhite()
-    if reader.at < reader.bytes.count && reader.bytes[reader.at] == 0x2F {
-        reader.at += 1
-        reader.skipWhite()
-        guard reader.length() != none else { return none }
-        reader.skipWhite()
+    var before = reader.at
+    token = reader.nextWord()
+    if token.kind == .Other && token.byte == 0x2F {
+        token = reader.nextWord()
+        guard token.kind == .Number || reader.isLength(token) || reader.isWord(token, "normal") else { return none }
+        before = reader.at
     }
 
-    guard reader.at < reader.bytes.count else { return none }
-    let family = String.fromUtf8Lossy(reader.bytes[reader.at..<reader.bytes.count])
+    let family = String.fromUtf8Lossy(reader.bytes[before..<reader.bytes.count]).trimmed()
+    reader.at = before
+    guard !reader.fontFamilies().isEmpty else { return none }
     return [
         ("font-style", style), ("font-variant", variant), ("font-weight", weight), ("font-stretch", stretch),
         ("font-kerning", "auto"), ("font-variant-caps", "normal"), ("font-size", size), ("font-family", family),
     ]
+}
+
+/// The keywords of a `font-size`.
+let svgFontSizes = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "larger", "smaller"]
+
+extension CssReader {
+    /// Whether the token is a length or a percentage, not below 0: a number
+    /// alone is one where it is 0.
+    fn isLength(_ token: CssToken) -> Bool {
+        guard token.kind == .Number || token.kind == .Dimension || token.kind == .Percentage else { return false }
+        guard let length = SvgLength.parse(source(token)) else { return false }
+        return length.value > 0 ? token.kind != .Number : length.value == 0
+    }
 }
 
 extension PathDataReader {
@@ -655,7 +689,7 @@ struct SvgBuilder {
             }
 
             if let style = nodes[i].props["style"] {
-                for d in parseDeclarations(.fromUtf8Lossy(cssWithoutComments(style.utf8Bytes()))) {
+                for d in parseDeclarations(style) {
                     if d.important {
                         important.append(d)
                     } else {
@@ -676,8 +710,9 @@ struct SvgBuilder {
     /// does once the cascade is done: an inherited property's from the
     /// nearest ancestor that has it, another's from the parent alone, and
     /// where there is none, the initial value (or nothing, for a property
-    /// without one listed). Parents come before their children, so theirs
-    /// are resolved already.
+    /// without one listed). A length that may be of the font size is taken
+    /// out: the style hands it down as what it comes to. Parents come before
+    /// their children, so theirs are resolved already.
     mutating fn resolveInherit(_ index: Int) {
         var names: String[] = []
         for (name, value) in nodes[index].props {
@@ -687,6 +722,11 @@ struct SvgBuilder {
         }
 
         for name in names {
+            if svgLengthsInherited.contains(name) {
+                nodes[index].props.remove(name)
+                continue
+            }
+
             var found: String? = none
             var at = nodes[index].parent
             while at >= 0 && found == none {

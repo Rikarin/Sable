@@ -7,9 +7,13 @@
 // a difference of the classes, but a burst of it can pass 10 once: a check
 // over 10 is measured again, up to three times in all, and a leak is one
 // over 10 every time. The last line is the result: "no leak", and status 0,
-// or "leak" and the checks that leak, and status 1.
+// or "leak" and the checks that leak, and status 1; or "not measured" and the
+// checks of which a class had too few times, and status 2.
 //
 //   sable build tools/conformance/pqc/timing.sb -o timing && ./timing [samples]
+//
+// [samples] is 20000 if not given, and 1000 at least: SLH-DSA is given a
+// twentieth of them, and half of those are under the 50th percentile.
 //
 // ML-KEM-768's decapsulation: ciphertexts as made, and the same with a byte
 // changed, which implicit rejection must not tell apart. ML-DSA-65's and
@@ -34,7 +38,12 @@ struct Welch {
         squares[group] += delta * (value - mean[group])
     }
 
-    fn t() -> F64 {
+    /// None where a class has fewer than two times, or neither any spread.
+    fn t() -> F64? {
+        if count[0] < 2.0 || count[1] < 2.0 || (squares[0] == 0.0 && squares[1] == 0.0) {
+            return none
+        }
+
         let v0 = squares[0] / (count[0] - 1.0)
         let v1 = squares[1] / (count[1] - 1.0)
         return (mean[0] - mean[1]) / (v0 / count[0] + v1 / count[1]).squareRoot()
@@ -42,8 +51,8 @@ struct Welch {
 }
 
 // Times each sample once, its class a random bit, says t, and gives the
-// greatest |t|.
-fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> F64 {
+// greatest |t|; none where one of them could not be measured.
+fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> F64? {
     let classes = SecureRandom.bytes(samples)
     var times: F64[] = []
     var i = 0
@@ -57,7 +66,7 @@ fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> F64 {
     var sorted = times
     sorted.sort()
     var line = name + ":"
-    var most = 0.0
+    var most: F64? = 0.0
     for (label, limit) in [("all", .infinity), ("p90", sorted[samples * 9 / 10]), ("p50", sorted[samples / 2])] {
         var welch = Welch()
         var j = 0
@@ -69,14 +78,19 @@ fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> F64 {
             j += 1
         }
 
-        let t = welch.t()
+        guard let t = welch.t() else {
+            line += " \(label) not measured"
+            most = none
+            continue
+        }
+
         line += " \(label) t = \(F64(Int(t * 100.0)) / 100.0)"
         if t > 10.0 || t < -10.0 {
             line += " (over 10)"
         }
 
-        if t.abs() > most {
-            most = t.abs()
+        if let greatest = most {
+            most = greatest.max(t.abs())
         }
     }
 
@@ -84,20 +98,53 @@ fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> F64 {
     return most
 }
 
-// Whether the check leaks: |t| over 10 in each of up to three runs.
-fn leaks(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> Bool {
-    for _ in 0..<3 {
-        if measure(name, samples, run) <= 10.0 {
-            return false
+/// What the checks came to, by their names.
+struct Results {
+    var leaking: String[] = []
+    var unmeasured: String[] = []
+
+    /// The check leaks where |t| is over 10 in each of up to three runs.
+    mutating fn check(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) {
+        for _ in 0..<3 {
+            guard let most = measure(name, samples, run) else {
+                unmeasured.append(name)
+                return
+            }
+
+            if most <= 10.0 {
+                return
+            }
         }
+
+        leaking.append(name)
+    }
+}
+
+let least: Int = 1000
+
+/// The samples asked for: ends the program where they are no number, or too
+/// few to test with.
+fn samplesAsked() -> Int {
+    let arguments = Environment.arguments()
+    if arguments.isEmpty {
+        return 20000
     }
 
-    return true
+    guard arguments.count == 1, let samples = try? Int.parse(arguments[0]) else {
+        print("usage: timing [samples], a number, 20000 if not given")
+        Runtime.exit(2)
+    }
+
+    if samples < least {
+        print("\(samples) samples are too few to test with: give \(least) at least")
+        Runtime.exit(2)
+    }
+
+    return samples
 }
 
 fn main() {
-    let arguments = Environment.arguments()
-    let samples = arguments.isEmpty ? 20000 : try! Int.parse(arguments[0])
+    let samples = samplesAsked()
 
     let kem = MlKemPrivateKey<MlKem768>.generate()
     var ciphertexts: U8[][] = []
@@ -114,34 +161,32 @@ fn main() {
         i += 1
     }
 
-    var leaking: String[] = []
-    if leaks("ML-KEM-768 decapsulation", samples, { group, at in
+    var results = Results()
+    results.check("ML-KEM-768 decapsulation", samples) { group, at in
         _ = try! kem.decapsulate(group == 0 ? ciphertexts[at] : changed[at])
-    }) {
-        leaking.append("ML-KEM-768 decapsulation")
     }
 
     let messages = (0..<samples).map { _ in SecureRandom.bytes(32) }
     let zeros = U8[](repeating: 0, count: 32)
     let dsa = [MlDsaPrivateKey<MlDsa65>.generate(), MlDsaPrivateKey<MlDsa65>.generate()]
-    if leaks("ML-DSA-65 signing", samples, { group, at in
+    results.check("ML-DSA-65 signing", samples) { group, at in
         _ = try! dsa[group].sign(messages[at], randomness: zeros)
-    }) {
-        leaking.append("ML-DSA-65 signing")
     }
 
     let slh = [SlhDsaPrivateKey<SlhDsaShake128f>.generate(), SlhDsaPrivateKey<SlhDsaShake128f>.generate()]
-    let slhSamples = samples / 20
-    if leaks("SLH-DSA-SHAKE-128f signing", slhSamples, { group, at in
+    results.check("SLH-DSA-SHAKE-128f signing", samples / 20) { group, at in
         _ = try! slh[group].sign(messages[at], randomness: slh[group].publicKey.bytes[..<16])
-    }) {
-        leaking.append("SLH-DSA-SHAKE-128f signing")
     }
 
-    if leaking.isEmpty {
-        print("no leak: |t| at most 10 in a run of each check")
-    } else {
-        print("leak: " + leaking.joined(separator: ", "))
+    if !results.leaking.isEmpty {
+        print("leak: " + results.leaking.joined(separator: ", "))
         Runtime.exit(1)
     }
+
+    if !results.unmeasured.isEmpty {
+        print("not measured: " + results.unmeasured.joined(separator: ", "))
+        Runtime.exit(2)
+    }
+
+    print("no leak: |t| at most 10 in a run of each check")
 }

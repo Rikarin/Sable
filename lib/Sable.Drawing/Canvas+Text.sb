@@ -12,7 +12,7 @@ extension Canvas {
     /// shaper, direction, or features turned on or off, is drawn by
     /// `drawGlyphs`. The glyphs' outlines are filled as paths are,
     /// unhinted; color glyphs are drawn in their colors, as `drawGlyphs`
-    /// draws them.
+    /// draws them. Nothing is drawn at a size that is not above 0.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
@@ -32,7 +32,9 @@ extension Canvas {
     /// document (`Font.svgDocument`, drawn by `SvgDocument`, `color` being
     /// `currentColor`), else its CBDT or sbix image for the size
     /// (`Font.bitmap`), scaled to it, bilinear. A color glyph whose data
-    /// is malformed is filled as an outline.
+    /// is malformed is filled as an outline. Each glyph is over those before
+    /// it in the run, of either kind; and at a size that is not above 0, NaN
+    /// too, nothing is drawn.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
@@ -54,13 +56,17 @@ extension Canvas {
     /// Fills the glyphs with the paint, those in color drawn in their
     /// colors, with `foreground` the foreground color.
     mutating fn drawGlyphs(_ glyphs: ShapedGlyph[:], _ origin: PointF, _ font: Font, _ size: F32, _ paint: Paint, _ foreground: Color, _ palette: Int) {
+        if !(size > 0) {
+            return
+        }
+
         if !font.hasColorGlyphs {
             fill(font.path(of: glyphs, at: origin, size: size), with: paint)
             return
         }
 
-        // Runs of glyphs of outlines alone are filled as one path; a
-        // color glyph is drawn where it is in the run.
+        // Runs of glyphs of outlines alone are filled as one path, before
+        // the color glyph that ends them is drawn.
         let scale = font.metrics.scale(forSize: size)
         var penX = 0
         var penY = 0
@@ -72,11 +78,12 @@ extension Canvas {
             let x = origin.x + F32(penX + g.xOffset) * scale
             let y = origin.y - F32(penY + g.yOffset) * scale
             if font.isColorGlyph(g.glyph) {
-                if drawColorGlyph(g.glyph, x, y, font, size, foreground, palette, &documents) {
+                if let colored = colorGlyph(g.glyph, font, size, foreground, palette, &documents) {
                     if runStart < k {
                         fill(font.path(of: glyphs[runStart..<k], at: runOrigin, size: size), with: paint)
                     }
 
+                    drawColorGlyph(colored, x, y, font, size, foreground)
                     runStart = k + 1
                     runOrigin = PointF(x: origin.x + F32(penX + g.xAdvance) * scale, y: origin.y - F32(penY + g.yAdvance) * scale)
                 }
@@ -91,70 +98,57 @@ extension Canvas {
         }
     }
 
-    /// Draws the color glyph with its origin at (x, y): its paint graph,
-    /// else its SVG, else its image; false, drawing nothing, where it has
-    /// none of them or the one it has is malformed. The SVG documents read
-    /// are kept in `documents`.
-    mutating fn drawColorGlyph(_ glyph: GlyphID, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color, _ palette: Int, _ documents: inout SvgGlyphDocuments) -> Bool {
-        var paint: ColorPaint? = none
-        var svg: Range<Int>? = none
-        var bitmap: GlyphBitmap? = none
+    /// What the color glyph is drawn from: its paint graph, else its SVG,
+    /// else its image; none where it has none of them or the one it has is
+    /// malformed. The SVG documents read are kept in `documents`.
+    fn colorGlyph(_ glyph: GlyphID, _ font: Font, _ size: F32, _ color: Color, _ palette: Int, _ documents: inout SvgGlyphDocuments) -> ColorGlyph? {
         do {
-            paint = try font.colorPaint(of: glyph, palette: palette, foreground: color)
-            if paint == none {
-                let record = font.colorTables.svgRecord(font.bytes, Int(glyph.value))
-                svg = record < 0 ? none : try font.svgPlace(record)
+            if let paint = try font.colorPaint(of: glyph, palette: palette, foreground: color) {
+                return .Graph(paint)
             }
 
-            if paint == none && svg == none {
-                bitmap = try font.bitmap(of: glyph, size: size)
+            let record = font.colorTables.svgRecord(font.bytes, Int(glyph.value))
+            if record >= 0 {
+                let place = try font.svgPlace(record)
+                let element = svgElementID(glyph)
+                guard let document = documents.document(font, place), document.draws(element) else { return none }
+                return .Svg(document, element)
             }
+
+            guard let bitmap = try font.bitmap(of: glyph, size: size) else { return none }
+            return .Bitmap(bitmap, try bitmap.decode())
         } catch {
-            return false
+            return none
         }
-
-        if let p = paint {
-            let s = font.metrics.scale(forSize: size)
-            let user = transform
-            drawColorPaint(p, font, Matrix3x2(s, 0, 0, -s, x, y) * user, bounded: false)
-            transform = user
-            return true
-        }
-
-        if let place = svg {
-            guard let document = documents.document(font, place) else { return false }
-            return drawSvgGlyph(document, svgElementID(glyph), x, y, font, size, color)
-        }
-
-        guard let b = bitmap else { return false }
-        var image = Image(width: 1, height: 1, fill: Rgba8(r: 0, g: 0, b: 0, a: 0))
-        do {
-            image = try b.decode()
-        } catch {
-            return false
-        }
-
-        let k = size / F32(b.ppem < 1 ? 1 : b.ppem)
-        let left = x + F32(b.left) * k
-        let top = y - F32(b.top) * k
-        let pattern = ImagePattern(image, filter: .Bilinear, transform: Matrix3x2(k, 0, 0, k, left, top))
-        fill(.rect(RectF(x: left, y: top, width: F32(image.width) * k, height: F32(image.height) * k)), with: .Pattern(pattern))
-        return true
     }
 
-    /// Draws the glyph's element of the SVG document, in the font's units
-    /// with y down, with its origin at (x, y); false, drawing nothing,
-    /// where the document has no such element.
-    mutating fn drawSvgGlyph(_ document: SvgDocument, _ element: String, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color) -> Bool {
-        let s = font.metrics.scale(forSize: size)
-        var options = SvgRenderOptions()
-        options.color = color
-        options.rasterScale = s
+    /// Draws the color glyph with its origin at (x, y).
+    mutating fn drawColorGlyph(_ glyph: ColorGlyph, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color) {
         let user = transform
-        transform = Matrix3x2(s, 0, 0, s, x, y) * user
-        let drawn = document.render(element: element, into: &self, options: options)
-        transform = user
-        return drawn
+        match glyph {
+            case .Graph(let paint) => {
+                let s = font.metrics.scale(forSize: size)
+                drawColorPaint(paint, font, Matrix3x2(s, 0, 0, -s, x, y) * user, bounded: false)
+                transform = user
+            }
+            case .Svg(let document, let element) => {
+                // In the font's units, with y down.
+                let s = font.metrics.scale(forSize: size)
+                var options = SvgRenderOptions()
+                options.color = color
+                options.rasterScale = s
+                transform = Matrix3x2(s, 0, 0, s, x, y) * user
+                _ = document.render(element: element, into: &self, options: options)
+                transform = user
+            }
+            case .Bitmap(let bitmap, let image) => {
+                let k = size / F32(bitmap.ppem < 1 ? 1 : bitmap.ppem)
+                let left = x + F32(bitmap.left) * k
+                let top = y - F32(bitmap.top) * k
+                let pattern = ImagePattern(image, filter: .Bilinear, transform: Matrix3x2(k, 0, 0, k, left, top))
+                fill(.rect(RectF(x: left, y: top, width: F32(image.width) * k, height: F32(image.height) * k)), with: .Pattern(pattern))
+            }
+        }
     }
 
     /// The pixels within the clip that the paint, moved into the canvas's
@@ -266,6 +260,26 @@ extension Canvas {
                 restore()
             }
         }
+    }
+}
+
+/// What a color glyph is drawn from.
+union ColorGlyph {
+    /// Its COLR paint graph.
+    Graph(ColorPaint),
+
+    /// The element of the id of a document of the `SVG ` table.
+    Svg(SvgDocument, String),
+
+    /// Its CBDT or sbix image, and its pixels.
+    Bitmap(GlyphBitmap, Image<Rgba8>),
+}
+
+extension SvgDocument {
+    /// Whether `render(element:into:options:)` draws the element of the id.
+    fn draws(_ id: String) -> Bool {
+        guard let index = ids[id] else { return false }
+        return index == 0 || nodes[index].name == "symbol" || !isNeverRendered(nodes[index].name)
     }
 }
 

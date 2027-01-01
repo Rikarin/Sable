@@ -20,7 +20,11 @@ in Pillow decodes them (Pillow 12.3.0 with libjpeg-turbo 3.1.4.1 when they
 were made): with the color space of the file and of the output the same, so
 that nothing is converted (-raw), or with YCbCr made RGB and YCCK CMYK.
 jpeg-ycck.jpg is a CMYK JPEG of Pillow's, subsampled, whose Adobe marker says
-the transform 2. --samples makes these alone, which needs no cjpeg."""
+the transform 2. --samples makes these alone, which needs no cjpeg.
+
+--reduced writes no file, and prints what JpegTests expects of the images
+made at an eighth, a quarter and a half: the CRC-32 of the RGB pixels that
+the libjpeg-turbo in Pillow (as above) makes with scale_denom 8, 4 and 2."""
 
 import pathlib
 import shutil
@@ -28,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 IMAGES = ROOT / "tests/lib/Sable.Drawing/images"
@@ -149,7 +154,25 @@ def make_samples(scratch):
     samples("jpeg-rgb", "YCbCr", "RGB", "jpeg-rgb-converted")
 
 
+def reduced():
+    from PIL import Image
+
+    for name in VARIANTS:
+        if name != "arithmetic":
+            sums = []
+            for denominator in (8, 4, 2):
+                with Image.open(IMAGES / f"jpeg-{name}.jpg") as img:
+                    img.draft("RGB", (WIDTH // denominator, HEIGHT // denominator))
+                    assert img.size == (-(-WIDTH // denominator), -(-HEIGHT // denominator))
+                    sums.append(f"0x{zlib.crc32(img.convert('RGB').tobytes()):08X}")
+            print(f'    ("{name}", [{", ".join(sums)}]),')
+
+
 def main():
+    if "--reduced" in sys.argv:
+        reduced()
+        return
+
     if "--samples" in sys.argv[1:]:
         with tempfile.TemporaryDirectory() as scratch:
             make_samples(pathlib.Path(scratch))

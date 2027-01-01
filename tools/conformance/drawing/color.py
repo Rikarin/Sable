@@ -357,11 +357,9 @@ def gradient(t_of, line):
 def linear(line, p0, p1, p2):
     nx, ny = p2[1] - p0[1], p0[0] - p2[0]
     n2 = nx * nx + ny * ny
-    end = p1
-    if n2:
-        k = ((p1[0] - p0[0]) * nx + (p1[1] - p0[1]) * ny) / n2
-        end = (p0[0] + k * nx, p0[1] + k * ny)
-    dx, dy = end[0] - p0[0], end[1] - p0[1]
+    # Where p1 or p2 is p0, or the three are on a line, nothing is painted.
+    k = ((p1[0] - p0[0]) * nx + (p1[1] - p0[1]) * ny) / n2 if n2 else 0
+    dx, dy = k * nx, k * ny
     d2 = dx * dx + dy * dy
     return gradient(lambda u, v: ((u - p0[0]) * dx + (v - p0[1]) * dy) / d2 if d2 else None, line)
 

@@ -18,17 +18,16 @@ the other end given '--use_tls=true' and its own copy of them; without it,
 '--use_tls=false'. `--compression` adds the four compression cases, which
 only some implementations' programs have (C++'s, Java's; not Go's). Loopback
 only. It prints a line a case that failed, how many passed and failed, and
-exits with 1 if any failed: one that interop.sb's client ended before it
-came to has failed too."""
+exits with 1 if any failed. Each case is a run of the client's program, and
+one that takes more than two minutes has failed."""
 
 import pathlib
-import socket
 import subprocess
 import sys
-import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import common  # noqa: E402
+import process_tree  # noqa: E402 (common has put tools/ on the path)
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -47,64 +46,42 @@ COMPRESSION = ["client_compressed_unary", "server_compressed_unary", "client_com
 TLS_NAME = "foo.test.google.fr"
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+# How long a case may take, in seconds.
+LIMIT = 120
 
 
-def wait_until_listening(port, process, seconds=60):
-    """Waits, a bounded number of times, for a server to listen."""
-    for _ in range(seconds * 10):
-        if process.poll() is not None:
-            sys.exit(f"the server ended with {process.returncode} before it listened")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return
-        except OSError:
-            time.sleep(0.1)
-    sys.exit(f"nothing listened on {port}")
-
-
-def start(command, port):
-    process = subprocess.Popen(command)
-    wait_until_listening(port, process)
-    return process
-
-
-def stop(process):
-    """Ends the server and waits for it, so that its program can be removed."""
-    process.terminate()
+def run_case(case, command, says_ok=False):
+    """The case run by the client's command, as a line: "ok <case>", or
+    "failed <case>: <why>". interop.sb's client says a line of the case itself
+    (`says_ok`); another's says what it will, and ends with 0 if it passed."""
     try:
-        process.wait(timeout=30)
+        done = process_tree.run(command, LIMIT)
     except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+        return f"failed {case}: it took more than {LIMIT} s"
+    said = done.stdout.decode(errors="replace").strip().splitlines()
+    told = next((line for line in said if line.startswith(f"failed {case}:")), None)
+    if says_ok and told:
+        return told
+    if done.returncode == 0 and (not says_ok or f"ok {case}" in said):
+        return f"ok {case}"
+    last = (said + done.stderr.decode(errors="replace").strip().splitlines())[-1:]
+    return f"failed {case}: the client ended with {done.returncode}" + (f": {last[0]}" if last else " and said nothing of it")
 
 
-def tally(cases, lines, status=0):
-    """What to exit with, for the cases asked for, the lines said of them
-    ("ok <case>", "failed <case>: <why>") and what the program that said
-    them ended with. A case nothing is said of has failed, and so has a
-    program that ends with something else than 0 for no case."""
-    passed = [case for case in cases if f"ok {case}" in lines]
+def tally(lines):
+    """What to exit with, for a line of each case (run_case)."""
     failed = [line for line in lines if not line.startswith("ok ")]
-    said = {line.split(" ", 1)[1].split(":", 1)[0] for line in failed if line.startswith("failed ")}
-    failed += [f"failed {case}: the client ended with {status} and said nothing of it" for case in cases if case not in passed and case not in said]
-    if status != 0 and not failed:
-        failed.append(f"the client ended with {status} after its last case")
     for line in failed:
         print(line)
-    print(f"interop: {len(passed)} passed, {len(failed)} failed")
+    print(f"interop: {len(lines) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0
 
 
 def run_client(port, tls, cases):
-    """interop.sb's client against the server on the port: what to exit
-    with."""
+    """interop.sb's client against the server on the port, a case at a time:
+    what to exit with."""
     secured = ["--tls", str(tls / "ca.pem"), TLS_NAME] if tls else []
-    done = subprocess.run([str(INTEROP), "client", "127.0.0.1", str(port)] + secured + cases, stdout=subprocess.PIPE)
-    return tally(cases, done.stdout.decode().splitlines(), done.returncode)
+    return tally([run_case(case, [str(INTEROP), "client", "127.0.0.1", str(port), *secured, case], says_ok=True) for case in cases])
 
 
 def option(name):
@@ -137,38 +114,23 @@ def main():
         sys.exit(__doc__)
 
     INTEROP = common.build(HERE / "interop.sb")
-    port = free_port()
+    [port] = common.free_ports(1)
     mode = sys.argv[1]
     cases = CASES + COMPRESSION if mode == "self" or compression else CASES
     other_tls = ["--use_tls=true"] if tls else ["--use_tls=false"]
     if mode == "client":
-        server = start([sys.argv[2], f"--port={port}"] + other_tls, port)
-        try:
+        with common.serving([sys.argv[2], f"--port={port}"] + other_tls, [port]):
             return run_client(port, tls, cases)
-        finally:
-            stop(server)
 
     secured = ["--tls", str(tls / "server1.pem"), str(tls / "server1.key")] if tls else []
-    server = start([str(INTEROP), "server", str(port)] + secured, port)
-    try:
+    with common.serving([str(INTEROP), "server", str(port)] + secured, [port]):
         if mode == "self":
             return run_client(port, tls, cases)
 
         if tls:
             other_tls += ["--use_test_ca=true", f"--server_host_override={TLS_NAME}"]
-        lines = []
-        for case in cases:
-            done = subprocess.run(
-                [sys.argv[2], "--server_host=127.0.0.1", f"--server_port={port}", f"--test_case={case}"] + other_tls,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-            if done.returncode == 0:
-                lines.append(f"ok {case}")
-            else:
-                said = done.stdout.decode(errors="replace").strip().splitlines()
-                lines.append(f"failed {case}: {said[-1] if said else done.returncode}")
-        return tally(cases, lines)
-    finally:
-        stop(server)
+        return tally([
+            run_case(case, [sys.argv[2], "--server_host=127.0.0.1", f"--server_port={port}", f"--test_case={case}"] + other_tls) for case in cases])
 
 
 INTEROP = None

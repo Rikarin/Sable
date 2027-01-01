@@ -181,3 +181,113 @@ fn whatAFailureSays(_ which: String) {
 
     assertSnapshot(said.joined(separator: "\n"))
 }
+
+// #5920: also where only one side has the element.
+@test
+fn anElementOfOneSideAloneIsLeftOut() {
+    expectEquivalent([1, 2, 3], [1, 2]) { $0.exclude("[2]") }
+    expectEquivalent([1, 2], [1, 2, 3]) { $0.exclude("[2]") }
+    expectEquivalent([1, 2, 3], []) { $0.exclude("[*]") }
+    expectEquivalent([1], [1, 2, 3]) { $0.exclude("[*]") }
+    let more = order(1, 10, "c", ["x": 1])
+    var fewer = more
+    fewer.lines.removeLast()
+    expectEquivalent(more, fewer) { $0.exclude("lines[*]") }
+    expectEquivalent(fewer, more) { $0.exclude("lines[1]") }
+    for (left, right) in [(more, fewer), (fewer, more)] {
+        expectEquivalent(left, right) {
+            $0.exclude("lines[*]")
+            $0.ignoresOrder = true
+        }
+    }
+
+    // What is left out is not what another is the same as.
+    expectEquivalent([9, 1], [8, 1]) {
+        $0.exclude("[0]")
+        $0.ignoresOrder = true
+    }
+
+    expectEquivalent([9, 2, 1], [1, 2]) {
+        $0.exclude("[0]")
+        $0.exclude("[2]")
+        $0.ignoresOrder = true
+    }
+}
+
+// #5924: what a key is written with in its quotes ends neither it nor them.
+@test
+fn whatIsBelowAnyKeyIsLeftOut() {
+    fn table(_ id: Int) -> [Char: Line] {
+        var table: [Char: Line] = [:]
+        for key in ['"', '[', ']', '\'', '\\', 'a'] {
+            table[key] = Line(id: id, price: 2, sku: "s")
+        }
+
+        return table
+    }
+
+    expectEquivalent(table(1), table(2)) { $0.exclude("[*].id") }
+    expectEquivalent(table(1), table(2)) { $0.exclude("**.id") }
+    let texts = ["a\"]": Line(id: 1, price: 2, sku: "s"), "it's [": Line(id: 1, price: 2, sku: "s")]
+    let others = ["a\"]": Line(id: 2, price: 2, sku: "s"), "it's [": Line(id: 3, price: 2, sku: "s")]
+    expectEquivalent(texts, others) { $0.exclude("[*].id") }
+}
+
+// #5928: each finds its like by what it says, whatever is in no order in it.
+@test
+fn elementsInNoOrderFindTheirLike() {
+    let a = order(1, 10, "c", ["x": 1, "y": 2])
+    let b = order(2, 12, "d", ["y": 3])
+    var other = order(3, 10, "c", ["y": 2, "x": 1])
+    other.codes = Set(["y", "x"])
+    expectEquivalent([a, b], [b, other]) {
+        $0.exclude("[*].id")
+        $0.ignoresOrder = true
+    }
+
+    expectEquivalent([[1, 2], [3], [1, 2]], [[2, 1], [1, 2], [3]]) { $0.ignoresOrder = true }
+    expectEquivalent(Set([Set([1, 2]), Set([3])]), Set([Set([3]), Set([2, 1])]))
+    expectEquivalent([["a": 1, "b": 2], ["c": 3]], [["c": 3], ["b": 2, "a": 1]]) { $0.ignoresOrder = true }
+    let many = (0..<4000).map({ Line(id: $0, price: $0 / 2, sku: "s") }).toArray()
+    expectEquivalent(many, many.reversed().toArray()) {
+        $0.exclude("[*].id")
+        $0.ignoresOrder = true
+    }
+
+    let matching = Matcher.equivalent(to: [Set([Set([1, 2])])])
+    expect(matching.matches([Set([Set([2, 1])])]) && !matching.matches([Set([Set([2, 3])])]) && !matching.matches([Set([Set([2])])]))
+}
+
+// #5964
+@test
+async fn aMessageOfWhatIsThrownIsWorkedOutOnlyForAFailure() {
+    let message = Message()
+    expectThrows(TestSkip.self, message.text()) {
+        throw TestSkip("x")
+    }
+
+    expectThrows(TestSkip("x"), message.text()) {
+        throw TestSkip("x")
+    }
+
+    expectThrows(message.text()) {
+        throw TestSkip("x")
+    }
+
+    expectThrows(saying: "skipped: x", message.text()) {
+        throw TestSkip("x")
+    }
+
+    expectNoThrow(message.text()) { }
+    let skips: async () throws -> Void = {
+        await Task.yield()
+        throw TestSkip("x")
+    }
+
+    await expectThrows(TestSkip.self, message.text(), skips)
+    await expectThrows(TestSkip("x"), message.text(), skips)
+    await expectThrows(message.text(), skips)
+    await expectThrows(saying: "skipped: x", message.text(), skips)
+    await expectNoThrow(message.text()) { await Task.yield() }
+    expect(message.made == 0)
+}

@@ -2792,6 +2792,8 @@ fn digest(_ b: Bencher, _ size: Int) {
 ```
 
 - `iterate(body)` and `iterateAsync(body)` give what the body returned last.
+  An error the body throws ends the measuring and is passed on; a `@bench`
+  function may throw it, which is the benchmark's failure.
   What it returns is kept from the optimizer by `blackBox`, as the body is;
   a body that does the same thing to the same input many times over should
   put a `blackBox` in its own loop too, or link-time optimization may work a
@@ -2933,9 +2935,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
 - `expectPanic("text") { … }` and `expectExit(status) { … }` run their body in
   a process of its own, the test run again as far as there, and give how it
   ended. Where none can be started — `--in-process`, the interpreter, WASI —
-  they are passed by, and say so. An `expect` that fails in the body fails the
-  test, with its report, and so does an assertion or a `require`, but where the
-  text wanted of `expectPanic` is of its report.
+  they are passed by, and say so. An error the body throws, or an `expect` that
+  fails in it, fails the test, with its report, and so does an assertion or a
+  `require`, but where the text wanted of `expectPanic` is of its report.
 - `assertSnapshot(value, named:)` compares with
   `__snapshots__/<file>.<test>.<name>.snap` beside the test's file, the
   test's suite and function in it whichever function asks; a name is given
@@ -4212,8 +4214,10 @@ GMRES, LU); and finds a few eigenpairs of a symmetric operator (Lanczos,
 LOBPCG). The matrices are kept by rows (`SparseMatrix<T>`, of F32, F64 or
 Complex), by columns (`SparseColumnMatrix`) or as one triangle
 (`SymmetricSparseMatrix`), built from triplets (`SparseMatrixBuilder`) or read
-from a Matrix Market file; the solvers are of F64, and every iterative one
-takes a `LinearOperator`, so it also runs matrix-free.
+from a Matrix Market file; the solvers are of F64. The iterative ones take a
+`LinearOperator`, so they also run matrix-free, but for three that read the
+matrix's entries and take a `SparseMatrix<F64>`: `LeastSquaresSolver` (CGLS,
+for its columns' scaling), `AlgebraicMultigrid` and `Relaxation`.
 It began as the port of Vixen's solvers (`Vixen.Geometry.Uv/Solving`), whose
 contract it keeps: `tests/lib/Sable.Math.Sparse` has Vixen's tests, and the
 iterations and bits of its solves of the Poisson and Kershaw systems are the
@@ -4231,9 +4235,17 @@ answer, on every target;
 A solve starts from what the solution vector holds (a warm start), runs at most
 its budget of iterations, stops early where its next step would divide by
 nothing (reported as `stoppedEarly`, not thrown), and reports the true
-residual; asked to, it records the residual of each iteration, and otherwise
-allocates nothing an iteration. Wrong shapes and negative budgets are a
-caller's bug and trap.
+residual; asked to, it records the residual of each iteration. Wrong shapes
+and negative budgets are a caller's bug and trap.
+
+On one thread — at `degree` 1, or with fewer rows than
+`SparseMatrix.parallelThreshold` — a solve that records nothing allocates
+nothing an iteration, and a V-cycle allocates nothing. On several, what each
+loop that is shared out needs is allocated: an object for each run of rows
+handed out (at a `grain` of 0 at most four a thread and four more) and about
+eight besides, all small and given back as the loop ends. A
+conjugate-gradient iteration has one such loop, its product; a color of a
+multicolor sweep also makes its new values apart before it stores them.
 
 The direct factorizations keep the analysis of a pattern apart from the
 arithmetic, so that one pattern is factored many times. `SparseCholesky` is
@@ -7121,14 +7133,18 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   it ended and what it threw, for which it may throw a status: of every
   service by `app.use(interceptor)`, of one by its
   `GrpcServiceOptions.interceptors`, within those.
-  The deadline the client sends, or the client going away, cancels the method's task. A method that runs on after that
+  The deadline the client sends, or the client going away, cancels the
+  method's task and the call's token (`context.cancellation`); a call the
+  method makes is given what is left of the deadline,
+  `GrpcCallOptions(timeout: context.timeRemaining)`. A method that runs on after that
   can still use its `GrpcContext`, which is its own: its `request`, the
   route and rates in it, the metadata and the services are there, but what
   it sets goes nowhere, a message it sends throws the call's status, and a
   read of the request's body throws. The call is answered once a read under
   way has seen its canceling, not once the method ends. The response's
-  head is sent with the first message, or with the status alone if there is
-  none (trailers-only). A request body of a stream has no minimum data rate
+  head is sent with the first message, or before it by
+  `context.sendHeaders()`, as for a client that waits for it before it sends;
+  or with the status alone if neither came (trailers-only). A request body of a stream has no minimum data rate
   (`HttpServerRequest.minBodyDataRate`), nor a longest length: each message
   is held to `GrpcServiceOptions.maxReceiveMessageSize`, in the place of
   the server's `maxRequestBodySize`. The client is Sable.Net.Grpc's,
@@ -7138,6 +7154,17 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   describes the services it is given, and itself, to grpcurl and its
   like: '@protobuf' gives each generated service the descriptors of its
   `.proto` files (named from `root:`, as protoc's `--proto_path`).
+  `GrpcHealthService` tells load balancers which services are up:
+  `setStatus` and `removeStatus` change one, `statuses` lists them, and
+  `shutDown()` has every one of them not serving, whatever is set after,
+  until `resume()`. A host calls it as it is asked to stop, so that clients
+  that watch go elsewhere while the server still answers:
+
+  ```sable
+  let health = GrpcHealthService()
+  app.mapGrpcService(health)
+  _ = host.lifetime.stopping.register { health.shutDown() }
+  ```
 
 ### Middleware
 

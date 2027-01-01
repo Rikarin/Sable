@@ -288,3 +288,120 @@ fn aTensorOfNoElementsIsLent() {
     nothing.withTensorView(shape: [0]) { (view: inout MutableTensorView<Int>) in view.fill(1) }
     expect(nothing.isEmpty)
 }
+
+// The places of a slice of a dimension, by NumPy's rule, found by looking at
+// each place there is: on the way from the first to the end, and a multiple of
+// the step from the first.
+fn placesByLooking(_ start: Int?, _ end: Int?, _ step: Int, _ length: Int) -> Int[] {
+    fn resolved(_ bound: Int) -> Int => bound < 0 ? bound + length : bound
+    let places = (0..<length).toArray()
+    if step > 0 {
+        let from = start.map { resolved($0).max(other: 0) } ?? 0
+        let to = end.map(resolved) ?? length
+        return places.filter { $0 >= from && $0 < to && ($0 - from) % step == 0 }
+    }
+
+    let from = start.map { resolved($0).min(other: length - 1) } ?? length - 1
+    let to = end.map(resolved) ?? -1
+    return places.reversed().toArray().filter { $0 <= from && $0 > to && ($0 - from) % step == 0 }
+}
+
+// #5859: a step longer than the dimension takes the first place alone, however
+// long it is.
+@test(arguments: [1, 2, 3, 5, 6, 7, .max - 1, .max, -1, -2, -3, -5, -6, -7, .min + 1, .min])
+fn aStepMayBeAnyIntegerButZero(_ step: Int) {
+    let length = 6
+    // The dimension sliced has a stride of 1, of 4, and of -4.
+    let row = Tensor<Int>(shape: [length]) { $0[0] }
+    let first = Tensor<Int>(shape: [length, 4]) { $0[0] * 4 + $0[1] }
+    let backwards = first[.reversed]
+    for start in [none, -8, -7, -6, -5, -1, 0, 1, 5, 6, 7] as Int?[] {
+        for end in [none, -8, -7, -6, -2, -1, 0, 1, 4, 6, 7] as Int?[] {
+            let places = placesByLooking(start, end, step, length)
+            let slice = TensorIndex.Slice(start: start, end: end, step: step)
+            expect(row[slice].toArray() == places, "\(start:?):\(end:?):\(step)")
+            expect(first[slice, .At(3)].toArray() == places.map { $0 * 4 + 3 }, "\(start:?):\(end:?):\(step)")
+            expect(backwards[slice].toArray() == places.flatMap { place in
+                (0..<4).map { (5 - place) * 4 + $0 }
+            }, "\(start:?):\(end:?):\(step)")
+        }
+    }
+
+    expect(row[.step(step)].toArray() == placesByLooking(none, none, step, length))
+}
+
+@test
+fn aLongStepWritesTheOnePlaceItTakes() {
+    var t = Tensor(shape: [3, 2], repeating: 0)
+    t.withMutableView([.step(.max)]) { (part: inout MutableTensorView<Int>) in part.fill(1) }
+    t.withMutableView([.step(.min)]) { (part: inout MutableTensorView<Int>) in part.fill(2) }
+    expect(t.toArray() == [1, 1, 0, 0, 2, 2])
+}
+
+// #5866: a range has the same places backwards as forwards, in the other
+// order.
+@test
+fn aRangeBackwardsIsTheRangeReversed() {
+    let length = 6
+    let t = Tensor<Int>(shape: [length]) { $0[0] }
+    for lower in -7...7 {
+        for upper in lower...7 {
+            let forwards = t[.range(lower..<upper)].toArray()
+            // A bound counted from the end where it is negative, and held to
+            // the dimension.
+            let from = lower < 0 ? lower + length : lower
+            let to = upper < 0 ? upper + length : upper
+            expect(forwards == (0..<length).filter { $0 >= from && $0 < to }, "\(lower)..<\(upper)")
+            expect(t[.range(lower..<upper, step: 1)].toArray() == forwards)
+            let backwards = forwards.reversed().toArray()
+            expect(t[.range(lower..<upper, step: -1)].toArray() == backwards, "\(lower)..<\(upper) backwards")
+            for step in [2, 3, 7, Int.max] {
+                let taken = backwards.enumerated().filter { $0.0 % step == 0 }.map { $0.1 }
+                expect(t[.range(lower..<upper, step: -step)].toArray() == taken, "\(lower)..<\(upper) by \(-step)")
+            }
+        }
+    }
+
+    expect(t[.range(Int.min..<2, step: -1)].toArray() == [1, 0])
+    expect(t[.range(Int.min..<Int.max, step: -1)].toArray() == [5, 4, 3, 2, 1, 0])
+    expect(t[.range(Int.min..<0, step: -1)].toArray() == [])
+}
+
+// #5867: a dimension of length 1, and one that is missing, repeat as often as
+// is asked, which is never less than no time.
+@test(arguments: [[-2, -3], [-2, 1], [1, -3], [-1, 1, 1], [0, -1]])
+fn aNegativeLengthIsNotBroadcastTo(_ shape: Int[]) {
+    expectPanic("a tensor's lengths are not negative: \(shape)") { _ = TensorView([1], shape: [1]).broadcast(to: shape) }
+    expectPanic("a tensor's lengths are not negative: \(shape)") { _ = Tensor(shape: [1], elements: [1]).broadcast(to: shape) }
+}
+
+@test
+fn aShapeOfNoElementsIsBroadcastTo() {
+    let empty = TensorView([1, 2, 3], shape: [3]).broadcast(to: [0, 3])
+    expect(empty.shape == [0, 3] && empty.toArray() == [])
+    expectPanic("are not negative: [-1, 3]") { _ = TensorView([1, 2, 3], shape: [3]).broadcast(to: [-1, 3]) }
+}
+
+// #5868: where there are no elements, they lie one after another.
+@test
+fn aViewWithNoElementsHasThemContiguous() {
+    for layout in [TensorLayout.RowMajor, .ColumnMajor] {
+        let t = Tensor(shape: [2, 4, 3], repeating: 1).laidOut(layout)
+        let cuts = [[.range(1..<1)], [.All, .range(4..<4)], [.All, .All, .range(2..<2)], [.At(1), .All, .range(3..<3)],
+            [.reversed, .range(2..<2, step: -1), .step(2)], [.range(0..<0), .range(0..<0), .At(2)]] as TensorIndex[][]
+        for cut in cuts {
+            let empty = t.view.sliced(cut)
+            expect(empty.count == 0)
+            let elements = empty.contiguousElements
+            expect(elements != none && elements!.isEmpty, "\(layout), \(empty.shape)")
+            expect(empty.transposed().contiguousElements != none)
+            expect(empty.toArray() == [] && empty.toTensor().shape == empty.shape)
+            expect((empty + empty).shape == empty.shape && empty.map { $0 + 1 }.shape == empty.shape)
+        }
+    }
+
+    expect(TensorView([1], shape: [1]).broadcast(to: [3, 0]).contiguousElements != none)
+    // One with elements lies so by its strides still.
+    let t = Tensor(shape: [2, 4], repeating: 1)
+    expect(t[.All, .range(1..<2)].contiguousElements == none && t[.range(1..<2)].contiguousElements != none)
+}

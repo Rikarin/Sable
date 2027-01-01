@@ -30,22 +30,32 @@ let maximumPlannedLookups: Int = 1 << 16
 
 /// Where a font's layout tables' parts are: all of an `OpenTypeLayout` but
 /// the font's bytes, which are not to be shared by way of it. `error` is
-/// what is wrong with their headers, none of the rest then found.
+/// what is wrong with the first of their headers that is malformed; such a
+/// table is one of `malformed` and has nothing found of it.
 @immutable
 final class LayoutPlaces {
     let error: FontError?
+    let malformed: MalformedTables
     let substitutions: Int
     let positioning: Int
     let gsub: KeptLookups
     let gpos: KeptLookups
 
-    init(error: FontError?, substitutions: Int, positioning: Int, gsub: KeptLookups, gpos: KeptLookups) {
+    init(error: FontError?, malformed: MalformedTables, substitutions: Int, positioning: Int, gsub: KeptLookups, gpos: KeptLookups) {
         self.error = error
+        self.malformed = malformed
         self.substitutions = substitutions
         self.positioning = positioning
         self.gsub = gsub
         self.gpos = gpos
     }
+}
+
+/// Which of a font's layout tables have a malformed header.
+struct MalformedTables: Sendable {
+    var gsub: Bool = false
+    var gpos: Bool = false
+    var gdef: Bool = false
 }
 
 /// The lookups made for Arabic in a font without its forms; none where the
@@ -150,7 +160,7 @@ final class ShapingPlan {
     let kernOn: Bool
 
     /// Whether GPOS positions the run, whether it has the marks of Hebrew,
-    /// and whether it kerns.
+    /// and whether the run's language system has `kern` in it.
     let positioning: Bool
     let gposMarks: Bool
     let gposKern: Bool
@@ -483,15 +493,16 @@ extension OpenTypeShaper {
     fn planPositioning(_ plan: inout PlanParts, _ table: LayoutTable, _ system: Int, _ rightToLeft: Bool) {
         let budget = shapingWork(0)
         var work = budget
-        plan.gposKern = table.hasFeature(layoutTag("kern"))
+        plan.gposKern = table.hasFeature(layoutTag("kern"), in: system)
         if plan.staged {
             var names = vertical ? [] : (rightToLeft ? ["rtla", "rtlm"] : ["ltra", "ltrm"])
             names.append(contentsOf: vertical ? ["abvm", "blwm", "mark", "mkmk", "vert"] : ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern"])
             let defaults = names.map { layoutTag($0) }.toArray()
             names.append("*")
-            let stage = planStage(&plan, table, system, names, defaults, &work)
-            plan.placing.append(PlannedStage(plan.planned(table, table.lookups(system, [], &work))))
-            plan.placing.append(stage)
+            // One stage with the required feature's: a lookup of both is
+            // applied once.
+            let required = table.lookups(system, [], &work)
+            plan.placing.append(planStage(&plan, table, system, names, defaults, required: required, &work))
         } else {
             let tags = wanted(vertical ? ["abvm", "blwm", "mark", "mkmk", "vert"] : ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern", "ltra", "ltrm"])
             var lookups = table.lookups(system, tags, &work)
@@ -507,11 +518,11 @@ extension OpenTypeShaper {
 
     /// The lookups, masks and settings of a stage of the features named
     /// (`stageLookups`), and what the shaper does after it.
-    fn planStage(_ plan: inout PlanParts, _ table: LayoutTable, _ system: Int, _ names: String[:], _ defaults: U32[:], recordsStretch: Bool = false, thenFallback: Bool = false, _ work: inout Int) -> PlannedStage {
+    fn planStage(_ plan: inout PlanParts, _ table: LayoutTable, _ system: Int, _ names: String[:], _ defaults: U32[:], required: Int[] = [], recordsStretch: Bool = false, thenFallback: Bool = false, _ work: inout Int) -> PlannedStage {
         var lookups: Int[] = []
         var masks: U16[] = []
         var asked: FeatureSetting[][] = []
-        stageLookups(table, system, names, defaults, plan.shaper, &lookups, &masks, &asked, plan.numbered, &work)
+        stageLookups(table, system, names, defaults, plan.shaper, required: required, &lookups, &masks, &asked, plan.numbered, &work)
         let pauses = names.filter { $0.hasPrefix("@") }.toArray()
         return PlannedStage(plan.planned(table, lookups), masks: masks, asked: asked, pauses: pauses, recordsStretch: recordsStretch, thenFallback: thenFallback)
     }

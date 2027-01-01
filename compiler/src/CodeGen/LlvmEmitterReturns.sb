@@ -1,0 +1,142 @@
+module Compiler.CodeGen
+
+// In which registers a function gives back a struct of floats on x86-64.
+//
+// LLVM has two SSE registers there for the floats and doubles a function
+// returns, one each, and the x87 stack for the next two: a vector of four F32
+// comes back with its third and fourth through 'fld' and 'fstp', which is slow
+// and makes a signaling NaN a quiet one. Vectors it returns in four SSE
+// registers. So what would reach the x87 stack is returned with each float as
+// the first lane of a vector, or, where vectors take the registers, as the
+// integer of its bits.
+//
+// The rule is one of the type alone, so that whoever calls a function, by its
+// name, through a table, a closure or from another image, and in a build of any
+// level, agrees with it. A function of C's is called as C has it
+// (LlvmEmitterCAbi.sb).
+
+import Compiler.SIL
+
+/// The registers what a function returns has taken so far.
+struct ReturnRegisters {
+    /// Of RAX, RDX and RCX.
+    var integers: Int = 0
+
+    /// Of the vector registers' first four; a float or a double takes one of
+    /// the first two alone. A vector is taken to need one, as a wide one does
+    /// where the machine has registers of its width: the rule is not one of
+    /// the machine.
+    var vectors: Int = 0
+
+    /// How many of 16 bytes it would take with each float in one.
+    var wanted: Int = 0
+
+    /// Of the x87 stack's two.
+    var stack: Int = 0
+
+    /// Whether all of it is in registers. What does not fit goes to memory,
+    /// all of it.
+    var fits: Bool => integers <= 3 && vectors <= 4 && stack <= 2
+
+    mutating fn take(_ type: LlvmType) {
+        match type.kind {
+            case .Void          => { }
+            case .Pointer       => integers += 1
+            case .Integer       => integers += (type.count + 63) / 64
+            case .Half, .BFloat => takeVectors(1)
+            case .Float, .Double => {
+                wanted += 1
+                if vectors < 2 {
+                    vectors += 1
+                } else {
+                    stack += 1
+                }
+            }
+            case .Vector => takeVectors(((type.count * LlvmType.bits(type.element) + 127) / 128).max(other: 1))
+            case .Array => {
+                for _ in 0..<type.count where fits {
+                    take(type.element)
+                }
+            }
+            case .Structure, .Packed, .Named => {
+                for part in type.parts where fits {
+                    take(part)
+                }
+            }
+        }
+    }
+
+    mutating fn takeVectors(_ count: Int) {
+        vectors += 1
+        wanted += count
+    }
+}
+
+extension LlvmEmitter {
+    /// What a function that gives a value of the LLVM type is defined and
+    /// called to return: that, or what keeps its floats off the x87 stack.
+    static fn returned(_ type: LlvmType, _ native: LlvmNative) -> LlvmType {
+        guard native.returnsOnStack, type.kind == .Structure || type.kind == .Packed || type.kind == .Named else {
+            return type
+        }
+
+        var registers = ReturnRegisters()
+        registers.take(type)
+        return registers.stack > 0 && registers.fits ? LlvmEmitter.offStack(type, asVectors: registers.wanted <= 4) : type
+    }
+
+    /// The type with each float in it as a vector, or as an integer.
+    static fn offStack(_ type: LlvmType, asVectors: Bool) -> LlvmType => match type.kind {
+        case .Float                      => asVectors ? .vector(4, .float) : .i32
+        case .Double                     => asVectors ? .vector(2, .double) : .i64
+        case .Array                      => .array(type.count, LlvmEmitter.offStack(type.element, asVectors: asVectors))
+        case .Structure, .Packed, .Named => .structure(type.parts.map { LlvmEmitter.offStack($0, asVectors: asVectors) })
+        case _                           => type
+    }
+
+    /// A value of 'type' as a function returns it.
+    static fn give(_ body: LlvmBuilder, _ value: LlvmValue, _ type: LlvmType) -> LlvmValue {
+        let given = LlvmEmitter.returned(type, body.native)
+        return given === type ? value : LlvmEmitter.moved(body, value, type, given)
+    }
+
+    /// What a call gave, as the value of 'type' it is.
+    static fn given(_ body: LlvmBuilder, _ value: LlvmValue, _ type: LlvmType) -> LlvmValue {
+        let given = LlvmEmitter.returned(type, body.native)
+        return given === type ? value : LlvmEmitter.moved(body, value, given, type)
+    }
+
+    /// A struct with each part moved to where another has it: the two differ
+    /// in how they hold their floats.
+    static fn moved(_ body: LlvmBuilder, _ value: LlvmValue, _ from: LlvmType, _ to: LlvmType) -> LlvmValue {
+        var made = body.poison(to)
+        var path: Int[] = []
+        LlvmEmitter.moveParts(body, value, from, to, &path, &made)
+        return made
+    }
+
+    static fn moveParts(_ body: LlvmBuilder, _ value: LlvmValue, _ from: LlvmType, _ to: LlvmType, _ path: inout Int[], _ made: inout LlvmValue) {
+        if from.kind == .Array || from.kind == .Structure || from.kind == .Packed || from.kind == .Named {
+            for i in 0..<(from.kind == .Array ? from.count : from.parts.count) {
+                path.append(i)
+                LlvmEmitter.moveParts(body, value, from.part(i), to.part(i), &path, &made)
+                path.removeLast()
+            }
+
+            return
+        }
+
+        var part = body.part(value, path)
+        if from != to {
+            if to.kind == .Vector {
+                part = body.setLane(body.poison(to), at: 0, part)
+            } else if from.kind == .Vector {
+                part = body.lane(part, at: 0)
+            } else {
+                part = body.convert(.Bits, part, to: to)
+            }
+        }
+
+        made = body.setPart(made, path, part)
+    }
+}

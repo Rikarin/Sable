@@ -11,6 +11,19 @@ import Sable.Text
 let lime = Rgba8(r: 0, g: 255, b: 0)
 let red = Rgba8(r: 255, g: 0, b: 0)
 
+/// The fonts a text of the attributes asks the host for.
+fn asked(_ attributes: String) -> SvgFontQuery[] {
+    var found: SvgFontQuery[] = []
+    var options = SvgRenderOptions()
+    options.fonts = { query in
+        found.append(query)
+        return none
+    }
+
+    _ = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><text \(attributes)>a</text></svg>").rasterize(options: options)
+    return found
+}
+
 fn render(_ body: String) -> Image<Rgba8> => try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\(body)</svg>").rasterize()
 
 // ---- Transforms -------------------------------------------------------------
@@ -135,4 +148,100 @@ fn anElementIsTriedWithTheRulesItMayMatch() {
     let image = render(body)
     let made = MemoryStatistics.current().allocations - before
     expect(image[5, 5] == lime && made < 1000 * n, "\(made) objects")
+}
+
+// ---- The syntax ----------------------------------------------------------------
+
+/// A square red by its attribute, of the id and the class `a:b`, under the sheet.
+fn styled(_ sheet: String) -> Rgba8 => render("<style><![CDATA[\(sheet)]]></style><rect id='a,b' class='a:b é 1x' width='20' height='20' fill='red'/>")[5, 5]
+
+@test(arguments: [
+    // Strings, in either quote, with what else ends a rule in them.
+    "text { font-family: \"a}b\"; } rect { fill: lime }", "text { font-family: 'a{b'; } rect { fill: lime }", "text { font-family: \"a/*b\"; } rect { fill: lime }",
+    "text { font-family: 'a\\'}b' } rect { fill: lime }", "text { font-family: 'a\\\n}b' } rect { fill: lime }", "@import 'a;b{'; rect { fill: lime }",
+    "rect[id='a,b'] { fill: lime }", "circle[id=\"]{\"], rect { fill: lime }", "text { x: url(a;b}) } rect { fill: lime }", "text { x: url( a\\)} ) } rect { fill: lime }",
+    // Escapes, by the character and by its number, one white space after it.
+    ".a\\:b { fill: lime }", ".a\\3a b { fill: lime }", ".a\\00003ab { fill: lime }", ".\\61\\:b { fill: lime }", "#a\\,b { fill: lime }", ".\\31x { fill: lime }", "[id='a\\2c b'] { fill: lime }",
+    "[id=a\\,b] { fill: lime }", ".\u{e9} { fill: lime }", "r\\65 ct { fill: lime }", "rect { f\\69ll: lime }",
+    // White space and comments anywhere.
+    "rect{fill:lime !\nimportant} rect{fill:blue}", "rect{fill:lime!/* x */IMPORTANT ;} rect{fill:blue}", "rect/* { */.é/**/{/* } */fill/* : */:/* ; */lime/**/}",
+    "rect{fill:rgb(0/* , */,255,0)}", "svg/**/ /**/>/**/rect { fill: lime }", "[ id = 'a,b' ] { fill: lime }", "<!-- rect { fill: lime } -->", "/* \u{e9} **/ rect { fill: lime }", "rect { fill: lime /*",
+    // Blocks within blocks, and what is in error up to its `;` or its end.
+    "@media print { rect { fill: red } } rect { fill: lime }", "@x (;) [;] { } rect { fill: lime }", "rect { fill: lime; g:hover { fill: red } }", "rect { & rect { fill: red } fill: lime }",
+    "rect { @x { fill: red } fill: lime }", "rect { @x; fill: lime }", "rect { x {}; fill: lime }", "rect { =; fill lime; : red; fill: lime }", "rect { fill: lime; fill: red !; fill: red ! x; fill: red !important x }",
+    "rect { fill: lime; fill: red); fill: red] }", "rect { fill: lime; fill: 'red\n fill: red; } rect { stroke: none }", "rect { fill: lime; fill: }", "rect { fill: lime }}", "rect { fill: lime",
+    "rect { fill: lime } rect { x: (; fill: red } rect { fill: red }",
+    // Of a list, what is not known or in error is left out, whatever is in it.
+    "circle:not(.a, [b]), rect { fill: lime }", "rect ~ [x='{'], rect { fill: lime }", "> rect, g >, rect { fill: lime }", ".1x, #1, rect { fill: lime }",
+])
+fn sheetsAreReadAsTheirSyntaxHasThem(_ sheet: String) {
+    expect(styled(sheet) == lime)
+}
+
+@test(arguments: [
+    // An element has one id, which is all of its text; a class is a name.
+    "#a#b { fill: lime }", "#a { fill: lime }", "#a, b { fill: lime }", ".1x { fill: lime }", ".a:b { fill: lime }", ".a\\\n:b { fill: lime }", "*rect { fill: lime }", ".é rect { fill: lime }",
+    "rect[id=1] { fill: lime }", "rect[id='a,b' { fill: lime } rect { fill: lime }", "rect > { fill: lime }", "svg > > rect { fill: lime }",
+])
+fn whatASheetHasInErrorSelectsNothing(_ sheet: String) {
+    expect(styled(sheet) == red)
+}
+
+@test
+fn aStyleAttributeIsReadAsASheetIs() {
+    for style in ["fill: lime; x: 'a;fill:red'", "fill: lime; x: url(a;fill:red)", "x: 'a\\';fill:red'; fill: lime", "fill: red; /* ; */ fill: lime", "fill: lime ! important; fill: red", "fill: lime; } fill: red", "fill: lime; a { b: c } fill: lime"] {
+        expect(render("<rect width='20' height='20' fill='red' style=\"\(style)\"/>")[5, 5] == lime, "\(style)")
+    }
+}
+
+@test
+fn aSheetTakesWorkInProportion() {
+    // Each would be the square of its length were it read again from every
+    // place that begins something, and none may take the stack.
+    let n = 200000
+    for sheet in ["a:b{}".repeated(n), "a{b:c{}}".repeated(n), "a{" + "b:c{} ".repeated(n), "(".repeated(n), "a{b:" + "[(".repeated(n), "/**/ ".repeated(n), "a," + "/**/ ".repeated(n) + "{", "\\".repeated(n), "'\n".repeated(n), "url(".repeated(n), "a{!".repeated(n), "@a ".repeated(n)] {
+        expect(styled(sheet) == red)
+    }
+}
+
+// ---- Fonts -------------------------------------------------------------------
+
+@test(arguments: [
+    ("'Foo, Bar', Baz   Qux", ["Foo, Bar", "Baz Qux"]), ("&quot;A'B&quot;,C", ["A'B", "C"]), ("Foo\\,Bar , \\31 2", ["Foo,Bar", "12"]), ("a/**/b", ["a b"]), (" 'a  b ' ", ["a  b "]), ("sans-serif", ["sans-serif"]),
+    // In error, the list says nothing.
+    ("a,,b", ["serif"]), ("a,", ["serif"]), ("'a' b", ["serif"]), ("3a", ["serif"]), ("", ["serif"]),
+])
+fn aListOfFamiliesHasStringsAndNames(_ list: String, _ wanted: String[]) {
+    expect(asked("font-family=\"\(list.replacing("'", with: "&apos;"))\"").first?.families == wanted)
+    expect(asked("style=\"font-family: \(list.replacing("'", with: "&apos;"))\"").first?.families == wanted)
+}
+
+@test(arguments: [
+    ("bold 20px X", 700, 10), ("650 20px X", 650, 10), ("1 20px X", 1, 10), ("1000 20px X", 1000, 10), ("italic 650 20px/2 X", 650, 10), ("649.6 200% / normal X", 650, 16), ("BOLD oblique 10deg 2em/3px 'X'", 700, 16),
+    ("small-caps normal condensed 300 x-large X", 300, 11.52),
+    // In error: a size without a unit, a weight out of range, no family, two weights and no size.
+    ("20 X", 400, 8), ("1001 20px X", 400, 8), ("0.5 20px X", 400, 8), ("20px", 400, 8), ("20px 1X", 400, 8), ("bold X", 400, 8), ("-20px X", 400, 8),
+])
+fn theFontShorthandHasAWeightAndASize(_ font: String, _ weight: Int, _ half: F32) {
+    // The size is seen by a rectangle of half an em.
+    let attributes = "style=\"font: \(font)\""
+    let found = asked(attributes)
+    expect(found[0].weight == weight && found[0].families == (half == 8 ? ["serif"] : ["X"]), "\(found)")
+    let image = render("<rect width='.5em' height='20' fill='lime' \(attributes)/>")
+    expect(image[Int(half) - 1, 5].g == 255 && image[Int(half) + 1, 5].a == 0)
+}
+
+@test(arguments: [("650", 650), ("1", 1), ("1000", 1000), ("1001", 400), ("0", 400), ("650px", 400), ("650 1", 400), ("bold", 700), ("1e3", 1000)])
+fn aFontWeightIsANumberUpToAThousand(_ value: String, _ weight: Int) {
+    expect(asked("font-weight='\(value)'")[0].weight == weight)
+}
+
+@test
+fn aWeightPastTheHeaviestIsNoLighterForBolder() {
+    expect(asked("><tspan font-weight='950'><tspan font-weight='bolder'>b</tspan></tspan><tspan font-weight='50'><tspan font-weight='lighter'>c</tspan></tspan></text><text").map { $0.weight } == [950, 50, 400])
+}
+
+@test(arguments: ["url(#a\\:b)", "url( '#a\\3a b' )", "url(#a:b )"])
+fn aReferenceMayHaveEscapes(_ url: String) {
+    expect(render("<linearGradient id='a:b'><stop stop-color='lime'/></linearGradient><rect width='20' height='20' fill=\"\(url)\"/>")[5, 5] == lime)
 }

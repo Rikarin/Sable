@@ -5,6 +5,7 @@ module MatrixTests
 // to another. Ports of the Vixen engine's, and what they leave out.
 
 import Sable.Collections
+import Sable.Math
 import Sable.Math.Geometry
 import Sable.Serialize.Json
 import Sable.Testing
@@ -402,7 +403,6 @@ fn aTransformOfAnyScaleIsUndoneAndTakenApart(scale: F32) {
         let matrix = Matrix4x4(scale: Vector3(mirror * scale, scale, scale)) * Matrix4x4(rotation: turn)
         guard let parts = matrix.decomposed() else {
             fail("no parts at \(scale)")
-            return
         }
 
         expect((parts.scale / scale).nearEqual(Vector3(mirror, 1, 1), tolerance: 1e-6), "\(parts.scale)")
@@ -425,7 +425,6 @@ fn aMatrixOfAnyScaleIsInverted(scale: F32) {
     let whole = Vector3(repeating: scale)
     guard let back = Matrix4x4(scale: whole).inverted(), let small = Matrix3x3(scale: whole).inverted(), let flat = Matrix3x2(scale: Vector2(scale, scale)).inverted() else {
         fail("no inverse at \(scale)")
-        return
     }
 
     let (diagonal, inverse) = (Vector4(scale, scale, scale, 1), Vector4(back.m11, back.m22, back.m33, back.m44))
@@ -467,7 +466,6 @@ fn aMatrixOfScalesFarApartIsInverted(scale: Vector4) {
         let d = Vector4(all[turn], all[(turn + 1) % 4], all[(turn + 2) % 4], all[(turn + 3) % 4])
         guard let back = Matrix4x4(Vector4(d.x, 0, 0, 0), Vector4(0, d.y, 0, 0), Vector4(0, 0, d.z, 0), Vector4(0, 0, 0, d.w)).inverted() else {
             fail("no inverse of \(d)")
-            continue
         }
 
         expect((Vector4(back.m11, back.m22, back.m33, back.m44) * d).nearEqual(.one, tolerance: 2e-7), "\(d): \(back)")
@@ -576,7 +574,6 @@ fn aShearedTransformDecomposesToARotation() {
                 let m = Matrix4x4(scale: Vector3(1, 3, 1), rotation: turn, translation: .one) * Matrix4x4(scale: scale) * Matrix4x4(rotation: after)
                 guard let parts = m.decomposed() else {
                     fail("no parts of \(m)")
-                    return
                 }
 
                 expect(nearEqual(parts.rotation.length, 1, tolerance: 1e-6), "\(parts.rotation) of \(m)")
@@ -671,4 +668,101 @@ fn aRotationTurnsTowardAnotherAndNoFurther() {
     assertEqual(one.angle(to: one), 0)
     assertEqual(one.rotated(toward: one, by: 1), one)
     assertEqual(2 * one, one * 2)
+}
+
+// #5782: these were matrices of NaNs and infinities.
+@test
+fn aFlatProjectionHasTwoFinitePlanesAndAView() {
+    expectPanic("an orthographic projection's planes are finite") {
+        _ = Matrix4x4.orthographic(width: 2, height: 2, near: 1, far: .infinity)
+    }
+    expectPanic("an orthographic projection's planes are finite") {
+        _ = Matrix4x4.orthographicOffCenter(left: -1, right: 1, bottom: -1, top: 1, near: -F32.infinity, far: 1, depth: .Forward)
+    }
+    expectPanic("left and right edges are apart") {
+        _ = Matrix4x4.perspectiveOffCenter(left: 1, right: 1, bottom: -1, top: 1, near: 1, far: 10)
+    }
+    expectPanic("bottom and top edges are apart") {
+        _ = Matrix4x4.perspectiveOffCenter(left: 0, right: 1, bottom: 2, top: 2, near: 1, far: 10)
+    }
+    expectPanic("left and right edges are apart") {
+        _ = Matrix4x4.orthographicOffCenter(left: 1, right: 1, bottom: -1, top: 1, near: 1, far: 10)
+    }
+    expectPanic("bottom and top edges are apart") {
+        _ = Matrix4x4.orthographicOffCenter(left: 0, right: 1, bottom: .nan, top: 2, near: 1, far: 10)
+    }
+}
+
+@test(arguments: [DepthMapping.Reversed, DepthMapping.Forward])
+fn edgesTheOtherWayAboutTurnThePictureOver(_ depth: DepthMapping) {
+    let point = Vector3(0.5, 0.25, -2)
+    for (one, over) in [
+        (Matrix4x4.perspectiveOffCenter(left: -1, right: 2, bottom: -1, top: 1, near: 1, far: 10, depth: depth), Matrix4x4.perspectiveOffCenter(left: 2, right: -1, bottom: 1, top: -1, near: 1, far: 10, depth: depth)),
+        (Matrix4x4.orthographicOffCenter(left: -1, right: 2, bottom: -1, top: 1, near: 1, far: 10, depth: depth), Matrix4x4.orthographicOffCenter(left: 2, right: -1, bottom: 1, top: -1, near: 1, far: 10, depth: depth)),
+    ] {
+        let there = one.transformPosition(point)
+        expect(over.transformPosition(point).nearEqual(Vector3(-there.x, -there.y, there.z)))
+    }
+
+    // The perspective's far plane may be infinite still.
+    expect(Matrix4x4.perspectiveOffCenter(left: -1, right: 1, bottom: -1, top: 1, near: 1, far: .infinity, depth: depth).row3.isFinite)
+}
+
+// #5783: what is beside the linear part is nothing to it.
+@test
+fn theNormalMatrixIsOfTheLinearPartAlone() {
+    let m = Matrix4x4(Vector4(1, 2, 0, 0.5), Vector4(0, 1, 0, 0), Vector4(0, 0, 1, 1), Vector4(1, 2, 3, 1))
+    expect(m.normalMatrix.nearEqual(Matrix3x3(1, 0, 0, -2, 1, 0, 0, 0, 1)), "\(m.normalMatrix)")
+    let turn = Quaternion(axis: Vector3(1, 2, 3).normalized(), angle: 1)
+    let far = Matrix4x4(scale: Vector3(repeating: 1e-30), rotation: turn, translation: Vector3(repeating: 1e10))
+    expect((far.normalMatrix * Matrix3x3(scale: Vector3(repeating: 1e-30))).nearEqual(Matrix3x3(rotation: turn), tolerance: 1e-6), "\(far.normalMatrix)")
+    // A matrix with no inverse for a last column of zeros has a normal matrix.
+    var open = Matrix4x4(scale: Vector3(2, 4, 8))
+    open.m44 = 0
+    assertEqual(open.normalMatrix, Matrix3x3(scale: Vector3(0.5, 0.25, 0.125)))
+}
+
+// #5784: a translation that cannot be undone was an infinity.
+@test
+fn anInverseHasNoElementThatIsNotFinite() {
+    let far = Matrix4x4(scale: Vector3(1e-35, 1e7, 1e7), rotation: .identity, translation: Vector3(1e7, 0, 0))
+    expect(far.determinant > 0 && far.inverted() == none)
+    // One that can, as near the least determinant of the quick way.
+    let near = Matrix4x4(scale: Vector3(1e-30, 1e7, 1e7), rotation: .identity, translation: Vector3(1e7, 0, 0))
+    expect(nearEqual(near.inverted()!.m41 / 1e37, -1))
+
+    // The rows (a, 0, 0, 0), (b/2, b, 0, 0), (0, c/4, c, 0) and (x, y, z, w)
+    // of any sizes against their inverse worked out by hand, in F64: each
+    // element of it, and the sum of what it is the sum of. What is far below
+    // the greatest element has the rounding of the products it is made of.
+    let powers = Gen.float(in: -37.0...8.0).map { F32(F64.pow(10, $0)) }.array(count: 7...7)
+    var (found, lost) = (0, 0)
+    forAll(powers, cases: 3000) { p in
+        let last = p[6].minimum(1)
+        let m = Matrix4x4(Vector4(p[0], 0, 0, 0), Vector4(p[1] * 0.5, p[1], 0, 0), Vector4(0, p[2] * 0.25, p[2], 0), Vector4(p[3], p[4], p[5], last))
+        let (a, b, c) = (F64(p[0]), F64(p[1]), F64(p[2]))
+        let (x, y, z, w) = (F64(p[3]), F64(p[4]), F64(p[5]), F64(last))
+        let right = [
+            1 / a, 0, 0, 0, -0.5 / a, 1 / b, 0, 0, 0.125 / a, -0.25 / b, 1 / c, 0,
+            (-x + 0.5 * y - 0.125 * z) / a / w, (-y + 0.25 * z) / b / w, -z / c / w, 1 / w,
+        ]
+        var sizes = right.map { $0.abs() }
+        sizes[12] = (x + 0.5 * y + 0.125 * z) / a / w
+        sizes[13] = (y + 0.25 * z) / b / w
+        let most = right.reduce(0.0) { $0.maximum($1.abs()) }
+        guard let inverse = m.inverted() else {
+            lost += 1
+            expect(most > 3.4e38, "\(m)")
+            return
+        }
+
+        found += 1
+        expect(most < 3.5e38)
+        let elements = inverse.toArray()
+        for i in 0..<16 {
+            expect(elements[i].isFinite && (F64(elements[i]) - right[i]).abs() <= 1e-6 * sizes[i] + 1e-22 * most, "\(i) of \(m): \(elements[i]) for \(right[i])")
+        }
+    }
+
+    expect(found > 100 && lost > 100, "\(found) \(lost)")
 }

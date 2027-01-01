@@ -105,3 +105,169 @@ fn main() {
 
     lanes(SIMD([.fromBits(0x7F81), .fromBits(0xFFC1), 1.5, -0.0]), SIMD([-1, 1, .fromBits(0xFFC0), .fromBits(0x7FC0)]))
 }
+//=== a-signaling-nan-is-returned-as-it-is-in-any-field-of-a-struct
+//@ agree: run -O0
+// LLVM returns a third and a fourth float on x86-64's x87 stack, which makes a
+// signaling NaN a quiet one.
+module Test
+
+import Sable.Math.Geometry
+
+struct V {
+    var x: F32
+    var y: F32
+    var z: F32
+    var w: F32
+}
+
+struct D {
+    var a: F64
+    var b: F64
+    var c: F64
+}
+
+struct M {
+    var a: F32
+    var n: Int
+    var b: F32
+    var c: F32
+    var s: String
+}
+
+struct Mixed {
+    var a: F32
+    var d: F64
+    var c: F32
+    var i: I32
+}
+
+struct Halves {
+    var a: F16
+    var b: F16
+    var c: F32
+    var d: F64
+}
+
+enum Failure: Error { No }
+
+protocol Makes {
+    fn v(_ f: F32) -> V
+    fn d(_ f: F64) throws -> D
+}
+
+struct Own: Makes {
+    fn v(_ f: F32) -> V => V(x: f, y: f, z: f, w: f)
+    fn d(_ f: F64) throws -> D => D(a: f, b: f, c: f)
+}
+
+@inline(never)
+fn of(_ f: F32) -> V => V(x: f, y: f, z: f, w: f)
+@inline(never)
+fn d3(_ f: F64) -> D => D(a: f, b: f, c: f)
+@inline(never)
+fn m(_ f: F32) -> M => M(a: f, n: 7, b: f, c: f, s: "text")
+@inline(never)
+fn mixed(_ f: F32, _ d: F64) -> Mixed => Mixed(a: f, d: d, c: f, i: 5)
+@inline(never)
+fn halves(_ h: F16, _ f: F32) -> Halves => Halves(a: h, b: h, c: f, d: 2.5)
+@inline(never)
+fn tup(_ f: F32) -> (F32, (F32, F32), F32) => (f, (f, f), f)
+@inline(never)
+fn arr(_ f: F32) -> F32[4] => [f, f, f, f]
+@inline(never)
+fn may(_ f: F32, _ no: Bool) throws -> V {
+    if no { throw Failure.No }
+
+    return V(x: f, y: f, z: f, w: f)
+}
+@inline(never)
+fn opt(_ f: F32, _ no: Bool) -> V? => no ? none : V(x: f, y: f, z: f, w: f)
+
+fn p(_ s: String, _ v: V) { print("\(s) \(v.x.bits) \(v.y.bits) \(v.z.bits) \(v.w.bits)") }
+fn pd(_ s: String, _ v: D) { print("\(s) \(v.a.bits) \(v.b.bits) \(v.c.bits)") }
+
+@inline(never)
+fn through(_ make: (F32) -> V, _ f: F32) -> V => make(f)
+@inline(never)
+fn held(_ make: any Makes, _ f: F32, _ d: F64) throws {
+    p("held", make.v(f))
+    pd("held", try make.d(d))
+}
+
+@main
+fn main() throws {
+    let f = F32.fromBits(0x7F80_0001)
+    let g = F64.fromBits(0x7FF0_0000_0000_0001)
+    p("of", of(f))
+    pd("d3", d3(g))
+    let a = m(f)
+    print("m \(a.a.bits) \(a.n) \(a.b.bits) \(a.c.bits) \(a.s)")
+    let b = mixed(f, g)
+    print("mixed \(b.a.bits) \(b.d.bits) \(b.c.bits) \(b.i)")
+    let h = halves(F16.fromBits(0x7C01), f)
+    print("halves \(h.a.bits) \(h.b.bits) \(h.c.bits) \(h.d)")
+    let t = tup(f)
+    print("tuple \(t.0.bits) \(t.1.0.bits) \(t.1.1.bits) \(t.2.bits)")
+    let r = arr(f)
+    print("array \(r[0].bits) \(r[3].bits)")
+    p("may", try may(f, false))
+    p("opt", opt(f, false)!)
+    do { p("no", try may(f, true)) } catch { print("thrown") }
+    p("closure", through({ x in V(x: x, y: x, z: x, w: x) }, f))
+    p("function", through(of, f))
+    try held(Own(), f, g)
+    let four = Vector4(f, f, f, f)
+    print("vector \(four.x.bits) \(four.y.bits) \(four.z.bits) \(four.w.bits)")
+    let turn = Quaternion(f, f, f, f)
+    print("quaternion \(turn.x.bits) \(turn.y.bits) \(turn.z.bits) \(turn.w.bits)")
+}
+//=== a-struct-of-floats-is-returned-in-vector-registers-on-x86-64
+//@ steps
+sable build p.sb -O0 --emit llvm-ir --target x86_64-unknown-linux-gnu | grep -o define [^@]*@"?sable\.P\.\w+
+sable build p.sb -O0 --emit llvm-ir --target aarch64-unknown-linux-gnu | grep -o define [^@]*@"?sable\.P\.\w+
+//--- p.sb
+module P
+
+public struct Two {
+    let x: F32
+    let y: F32
+}
+
+public struct Four {
+    let a: Two
+    let b: Two
+}
+
+public struct Doubles {
+    let x: F64
+    let y: F64
+    let z: F64
+}
+
+public struct Wide {
+    let v: SIMD<F32, 8>
+    let x: F32
+    let y: F32
+    let z: F32
+}
+
+public struct Five {
+    let a: Four
+    let e: F32
+}
+
+enum Failure: Error { No }
+
+public fn two(_ f: F32) -> Two => Two(x: f, y: f)
+public fn four(_ f: F32) -> Four => Four(a: two(f), b: two(f))
+public fn doubles(_ f: F64) -> Doubles => Doubles(x: f, y: f, z: f)
+public fn wide(_ v: SIMD<F32, 8>, _ f: F32) -> Wide => Wide(v: v, x: f, y: f, z: f)
+public fn five(_ f: F32) -> Five => Five(a: four(f), e: f)
+public fn tried(_ f: F32) throws -> Four {
+    if f == 0 { throw Failure.No }
+
+    return four(f)
+}
+
+print(four(1).b.y + five(2).e + wide(SIMD(repeating: 1), 3).z + try tried(4).a.x)
+print(doubles(5).z)

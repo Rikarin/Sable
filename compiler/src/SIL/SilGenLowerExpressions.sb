@@ -1488,7 +1488,59 @@ extension FunctionLowering {
             targetParts(element.receiver, &parts)
         } else if let conversion = node as? BoundConversion, conversion.conversionKind == .Identity || conversion.isForceUnwrap {
             targetParts(conversion.operand, &parts)
+        } else if let conversion = node as? BoundConversion, conversion.conversionKind == .Dereference {
+            // 'c.at(i()).v = f()': what the call that gives the reference is
+            // given. The call itself is made as the access begins.
+            for each in givenToCall(conversion.operand) {
+                let given = FunctionLowering.placeWithin(each.node)
+                var inside: BoundExpression[] = []
+                if each.isPlace, !evaluatedWithin(given, &inside) {
+                    inside = []
+                    targetParts(given, &inside)
+                } else if !each.isPlace {
+                    inside = partsOf([each])
+                }
+
+                parts.append(contentsOf: inside.filter({ part in
+                    self.lowerType(self.sub(part.type)).map({ !SilType.isIndirect($0) && !($0 is AddressType) }) ?? false
+                }))
+            }
         }
+    }
+
+    /// What a call is given, of either kind; nothing for anything else.
+    fn givenToCall(_ reference: BoundExpression) -> (node: BoundExpression, isPlace: Bool, isLent: Bool)[] {
+        if let call = reference as? BoundCall {
+            return givenTo(call)
+        }
+
+        if let call = reference as? BoundIndirectCall, let declared = sub(call.callee.type) as? FunctionTypeSymbol {
+            return givenTo(call, declared)
+        }
+
+        return []
+    }
+
+    /// The reference that a call, or anything but a read, gives, and that an
+    /// assignment's place is reached through: 'c.at(i())' of 'c.at(i()).v += 1'.
+    /// None where there is none on the way from the place to its root, or to an
+    /// object it is in, which is held, or to what a yielding 'modify' gave,
+    /// which is there already.
+    fn madeReference(_ place: BoundExpression) -> BoundExpression? {
+        if standIn(place) != none {
+            return none
+        }
+
+        if let conversion = place as? BoundConversion, conversion.conversionKind == .Dereference {
+            return FunctionLowering.isRead(conversion.operand, none) ? none : conversion.operand
+        }
+
+        let within = (place as? BoundConversion).flatMap({ $0.conversionKind == .Identity ? $0.operand : none }) ?? FunctionLowering.container(place)
+        guard let holder = within, !holder.type.isReferenceType else {
+            return none
+        }
+
+        return madeReference(holder)
     }
 
     /// The parts of what a place is reached from: that itself where setting
@@ -1691,7 +1743,8 @@ extension FunctionLowering {
         // Through a chain, the value reads the place by what stands for it.
         let read = standIns?.first(where: { $0.1 === assigning.target })?.0
         guard let operands = compoundOperands(assigning, reading: read) else {
-            return store()
+            var heldNodes: BoundExpression[] = []
+            return onMadeReference(assigning, &heldNodes, store)
         }
 
         // A place read by code of the program's, an accessor or an index,
@@ -1706,6 +1759,18 @@ extension FunctionLowering {
             guard evaluateOnce(operand, &heldNodes) else {
                 return endEvaluated(heldNodes, none)
             }
+        }
+
+        return onMadeReference(assigning, &heldNodes, store)
+    }
+
+    /// Stores with 'store', the reference a compound assignment's place is
+    /// reached through made once, for the read and the store (madeReference),
+    /// and ends what is held.
+    fn onMadeReference(_ assigning: BoundAssignment, _ heldNodes: inout BoundExpression[], _ store: () -> SilValue?) -> SilValue? {
+        if let written = AssignmentExpressionSyntax.cast(assigning.syntax), written.operatorToken.kind != SableKind.EqualsToken.raw,
+            let made = madeReference(assigning.target), !evaluateOnce(made, &heldNodes) {
+            return endEvaluated(heldNodes, none)
         }
 
         return endEvaluated(heldNodes, store())
@@ -1780,6 +1845,11 @@ extension FunctionLowering {
 
             evaluated[operand] = hold(owned(value))
             heldNodes.append(operand)
+        }
+
+        // Read by a getter and handed to a setter, both through one reference.
+        if let made = madeReference(target), !evaluateOnce(made, &heldNodes) {
+            return endEvaluated(heldNodes, none)
         }
 
         var borrows: SilValue[] = []
@@ -2156,7 +2226,7 @@ extension FunctionLowering {
         // a global (#1106), or a part of one: where it is, for as long as the
         // variable's slot, or this closure's context, holds the box, or a
         // slot of the reference's own the object.
-        if isShared(bound), let held = sharedPlace(bound), (held.type as? AddressType)?.pointee == lowerType(bound.type) {
+        if isShared(bound), !holdsWeakly(bound), let held = sharedPlace(bound), (held.type as? AddressType)?.pointee == lowerType(bound.type) {
             refersToAnyones = refersToAnyones || isAnyones(bound)
             return held
         }
@@ -2253,6 +2323,10 @@ extension FunctionLowering {
 
         return false
     }
+
+    /// Whether a place is a field that does not keep its object, which is read
+    /// as a copy that does, and has no address of the type it is read as.
+    fn holdsWeakly(_ bound: BoundExpression) -> Bool => (bound as? BoundFieldAccess).map({ $0.field.referenceKind != .Strong }) ?? false
 
     /// Whether a place that 'isShared' is a global or in an object, which any
     /// code may reach, rather than in the box of a variable.
@@ -2939,7 +3013,9 @@ extension FunctionLowering {
 
         // What a reference refers to is where it points.
         if let dereference = bound as? BoundConversion, dereference.conversionKind == .Dereference {
-            if let referredTo = expression(dereference.operand), referredTo.type is AddressType {
+            // Not one of inline bytes, a pointer of its own: whoever asks reads
+            // it in another way, and would evaluate it again.
+            if lowerType(dereference.operand.type) is AddressType, let referredTo = expression(dereference.operand), referredTo.type is AddressType {
                 return referredTo
             }
 

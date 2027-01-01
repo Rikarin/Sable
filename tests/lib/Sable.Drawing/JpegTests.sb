@@ -11,6 +11,7 @@ module JpegTests
 import DrawingSupport
 import Sable.Drawing
 import Sable.IO
+import Sable.IO.Hashing
 import Sable.Testing
 
 fn image(_ name: String) -> U8[] => try! File.readBytes(drawingData("images/" + name))
@@ -871,4 +872,234 @@ fn samplesAreNotTurnedAndAreHeldToTheLimits() throws(ImageError) {
     expect(try Jpeg.decodeSamples(image("jpeg-cmyk.jpg"), limits: ImageLimits(maximumBytes: cmyk)).components == 4)
     expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Jpeg.decodeSamples(image("jpeg-cmyk.jpg"), limits: ImageLimits(maximumBytes: cmyk - 1)) }
     expectThrows(ImageError.Unsupported("arithmetic-coded JPEG")) { _ = try Jpeg.decodeSamples(image("jpeg-arithmetic.jpg")) }
+}
+
+@test
+fn componentsWhoseScanIsMissingAreOfNoColor() throws(ImageError) {
+    // Y, Cb and Cr each in a scan of its own, cut after the first and the
+    // second: what is not there is 128, as in a progressive image.
+    let bytes = image("jpeg-scans.jpg")
+    let headers = scanHeaders(bytes)
+    require(headers.count == 3)
+    let whole = try Jpeg.decodeSamples(bytes, transform: false)
+    for scans in 1..<3 {
+        for end in [[], [0xFF, 0xD9]] as U8[][] {
+            let cut = cat(bytes[0..<headers[scans]], end)
+            let samples = try Jpeg.decodeSamples(cut, transform: false)
+            for (i, v) in samples.bytes.enumerated() {
+                let expected = i % 3 < scans ? whole.bytes[i] : 128
+                if v != expected {
+                    expect(false, "\(scans) scans: sample \(i) is \(v), not \(expected)")
+                    break
+                }
+            }
+        }
+    }
+
+    let luma = try Jpeg.decode(bytes[0..<headers[1]]) as Image<Rgb8>
+    expect(luma.pixels.allSatisfy { $0.r == $0.g && $0.g == $0.b })
+}
+
+/// The sizes of 37 by 23 at an eighth, a quarter, a half and whole.
+let reduced = [Size(width: 5, height: 3), Size(width: 10, height: 6), Size(width: 19, height: 12), Size(width: 37, height: 23)]
+
+@test(arguments: [1, 2, 4])
+fn aReducedImageIsTheMeanOfItsPixels(_ side: Int) throws(ImageError) {
+    // Of no more contrast than its samples hold, so that none is cut off
+    // and the mean of the samples is the inverse DCT's of fewer.
+    let img = Image(width: 48, height: 32) { x, y in L8(value: U8(100 + (x * 7 + y * 5 + x * y / 3) % 50)) }
+    let bytes = Jpeg.encode(img, quality: 95)
+    let whole = try Jpeg.decode(bytes) as Image<L8>
+    let small = try Jpeg.decode(bytes, atLeast: Size(width: 6 * side, height: 1)) as Image<L8>
+    require(small.size == Size(width: 6 * side, height: 4 * side))
+    let step = 8 / side
+    for y in 0..<small.height {
+        for x in 0..<small.width {
+            let cell = whole.cropped(Rect(x: x * step, y: y * step, width: step, height: step))
+            let mean = cell.pixels.reduce(0) { $0 + Int($1.value) } / (step * step)
+            expect((Int(small[x, y].value) - mean).abs() <= 1, "(\(x), \(y)): \(small[x, y].value), of \(mean)")
+        }
+    }
+}
+
+// The CRC-32 of the RGB pixels libjpeg-turbo makes at an eighth, a quarter
+// and a half, by tools/conformance/drawing/jpeg-fixtures.py --reduced.
+@test(arguments: [
+    ("444", [0x7E8E8284, 0x9AB75EBD, 0xB769D8DA]),
+    ("422", [0x23938B2C, 0x85CF40BD, 0x5A5F9B24]),
+    ("440", [0xBB3665D5, 0xD8E06718, 0x60F6A046]),
+    ("420", [0x9032F6BF, 0x5416A2A2, 0xA0C8703F]),
+    ("411", [0xB64598BD, 0xA6B8F91A, 0xD190B48E]),
+    ("gray", [0xE482A0DD, 0xACDEED12, 0x68322C99]),
+    ("rgb", [0x75A8A5ED, 0xF3E36397, 0xC7852255]),
+    ("restart", [0x9032F6BF, 0x5416A2A2, 0xA0C8703F]),
+    ("scans", [0x9032F6BF, 0x5416A2A2, 0xA0C8703F]),
+    ("progressive", [0x9032F6BF, 0x5416A2A2, 0xA0C8703F]),
+    ("progressive-bits", [0x9032F6BF, 0x5416A2A2, 0xA0C8703F]),
+    ("progressive-restart", [0x9032F6BF, 0x5416A2A2, 0xA0C8703F]),
+    ("progressive-gray", [0xE482A0DD, 0xACDEED12, 0x68322C99]),
+    ("q1", [0xEF7B34A7, 0x31D105CA, 0xA851B8E1]),
+    ("q100", [0x7A60EAC1, 0xF3B6B9B3, 0x4D876C82]),
+    ("optimized", [0xA30746F5, 0xC0ABBE78, 0xEF9B7C9E]),
+    ("optimized-gray", [0xD2A99E5C, 0x219DC3A2, 0x9E08BEB1]),
+])
+fn reducesAsLibjpegTurbo(_ name: String, _ sums: U32[]) throws(ImageError) {
+    let bytes = image("jpeg-\(name).jpg")
+    for (i, sum) in sums.enumerated() {
+        let img = try Jpeg.decode(bytes, atLeast: reduced[i]) as Image<Rgb8>
+        require(img.size == reduced[i])
+        var samples = ByteBuffer()
+        for p in img.pixels {
+            samples.write(bytes: [p.r, p.g, p.b])
+        }
+
+        expect(Crc32.hash(samples.bytes) == sum, "\(img.width) by \(img.height)")
+    }
+}
+
+@test(arguments: ["cmyk", "ycck"])
+fn inksAreReducedTogether(_ name: String) throws(ImageError) {
+    for size in reduced {
+        expect((try Jpeg.decode(image("jpeg-\(name).jpg"), atLeast: size) as Image<Rgb8>).size == size)
+    }
+
+    // Of a flat image, each size is the same color.
+    let components = [(1, 2, 2), (2, 1, 1), (3, 1, 1), (4, 2, 2)]
+    let flat = jpegOf(width: 37, height: 23, components: components, extra: adobe(name == "ycck" ? 2 : 0)) { c, _, _ in [40, 90, 150, 200][c] }
+    let whole = try Jpeg.decode(flat) as Image<Rgb8>
+    expect(whole.pixels.allSatisfy { $0 == whole.pixels[0] })
+    for size in reduced {
+        expect(try Jpeg.decode(flat, atLeast: size) as Image<Rgb8> == Image(width: size.width, height: size.height, fill: whole.pixels[0]))
+    }
+}
+
+@test
+fn aProgressiveJpegIsReducedAsABaselineOneOfItsCoefficients() throws(ImageError) {
+    for (progressive, baseline) in [("progressive", "420"), ("progressive-restart", "420"), ("progressive-gray", "gray")] {
+        for size in reduced {
+            let a = try Jpeg.decode(image("jpeg-\(progressive).jpg"), atLeast: size) as Image<Rgb8>
+            expect(a == (try Jpeg.decode(image("jpeg-\(baseline).jpg"), atLeast: size) as Image<Rgb8>), "\(progressive) at \(size.width)")
+        }
+    }
+}
+
+@test
+fn theSmallestSizeThatIsEnoughIsMade() throws(ImageError) {
+    let bytes = image("jpeg-420.jpg")
+    for (width, height, made) in [(0, 0, 0), (5, 3, 0), (6, 3, 1), (5, 4, 1), (10, 6, 1), (11, 1, 2), (1, 12, 2), (19, 13, 3), (20, 1, 3), (37, 23, 3), (500, 500, 3), (Int.max, 1, 3)] {
+        expect((try Jpeg.decode(bytes, atLeast: Size(width: width, height: height)) as Image<L8>).size == reduced[made], "\(width) by \(height)")
+    }
+
+    // Shown turned a quarter: 23 by 37, whose sides are asked for as shown.
+    let turned = image("jpeg-exif6.jpg")
+    let shown = try Jpeg.decode(turned, atLeast: Size(width: 6, height: 10)) as Image<Rgb8>
+    expect(shown.size == Size(width: 6, height: 10))
+    let stored = try Jpeg.decode(turned, atLeast: Size(width: 10, height: 6), applyOrientation: false) as Image<Rgb8>
+    expect(shown == stored.oriented(.Rotated90))
+    expect((try Jpeg.decode(turned, atLeast: Size(width: 10, height: 6)) as Image<Rgb8>).size == Size(width: 12, height: 19))
+
+    // The EXIF after the frame header, where it says so as well.
+    let headers = scanHeaders(bytes)
+    let exif = segment(0xE1, [0x45, 0x78, 0x69, 0x66, 0, 0, 0x4D, 0x4D, 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0])
+    let late = cat(cat(bytes[0..<headers[0]], exif), bytes[headers[0]...])
+    expect(try Jpeg.decode(late, atLeast: Size(width: 6, height: 10)) as Image<Rgb8> == shown)
+}
+
+@test
+fn theLimitsAreOnTheImageMade() throws(ImageError) {
+    fn decodes(_ name: String, _ size: Size, _ limit: Int) {
+        let bytes = image(name)
+        expect((try? Jpeg.decode(bytes, atLeast: size, limits: ImageLimits(maximumWidth: size.width, maximumHeight: size.height, maximumBytes: limit)) as Image<Rgba8>)?.size == size, "\(name), \(size.width) wide")
+        let error = ImageError.TooLarge(width: size.width, height: size.height)
+        expectThrows(error) { _ = try Jpeg.decode(bytes, atLeast: size, limits: ImageLimits(maximumBytes: limit - 1)) as Image<Rgba8> }
+        expectThrows(error) { _ = try Jpeg.decode(bytes, atLeast: size, limits: ImageLimits(maximumWidth: size.width - 1)) as Image<Rgba8> }
+    }
+
+    // MCUs of 16 by 16, 3 by 2 of them: 24 blocks of Y and 6 each of Cb and
+    // Cr, whose samples are twice as many a side as Y's until both are 8.
+    decodes("jpeg-420.jpg", reduced[0], 24 + 12 * 4 + 5 * 3 * 4)
+    decodes("jpeg-420.jpg", reduced[1], 24 * 4 + 12 * 16 + 10 * 6 * 4)
+    decodes("jpeg-420.jpg", reduced[2], 24 * 16 + 12 * 64 + 19 * 12 * 4)
+    // And coefficients of two bytes: of Y at an eighth, only the DC.
+    decodes("jpeg-progressive.jpg", reduced[0], 24 + 12 * 4 + 2 * (24 + 12 * 64) + 5 * 3 * 4)
+    decodes("jpeg-progressive.jpg", reduced[1], 24 * 4 + 12 * 16 + 2 * 36 * 64 + 10 * 6 * 4)
+}
+
+@test
+fn damagedJpegsAreReducedOrTypedErrors() {
+    for name in ["jpeg-420.jpg", "jpeg-restart.jpg", "jpeg-440.jpg", "jpeg-progressive-bits.jpg", "jpeg-progressive-restart.jpg"] {
+        let bytes = image(name)
+        for k in 0..<bytes.count {
+            for change in [0x01 as U8, 0x80, 0xFF] {
+                var damaged = bytes
+                damaged[k] ^= change
+                _ = try? Jpeg.decode(damaged, atLeast: reduced[k % 3], limits: ImageLimits(maximumBytes: 1 << 22)) as Image<Rgba8>
+            }
+
+            _ = try? Jpeg.decode(bytes[0..<k], atLeast: reduced[k % 3]) as Image<Rgba8>
+        }
+    }
+
+    expect(true)
+}
+
+@test
+fn formatsWithNothingSmallerGiveTheImageWhole() throws {
+    let img = Image(width: 40, height: 30) { x, y in Rgb8(r: U8(x * 6), g: U8(y * 8), b: 77) }
+    let enough = Size(width: 4, height: 3)
+    let dir = try Temp.directory()
+    for format in [ImageFormat.Png, .Qoi, .Bmp, .Gif, .Ico, .Cur, .Tiff, .WebP, .Jpeg] {
+        let bytes = img.encoded(as: format)
+        let read = try Image<Rgb8>.decode(bytes, atLeast: enough)
+        expect(read.size == (format == .Jpeg ? Size(width: 5, height: 4) : img.size), "\(format)")
+        let path = dir.path.appending("a.\(format.fileExtension)")
+        try File.writeBytes(path, bytes)
+        expect(try Image<Rgb8>.load(path, atLeast: enough) == read)
+    }
+}
+
+let everyOrientation: ImageOrientation[] = [.Normal, .FlippedHorizontally, .Rotated180, .FlippedVertically, .Transposed, .Rotated90, .Transversed, .Rotated270]
+
+// The limit that the planes and one image fit: a second, to turn, would not.
+@test(arguments: everyOrientation)
+fn aTurnedJpegIsMadeWithoutASecondImage(_ orientation: ImageOrientation) throws(ImageError) {
+    let bytes = Jpeg.encode(Image(width: 72, height: 40) { x, y in Rgb8(r: U8(x * 3), g: U8(y * 6), b: U8(x + y)) }, subsampling: .Full, orientation: orientation)
+    let limits = ImageLimits(maximumBytes: 72 * 40 * (3 + 4))
+    var image = Image<Rgba8>(width: 0, height: 0, pixels: [])
+    var plain = image
+    let turning = bytesMade { image = try! Jpeg.decode(bytes, limits: limits) }
+    let keeping = bytesMade { plain = try! Jpeg.decode(bytes, limits: limits, applyOrientation: false) }
+    expect(image == plain.oriented(orientation))
+    expect(turning <= keeping + 72 * 4 + 128, "\(turning) bytes, not \(keeping)")
+    expectThrows(ImageError.TooLarge(width: 72, height: 40)) { _ = try Jpeg.decode(bytes, limits: ImageLimits(maximumBytes: limits.maximumBytes - 1)) as Image<Rgba8> }
+}
+
+@test(arguments: everyOrientation)
+fn turningMakesOneImage(_ orientation: ImageOrientation) {
+    // Of longer rows than it is wide, premultiplied.
+    let pixels = (0..<5 * 7).map { L8(value: U8($0)) }.toArray()
+    let image = Image(width: 4, height: 7, pixels: pixels, stride: 5, alphaMode: .Premultiplied)
+    var turned = image
+    let made = bytesMade { turned = image.oriented(orientation) }
+    expect(made <= 4 * 7 + 64, "\(made) bytes")
+    expect(turned.alphaMode == .Premultiplied && turned.width == (orientation.swapsSides ? 7 : 4))
+    // Each as EXIF's table says, of where the first row and column go.
+    for y in 0..<7 {
+        for x in 0..<4 {
+            let (tx, ty) = match orientation {
+                case .Normal              => (x, y)
+                case .FlippedHorizontally => (3 - x, y)
+                case .Rotated180          => (3 - x, 6 - y)
+                case .FlippedVertically   => (x, 6 - y)
+                case .Transposed          => (y, x)
+                case .Rotated90           => (6 - y, x)
+                case .Transversed         => (6 - y, 3 - x)
+                case .Rotated270          => (y, 3 - x)
+            }
+
+            expect(turned[tx, ty] == image[x, y])
+        }
+    }
+
+    expect(Image<L8>(width: 0, height: 3, pixels: []).oriented(orientation).pixelCount == 0)
 }

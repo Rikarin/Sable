@@ -459,3 +459,73 @@ fn whatIsSaidToHaveConvergedHas(_ solver: String) {
         }
     }
 }
+
+// #6257: how many objects a solve of so many iterations makes, beside the
+// iterations it ran.
+fn objectsMade(_ n: Int, _ iterations: Int, _ solve: (inout F64[], Int) -> SolveReport) -> Int {
+    var x = F64[](repeating: 0, count: n)
+    let before = MemoryStatistics.current().allocations
+    let report = solve(&x, iterations)
+    let made = MemoryStatistics.current().allocations - before
+    assertEqual(report.iterations, iterations)
+    return made
+}
+
+@test
+fn anIterationOnOneThreadAllocatesNothing() {
+    let a = poisson(70)
+    let n = a.rowCount
+    expect(n > SparseMatrix<F64>.parallelThreshold)
+    let right = smoothRight(n)
+    let op = a as any LinearOperator
+    fn check(_ name: String, _ solve: (inout F64[], Int) -> SolveReport) {
+        // A first one, for what is made once.
+        _ = objectsMade(n, 2, solve)
+        let (few, many) = (objectsMade(n, 5, solve), objectsMade(n, 25, solve))
+        expect(few == many, "\(name): \(few) objects in 5 iterations, \(many) in 25")
+    }
+
+    for kind in [PreconditionerKind.None, .Jacobi, .IncompleteCholesky, .IncompleteLUThreshold, .BlockJacobi] {
+        let solver = ConjugateGradient(a, kind: kind)
+        check("CG, \(kind)") { x, k in solver.solve(right, &x, iterations: k, degree: 1) }
+    }
+
+    let minres = Minres(op)
+    check("MINRES") { x, k in minres.solve(right, &x, iterations: k, degree: 1) }
+    let bicgstab = BiCgStab(op)
+    check("BiCGSTAB") { x, k in bicgstab.solve(right, &x, iterations: k, degree: 1) }
+    let gmres = Gmres(op, restart: 7)
+    check("GMRES") { x, k in gmres.solve(right, &x, iterations: k, degree: 1) }
+    let cgls = LeastSquaresSolver(a)
+    check("CGLS") { x, k in cgls.solve(right, &x, iterations: k, degree: 1) }
+    let lsqr = Lsqr(op)
+    check("LSQR") { x, k in lsqr.solve(right, &x, iterations: k, degree: 1) }
+    let lsmr = Lsmr(op)
+    check("LSMR") { x, k in lsmr.solve(right, &x, iterations: k, degree: 1) }
+    let chebyshev = Chebyshev(op, lower: 0.001, upper: 8)
+    check("Chebyshev") { x, k in chebyshev.solve(right, &x, iterations: k, degree: 1) }
+    for method in [RelaxationMethod.Jacobi, .SymmetricGaussSeidel, .MulticolorGaussSeidel] {
+        let relaxation = Relaxation(a, method: method)
+        check("\(method)") { x, k in relaxation.solve(right, &x, iterations: k, degree: 1) }
+        let multigrid = AlgebraicMultigrid(a, smoother: method, degree: 1)
+        check("multigrid, \(method)") { x, k in multigrid.solve(right, &x, iterations: k) }
+        var z = F64[](repeating: 0, count: n)
+        let before = MemoryStatistics.current().allocations
+        multigrid.apply(right, into: &z)
+        assertEqual(MemoryStatistics.current().allocations - before, 0)
+    }
+}
+
+// On several threads, no more than docs/06 says: an object for each run of
+// rows, at most four a thread and four more, and about eight besides.
+@test
+fn anIterationOnSeveralThreadsAllocatesForItsRunsOfRows() {
+    let a = poisson(120)
+    let right = smoothRight(a.rowCount)
+    let solver = ConjugateGradient(a, kind: .Jacobi)
+    for degree in [2, 4, 8] {
+        let few = objectsMade(a.rowCount, 5) { x, k in solver.solve(right, &x, iterations: k, degree: degree) }
+        let many = objectsMade(a.rowCount, 25) { x, k in solver.solve(right, &x, iterations: k, degree: degree) }
+        expect(many - few <= 20 * (4 * degree + 4 + 10), "degree \(degree): \(few) objects in 5 iterations, \(many) in 25")
+    }
+}

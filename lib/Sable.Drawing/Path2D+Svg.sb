@@ -7,14 +7,16 @@ extension Path2D {
     /// The path SVG's path data describes (the `d` of a `<path>`): `M`, `L`,
     /// `H`, `V`, `C`, `S`, `Q`, `T`, `A` and `Z`, each also relative in lower
     /// case, a command's numbers repeated for more of it; none when it is not
-    /// such data.
+    /// such data. Between two numbers are white space, one comma, both or,
+    /// where they are two without, neither; before and after a command's
+    /// letter there is white space alone.
     ///
     /// ```sable
     /// let tri = Path2D.parse("M 10 10 L 90 10 50 80 z")!
     /// assert(tri.bounds == RectF(x: 10, y: 10, width: 80, height: 70))
     /// let dot = Path2D.parse("M0,5a5,5 0 1,0 10,0a5 5 0 1 0-10 0Z")!
     /// assert((dot.bounds.height - 10).abs() < 0.001)
-    /// assert(Path2D.parse("M 1 2 X") == none)
+    /// assert(Path2D.parse("M 1 2 X") == none && Path2D.parse("M 1,,2") == none)
     /// ```
     public static fn parse(_ data: String) -> Path2D? {
         var reader = PathDataReader(bytes: data.utf8.toArray())
@@ -85,7 +87,9 @@ fn appendNumber(_ data: inout U8[], _ value: F32) {
     data.append(contentsOf: text[end..<text.count])
 }
 
-/// SVG path data, read a command at a time.
+/// SVG path data, read a command at a time, by SVG 2's grammar (§9.3.9);
+/// its `number` and `skipSpace` are also how SVG's other lists of numbers
+/// are read, with commas as white space.
 struct PathDataReader {
     let bytes: U8[]
     var at: Int = 0
@@ -103,7 +107,7 @@ struct PathDataReader {
         // The last curve's second control point, for S and T.
         var lastControl = PointF.zero
         var lastCommand: U8 = 0
-        skipSpace()
+        skipCssSpace()
         while at < bytes.count {
             let b = bytes[at]
             if isCommand(b) {
@@ -126,46 +130,46 @@ struct PathDataReader {
 
             match upper {
                 case 0x4D => {
-                    guard let p = point(origin) else { return failed(path) }
+                    guard let p = point(origin, first: true) else { return failed(path) }
                     path.moveTo(p)
                 }
                 case 0x4C => {
-                    guard let p = point(origin) else { return failed(path) }
+                    guard let p = point(origin, first: true) else { return failed(path) }
                     path.lineTo(p)
                 }
                 case 0x48 => {
-                    guard let x = number() else { return failed(path) }
+                    guard let x = argument(first: true) else { return failed(path) }
                     let current = path.currentPoint ?? PointF.zero
                     path.lineTo(PointF(x: finite(x + origin.x), y: current.y))
                 }
                 case 0x56 => {
-                    guard let y = number() else { return failed(path) }
+                    guard let y = argument(first: true) else { return failed(path) }
                     let current = path.currentPoint ?? PointF.zero
                     path.lineTo(PointF(x: current.x, y: finite(y + origin.y)))
                 }
                 case 0x43 => {
-                    guard let c1 = point(origin), let c2 = point(origin), let e = point(origin) else { return failed(path) }
+                    guard let c1 = point(origin, first: true), let c2 = point(origin), let e = point(origin) else { return failed(path) }
                     path.cubicTo(c1, c2, e)
                     lastControl = c2
                 }
                 case 0x53 => {
-                    guard let c2 = point(origin), let e = point(origin) else { return failed(path) }
+                    guard let c2 = point(origin, first: true), let e = point(origin) else { return failed(path) }
                     path.cubicTo(reflected(path, lastControl, lastCommand == 0x43 || lastCommand == 0x53), c2, e)
                     lastControl = c2
                 }
                 case 0x51 => {
-                    guard let c = point(origin), let e = point(origin) else { return failed(path) }
+                    guard let c = point(origin, first: true), let e = point(origin) else { return failed(path) }
                     path.quadTo(c, e)
                     lastControl = c
                 }
                 case 0x54 => {
-                    guard let e = point(origin) else { return failed(path) }
+                    guard let e = point(origin, first: true) else { return failed(path) }
                     let c = reflected(path, lastControl, lastCommand == 0x51 || lastCommand == 0x54)
                     path.quadTo(c, e)
                     lastControl = c
                 }
                 case 0x41 => {
-                    guard let rx = number(), let ry = number(), let angle = number(), let large = flag(), let sweep = flag(), let e = point(origin) else { return failed(path) }
+                    guard let rx = argument(first: true), let ry = argument(), let angle = argument(), let large = flag(), let sweep = flag(), let e = point(origin) else { return failed(path) }
                     path.svgArc(rx, ry, angle.truncatingRemainder(dividingBy: 360) * F32.pi / 180, large, sweep, e)
                 }
                 case 0x5A => path.close()
@@ -173,7 +177,15 @@ struct PathDataReader {
             }
 
             lastCommand = upper
-            skipSpace()
+            skipCssSpace()
+            if at < bytes.count && bytes[at] == 0x2C {
+                // A comma is between two sets of the command's numbers.
+                at += 1
+                skipCssSpace()
+                if upper == 0x5A || at >= bytes.count || isCommand(bytes[at]) {
+                    return failed(path)
+                }
+            }
         }
 
         return path
@@ -204,14 +216,44 @@ struct PathDataReader {
         }
     }
 
-    mutating fn point(_ origin: PointF) -> PointF? {
-        guard let x = number(), let y = number() else { return none }
+    /// Skips CSS's white space, which is path data's too: no comma, and no
+    /// vertical tab.
+    mutating fn skipCssSpace() {
+        while at < bytes.count && isCssSpace(bytes[at]) {
+            at += 1
+        }
+    }
+
+    /// Skips what may be between two numbers: white space and one comma.
+    mutating fn skipSeparator() {
+        skipCssSpace()
+        if at < bytes.count && bytes[at] == 0x2C {
+            at += 1
+            skipCssSpace()
+        }
+    }
+
+    /// A command's number: its first, which no comma is before, or another.
+    /// One ends in a digit: `1.` is none (SVG 2, §9.3.9).
+    mutating fn argument(first: Bool = false) -> F32? {
+        if first {
+            skipCssSpace()
+        } else {
+            skipSeparator()
+        }
+
+        guard let value = bareNumber(), bytes[at - 1] != 0x2E else { return none }
+        return value
+    }
+
+    mutating fn point(_ origin: PointF, first: Bool = false) -> PointF? {
+        guard let x = argument(first: first), let y = argument() else { return none }
         return PointF(x: finite(x + origin.x), y: finite(y + origin.y))
     }
 
     /// An arc's flag, which may stand against the next number.
     mutating fn flag() -> Bool? {
-        skipSpace()
+        skipSeparator()
         if at < bytes.count && (bytes[at] == 0x30 || bytes[at] == 0x31) {
             at += 1
             return bytes[at - 1] == 0x31
@@ -220,12 +262,17 @@ struct PathDataReader {
         return none
     }
 
+    /// A number after any white space and commas, as `bareNumber` reads it.
+    mutating fn number() -> F32? {
+        skipSpace()
+        return bareNumber()
+    }
+
     /// A number: a sign, digits with a point among or before them, and an
     /// exponent. One past `F32`'s range is the greatest finite number of its
     /// sign, as CSS has it (Values and Units 4, §5.1: clamped to what is
     /// supported), here for every number an SVG, a path or a color has.
-    mutating fn number() -> F32? {
-        skipSpace()
+    mutating fn bareNumber() -> F32? {
         let begin = at
         var value: F64 = 0
         var negative = false

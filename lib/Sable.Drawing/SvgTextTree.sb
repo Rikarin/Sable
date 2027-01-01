@@ -127,6 +127,10 @@ struct SvgTextItem {
 
     /// The item of the element it is in, -1 for the `<text>`.
     var parent: Int = -1
+
+    /// Whether the `xml:space` of the element a text is in, or of the
+    /// nearest around it that has one, keeps its white space.
+    var preserves: Bool = false
 }
 
 /// A character's position: absolute, relative, either none.
@@ -150,8 +154,10 @@ struct SvgTextSpanStyle {
     var start: Int
     var end: Int
 
-    /// The text it is of, among the text's items.
+    /// The text it is of, among the text's items, and the number of its
+    /// first character among all of the `<text>`'s.
     var item: Int
+    var character: Int = 0
 
     /// Its style.
     var style: SvgStyle
@@ -175,6 +181,9 @@ struct SvgTextSpanStyle {
     var baselineShift: SvgBaselineShift[] = []
     var letterSpacing: F32 = 0
     var wordSpacing: F32 = 0
+
+    /// Whether there is space between its letters.
+    var isSpaced: Bool => !nearZero(letterSpacing)
 }
 
 /// A text path: the path the chunk's characters are put along, and how
@@ -196,7 +205,6 @@ struct SvgTextChunk {
     var spans: SvgTextSpanStyle[]
     var flow: SvgTextFlow?
     var bytes: U8[]
-    var scalars: Int = 0
 }
 
 /// What the cursor of the chunk collection keeps.
@@ -274,11 +282,14 @@ extension SvgRender {
         items.append(SvgTextItem(element: index, depth: 0, style: 0))
         addTextItems(index, true, preserve, 1, &items, &styles, &budget)
         items[0].end = items.count
-        trimTextItems(&items, preserve)
+        trimTextItems(&items)
         return items
     }
 
-    /// Adds the items of the element's content.
+    /// Adds the items of the element's content. An element not drawn, by its
+    /// `display` or its conditions, has none: its characters are no part of
+    /// the text (SVG 2 11.3's addressable characters), so that `x`, `dx` and
+    /// the like do not count them.
     mutating fn addTextItems(_ index: Int, _ isText: Bool, _ preserve: Bool, _ depth: Int, _ items: inout SvgTextItem[], _ styles: inout SvgStyle[], _ budget: inout Int) {
         let parentStyle = styles[items[items.count - 1].style]
         let own = items.count - 1
@@ -291,7 +302,7 @@ extension SvgRender {
             if node.name == "" {
                 let scalars = collapsed(node.text, preserve)
                 budget -= scalars.count
-                items.append(SvgTextItem(element: index, isText: true, scalars: scalars, depth: depth - 1, end: items.count + 1, style: items[own].style, parent: own))
+                items.append(SvgTextItem(element: index, isText: true, scalars: scalars, depth: depth - 1, end: items.count + 1, style: items[own].style, parent: own, preserves: preserve))
                 continue
             }
 
@@ -306,6 +317,10 @@ extension SvgRender {
 
             budget -= 1
             laidOut += 1 + node.weight
+            if isHidden(c) || !passesConditions(c) {
+                continue
+            }
+
             let space = xmlSpace(c, preserve)
             styles.append(parentStyle.child(node, diagonal))
             let at = items.count
@@ -314,7 +329,7 @@ extension SvgRender {
                 if let text = trefText(c) {
                     let scalars = collapsed(text, space)
                     budget -= scalars.count
-                    items.append(SvgTextItem(element: c, isText: true, scalars: scalars, depth: depth, end: items.count + 1, style: styles.count - 1, parent: at))
+                    items.append(SvgTextItem(element: c, isText: true, scalars: scalars, depth: depth, end: items.count + 1, style: styles.count - 1, parent: at, preserves: space))
                 }
             } else {
                 addTextItems(c, false, space, depth + 1, &items, &styles, &budget)
@@ -382,7 +397,7 @@ extension SvgRender {
     /// Trims the spaces at the ends of the text and between its parts, as
     /// usvg does: what one text ends with and the next starts with kept
     /// once.
-    fn trimTextItems(_ items: inout SvgTextItem[], _ preserve: Bool) {
+    fn trimTextItems(_ items: inout SvgTextItem[]) {
         var texts: Int[] = []
         for k in 0..<items.count {
             if items[k].isText {
@@ -391,11 +406,11 @@ extension SvgRender {
         }
 
         if texts.count == 1 {
-            if preserve {
+            let k = texts[0]
+            if items[k].preserves {
                 return
             }
 
-            let k = texts[0]
             if items[k].scalars.count == 1 {
                 if items[k].scalars[0] == 0x20 {
                     items[k].scalars = []
@@ -426,8 +441,8 @@ extension SvgRender {
                 a = lastNonEmpty
             }
 
-            let spaceA = xmlSpace(items[a].element, preserve)
-            let spaceB = xmlSpace(items[b].element, preserve)
+            let spaceA = items[a].preserves
+            let spaceB = items[b].preserves
             let c1 = items[a].scalars.first
             let c2 = items[a].scalars.last
             let c3 = items[b].scalars.first
@@ -452,7 +467,7 @@ extension SvgRender {
                 items[b].scalars.removeLast()
             }
 
-            if isLast && c2 == 0x20 && !items[a].scalars.isEmpty && items[b].scalars.isEmpty && items[a].scalars.last == 0x20 {
+            if isLast && c2 == 0x20 && !spaceA && !items[a].scalars.isEmpty && items[b].scalars.isEmpty && items[a].scalars.last == 0x20 {
                 items[a].scalars.removeLast()
             }
 
@@ -611,6 +626,7 @@ extension SvgRender {
             let item = items[k]
             if !item.isText {
                 let isPath = doc.nodes[item.element].name == "textPath"
+                let around = state.flow
                 if isPath {
                     if let flow = textFlow(item.element, styles[item.style]) {
                         state.flow = flow
@@ -625,7 +641,7 @@ extension SvgRender {
                 }
 
                 collectChunks(items, k, styles, positions, &state, &fonts)
-                state.flow = none
+                state.flow = around
                 if isPath {
                     state.split = true
                 }
@@ -634,16 +650,8 @@ extension SvgRender {
                 continue
             }
 
-            let element = item.element
             let style = styles[item.style]
-            var shown = passesConditions(element)
-            if let display = prop(element, "display") {
-                if display.trimmed() == "none" {
-                    shown = false
-                }
-            }
-
-            if !shown || !(style.fontSize > 0) {
+            if !(style.fontSize > 0) {
                 state.chars += item.scalars.count
                 k += 1
                 continue
@@ -665,19 +673,19 @@ extension SvgRender {
                     var s = span
                     s.start = 0
                     s.end = length
-                    state.chunks.append(SvgTextChunk(x: p.x, y: p.y, anchor: anchor, spans: [s], flow: state.flow, bytes: bytes, scalars: 1))
+                    s.character = state.chars
+                    state.chunks.append(SvgTextChunk(x: p.x, y: p.y, anchor: anchor, spans: [s], flow: state.flow, bytes: bytes))
                 } else if isNewSpan {
                     var s = span
                     s.start = state.chunkBytes
                     s.end = state.chunkBytes + length
+                    s.character = state.chars
                     let last = state.chunks.count - 1
                     state.chunks[last].bytes.append(contentsOf: bytes)
-                    state.chunks[last].scalars += 1
                     state.chunks[last].spans.append(s)
                 } else {
                     let last = state.chunks.count - 1
                     state.chunks[last].bytes.append(contentsOf: bytes)
-                    state.chunks[last].scalars += 1
                     state.chunks[last].spans[state.chunks[last].spans.count - 1].end += length
                 }
 

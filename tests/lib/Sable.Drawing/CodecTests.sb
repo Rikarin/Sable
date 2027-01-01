@@ -287,6 +287,8 @@ fn pngsOfDamagedPixelsAreRefusedWhateverFollows() {
 @test
 fn pngRefusesBrokenStructure() {
     let row = data([0, 7])
+    let stream = Zlib.compress([0, 7])
+    let halves = (stream[0..<4].toArray(), stream[4...].toArray())
     let cases: (U8[], ImageError)[] = [
         ([0x89, 0x50], .Truncated),
         (png([]), .Truncated),
@@ -313,6 +315,12 @@ fn pngRefusesBrokenStructure() {
         (png([ihdr(1, 1), chunk("IDAT", [0x78, 0x9C, 0x63]), iend()]), .Truncated),
         (png([ihdr(1, 1), chunk("IDAT", [0x78, 0x9C, 0xFF, 0xFF]), iend()]), .Corrupt("the data is corrupt: a block of no known type")),
         (png([ihdr(2, 1, color: 3), chunk("PLTE", [1, 2, 3]), data([0, 0, 1]), iend()]), .Corrupt("color 1 of a palette of 1")),
+        (png([ihdr(1, 1, color: 3), chunk("PLTE", [1, 2, 3]), chunk("PLTE", [4, 5, 6]), data([0, 1]), iend()]), .Corrupt("a second PLTE")),
+        (png([ihdr(1, 1, color: 3), data([0, 0]), chunk("PLTE", [1, 2, 3]), iend()]), .Corrupt("a PLTE after IDAT")),
+        (png([ihdr(1, 1, color: 2), data([0, 1, 2, 3]), chunk("PLTE", [1, 2, 3]), iend()]), .Corrupt("a PLTE after IDAT")),
+        (png([ihdr(1, 1), chunk("IDAT", halves.0), chunk("tEXt", [0x61, 0, 0x62]), chunk("IDAT", halves.1), iend()]), .Corrupt("an IDAT apart from those before it")),
+        // The chunk between them counts though its own CRC is wrong.
+        (png([ihdr(1, 1), chunk("IDAT", halves.0), damaged(chunk("tEXt", [0x61, 0, 0x62])), chunk("IDAT", halves.1), iend()]), .Corrupt("an IDAT apart from those before it")),
     ]
     for (bytes, error) in cases {
         expectThrows(error) { _ = try Png.decode(bytes) as Image<Rgba8> }
@@ -537,7 +545,7 @@ fn anEmptyImageIsSavedOnlyWhereItCanBeRead(_ width: Int, _ height: Int) throws {
 @test
 fn errorsSayWhatWentWrong() {
     assertEqual(ImageError.Corrupt("x").description(), "the image is corrupt: x")
-    assertEqual(ImageError.Truncated.description(), "the image ends before its data does")
+    assertEqual(ImageError.Truncated.description(), "the data ends before the image does")
     assertEqual(ImageError.Unsupported("y").description(), "the image needs what is not supported: y")
     assertEqual(ImageError.TooLarge(width: 1, height: 2).description(), "an image of 1 by 2 is more than the limits or the format allow")
     assertEqual(ImageError.Io("z").description(), "the file could not be used: z")
@@ -714,7 +722,7 @@ fn pngImageDataIsTheIdatChunksJoined() throws(ImageError) {
     let rows: U8[] = [0, 10, 20, 30, 1, 5, 5, 5]
     let stream = Zlib.compress(rows)
     let half = stream.count / 2
-    let bytes = png([ihdr(3, 2), chunk("IDAT", stream[0..<half].toArray()), chunk("tEXt", [0x41, 0, 0x42]), chunk("IDAT", stream[half..<stream.count].toArray()), iend()])
+    let bytes = png([ihdr(3, 2), chunk("tEXt", [0x41, 0, 0x42]), chunk("IDAT", stream[0..<half].toArray()), chunk("IDAT", stream[half..<stream.count].toArray()), iend()])
     expect(try Png.imageData(bytes) == stream)
     expect(try Png.decode(bytes) as Image<L8> == Image<L8>(width: 3, height: 2) { x, y in L8(value: U8((y == 0 ? 10 : 5) * (x + 1))) })
     let encoded = Png.encode(Image(width: 4, height: 3) { x, y in Rgb8(r: U8(x * 60), g: U8(y * 90), b: U8(x * y * 10)) })
@@ -1026,4 +1034,86 @@ fn resolutionsAreReadOfEachFormatThatHasOne() throws(ImageError) {
     }
 
     expect(try ImageInfo.read(bitmap).resolution == none)
+}
+
+@test
+fn aTransparentColorsBitsAboveTheImagesDepthDoNotCount() throws(ImageError) {
+    fn alphas(_ depth: U8, _ color: U8, _ key: U8[], _ row: U8[], _ width: U32 = 2) throws(ImageError) -> U8[] {
+        let img = try Png.decode(png([ihdr(width, 1, depth: depth, color: color), chunk("tRNS", key), data(row), iend()])) as Image<Rgba8>
+        return img.pixels.map { $0.a }
+    }
+
+    for high in [0x00 as U8, 0x01, 0xFF] {
+        // Gray of 8 bits, 5 and 6; RGB of 8 bits.
+        assertEqual(try alphas(8, 0, [high, 5], [0, 5, 6]), [0, 255])
+        assertEqual(try alphas(8, 2, [high, 5, high, 6, high, 7], [0, 5, 6, 7, 5, 6, 8]), [0, 255])
+    }
+
+    // Of 1, 2 and 4 bits, the first pixel 1 and the second 0.
+    for high in [0x00 as U8, 0x10, 0xF0] {
+        assertEqual(try alphas(1, 0, [high, high | 0x0E | 1], [0, 0b1000_0000]), [0, 255])
+        assertEqual(try alphas(2, 0, [high, high | 0x0C | 1], [0, 0b0100_0000]), [0, 255])
+        assertEqual(try alphas(4, 0, [high, high | 1], [0, 0b0001_0000]), [0, 255])
+    }
+
+    // Of 16 bits every one counts.
+    assertEqual(try alphas(16, 0, [1, 5], [0, 1, 5, 0, 5]), [0, 255])
+}
+
+@test
+fn aQoiCutAnywhereIsTruncated() throws(ImageError) {
+    // Of pixels and of none, whose end is eight bytes of its own.
+    for img in [sample(4, 4), Image<Rgba8>(width: 0, height: 3, pixels: [])] {
+        let bytes = Qoi.encode(img)
+        expect(try Qoi.decode(bytes) as Image<Rgba8> == img)
+        for cut in 0..<bytes.count {
+            expectThrows(ImageError.Truncated, "\(cut) of \(bytes.count) bytes") { _ = try Qoi.decode(bytes[0..<cut]) as Image<Rgba8> }
+        }
+    }
+
+    // Short, and of another beginning.
+    for bytes in [[0x71, 0x6F, 0x69, 0x67], [0x71, 0x6F, 0x69, 0x67, 0, 0, 0, 1], [0x72], [0x71, 0x6F, 0x6F, 0x66, 0, 0, 0, 1, 0, 0, 0, 1, 4]] as U8[][] {
+        expectThrows(ImageError.UnknownFormat) { _ = try Qoi.decode(bytes) as Image<Rgba8> }
+    }
+}
+
+@test(arguments: [(0, 0), (0, 3), (3, 0)])
+fn anImageOfNoPixelsIsNotEncodedWhereItCannotBeRead(_ width: Int, _ height: Int) {
+    let empty = Image(width: width, height: height, fill: Rgba8(r: 1, g: 2, b: 3))
+    let size = "\(width) by \(height)"
+    expectPanic("a BMP of \(size)") { _ = Bmp.encode(empty) }
+    expectPanic("a PNG of \(size)") { _ = Png.encode(empty) }
+    expectPanic("a TIFF of \(size)") { _ = Tiff.encode(empty) }
+    expectPanic("a JPEG is of 1 to 65535 pixels each way") { _ = Jpeg.encode(empty) }
+    expectPanic("a WebP of \(size)") { _ = WebP.encode(empty) }
+    expectPanic("an icon's image of \(size)") { _ = Ico.encode([empty]) }
+    expectPanic("an icon's image of \(size)") { _ = Ico.encodeCursor([empty]) }
+    // And as an animation's frame; a TIFF's may be of other sizes.
+    let frame = AnimationFrame(image: empty, delay: 0)
+    let pixel = AnimationFrame(image: Image(width: 1, height: 1, fill: Rgba8(r: 1, g: 2, b: 3)), delay: 0)
+    expectPanic("a PNG of \(size)") { _ = Png.encodeAnimation(Animation(frames: [frame])) }
+    expectPanic("a WebP of \(size)") { _ = WebP.encodeAnimation(Animation(frames: [frame])) }
+    expectPanic("a TIFF of \(size)") { _ = Tiff.encodeAnimation(Animation(frames: [pixel, frame])) }
+}
+
+// A byte of QOI is a run of 62 pixels at most.
+@test
+fn aQoiOfFewerBytesThanItsPixelsTakeReservesNothing() throws(ImageError) {
+    // A square image, all of its data runs of 62.
+    fn square(_ side: U8[], _ runs: Int) -> U8[] {
+        return joined([[0x71, 0x6F, 0x69, 0x66], side, side, [4, 0], U8[](repeating: 0xFD, count: runs), [0, 0, 0, 0, 0, 0, 0, 1]])
+    }
+
+    let made = bytesMade {
+        for runs in [0, 1, 1000] {
+            expect((try? Qoi.decode(square([0, 0, 0x40, 0], runs)) as Image<Rgba8>) == none)
+        }
+    }
+
+    expect(made < 20_000, "\(made) bytes")
+    expectThrows(ImageError.Truncated) { _ = try Qoi.decode(square([0, 0, 0x40, 0], 0)) as Image<Rgba8> }
+    // 124 by 124 is 248 runs exactly.
+    expect((try Qoi.decode(square([0, 0, 0, 124], 248)) as Image<L8>) == Image(width: 124, height: 124, fill: L8(value: 0)))
+    expectThrows(ImageError.Truncated) { _ = try Qoi.decode(square([0, 0, 0, 124], 247)) as Image<L8> }
+    expectThrows(ImageError.Truncated) { _ = try Qoi.decode(square([0x7F, 0xFF, 0xFF, 0xFF], 0), limits: .unlimited) as Image<L8> }
 }

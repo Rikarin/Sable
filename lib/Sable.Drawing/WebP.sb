@@ -38,9 +38,8 @@ public struct WebP {
         let header = try WebPHeader.read(bytes)
         try limits.check(width: header.width, height: header.height, bytesPerPixel: MemoryLayout<P>.stride + 8)
         var frames: AnimationFrame<P>[] = []
-        try header.composite(bytes, limits, &frames, firstOnly: true)
-        let image = frames[0].image
-        return applyOrientation ? image.oriented(header.orientation) : image
+        try header.composite(bytes, limits, &frames, firstOnly: true, applyOrientation ? header.orientation : .Normal)
+        return frames[0].image
     }
 
     /// Every frame of an animation, each the canvas as it is shown, with its
@@ -71,16 +70,25 @@ public struct WebP {
     /// pixel exactly; else lossy (VP8) of the quality, 0 to 100 as libwebp's
     /// (`cwebp -q`), its alpha, where any pixel is not opaque, in an ALPH
     /// chunk, compressed losslessly. A simple file, or an extended one
-    /// where there is alpha with VP8 or an ICC profile to keep.
+    /// where there is alpha with VP8, or an orientation or an ICC profile to
+    /// keep.
+    ///
+    /// `orientation` says how the pixels are to be turned to be shown, and
+    /// `iccProfile` is the profile their colors are in, as `ImageInfo.read`
+    /// gives both of a file: neither changes a pixel.
     ///
     /// A lossy image is of one key frame, its macroblocks' modes chosen for
     /// the least distortion and rate together, and smaller for a lower
     /// quality: at 100, of the finest quantizer, it is still lossy. A wholly
     /// transparent pixel, which nobody sees, comes back as some color near
-    /// the visible ones by it; written losslessly it keeps its own. An
-    /// image VP8 cannot hold, 16384 wide or high, or too large for its
-    /// modes to fit VP8's first partition (of more than about 14000 by
-    /// 14000), is written losslessly.
+    /// the visible ones by it; written losslessly it keeps its own.
+    ///
+    /// VP8 has 512 KiB for the modes of a whole image. Where those of a
+    /// large one's detail take more, from about 20 megapixels on, its lower
+    /// part is predicted in larger blocks, a little further from the image
+    /// at the quality. One VP8 cannot hold, 16384 wide or high, or too large
+    /// for even those modes to fit (of more than about 14000 by 14000), is
+    /// written losslessly.
     ///
     /// ```sable
     /// let img = Image<Rgba8>(width: 48, height: 32) { x, y in Rgba8(r: U8(x * 5), g: U8(y * 8), b: 100, a: x < 4 ? 0 : 255) }
@@ -92,53 +100,64 @@ public struct WebP {
     /// let r = Int(read[40, 20].r)
     /// assert(r >= 194 && r <= 206)
     /// ```
-    public static fn encode<P: Pixel>(_ image: Image<P>, quality: Int? = none, iccProfile: U8[:] = []) -> U8[] {
+    public static fn encode<P: Pixel>(_ image: Image<P>, quality: Int? = none, orientation: ImageOrientation = .Normal, iccProfile: U8[:] = []) -> U8[] {
         precondition(image.width >= 1 && image.height >= 1 && image.width <= 16384 && image.height <= 16384, "a WebP of \(image.width) by \(image.height)")
         var argb = webpArgb(image, image.bounds)
         if let q = quality {
             if let frame = vp8Encode(argb, image.width, image.height, q) {
-                return lossy(frame, argb, image.width, image.height, iccProfile)
+                return lossy(frame, argb, image.width, image.height, orientation, iccProfile)
             }
         }
 
-        var alpha = false
-        if !iccProfile.isEmpty {
-            for p in argb {
-                alpha = alpha || p >> 24 != 255
-            }
-        }
-
+        let extended = orientation != .Normal || !iccProfile.isEmpty
+        let alpha = extended && webpHasAlpha(argb)
         let stream = vp8lEncode(&argb, image.width, image.height)
         var output = ByteBuffer(endian: .Little)
         output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
-        if !iccProfile.isEmpty {
-            writeVp8x(&output, image.width, image.height, (alpha ? 0x10 : 0) | 0x20)
-            writeRiffChunk(&output, [0x49, 0x43, 0x43, 0x50], iccProfile)
+        if extended {
+            writeExtension(&output, image.width, image.height, alpha, orientation, iccProfile)
         }
 
         writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x4C], stream)
+        writeExif(&output, orientation)
         return finishRiff(&output)
     }
 
-    /// A VP8 frame in a file: simple where it is opaque and of no profile,
-    /// else extended, with its ICC profile and its alpha (ALPH), the alpha
-    /// as VP8L's green, without VP8L's header, and not filtered.
-    static fn lossy(_ frame: U8[:], _ argb: U32[:], _ width: Int, _ height: Int, _ iccProfile: U8[:]) -> U8[] {
-        var alpha = false
-        for p in argb {
-            alpha = alpha || p >> 24 != 255
-        }
-
-        var output = ByteBuffer(endian: .Little)
-        output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
-        if alpha || !iccProfile.isEmpty {
-            writeVp8x(&output, width, height, (alpha ? 0x10 : 0) | (iccProfile.isEmpty ? 0 : 0x20))
-        }
-
+    /// An extended file's VP8X chunk, and its ICCP where it has a profile.
+    static fn writeExtension(_ output: inout ByteBuffer, _ width: Int, _ height: Int, _ alpha: Bool, _ orientation: ImageOrientation, _ iccProfile: U8[:]) {
+        writeVp8x(&output, width, height, (alpha ? 0x10 : 0) | (orientation == .Normal ? 0 : 0x08) | (iccProfile.isEmpty ? 0 : 0x20))
         if !iccProfile.isEmpty {
             writeRiffChunk(&output, [0x49, 0x43, 0x43, 0x50], iccProfile)
         }
+    }
 
+    /// The EXIF chunk, after the image, where the orientation needs one.
+    static fn writeExif(_ output: inout ByteBuffer, _ orientation: ImageOrientation) {
+        if orientation != .Normal {
+            writeRiffChunk(&output, [0x45, 0x58, 0x49, 0x46], orientation.exifData)
+        }
+    }
+
+    /// A VP8 frame in a file: simple where it is opaque, not turned and of no
+    /// profile, else extended, with its ICC profile, its alpha (ALPH) and its
+    /// orientation (EXIF).
+    static fn lossy(_ frame: U8[:], _ argb: U32[:], _ width: Int, _ height: Int, _ orientation: ImageOrientation, _ iccProfile: U8[:]) -> U8[] {
+        let alpha = webpHasAlpha(argb)
+        var output = ByteBuffer(endian: .Little)
+        output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+        if alpha || orientation != .Normal || !iccProfile.isEmpty {
+            writeExtension(&output, width, height, alpha, orientation, iccProfile)
+        }
+
+        writeLossy(&output, frame, argb, width, height, alpha)
+        writeExif(&output, orientation)
+        return finishRiff(&output)
+    }
+
+    /// The chunks of a lossy image: its alpha (ALPH), if it has any, and its
+    /// VP8 frame. The alpha is VP8L's green, without VP8L's header, and not
+    /// filtered.
+    static fn writeLossy(_ output: inout ByteBuffer, _ frame: U8[:], _ argb: U32[:], _ width: Int, _ height: Int, _ alpha: Bool) {
         if alpha {
             var green = U32[](repeating: 0, count: argb.count)
             for i in 0..<argb.count {
@@ -152,22 +171,36 @@ public struct WebP {
         }
 
         writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x20], frame)
-        return finishRiff(&output)
     }
 
-    /// The animation in lossless WebP: the first frame the whole canvas, each
-    /// later one the rectangle in which it differs from the one before it,
-    /// not blended, its delay to the millisecond, and looped as `loopCount`
-    /// says, to 65535 times.
-    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>) -> U8[] {
-        precondition(!animation.frames.isEmpty, "an animation of no frames")
+    /// The animation in WebP: the first frame the whole canvas, each later one
+    /// the rectangle in which it differs from the one before it, not blended,
+    /// its delay to the millisecond, and looped as `loopCount` says, to 65535
+    /// times. Each frame is lossless where `quality` is none, else lossy of
+    /// it, its alpha kept exactly, as `encode` writes an image; one that VP8
+    /// cannot hold is written losslessly among the others. `iccProfile` is the
+    /// profile the colors of every frame are in.
+    ///
+    /// ```sable
+    /// let frames = (0..<3).map { k in AnimationFrame(image: Image<Rgb8>(width: 32, height: 32) { x, y in Rgb8(r: U8(x * 5), g: U8(y * 5), b: U8(k * 60)) }, delay: 0.1) }.toArray()
+    /// let animation = Animation(frames: frames, loopCount: 3)
+    /// let small = WebP.encodeAnimation(animation, quality: 50)
+    /// let read = try! WebP.decodeAnimation(small) as Animation<Rgb8>
+    /// assert(read.frames.count == 3 && read.loopCount == 3 && read.frames[2].delay == 0.1)
+    /// ```
+    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, quality: Int? = none, iccProfile: U8[:] = []) -> U8[] {
+        animation.checkForWriting()
         let width = animation.frames[0].image.width
         let height = animation.frames[0].image.height
         precondition(width >= 1 && height >= 1 && width <= 16384 && height <= 16384, "a WebP of \(width) by \(height)")
         var output = ByteBuffer(endian: .Little)
         output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
-        writeVp8x(&output, width, height, 0x10 | 0x02)
-        let loops = animation.loopCount > 65535 ? 65535 : (animation.loopCount < 0 ? 0 : animation.loopCount)
+        writeVp8x(&output, width, height, 0x10 | 0x02 | (iccProfile.isEmpty ? 0 : 0x20))
+        if !iccProfile.isEmpty {
+            writeRiffChunk(&output, [0x49, 0x43, 0x43, 0x50], iccProfile)
+        }
+
+        let loops = animation.loopCount.min(65535)
         writeRiffChunk(&output, [0x41, 0x4E, 0x49, 0x4D], [0, 0, 0, 0, U8(loops & 0xFF), U8(loops >> 8)])
         var before = animation.frames[0].image.unpremultiplied()
         for (index, frame) in animation.frames.enumerated() {
@@ -183,38 +216,47 @@ public struct WebP {
 
             before = image
             var argb = webpArgb(image, spot)
-            let stream = vp8lEncode(&argb, spot.width, spot.height)
-            let ms = (frame.delay * 1000).rounded()
-            let duration = ms < 0 ? 0 : (ms > 16777215 ? 16777215 : Int(ms))
-            var body: U8[] = []
-            appendU24(&body, spot.x / 2)
-            appendU24(&body, spot.y / 2)
-            appendU24(&body, spot.width - 1)
-            appendU24(&body, spot.height - 1)
-            appendU24(&body, duration)
+            let duration = Int((frame.delay * 1000).rounded().minimum(16777215))
+            output.write(bytes: [0x41, 0x4E, 0x4D, 0x46])
+            let sizeAt = output.count
+            output.writeU32(0)
+            var place: U8[] = []
+            appendU24(&place, spot.x / 2)
+            appendU24(&place, spot.y / 2)
+            appendU24(&place, spot.width - 1)
+            appendU24(&place, spot.height - 1)
+            appendU24(&place, duration)
             // Not blended, and not disposed of: left as it is, and the next
             // put in the place of what is there.
-            body.append(0x02)
-            body.append(contentsOf: [0x56, 0x50, 0x38, 0x4C])
-            appendU32(&body, stream.count)
-            body.append(contentsOf: stream)
-            if stream.count % 2 == 1 {
-                body.append(0)
+            place.append(0x02)
+            output.write(bytes: place)
+            if let q = quality, let lossy = vp8Encode(argb, spot.width, spot.height, q) {
+                writeLossy(&output, lossy, argb, spot.width, spot.height, webpHasAlpha(argb))
+            } else {
+                writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x4C], vp8lEncode(&argb, spot.width, spot.height))
             }
 
-            writeRiffChunk(&output, [0x41, 0x4E, 0x4D, 0x46], body)
+            // Of whole chunks, so even.
+            output.writeU32(U32(output.count - sizeAt - 4), at: sizeAt)
         }
 
         return finishRiff(&output)
     }
 }
 
-fn appendU24(_ bytes: inout U8[], _ v: Int) {
-    bytes.append(contentsOf: [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF)])
+/// Whether any of the ARGB words is not opaque.
+fn webpHasAlpha(_ argb: U32[:]) -> Bool {
+    for p in argb {
+        if p >> 24 != 255 {
+            return true
+        }
+    }
+
+    return false
 }
 
-fn appendU32(_ bytes: inout U8[], _ v: Int) {
-    bytes.append(contentsOf: [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF), U8(v >> 24 & 0xFF)])
+fn appendU24(_ bytes: inout U8[], _ v: Int) {
+    bytes.append(contentsOf: [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF)])
 }
 
 fn writeVp8x<W: BufferWriter>(_ output: inout W, _ width: Int, _ height: Int, _ flags: Int) {
@@ -468,14 +510,14 @@ struct WebPHeader {
         throw .Corrupt("a frame without an image")
     }
 
-    /// The frames, each the canvas as it is shown: only the first, if
-    /// asked. As `WebPAnimDecoder` does: a key frame (the first, one that
+    /// The frames, each the canvas as it is shown, turned as the orientation
+    /// says: only the first, if asked. As `WebPAnimDecoder` does: a key frame (the first, one that
     /// covers the canvas and is opaque or not blended, or one after a frame
     /// cleared that covered it or was a key frame) is put on a cleared
     /// canvas; another's pixels are blended only where they are not opaque,
     /// and not where the frame before was cleared, as there is nothing
     /// under them.
-    fn composite<P: Pixel>(_ bytes: U8[:], _ limits: ImageLimits, _ frames: inout AnimationFrame<P>[], firstOnly: Bool) throws(ImageError) {
+    fn composite<P: Pixel>(_ bytes: U8[:], _ limits: ImageLimits, _ frames: inout AnimationFrame<P>[], firstOnly: Bool, _ orientation: ImageOrientation = .Normal) throws(ImageError) {
         // A still image is its frame; only an animation needs a canvas.
         var canvas = U32[](repeating: 0, count: animated ? width * height : 0)
         var previous = WebPFrame()
@@ -484,7 +526,7 @@ struct WebPHeader {
             // A lossless image's ALPH is not its alpha.
             let argb = frame.lossless ? try vp8lDecode(bytes[frame.start..<frame.end], limits) : try vp8Decode(bytes[frame.start..<frame.end], bytes[frame.alphaStart..<frame.alphaEnd], hasAlpha: frame.alpha, limits)
             if !animated {
-                let image: Image<P> = argbImage(argb, width, height)
+                let image: Image<P> = argbImage(argb, width, height, orientation)
                 frames.append(AnimationFrame(image: image, delay: 0))
                 return
             }
@@ -515,7 +557,7 @@ struct WebPHeader {
                 }
             }
 
-            let image: Image<P> = argbImage(canvas, width, height)
+            let image: Image<P> = argbImage(canvas, width, height, orientation)
             frames.append(AnimationFrame(image: image, delay: F64(frame.duration) / 1000))
             if firstOnly {
                 return
@@ -536,17 +578,31 @@ struct WebPHeader {
     }
 }
 
-/// The image of VP8L's ARGB words.
-fn argbImage<P: Pixel>(_ argb: U32[:], _ width: Int, _ height: Int) -> Image<P> {
+/// The image of VP8L's ARGB words, the stored one turned as the orientation
+/// says.
+fn argbImage<P: Pixel>(_ argb: U32[:], _ width: Int, _ height: Int, _ orientation: ImageOrientation) -> Image<P> {
     var pixels = P[](repeating: P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 0)), count: width * height)
     let n = argb.count < pixels.count ? argb.count : pixels.count
-    for i in 0..<n {
-        let p = argb[i]
-        pixels[i] = P(rgba8: Rgba8(r: U8(p >> 16 & 0xFF), g: U8(p >> 8 & 0xFF), b: U8(p & 0xFF), a: U8(p >> 24)))
+    if orientation == .Normal {
+        for i in 0..<n {
+            pixels[i] = argbPixel(argb[i])
+        }
+
+        return Image(width: width, height: height, pixels: pixels)
     }
 
-    return Image(width: width, height: height, pixels: pixels)
+    let places = orientation.places(width: width, height: height)
+    for i in 0..<n {
+        pixels[places.first + i % width * places.right + i / width * places.down] = argbPixel(argb[i])
+    }
+
+    let swapped = orientation.swapsSides
+    return Image(width: swapped ? height : width, height: swapped ? width : height, pixels: pixels)
 }
+
+/// The pixel of a VP8L ARGB word.
+@inline(always)
+fn argbPixel<P: Pixel>(_ p: U32) -> P => P(rgba8: Rgba8(r: U8(p >> 16 & 0xFF), g: U8(p >> 8 & 0xFF), b: U8(p & 0xFF), a: U8(p >> 24)))
 
 /// The source over the canvas, of straight alpha, as libwebp's
 /// `WebPAnimDecoder` blends them: its integer approximation, so that it

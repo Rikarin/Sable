@@ -1,26 +1,155 @@
 module Sable.Time
 
-/// The text of a date, a time or a duration as it is written, a byte at a
-/// time, into one buffer: what they are written with but a pattern's own
-/// text, and the 'µ' of a duration, is ASCII.
+/// The text of a date, a time or a duration as it is written. Most are
+/// ASCII and no longer than forty bytes: those are kept in five words, eight
+/// bytes to one, the first the lowest, so that the string made of them at the
+/// end is all that is allocated. One that is longer, or has another character
+/// (a pattern's own text, the 'µ' of a duration), goes on in an array.
 struct DateTimeText {
-    var bytes: U8[] = []
+    var first: U64 = 0
+    var second: U64 = 0
+    var third: U64 = 0
+    var fourth: U64 = 0
+    var fifth: U64 = 0
 
-    /// Room for so many bytes, and for any date and time at the least.
+    /// The word being filled: the bytes past the last whole eight.
+    var filling: U64 = 0
+
+    /// How many bytes there are, until they are in the array.
+    var count: Int = 0
+
+    /// All the bytes, where they are more than the words hold.
+    var bytes: U8[] = []
+    var isLong: Bool = false
+
+    /// The most the words hold.
+    static var most: Int => 40
+
+    /// Room for so many bytes, where that is more than the words hold.
     init(room: Int = 0) {
-        bytes.reserveCapacity(room > 40 ? room : 40)
+        if room > DateTimeText.most {
+            bytes.reserveCapacity(room)
+            isLong = true
+        }
     }
 
+    /// The lowest 'n' bytes of a word of ASCII, one to eight of them, the
+    /// others zero.
+    @inline(always)
+    mutating fn append(_ word: U64, _ n: Int) {
+        if isLong || count &+ n > DateTimeText.most {
+            appendLong(word, n)
+            return
+        }
+
+        let used = count & 7
+        filling = filling | word << (used &* 8)
+        count = count &+ n
+        if used &+ n >= 8 {
+            keep(filling, at: (count &- n) >> 3)
+            // What did not fit: none where the word began with these bytes.
+            let taken = (8 &- used) &* 8
+            filling = used == 0 ? 0 : word >> taken
+        }
+    }
+
+    @inline(always)
+    mutating fn keep(_ word: U64, at place: Int) {
+        match place {
+            case 0 => first = word
+            case 1 => second = word
+            case 2 => third = word
+            case 3 => fourth = word
+            case _ => fifth = word
+        }
+    }
+
+    @inline(never)
+    mutating fn appendLong(_ word: U64, _ n: Int) {
+        spill()
+        for i in 0..<n {
+            bytes.append(.truncating(word >> (i * 8)))
+        }
+    }
+
+    /// Goes on in the array.
+    mutating fn spill() {
+        if isLong {
+            return
+        }
+
+        if (count & 7) != 0 {
+            keep(filling, at: count >> 3)
+        }
+
+        bytes.reserveCapacity(DateTimeText.most * 2)
+        let words = [first, second, third, fourth, fifth]
+        for i in 0..<count {
+            bytes.append(.truncating(words[i / 8] >> (i % 8 * 8)))
+        }
+
+        isLong = true
+    }
+
+    /// A byte, of ASCII or not.
+    @inline(always)
+    mutating fn append(_ byte: U8) {
+        if byte >= 128 {
+            spill()
+            bytes.append(byte)
+            return
+        }
+
+        append(U64(byte), 1)
+    }
+
+    /// An ASCII character.
+    @inline(always)
     mutating fn add(_ c: Char) {
-        bytes.append(.truncating(c.codePoint))
+        append(.truncating(c.codePoint), 1)
     }
 
     mutating fn add(_ text: String) {
-        bytes.append(utf8: text)
+        for byte in text.utf8 {
+            append(byte)
+        }
     }
 
-    /// The number in two digits at least. Inlined, as most of a date's text
-    /// is made of these: a call for each is 3% of a moment's round trip.
+    /// Takes the byte off the end, if it is there.
+    mutating fn removeLast(_ byte: U8) {
+        if isLong {
+            if bytes.last == byte {
+                bytes.removeLast()
+            }
+
+            return
+        }
+
+        if count == 0 {
+            return
+        }
+
+        if (count & 7) == 0 {
+            // The last whole word is filled again.
+            filling = match count >> 3 {
+                case 1 => first
+                case 2 => second
+                case 3 => third
+                case 4 => fourth
+                case _ => fifth
+            }
+        }
+
+        let shift = ((count - 1) & 7) * 8
+        if filling >> shift == U64(byte) {
+            count -= 1
+            filling = filling & ~(0xFF << shift)
+        } else if (count & 7) == 0 {
+            filling = 0
+        }
+    }
+
+    /// The number in two digits at least.
     @inline(always)
     mutating fn addTwo(_ n: Int) {
         if n < 0 || n > 99 {
@@ -28,15 +157,25 @@ struct DateTimeText {
             return
         }
 
-        bytes.append(U8(48 + n / 10))
-        bytes.append(U8(48 + n % 10))
+        append(digitPair(.truncating(n)), 2)
+    }
+
+    /// A field of a date or a time, 0 to 99, in two digits, or in one where
+    /// it has but one and the pattern asks for no more.
+    @inline(always)
+    mutating fn addField(_ n: Int, _ letters: Int) {
+        if letters < 2 && n < 10 {
+            append(U64(n) + 48, 1)
+        } else {
+            append(digitPair(.truncating(n)), 2)
+        }
     }
 
     /// The number in at least so many digits, zeros before it, after its
     /// sign.
     mutating fn addPadded(_ n: Int, _ width: Int) {
         if n < 0 {
-            bytes.append(45)
+            append(45, 1)
         }
 
         addDigits(n.magnitude, width)
@@ -44,45 +183,38 @@ struct DateTimeText {
 
     /// As `addPadded`, of a number with no sign.
     mutating fn addDigits(_ n: UInt, _ width: Int = 1) {
-        var digits = 1
-        var place: UInt = 1
-        while n / place >= 10 {
-            place *= 10
+        if n > 99999999 || width > 8 {
+            // Eight digits at a time.
+            let rest = n / 100000000
+            if rest > 0 || width > 8 {
+                addDigits(rest, width > 9 ? width - 8 : 1)
+            }
+
+            addDigits(n % 100000000, 8)
+            return
+        }
+
+        // From the last digit back, each below those after it in the word.
+        var word: U64 = 0
+        var digits = 0
+        var left = U64(n)
+        while left > 0 || digits < width || digits == 0 {
+            word = word << 8 | 48 &+ left % 10
+            left = left / 10
             digits += 1
         }
 
-        if width > digits {
-            bytes.append(repeating: 48, count: width - digits)
-        }
-
-        var rest = n
-        while place > 0 {
-            bytes.append(U8(48 + rest / place))
-            rest = rest % place
-            place = place / 10
-        }
+        append(word, digits)
     }
 
     /// The number with its point so many places from the end: every decimal
     /// up to the last that is not zero, or as many as asked for.
     mutating fn addDecimal(_ n: UInt, _ places: Int, _ precision: Int? = none) {
-        var unit: UInt = 1
-        for _ in 0..<places {
-            unit *= 10
-        }
-
+        let unit = powerOfTen(places)
         addDigits(n / unit)
-        var rest = n % unit
+        let rest = n % unit
         guard let decimals = precision else {
-            if rest > 0 {
-                bytes.append(46)
-                while rest > 0 {
-                    unit = unit / 10
-                    bytes.append(U8(48 + rest / unit))
-                    rest = rest % unit
-                }
-            }
-
+            addFraction(rest, places)
             return
         }
 
@@ -90,100 +222,99 @@ struct DateTimeText {
             return
         }
 
-        bytes.append(46)
+        append(46, 1)
         let kept = decimals < places ? decimals : places
-        for _ in 0..<kept {
-            unit = unit / 10
-            bytes.append(U8(48 + rest / unit))
-            rest = rest % unit
-        }
-
+        addDigits(rest / powerOfTen(places - kept), kept)
         // Decimals past the nanosecond.
-        bytes.append(repeating: 48, count: decimals - kept)
+        for _ in kept..<decimals {
+            append(48, 1)
+        }
     }
 
     /// A weekday's name or a month's, or its first three letters.
+    @inline(always)
     mutating fn addName(_ name: String, short: Bool) {
         if !short {
-            bytes.append(utf8: name)
+            add(name)
             return
         }
 
         let letters = name.utf8
-        for i in 0..<3 {
-            bytes.append(letters[i])
-        }
+        append(U64(letters[0]) | U64(letters[1]) << 8 | U64(letters[2]) << 16, 3)
     }
 
     /// The year as ISO 8601 writes it: four digits, or with a sign outside 0
     /// to 9999.
+    @inline(always)
     mutating fn addYear(_ year: Int) {
         if year < 0 || year > 9999 {
             if year > 9999 {
-                bytes.append(43)
+                append(43, 1)
             }
 
             addPadded(year, 4)
             return
         }
 
-        addTwo(year / 100)
-        addTwo(year % 100)
+        let n: U64 = .truncating(year)
+        append(digitPair(n / 100) | digitPair(n % 100) << 16, 4)
     }
 
     /// "2026-11-17".
+    @inline(always)
     mutating fn addDate(_ date: Date) {
         addYear(date.y)
-        bytes.append(45)
-        addTwo(date.m)
-        bytes.append(45)
-        addTwo(date.d)
+        append(digitPair(.truncating(date.m)) << 8 | digitPair(.truncating(date.d)) << 32 | 0x2D00002D, 6)
     }
 
     /// "09:05:03".
+    @inline(always)
     mutating fn addTime(_ secondOfDay: Int) {
-        addTwo(secondOfDay / 3600)
-        bytes.append(58)
-        addTwo(secondOfDay / 60 % 60)
-        bytes.append(58)
-        addTwo(secondOfDay % 60)
+        let second: U64 = .truncating(secondOfDay)
+        append(digitPair(second / 3600) | digitPair(second / 60 % 60) << 24 | digitPair(second % 60) << 48 | 0x3A00003A0000, 8)
     }
 
     /// "2026-11-17T09:05:03.25", as ISO 8601 has it.
     mutating fn addLocal(_ local: LocalDateTime) {
         addDate(local.date)
-        bytes.append(84)
+        append(84, 1)
         addTime(local.time.secondOfDay)
         addFraction(local.nanosecond)
     }
 
     /// A point and the digits of a fraction of a second, its zeros after the
     /// last other digit left off; nothing for none.
+    @inline(always)
     mutating fn addFraction(_ nanosecond: Int) {
-        if nanosecond == 0 {
+        if nanosecond != 0 {
+            addFraction(.truncating(nanosecond), 9)
+        }
+    }
+
+    /// The same of a fraction of so many places.
+    mutating fn addFraction(_ fraction: UInt, _ places: Int) {
+        if fraction == 0 {
             return
         }
 
-        bytes.append(46)
-        var rest = nanosecond
-        var place = 100000000
-        while rest > 0 {
-            bytes.append(U8(48 + rest / place))
-            rest = rest % place
-            place = place / 10
+        var digits = fraction
+        var wide = places
+        while digits % 10 == 0 {
+            digits = digits / 10
+            wide -= 1
         }
+
+        append(46, 1)
+        addDigits(digits, wide)
     }
 
     /// "+05:30", and its seconds where there are any.
     mutating fn addOffset(_ offset: UtcOffset) {
-        let magnitude = offset.totalSeconds < 0 ? -offset.totalSeconds : offset.totalSeconds
-        add(offset.totalSeconds < 0 ? '-' : '+')
-        addTwo(magnitude / 3600)
-        bytes.append(58)
-        addTwo(magnitude / 60 % 60)
+        let magnitude: U64 = .truncating(offset.totalSeconds < 0 ? -offset.totalSeconds : offset.totalSeconds)
+        let sign: U64 = offset.totalSeconds < 0 ? 45 : 43
+        append(sign | digitPair(magnitude / 3600) << 8 | digitPair(magnitude / 60 % 60) << 32 | 0x3A000000, 6)
         if magnitude % 60 != 0 {
-            bytes.append(58)
-            addTwo(magnitude % 60)
+            append(58 | digitPair(magnitude % 60) << 8, 3)
         }
     }
 
@@ -193,14 +324,47 @@ struct DateTimeText {
         add(offset.totalSeconds < 0 ? '-' : '+')
         addPadded(magnitude / 3600, count == 1 ? 1 : 2)
         if count > 2 {
-            bytes.append(58)
+            append(58, 1)
             addTwo(magnitude / 60 % 60)
         }
     }
 
     fn toString() -> String {
         unsafe {
-            return Runtime.stringFromValidUtf8(bytes)
+            if isLong {
+                return Runtime.stringFromValidUtf8(bytes)
+            }
+
+            if count == 0 {
+                return ""
+            }
+
+            // The word being filled is at its place, which is still zero.
+            let place = count >> 3
+            return Runtime.stringFromAscii(
+                place == 0 ? filling : first,
+                place == 1 ? filling : second,
+                place == 2 ? filling : third,
+                place == 3 ? filling : fourth,
+                place == 4 ? filling : fifth,
+                count: count,
+            )
         }
     }
+}
+
+/// A number below 100 in two digits, the first the lower byte.
+@inline(always)
+fn digitPair(_ n: U64) -> U64 {
+    return n / 10 | (n % 10) << 8 | 0x3030
+}
+
+/// Ten to the power, which is 9 at most.
+fn powerOfTen(_ power: Int) -> UInt {
+    var value: UInt = 1
+    for _ in 0..<power {
+        value *= 10
+    }
+
+    return value
 }

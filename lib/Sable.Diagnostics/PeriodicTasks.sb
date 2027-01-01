@@ -1,0 +1,71 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+import Sable.Time
+
+/// What an object does every so often until it is shut down, on tasks of
+/// their own: a metric reader's exports, a span processor's, an exporter's.
+@immutable
+package final class PeriodicTasks {
+    // The tasks that have not ended, by the numbers they were given, and how
+    // many were begun; none once 'end' was called.
+    let running: Mutex<(tasks: [Int: Task<Void>], begun: Int)?> = Mutex((tasks: [:], begun: 0))
+
+    package init() { }
+
+    /// The work done every so often on the clock, by a task of its own, until
+    /// the task is canceled, 'end' called or the program ends, which it does not
+    /// keep it from; and once more then, at once, the work told that it is the
+    /// last. An interval under a millisecond is taken as one. Once 'end' was
+    /// called, a task that does nothing.
+    package fn start<C: Clock>(every interval: Duration, clock: C, _ work: @escaping @Sendable (Bool) -> Void) -> Task<Void> {
+        // So that an interval of nothing, or backwards, does not keep a
+        // processor busy and flood what is exported to.
+        let least = Duration.milliseconds(1)
+        let pause = interval < least ? least : interval
+        // Added under the lock that the task's end takes: it is there before
+        // it is taken out.
+        return running.withLock { running in
+            guard let id = running?.begun else {
+                return Task.detached { }
+            }
+
+            let task = Task.detached {
+                // What ends it is looked for between a sleep and the work after
+                // it, and so has the work done after it: one that comes amid the
+                // work has the next sleep end at once.
+                var isLast = false
+                while !isLast {
+                    try? await ProgramEnd.waiting { () throws(CancellationError) in try await clock.sleep(for: pause) }
+                    isLast = Task.isCanceled
+                    work(isLast)
+                }
+
+                self.running.withLock { running in
+                    _ = running?.tasks.remove(id)
+                }
+            }
+
+            running?.begun = id + 1
+            running?.tasks[id] = task
+            return task
+        }
+    }
+
+    /// Each task canceled, and no more begun: the tasks, which do their work
+    /// once more. Of a second call none.
+    @discardable
+    package fn end() -> Task<Void>[] {
+        let tasks = running.withLock { running in
+            let left = running?.tasks.values.toArray() ?? []
+            running = none
+            return left
+        }
+
+        for task in tasks {
+            task.cancel()
+        }
+
+        return tasks
+    }
+}

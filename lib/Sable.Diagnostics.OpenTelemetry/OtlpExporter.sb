@@ -107,6 +107,10 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     let deltas: MetricDeltas
     let start: Int
 
+    // The tasks that send the log records held every so often: what 'shutdown'
+    // ends.
+    let periodic: PeriodicTasks = PeriodicTasks()
+
     /// An exporter to the collector at the endpoint, sending through the
     /// pipeline (a connection of its own unless given one: a test gives a
     /// `FakeHttpHandler`), each request within the timeout, at most
@@ -373,8 +377,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     /// The log records `write` holds sent every so often, on a task of its
     /// own, until the task is canceled, the exporter shut down or the
-    /// program ends, which it does not keep it from; and once more then. An
-    /// interval under a millisecond is taken as one.
+    /// program ends, which it does not keep it from; and once more then, at
+    /// once. An interval under a millisecond is taken as one.
     ///
     /// ```sable
     /// let collector = FakeHttpHandler()
@@ -395,14 +399,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     /// The same, the interval passing on the clock.
     public fn exportPeriodically<C: Clock>(every interval: Duration, clock: C) -> Task<Void> {
-        let least = Duration.milliseconds(1)
-        let pause = interval < least ? least : interval
-        return Task.detached {
-            while !self.queues[2].isClosed && !Task.isCanceled {
-                try? await ProgramEnd.waiting { () throws(CancellationError) in try await clock.sleep(for: pause) }
-                self.flush()
-            }
-        }
+        return periodic.start(every: interval, clock: clock) { _ in self.flush() }
     }
 
     public fn write(_ record: LogRecord) {
@@ -525,6 +522,11 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// assert(!(await exporter.forceFlush()))
     /// ```
     public fn shutdown(timeout: Duration? = Duration.seconds(30)) async {
+        // Waited for, so that what one of them has taken to send is queued.
+        for task in periodic.end() {
+            await task.value
+        }
+
         flush()
         close()
         if let limit = timeout {

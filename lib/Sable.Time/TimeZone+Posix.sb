@@ -86,36 +86,39 @@ struct PosixRule {
         }
     }
 
-    /// The first change after seconds since the epoch.
+    /// The daylight saving time that begins in the year: its first second and
+    /// the one after its last, in seconds since the epoch. South of the
+    /// equator it ends the year after.
+    fn period(from year: Int, _ daylight: LocalTimeType) -> (Int, Int) {
+        let begins = startOf(year)
+        let ends = endOf(year, daylight)
+        return (begins, begins < ends ? ends : endOf(year + 1, daylight))
+    }
+
+    /// The first change after seconds since the epoch. Where one daylight
+    /// saving time begins as the one before it ends, or sooner, the clocks
+    /// do not change: RFC 8536 (§3.3.1) writes one that is kept all year so.
     fn nextChange(after moment: Int) -> ZoneChange? {
-        if let daylight = self.daylight {
-            let seconds = nearSecond(moment)
-            let year = civilFromDays(floorDivide(seconds, 86400)).y
-            var found = false
-            var bestAt = 0
-            var bestType = standard
-            var y = year - 1
-            while y <= year + 1 {
-                let begins = startOf(y)
-                let ends = endOf(y, daylight)
-                if begins > seconds && (!found || begins < bestAt) {
-                    found = true
-                    bestAt = begins
-                    bestType = daylight
+        guard let daylight = self.daylight else {
+            return none
+        }
+
+        let seconds = nearSecond(moment)
+        let year = civilFromDays(floorDivide(seconds, 86400)).y
+        var y = year - 1
+        while y <= year + mostYearsBetweenChanges {
+            let (begins, ends) = period(from: y, daylight)
+            if begins < ends {
+                if begins > seconds && period(from: y - 1, daylight).1 < begins {
+                    return change(begins, moment - seconds, daylight)
                 }
 
-                if ends > seconds && (!found || ends < bestAt) {
-                    found = true
-                    bestAt = ends
-                    bestType = standard
+                if ends > seconds && ends < startOf(y + 1) {
+                    return change(ends, moment - seconds, standard)
                 }
-
-                y += 1
             }
 
-            // None where it is one no Int counts.
-            let (at, isPast) = bestAt.overflowingAdd(moment - seconds)
-            return found && !isPast ? ZoneChange { at: at, type: bestType } : none
+            y += 1
         }
 
         return none
@@ -123,39 +126,42 @@ struct PosixRule {
 
     /// The last change at or before seconds since the epoch.
     fn previousChange(at moment: Int) -> ZoneChange? {
-        if let daylight = self.daylight {
-            let seconds = nearSecond(moment)
-            let year = civilFromDays(floorDivide(seconds, 86400)).y
-            var found = false
-            var bestAt = 0
-            var bestType = standard
-            var y = year - 1
-            while y <= year + 1 {
-                let begins = startOf(y)
-                let ends = endOf(y, daylight)
-                if begins <= seconds && (!found || begins > bestAt) {
-                    found = true
-                    bestAt = begins
-                    bestType = daylight
+        guard let daylight = self.daylight else {
+            return none
+        }
+
+        let seconds = nearSecond(moment)
+        let year = civilFromDays(floorDivide(seconds, 86400)).y
+        var y = year + 1
+        while y >= year - mostYearsBetweenChanges {
+            let (begins, ends) = period(from: y, daylight)
+            if begins < ends {
+                if ends <= seconds && ends < startOf(y + 1) {
+                    return change(ends, moment - seconds, standard)
                 }
 
-                if ends <= seconds && (!found || ends > bestAt) {
-                    found = true
-                    bestAt = ends
-                    bestType = standard
+                if begins <= seconds && period(from: y - 1, daylight).1 < begins {
+                    return change(begins, moment - seconds, daylight)
                 }
-
-                y += 1
             }
 
-            // None where it is one no Int counts.
-            let (at, isPast) = bestAt.overflowingAdd(moment - seconds)
-            return found && !isPast ? ZoneChange { at: at, type: bestType } : none
+            y -= 1
         }
 
         return none
     }
+
+    /// The change, so many seconds on from where it was looked for; none
+    /// where that is one no Int counts.
+    fn change(_ at: Int, _ on: Int, _ type: LocalTimeType) -> ZoneChange? {
+        let (there, isPast) = at.overflowingAdd(on)
+        return isPast ? none : ZoneChange { at: there, type: type }
+    }
 }
+
+/// The years from one change of a rule's to the next are two at most, but for
+/// a rule whose daylight saving time is all year in those of 365 days alone.
+const mostYearsBetweenChanges: Int = 9
 
 /// A day of the year in a POSIX rule: `Jn`, the nth day counting 1 to 365
 /// with no 29th of February; `n`, counting 0 to 365 with it; `Mm.w.d`, the

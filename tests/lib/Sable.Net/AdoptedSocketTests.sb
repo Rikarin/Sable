@@ -428,11 +428,23 @@ fn work(for server: UnixStream) async throws {
     }
 }
 
+/// What `call` gives. An error it throws is told with the name of the call:
+/// of a test that fails once in hundreds of runs the log is all there is
+/// (#6738).
+fn named<T>(_ name: String, _ call: async () throws -> T) async throws -> T {
+    do {
+        return try await call()
+    } catch {
+        recordFailure("\(name) threw \(error)")
+        throw error
+    }
+}
+
 /// The worker is this program run again, which tells itself by the variable.
 @test(skip(if: handsNoneDown || Runtime.executablePath().isEmpty, "no socket is handed down here, or no program to run again"), timeout: .seconds(60))
 fn aWorkerProcessAnswersTheClientsTheServerAccepts() async throws {
     if let path = Environment.variable("SABLE_TEST_WORKER") {
-        try await work(for: try await UnixStream.connect(path))
+        try await named("the worker") { try await work(for: try await UnixStream.connect(path)) }
         return
     }
 
@@ -449,26 +461,40 @@ fn aWorkerProcessAnswersTheClientsTheServerAccepts() async throws {
     let id = try worker.peerCredentials().processId
     expect(id != none && id != Process.id())
     let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let closing = Atomic(false)
     let serving = Task.spawn {
         do {
             try await serve(listener, by: worker)
         } catch {
-            // The listener closed, below.
+            // The listener is closed below, which ends this; nothing else is to.
+            expect(closing.load(), "the server threw \(error)")
         }
     }
 
-    for count in 1...3 {
-        let client = try await TcpStream.connect(listener.localAddress)
-        try await client.write(U8[](repeating: 7, count: count))
-        client.finishWriting()
-        // To its end: no one but the worker has it open.
-        assertEqual(String.fromUtf8Lossy(try await client.readToEnd()), "\(id ?? 0) read \(count) bytes")
+    var failed: (any Error)? = none
+    do {
+        for count in 1...3 {
+            let client = try await named("client \(count)'s connect") { try await TcpStream.connect(listener.localAddress) }
+            try await named("client \(count)'s write") { try await client.write(U8[](repeating: 7, count: count)) }
+            client.finishWriting()
+            // To its end: no one but the worker has it open.
+            let answer = try await named("client \(count)'s read") { try await client.readToEnd() }
+            assertEqual(String.fromUtf8Lossy(answer), "\(id ?? 0) read \(count) bytes")
+        }
+    } catch {
+        // Once the server and the worker have said theirs.
+        failed = error
     }
 
+    closing.store(true)
     listener.close()
     await serving.value
     worker.close()
     let done = await running.value
-    expect(done.status.success, "\(done.output)\(done.errors)")
+    let worked = done.status.success
+    expect(worked, "the worker: \(done.output)\(done.errors)")
     try File.remove(path)
+    if let error = failed {
+        throw error
+    }
 }

@@ -1,0 +1,47 @@
+module Sable.Crypto
+
+/// What an `HpkeSender` encrypts to a public key, opened with the private
+/// one (RFC 9180). The messages are opened in the order they were sealed in.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// var sender = try! HpkeSender(to: key.publicKey, info: [1])
+/// let sealed = try! sender.seal([1, 2, 3])
+/// var recipient = try! HpkeRecipient(key: key, encapsulatedKey: sender.encapsulatedKey, info: [1])
+/// assert(try! recipient.open(sealed) == [1, 2, 3])
+/// ```
+public struct HpkeRecipient: Sendable {
+    var context: HpkeContext
+
+    /// A recipient of what was sent with the encapsulated key to this key's
+    /// public one: the info, the cipher, the hash and the pre-shared key are
+    /// the sender's, and where one is not, no message opens. An encapsulated
+    /// key that is none, or a key of an algorithm HPKE has not, is an
+    /// `InvalidKey` error.
+    public init(key: PrivateKey, encapsulatedKey: U8[:], info: U8[:], cipher: HpkeCipher = .Aes256Gcm, hash: HashAlgorithm? = none, preSharedKey: HpkePreSharedKey? = none) throws(CryptoError) {
+        let own = key.publicKey
+        let kem = try HpkeKem(own)
+        let secret = try kem.secret(key, try kem.publicKey(encapsulatedKey), encapsulated: encapsulatedKey, recipient: HpkeKem.bytes(own))
+        context = try HpkeContext(secret, kem, hash, cipher, info: info, preSharedKey)
+    }
+
+    /// A recipient whose key is one of X-Wing. An encapsulated key that was
+    /// not made for it is found out by the first message, and not here.
+    public init(key: XWingPrivateKey, encapsulatedKey: U8[:], info: U8[:], cipher: HpkeCipher = .Aes256Gcm, hash: HashAlgorithm? = none, preSharedKey: HpkePreSharedKey? = none) throws(CryptoError) {
+        context = try HpkeContext(try key.decapsulate(encapsulatedKey), .xWing, hash, cipher, info: info, preSharedKey)
+    }
+
+    /// The next message's plaintext. One that was changed, or sealed with
+    /// other associated data, and one opened again or before its turn, is an
+    /// `AuthenticationFailed` error; the message whose turn it is can be
+    /// opened after it.
+    public mutating fn open(_ ciphertext: U8[:], associatedData: U8[:] = []) throws(CryptoError) -> U8[] {
+        return try context.open(ciphertext, associatedData)
+    }
+
+    /// The secret that the sender's `exportSecret` of the same context and
+    /// length gives.
+    public fn exportSecret(context use: U8[:], byteCount: Int) throws(CryptoError) -> SymmetricKey {
+        return try context.exportSecret(use, byteCount)
+    }
+}

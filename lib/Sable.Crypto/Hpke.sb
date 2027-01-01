@@ -1,0 +1,256 @@
+module Sable.Crypto
+
+import Sable.Text
+
+// Hybrid public key encryption (RFC 9180), in its base mode and its mode of
+// a pre-shared key: what HpkeSender and HpkeRecipient have in common. A key
+// encapsulation tells a secret to the recipient's key's holder; HKDF makes of
+// it the AEAD's key, the nonce the messages' numbers are added to, and a
+// secret others are exported from.
+
+/// The cipher of an HPKE exchange's messages.
+///
+/// ```sable
+/// assert(HpkeCipher.Aes256Gcm.keyByteCount == 32 && HpkeCipher.Aes128Gcm.keyByteCount == 16)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum HpkeCipher: Sendable {
+    /// AES-128-GCM.
+    Aes128Gcm
+
+    /// AES-256-GCM.
+    Aes256Gcm
+
+    /// ChaCha20-Poly1305.
+    ChaCha20Poly1305
+
+    /// How many bytes its key has, which HPKE makes.
+    public var keyByteCount: Int => self == .Aes128Gcm ? 16 : 32
+
+    /// Its number in HPKE's registry.
+    var code: Int => match self {
+        case .Aes128Gcm        => 1
+        case .Aes256Gcm        => 2
+        case .ChaCha20Poly1305 => 3
+    }
+}
+
+/// A key that both ends of an HPKE exchange have beforehand, and the name
+/// they know it by: who has it not can neither open nor make the messages,
+/// though the recipient's private key were known.
+///
+/// ```sable
+/// let shared = try! HpkePreSharedKey(.random(byteCount: 32), id: [1, 2, 3])
+/// let key = X25519PrivateKey.generate().anyKey
+/// var sender = try! HpkeSender(to: key.publicKey, info: [], preSharedKey: shared)
+/// let sealed = try! sender.seal([4, 5, 6])
+/// var recipient = try! HpkeRecipient(key: key, encapsulatedKey: sender.encapsulatedKey, info: [], preSharedKey: shared)
+/// assert(try! recipient.open(sealed) == [4, 5, 6])
+/// ```
+public struct HpkePreSharedKey: Sendable {
+    let key: SymmetricKey
+
+    /// The name.
+    public let id: U8[]
+
+    /// A key of 32 bytes or more, as hard to guess as as many random ones,
+    /// and its name; a shorter key, or no name, is an `InvalidParameter`
+    /// error.
+    public init(_ key: SymmetricKey, id: U8[:]) throws(CryptoError) {
+        if key.byteCount < 32 {
+            throw .InvalidParameter(reason: "HPKE's pre-shared key has at least 32 bytes, not \(key.byteCount)")
+        }
+
+        if id.isEmpty {
+            throw .InvalidParameter(reason: "HPKE's pre-shared key has a name")
+        }
+
+        self.key = key
+        self.id = id.toArray()
+    }
+}
+
+/// A key encapsulation of HPKE: its number in the registry, and its hash.
+struct HpkeKem {
+    let code: Int
+    let hash: HashAlgorithm
+
+    static let xWing: HpkeKem = HpkeKem(0x647A, .Sha256)
+
+    init(_ code: Int, _ hash: HashAlgorithm) {
+        self.code = code
+        self.hash = hash
+    }
+
+    /// The one of a key's algorithm.
+    init(_ key: PublicKey) throws(CryptoError) {
+        self = match key {
+            case .X25519(_) => HpkeKem(0x0020, .Sha256)
+            case .P256(_)   => HpkeKem(0x0010, .Sha256)
+            case .P384(_)   => HpkeKem(0x0011, .Sha384)
+            case .P521(_)   => HpkeKem(0x0012, .Sha512)
+            default         => throw .InvalidKey(reason: "HPKE encrypts to a key of X25519, P-256, P-384, P-521 or X-Wing")
+        }
+    }
+
+    /// The key as the encapsulation sends it: a point uncompressed.
+    static fn bytes(_ key: PublicKey) -> U8[] => match key {
+        case .X25519(let key) => key.bytes
+        default               => key.point!.1
+    }
+
+    /// The public key of this encapsulation that those bytes are.
+    fn publicKey(_ bytes: U8[:]) throws(CryptoError) -> PublicKey {
+        if code == 0x0020 {
+            return .X25519(try X25519PublicKey(bytes))
+        }
+
+        let curve: NamedCurve = code == 0x0010 ? .P256 : code == 0x0011 ? .P384 : .P521
+        if bytes.count != 2 * curve.byteCount + 1 {
+            throw .InvalidKey(reason: "an encapsulated key of \(bytes.count) bytes for \(curve), not \(2 * curve.byteCount + 1)")
+        }
+
+        return try PublicKey(curve: curve, point: bytes)
+    }
+
+    /// The secret of an agreement, from what the two keys make: DHKEM's
+    /// ExtractAndExpand, with the keys' bytes, the encapsulated one's first.
+    fn secret(_ own: PrivateKey, _ other: PublicKey, encapsulated: U8[:], recipient: U8[:]) throws(CryptoError) -> SymmetricKey {
+        let agreed = try own.sharedSecret(with: other)
+        var suite = "KEM".utf8Bytes()
+        hpkeNumber(&suite, code)
+        let extracted = agreed.withBytes { (bytes) in hpkeExtract(hash, suite, salt: none, "eae_prk", bytes) }
+        var context = encapsulated.toArray()
+        context.append(contentsOf: recipient)
+        return try hpkeExpand(hash, suite, extracted, "shared_secret", context, hash.digestByteCount)
+    }
+}
+
+/// What the messages are sealed with.
+union HpkeAead {
+    Aes(AesGcm)
+    ChaCha(ChaCha20Poly1305)
+}
+
+/// Both ends' state: HPKE's context.
+struct HpkeContext: Sendable {
+    let suite: U8[]
+    let hash: HashAlgorithm
+    let aead: HpkeAead
+    let baseNonce: U8[]
+    let exporter: SymmetricKey
+
+    /// The number of the next message.
+    var number: U64 = 0
+
+    /// HPKE's key schedule: of the encapsulated secret, what the exchange is
+    /// for, and the pre-shared key where there is one.
+    init(_ secret: SymmetricKey, _ kem: HpkeKem, _ asked: HashAlgorithm?, _ cipher: HpkeCipher, info: U8[:], _ shared: HpkePreSharedKey?) throws(CryptoError) {
+        let hash = asked ?? kem.hash
+        let function = match hash {
+            case .Sha256 => 1
+            case .Sha384 => 2
+            case .Sha512 => 3
+            default      => throw .InvalidParameter(reason: "HPKE derives its keys with SHA-256, SHA-384 or SHA-512, not \(hash)")
+        }
+
+        var suite = "HPKE".utf8Bytes()
+        hpkeNumber(&suite, kem.code)
+        hpkeNumber(&suite, function)
+        hpkeNumber(&suite, cipher.code)
+        var context: U8[] = [shared == none ? 0 : 1]
+        context.append(contentsOf: hpkeExtract(hash, suite, salt: none, "psk_id_hash", shared?.id ?? []).bytes())
+        context.append(contentsOf: hpkeExtract(hash, suite, salt: none, "info_hash", info).bytes())
+        let extracted = shared == none
+            ? hpkeExtract(hash, suite, salt: secret, "secret", [])
+            : shared!.key.withBytes { (bytes) in hpkeExtract(hash, suite, salt: secret, "secret", bytes) }
+        let key = try hpkeExpand(hash, suite, extracted, "key", context, cipher.keyByteCount)
+        aead = cipher == .ChaCha20Poly1305 ? .ChaCha(try ChaCha20Poly1305(key: key)) : .Aes(try AesGcm(key: key))
+        baseNonce = try hpkeExpand(hash, suite, extracted, "base_nonce", context, 12).bytes()
+        exporter = try hpkeExpand(hash, suite, extracted, "exp", context, hash.digestByteCount)
+        self.suite = suite
+        self.hash = hash
+    }
+
+    /// The nonce of the next message: its number added, by exclusive or, to
+    /// the end of the first's.
+    fn nonce() throws(CryptoError) -> U8[..12] {
+        if number == .max {
+            throw .LimitExceeded(reason: "an HPKE exchange has no more messages than 2^64 - 1")
+        }
+
+        var nonce: U8[..12] = []
+        var i = 0
+        while i < 12 {
+            let part = i < 4 ? 0 : (number >> ((8 * (11 - i)) unchecked as U64)) unchecked as U8
+            nonce.append(baseNonce[i] ^ part)
+            i += 1
+        }
+
+        return nonce
+    }
+
+    mutating fn seal(_ plaintext: U8[:], _ associatedData: U8[:]) throws(CryptoError) -> U8[] {
+        let nonce = try self.nonce()
+        let count = plaintext.count
+        var sealed = U8[](repeating: 0, count: count + 16)
+        var tag: U8[..16] = []
+        tag.append(repeating: 0, count: 16)
+        match aead {
+            case .Aes(let cipher)    => try cipher.seal(plaintext, into: &sealed[..<count], nonce: nonce, tag: &tag, associatedData: associatedData)
+            case .ChaCha(let cipher) => try cipher.seal(plaintext, into: &sealed[..<count], nonce: nonce, tag: &tag, associatedData: associatedData)
+        }
+
+        sealed[count...].copy(from: tag[0...])
+        number += 1
+        return sealed
+    }
+
+    mutating fn open(_ ciphertext: U8[:], _ associatedData: U8[:]) throws(CryptoError) -> U8[] {
+        let count = ciphertext.count - 16
+        if count < 0 {
+            throw .AuthenticationFailed
+        }
+
+        let nonce = try self.nonce()
+        let plaintext = match aead {
+            case .Aes(let cipher)    => try cipher.open(ciphertext[..<count], nonce: nonce, tag: ciphertext[count...], associatedData: associatedData)
+            case .ChaCha(let cipher) => try cipher.open(ciphertext[..<count], nonce: nonce, tag: ciphertext[count...], associatedData: associatedData)
+        }
+
+        number += 1
+        return plaintext
+    }
+
+    fn exportSecret(_ context: U8[:], _ byteCount: Int) throws(CryptoError) -> SymmetricKey {
+        return try hpkeExpand(hash, suite, exporter, "sec", context, byteCount)
+    }
+}
+
+/// A number of two bytes, most significant first.
+fn hpkeNumber(_ bytes: inout U8[], _ value: Int) {
+    bytes.append((value >> 8) unchecked as U8)
+    bytes.append(value unchecked as U8)
+}
+
+/// HPKE's LabeledExtract: what the bytes are for is before them.
+fn hpkeExtract(_ hash: HashAlgorithm, _ suite: U8[:], salt: SymmetricKey?, _ label: String, _ bytes: U8[:]) -> SymmetricKey {
+    var labeled = secretArray(capacity: 7 + suite.count + label.utf8Count + bytes.count)
+    labeled.append(contentsOf: "HPKE-v1".utf8Slice())
+    labeled.append(contentsOf: suite)
+    labeled.append(contentsOf: label.utf8Slice())
+    labeled.append(contentsOf: bytes)
+    return hash.hkdfExtract(zeroing(labeled) { (labeled) in SymmetricKey(labeled) }, saltKey: salt)
+}
+
+/// HPKE's LabeledExpand: how long the key is and what it is for are before
+/// the info.
+fn hpkeExpand(_ hash: HashAlgorithm, _ suite: U8[:], _ key: SymmetricKey, _ label: String, _ info: U8[:], _ byteCount: Int) throws(CryptoError) -> SymmetricKey {
+    var labeled: U8[] = []
+    hpkeNumber(&labeled, byteCount)
+    labeled.append(contentsOf: "HPKE-v1".utf8Slice())
+    labeled.append(contentsOf: suite)
+    labeled.append(contentsOf: label.utf8Slice())
+    labeled.append(contentsOf: info)
+    return try hash.hkdfExpand(key, info: labeled, byteCount: byteCount)
+}

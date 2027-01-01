@@ -2540,6 +2540,9 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     (RFC 9881) keys as a seed, expanded, or both read,
                     and written as the seed where there is one, SLH-DSA's
                     (RFC 9909) as its bytes; the hybrids' as raw bytes;
+                    HpkeSender and HpkeRecipient (HPKE, RFC 9180, its base
+                    and pre-shared key modes: X25519, P-256, P-384, P-521
+                    and X-Wing, with AES-GCM or ChaCha20-Poly1305);
                     PasswordEncryption (PBES2); SecretStore (the system's
                     store of secrets)
 Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638

@@ -350,8 +350,9 @@ own image that jumps to it (`sable.through.<name>`).
 - **`--deny-reflection`** (`sable build`/`run`/`check`, for a file or a package; or
   `targetSettings: [.target("<triple>", reflection: false)]` in `package.sb`):
   the field descriptors carry no names, and `Mirror`, `TypeInfo` and the `Reflect` questions are refused
-  (S3450). Printing values is not reflection and still works. A type's
-  metadata keeps its name: a trap message has it anyway.
+  (S3450). Printing values is not reflection and still works, and so do
+  `Reflect.kind` and `Type.kind`. A type's metadata keeps its name: a trap
+  message has it anyway.
 
 `Type` (lib/Sable.Core/Type.sb) is a type as a value of the language, the
 existential metatype (SYNTAX.md "Metatypes"): a pointer at the type's
@@ -1314,13 +1315,14 @@ for field in m.fields {
 let x = m.field(named: "x")?.value as? Int   // each part also as itself, in an 'any Any'
 let held: any Any = value
 Mirror(of: held).caseName                    // of what it holds, if that is Reflectable
-
+m.kind == .Union                             // the TypeKind that `Type.kind` gives too
 
 // Requires @reflectable
 let t = TypeInfo.of(Document.self)
 for method in t.methods where method.isPublic {
-    print(method.signature)
+    print(method.signature)                      // a superclass's first, as its fields are
 }
+let above = t.superclass                         // "Page", or none
 
 // Requires @reflectable(callable): its public members, called with boxed arguments
 let doc = try Document.callable("init")!.call("Untitled")
@@ -1391,7 +1393,7 @@ compiler asks for when a `Reflect` member is given an existential
 (`Reflect.heldCaseName` and the others). Its type's name, its kind and its case
 are asked of `Reflectable.mirrorOutline()`, which writes out none of its parts,
 and `Mirror(of:)` takes the one mirror as it is (#3225). Any other value is the existential
-as before: `existential`, `any Any`. Only an existential given directly is
+as before: `.Existential`, `any Any`. Only an existential given directly is
 looked into. Its description is another matter: `print`, a hole, `?` and
 `Reflect.describe` of an existential, alone or a part of a value, write out
 what it holds whatever its type, by the describer of the type its box holds

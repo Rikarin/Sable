@@ -5,11 +5,13 @@ module Sable.Net
 /// options are kept as bytes.
 ///
 /// ```sable
-/// let header = Ipv4Header(ipProtocol: .icmp, source: .v4Loopback, destination: .v4Loopback, payloadLength: 8, timeToLive: 1)
+/// var header = Ipv4Header(ipProtocol: .icmp, source: .v4Loopback, destination: .v4Loopback, payloadLength: 8, timeToLive: 1)
 /// let bytes = header.bytes()
 /// assert(bytes.count == 20 && bytes[0] == 0x45 && bytes[8] == 1 && InternetChecksum.of(bytes) == 0)
 /// let parsed = Ipv4Header.parse(bytes)!
 /// assert(parsed.totalLength == 28 && parsed.source == .v4Loopback)
+/// header.options = [1, 1, 1, 0]
+/// assert(header.totalLength == 32 && header.bytes().count == 24)
 /// ```
 @derive(Equatable, Debug)
 public struct Ipv4Header {
@@ -17,8 +19,12 @@ public struct Ipv4Header {
     /// service.
     public var typeOfService: Int = 0
 
-    /// The datagram's whole length, this header's included.
-    public var totalLength: Int
+    /// How many bytes follow the header. Of one parsed it is what its total
+    /// length leaves, and below zero where that is less than the header's own.
+    public var payloadLength: Int
+
+    /// The datagram's whole length, this header's and its options' included.
+    public var totalLength: Int => headerLength + payloadLength
 
     /// What its fragments share.
     public var identification: Int = 0
@@ -47,23 +53,32 @@ public struct Ipv4Header {
     /// Whom it is for.
     public var destination: IpAddress
 
-    /// Its options, a multiple of four bytes, as they are.
+    /// Its options, a multiple of four bytes and 40 at most, as they are.
     public var options: U8[] = []
 
     /// A header for a payload of the length.
-    public init(ipProtocol: IpProtocol, source: IpAddress, destination: IpAddress, payloadLength: Int, timeToLive: Int = 64) {
+    public init(ipProtocol: IpProtocol, source: IpAddress, destination: IpAddress, payloadLength: Int, timeToLive: Int = 64, options: U8[] = []) {
+        precondition(payloadLength >= 0, "a payload's length is not below zero, and \(payloadLength) is")
         self.ipProtocol = ipProtocol
         self.source = source
         self.destination = destination
-        self.totalLength = 20 + payloadLength
+        self.payloadLength = payloadLength
         self.timeToLive = timeToLive
+        self.options = options
     }
 
     /// How many bytes it is: 20 and its options.
     public var headerLength: Int => 20 + options.count
 
-    /// The header as it is sent, its checksum computed.
+    /// The header as it is sent, its checksum computed. What a header has no
+    /// room for is the caller's mistake: options that are not a multiple of
+    /// four bytes or are more than 40, a total length over 65,535, and an
+    /// address that is not IPv4's.
     public fn bytes() -> U8[] {
+        precondition(options.count % 4 == 0 && options.count <= 40, "an IPv4 header's options are a multiple of four bytes and 40 at most, and not \(options.count)")
+        precondition(totalLength >= 0 && totalLength <= 65535, "an IPv4 datagram is of 65535 bytes at most, and not \(totalLength)")
+        precondition(source.isV4, "an IPv4 header's source is an IPv4 address, and \(source) is not")
+        precondition(destination.isV4, "an IPv4 header's destination is an IPv4 address, and \(destination) is not")
         let words = headerLength / 4
         let flags = (dontFragment ? 0x4000 : 0) | (moreFragments ? 0x2000 : 0) | (fragmentOffset & 0x1FFF)
         var all = [U8(0x40 | (words & 0xF)), U8(typeOfService & 0xFF), U8(totalLength >> 8 & 0xFF), U8(totalLength & 0xFF),
@@ -95,7 +110,7 @@ public struct Ipv4Header {
         var header = Ipv4Header(ipProtocol: IpProtocol(number: Int(bytes[9])), source: source, destination: destination, payloadLength: 0)
         let flags = Int(bytes[6]) << 8 | Int(bytes[7])
         header.typeOfService = Int(bytes[1])
-        header.totalLength = Int(bytes[2]) << 8 | Int(bytes[3])
+        header.payloadLength = (Int(bytes[2]) << 8 | Int(bytes[3])) - length
         header.identification = Int(bytes[4]) << 8 | Int(bytes[5])
         header.dontFragment = (flags & 0x4000) != 0
         header.moreFragments = (flags & 0x2000) != 0

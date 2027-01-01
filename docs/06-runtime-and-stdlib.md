@@ -4083,7 +4083,9 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   in the files a pattern matches, the suppressions of each file, and
   `warningsAsErrors`.
 - **Text.** `SourceText` is a text with its line index (`LinePosition`:
-  line and UTF-16 column from 0, as an editor counts) and, when made by
+  line and UTF-16 column from 0, as an editor counts; its lines end at each of
+  Unicode's line breaks, or, with `lineBreaks: .Editor`, where the Language
+  Server Protocol ends them) and, when made by
   `withChanges`, the edits that made it: `changes(since:)` is what a reparse
   passes `SyntaxReuse`.
 - **A parser's tokens.** `TokenStream` reads a lexer's `LexedToken`s, trivia

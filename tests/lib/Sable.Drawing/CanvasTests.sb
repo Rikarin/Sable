@@ -551,3 +551,67 @@ fn aLayersOpacityIsWithinZeroToOne(_ opacity: F32, _ alpha: U8) {
     filled.fill(all, with: .Solid(.rgba(0, 0, 0, opacity)))
     expect(filled.image[0, 0].a == alpha)
 }
+
+// A pixel that the clip covers by half keeps half of what is drawn on a
+// layer, as of what is drawn on the canvas.
+@test
+fn aLayerGoesThroughAnAntiAliasedClipOnce() {
+    let all = Path2D.rect(RectF(x: 0, y: 0, width: 3, height: 2))
+    let ink = Paint.Solid(.rgba(0.2, 0.4, 0.9, 1))
+    fn drawn(_ background: Color, _ body: (inout Canvas) -> Void) -> Rgba8[] {
+        var canvas = Canvas(width: 3, height: 2, background: background)
+        canvas.clip(.rect(RectF(x: 0.25, y: 0, width: 2.25, height: 1.5)))
+        body(&canvas)
+        return canvas.premultipliedImage.pixels
+    }
+
+    fn fill(_ canvas: inout Canvas, _ mode: BlendMode) {
+        canvas.blendMode = mode
+        canvas.fill(all, with: ink)
+    }
+
+    for background in [Color.transparent, .rgba(0.9, 0.7, 0.3, 1)] {
+        for mode in everyMode {
+            let plain = drawn(background) { fill(&$0, mode) }
+            expect(drawn(background) { c in
+                c.layer(blend: mode) { fill(&$0, .SourceOver) }
+            } == plain, "\(mode)")
+        }
+
+        // Within another, and through a mask of all of it.
+        let plain = drawn(background) { fill(&$0, .SourceOver) }
+        expect(drawn(background) { c in
+            c.layer { a in
+                a.layer { fill(&$0, .SourceOver) }
+            }
+        } == plain)
+
+        let masked = drawn(background) { c in
+            c.pushMask(.Alpha)
+            c.fill(all, with: .Solid(.black))
+            c.beginMaskedContent()
+            fill(&c, .SourceOver)
+            c.popMask()
+        }
+
+        expect(masked == plain)
+    }
+
+    // A clip made on the layer counts beside it, and is gone with it.
+    var canvas = Canvas(width: 2, height: 1)
+    canvas.clip(.rect(RectF(x: 0, y: 0, width: 1.5, height: 1)))
+    canvas.beginLayer()
+    expect(canvas.clip!.values == [255, 255])
+    canvas.clip(.rect(RectF(x: 0, y: 0, width: 2, height: 0.5)))
+    expect(canvas.clip!.values == [128, 128])
+    canvas.fill(all, with: .Solid(.black))
+    canvas.endLayer()
+    expect(canvas.image.pixels.map { Int($0.a) } == [128, 64] && canvas.clip!.values == [255, 128])
+}
+
+@test(arguments: ["", "style='isolation:isolate'", "style='mix-blend-mode:darken'", "opacity='0.999'", "mask='url(#m)'", "filter='url(#f)'"])
+fn aGroupClippedInSvgHasItsClipsCoverageOnce(_ attributes: String) {
+    let text = "<svg xmlns='http://www.w3.org/2000/svg' width='2' height='1'><clipPath id='c'><rect width='1.5' height='1'/></clipPath><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='2' height='1'><rect width='2' height='1' fill='white'/></mask><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='2' height='1'><feOffset/></filter><g clip-path='url(#c)' \(attributes)><rect width='2' height='1'/></g></svg>"
+    let image = (try! SvgDocument.parse(text)).rasterize()
+    expect(Int(image[0, 0].a) >= 254 && (Int(image[1, 0].a) - 128).abs() <= 1, "\(image[0, 0]) \(image[1, 0])")
+}

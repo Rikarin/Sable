@@ -40,7 +40,8 @@ premultiplied, spread padded, repeated or reflected. A clip is the product
 of its paths' exact coverages; a blend mode is W3C Compositing Level 1's
 formula on the premultiplied colors, taken as much of the way from what
 was there as the pixel is covered; a layer is its own image, composited
-with its opacity through the clip there is at its end.
+with its opacity through the clip there is at its end, what is drawn on it
+through the clips made since it began alone.
 
 The SVG of a scene says what the canvas does in SVG 2's terms: a fill or a
 stroke is a <path>, its transform the canvas's at the time; a gradient is a
@@ -831,6 +832,8 @@ def render(scene):
         if rule == "layer":
             saved.append(dict(state))
             layers.append((pixels, data, text, len(saved)))
+            # The layer goes through the clip once, as it ends.
+            state["clip"] = None
             pixels = [[0, 0, 0, 0] for _ in range(w * h)]
             continue
         if rule == "end":
@@ -1099,6 +1102,7 @@ class Svg:
             elif rule == "layer":
                 saved.append(dict(state, clips=list(state["clips"])))
                 layers.append((out, data, mode_of(text), len(saved)))
+                state["clips"] = []
                 out = []
             elif rule == "end":
                 under, opacity, mode, depth = layers.pop()

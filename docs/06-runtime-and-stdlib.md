@@ -4147,7 +4147,8 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   a union `L` it writes `LKind`, a `<Case>Syntax` view for each kind of node
   and a `<Category>Syntax` for each category, with an accessor per slot and a
   `make` that builds the green node, and `LVisitor`, whose `walk` calls each
-  kind's `visit`, and `LRewriter`. `@text("(")` on a kind of token is its one
+  kind's `visit`, `visit(token:)` for each token where it is in the text and
+  `leave` after what is in a node, and `LRewriter`. `@text("(")` on a kind of token is its one
   text (`LKind.text`); `@tokens(open: "OpenParen", op: "Plus|Star")` on a
   node names the kinds a token slot holds, which `make` checks and, for one
   kind with a text, fills in by default; `@body("block")` names the slots

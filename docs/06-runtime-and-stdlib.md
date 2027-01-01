@@ -8865,7 +8865,7 @@ struct Account {
     var accountNumber: Int
     @serialize(key: 3)              // the integer 3 in CBOR and MessagePack, "3" in the others
     var region: Int
-    @serialize(skip)                // never written; its initial value when read
+    @serialize(skip)                // never written, whatever its type; its initial value when read
     var session: String = ""
     @serialize(defaulted)           // its initial value when the key is missing
     var retries: Int = 3

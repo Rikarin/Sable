@@ -7767,7 +7767,9 @@ table is indexed by a secret anywhere.
 - **Verifying** a code (`isValid` of `Hmac` and the KMACs) takes the bytes,
   what was given to `update` so far, or a reader's bytes to its end, where
   the task may suspend; `.NET`'s `...AndReset` is a copy kept of the value.
-- **Passwords.** Argon2id fills its lanes one after another. Verifying reads
+- **Passwords.** Argon2id fills its lanes one after another, and takes a
+  secret kept apart from the hashes (a pepper, `hash(password:secret:)`),
+  which the text does not say; scrypt and PBKDF2 refuse one. Checking reads
   a PHC string strictly — one spelling of each number, the parameters in
   their order, a salt of at least 8 bytes and a hash of at least 16 — and
   refuses one that asks for more memory or work than the caller's limits.

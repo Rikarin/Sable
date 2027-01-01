@@ -275,3 +275,72 @@ fn aDrivesRootIsWatchedItself() async throws {
     expect(changed.isCancellationRequested)
 }
 #endif
+
+// How many more objects there are after the work than before it, run twice:
+// the first time makes what stays.
+fn kept(_ work: () throws -> Void) throws -> Int {
+    try work()
+    let before = MemoryStatistics.current().liveObjects
+    try work()
+    return MemoryStatistics.current().liveObjects - before
+}
+
+// A watch goes with its token (#4875), whether or not anything is written.
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter counts no objects"))
+fn whatNobodyHasTheTokenOfIsWatchedNoMore() throws {
+    let files = InMemoryFileSystem(["a.txt": "1", "b.txt": "1"])
+    let held = try files.watch("a.txt")
+    expect(try kept {
+        for _ in 0..<1000 {
+            _ = try files.watch("*.txt")
+        }
+    } < 100)
+
+    expect(try kept {
+        for _ in 0..<1000 {
+            _ = try files.watch("*.md")
+            try files.write("b.txt", "2")
+        }
+    } < 100)
+
+    expect(!held.isCancellationRequested)
+    try files.write("a.txt", "2")
+    expect(held.isCancellationRequested)
+}
+
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter counts no objects"))
+fn aCompositeWatchedAgainHoldsOneWatchInEachLayer() throws {
+    let (upper, base) = (InMemoryFileSystem(["b.txt": "1"]), InMemoryFileSystem(["a.txt": "1"]))
+    let both = CompositeFileSystem([upper, base])
+    var changed = try both.watch("*.txt")
+    expect(try kept {
+        for _ in 0..<1000 {
+            try upper.write("b.txt", "2")
+            expect(changed.isCancellationRequested)
+            changed = try both.watch("*.txt")
+        }
+    } < 100)
+
+    try base.write("a.txt", "2")
+    expect(changed.isCancellationRequested)
+}
+
+@test
+fn aHandlerLeftOnATokenOfMemoryHearsOfTheChange() throws {
+    let files = InMemoryFileSystem()
+    let heard = Atomic(0)
+    _ = (try files.watch("a.txt")).register { heard.add(1) }
+    for _ in 0..<100 {
+        _ = try files.watch("b.txt")
+    }
+
+    try files.write("c.txt", "")
+    expect(heard.load() == 0)
+    try files.write("a.txt", "")
+    try files.write("a.txt", "")
+    expect(heard.load() == 1)
+    // One taken back is not.
+    (try files.watch("a.txt")).register { heard.add(1) }.unregister()
+    try files.write("a.txt", "")
+    expect(heard.load() == 1)
+}

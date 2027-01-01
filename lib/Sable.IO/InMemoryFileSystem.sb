@@ -32,7 +32,7 @@ public final class InMemoryFileSystem: FileSystem {
     let now: @Sendable () -> UtcDateTime
 
     // What is watched, until it changes.
-    let watches: Mutex<MemoryWatch[]> = Mutex([])
+    let watches: Mutex<MemoryWatches> = Mutex(MemoryWatches())
 
     /// One holding the files given, by path, each with its directories.
     public init(_ files: [String: String] = [:], now: @escaping @Sendable () -> UtcDateTime = { UtcDateTime.unixEpoch }) {
@@ -484,7 +484,8 @@ public final class InMemoryFileSystem: FileSystem {
     /// A token canceled the first time something the filter matches is
     /// made, written, removed or renamed here, as the write that does it
     /// returns. The directory the filter's first parts name need not be
-    /// there.
+    /// there. It is watched until then, or until nobody has the token and no
+    /// handler is left on it.
     ///
     /// ```sable
     /// let files = InMemoryFileSystem(["www/index.html": "<p>"])
@@ -495,9 +496,12 @@ public final class InMemoryFileSystem: FileSystem {
     public fn watch(_ filter: String) throws(IoError) -> CancellationToken {
         let wanted = try WatchFilter(filter)
         let source = CancellationTokenSource()
+        // The token is of another, which goes with it, and takes itself off
+        // this one then.
+        let given = CancellationTokenSource.linked([source.token])
         let watch = MemoryWatch { filter: wanted, directory: InMemoryFileSystem.key(FilePath(wanted.directory)), source: source }
-        watches.withLock { $0.append(watch) }
-        return source.token
+        watches.withLock { $0.add(watch) }
+        return given.token
     }
 
     // The tokens of what is watched at any of the keys canceled, and
@@ -507,32 +511,51 @@ public final class InMemoryFileSystem: FileSystem {
             return
         }
 
-        let fired = watches.withLock { (all: inout MemoryWatch[]) in
-            var fired: MemoryWatch[] = []
-            var kept: MemoryWatch[] = []
-            for watch in all {
-                if keys.contains(where: { watch.covers($0) }) {
-                    fired.append(watch)
-                } else {
-                    kept.append(watch)
-                }
-            }
-
-            if !fired.isEmpty {
-                all = kept
-            }
-
-            return fired
-        }
-
-        for watch in fired {
+        for watch in watches.withLock({ $0.take(keys) }) {
             watch.source.cancel()
         }
     }
 }
 
-// A filter an InMemoryFileSystem is watched by, and the source of the token
-// it gave for it.
+// What an InMemoryFileSystem is watched by.
+struct MemoryWatches {
+    var all: MemoryWatch[] = []
+
+    // How many there may be before those nobody waits for are looked for.
+    var most: Int = 8
+
+    mutating fn add(_ watch: MemoryWatch) {
+        if all.count >= most {
+            all.removeAll(where: { !$0.source.isAwaited })
+            most = (all.count * 2).max(other: 8)
+        }
+
+        all.append(watch)
+    }
+
+    // Those a change at any of the keys is for, taken out, and gone with them
+    // those nobody waits for any more.
+    mutating fn take(_ keys: String[]) -> MemoryWatch[] {
+        var taken: MemoryWatch[] = []
+        all.removeAll(where: { watch in
+            if !watch.source.isAwaited {
+                return true
+            }
+
+            if keys.contains(where: { watch.covers($0) }) {
+                taken.append(watch)
+                return true
+            }
+
+            return false
+        })
+
+        return taken
+    }
+}
+
+// A filter an InMemoryFileSystem is watched by, and the source that cancels
+// the token it gave for it.
 struct MemoryWatch: Sendable {
     let filter: WatchFilter
 

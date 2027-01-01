@@ -743,7 +743,8 @@ struct GlyphDefinitions: Sendable {
 /// A font's OpenType layout tables, GSUB, GPOS and GDEF, as a shaper reads
 /// them. Their headers are checked here and a malformed one thrown; what
 /// is inside is read bounded as it is used, and a subtable that is wrong
-/// is skipped.
+/// is skipped. `OpenTypeShaper` shapes with a font's other tables where one
+/// is malformed.
 ///
 /// ```sable
 /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
@@ -758,14 +759,21 @@ public struct OpenTypeLayout: Sendable {
     /// The font's tables, thrown as `FontError.Corrupt` where a header is
     /// not one: a version other than 1, or a list outside the table.
     public init(_ font: Font) throws(FontError) {
-        let gsubData = LayoutBytes(font.bytes, font.findTable("GSUB"))
-        let gposData = LayoutBytes(font.bytes, font.findTable("GPOS"))
-        let gdefData = LayoutBytes(font.bytes, font.findTable("GDEF"))
-        let places = font.layoutPlaces()
-        if let e = places.error {
+        if let e = font.layoutPlaces().error {
             throw e
         }
 
+        self.init(sound: font)
+    }
+
+    /// The font's tables but those whose header is malformed, each of which
+    /// is as if the font had none, as HarfBuzz reads them.
+    init(sound font: Font) {
+        let places = font.layoutPlaces()
+        let malformed = places.malformed
+        let gsubData = LayoutBytes(font.bytes, malformed.gsub ? none : font.findTable("GSUB"))
+        let gposData = LayoutBytes(font.bytes, malformed.gpos ? none : font.findTable("GPOS"))
+        let gdefData = LayoutBytes(font.bytes, malformed.gdef ? none : font.findTable("GDEF"))
         gsub = LayoutTable(gsubData, extensionType: 7, substitutions: places.substitutions, lookups: places.gsub)
         gpos = LayoutTable(gposData, extensionType: 9, substitutions: places.positioning, lookups: places.gpos)
         gdef = GlyphDefinitions(gdefData)
@@ -829,22 +837,38 @@ fn checkLayoutHeader(_ data: LayoutBytes, _ name: String) throws(FontError) {
 }
 
 extension Font {
-    /// Where its layout tables' parts are, or what is wrong with a header.
+    /// Where its layout tables' parts are, and what is wrong with a header.
     fn findLayoutPlaces() -> LayoutPlaces {
-        let gsub = LayoutBytes(bytes, findTable("GSUB"))
-        let gpos = LayoutBytes(bytes, findTable("GPOS"))
+        var gsub = LayoutBytes(bytes, findTable("GSUB"))
+        var gpos = LayoutBytes(bytes, findTable("GPOS"))
+        var malformed = MalformedTables()
+        var first: FontError? = none
         do {
             try checkLayoutHeader(gsub, "GSUB")
+        } catch {
+            malformed.gsub = true
+            gsub = LayoutBytes([], none)
+            first = error
+        }
+
+        do {
             try checkLayoutHeader(gpos, "GPOS")
+        } catch {
+            malformed.gpos = true
+            gpos = LayoutBytes([], none)
+            first = first ?? error
+        }
+
+        do {
             try checkDefinitionsHeader(LayoutBytes(bytes, findTable("GDEF")))
         } catch {
-            let nothing = KeptLookups(LayoutBytes([], none))
-            return LayoutPlaces(error: error, substitutions: 0, positioning: 0, gsub: nothing, gpos: nothing)
+            malformed.gdef = true
+            first = first ?? error
         }
 
         let substituting = gsub.u16(2) == 0 ? 0 : chosenSubstitutions(gsub, coordinates)
         let positioning = gpos.u16(2) == 0 ? 0 : chosenSubstitutions(gpos, coordinates)
-        return LayoutPlaces(error: none, substitutions: substituting, positioning: positioning, gsub: KeptLookups(gsub), gpos: KeptLookups(gpos))
+        return LayoutPlaces(error: first, malformed: malformed, substitutions: substituting, positioning: positioning, gsub: KeptLookups(gsub), gpos: KeptLookups(gpos))
     }
 }
 

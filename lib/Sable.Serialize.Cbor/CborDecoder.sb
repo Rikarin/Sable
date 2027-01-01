@@ -27,24 +27,24 @@ import Sable.Time
 /// assert(items[0].tags == [2])
 /// assert(items[1].isNull && root.field("b").isMissing)
 /// ```
-public final class CborDecoder: Decoder {
-    let document: CborDocument
+public final class CborDecoder: IndexedDecoder {
+    package let document: CborDocument
 
     // The node its tags begin at, and the one they tag; -1 for a field that
     // is not there. The decoder this one's value is in, and the step from
     // there, as JsonDecoder has them.
-    let tagged: Int
-    let node: Int
-    let parent: CborDecoder?
-    let key: String?
-    let index: Int
+    package let outer: Int
+    package let node: Int
+    package let parent: CborDecoder?
+    package let key: String?
+    package let index: Int
 
     // The members left out and those read, none of either almost always.
-    let scope: MemberScope?
+    package let scope: MemberScope?
 
-    init(_ document: CborDocument, _ node: Int, parent: CborDecoder?, key: String?, index: Int, scope: MemberScope? = none) {
+    package init(_ document: CborDocument, _ node: Int, parent: CborDecoder?, key: String?, index: Int, scope: MemberScope? = none) {
         self.document = document
-        self.tagged = node
+        self.outer = node
         self.node = node < 0 ? -1 : document.untagged(node)
         self.parent = parent
         self.key = key
@@ -60,26 +60,11 @@ public final class CborDecoder: Decoder {
         return CborDecoder(document, 0, parent: none, key: none, index: -1, scope: .root(rejectUnknownMembers: options.rejectUnknownMembers))
     }
 
-    /// Where the value is, from the document's root.
-    public var path: String {
-        get {
-            if let parent = parent {
-                if let key = key {
-                    return parent.path + jsonPathKey(key)
-                }
-
-                return index >= 0 ? parent.path + "[\(index)]" : parent.path
-            }
-
-            return "$"
-        }
-    }
-
     /// The tags on the value, the outermost first.
     public var tags: U64[] {
         get {
             var all: U64[] = []
-            var i = tagged
+            var i = outer
             while i < node {
                 all.append(document.head(i).argument)
                 i += 1
@@ -90,39 +75,12 @@ public final class CborDecoder: Decoder {
     }
 
     // The tag next to the value; none for a value with no tag.
-    var tag: U64? => tagged < node ? document.head(node - 1).argument : none
-
-    /// Throws `UnknownMember` for the first member of a map in the value
-    /// that nothing has read, where it was parsed to refuse one
-    /// (`rejectUnknownMembers`): what `Cbor.decode` asks once the type is
-    /// decoded, of the maps in the value too.
-    public fn requireEveryMemberRead() throws(SerializeError) {
-        if let scope = scope {
-            try scope.requireEveryMemberRead(of: CborDecoder(document, tagged, parent: parent, key: key, index: index))
-        }
-    }
-
-    /// Where reading stands: how much has been read, where unknown members
-    /// are refused.
-    public fn checkpoint() -> Int {
-        return scope?.checkpoint ?? 0
-    }
-
-    /// What was read since the checkpoint is unread again.
-    public fn rollBack(to checkpoint: Int) {
-        scope?.rollBack(to: checkpoint)
-    }
+    var tag: U64? => outer < node ? document.head(node - 1).argument : none
 
     // ---- What it holds -------------------------------------------------------
 
-    public var isMissing: Bool => node < 0
-
     /// Whether the value is null, or undefined.
     public var isNull: Bool => holds(.Null) || holds(.Undefined)
-
-    fn holds(_ kind: CborKind) -> Bool {
-        return node >= 0 && document.kind(node) == kind
-    }
 
     /// What the value is, its tags aside; a simple value is a Number, and so
     /// are the integer that tagged bytes are and a decimal fraction (tag 4).
@@ -171,31 +129,6 @@ public final class CborDecoder: Decoder {
                 case .Simple    => "a simple value"
                 case .Float     => "a float"
             }
-        }
-    }
-
-    /// How many elements or entries the value has; 0 for any other.
-    public var count: Int => holds(.Array) || holds(.Map) ? document.count(node) : 0
-
-    public fn mismatch(_ expected: String) -> SerializeError {
-        if node < 0 {
-            return .MissingField(path: path)
-        }
-
-        return .TypeMismatch(path: path, expected: expected, found: kindName)
-    }
-
-    public fn invalid(_ reason: String) -> SerializeError {
-        return .InvalidValue(path: path, reason: reason)
-    }
-
-    public fn unknownCase(_ name: String) -> SerializeError {
-        return .UnknownCase(path: path, name: name)
-    }
-
-    fn expect(_ kind: CborKind, _ expected: String) throws(SerializeError) {
-        if !holds(kind) {
-            throw mismatch(expected)
         }
     }
 
@@ -269,7 +202,7 @@ public final class CborDecoder: Decoder {
 
     /// An integer, or a bignum, that fits.
     public fn decodeInt() throws(SerializeError) -> Int {
-        guard let found = document.integer(node, tagged: tagged) else {
+        guard let found = document.integer(node, tagged: outer) else {
             throw mismatch("an integer")
         }
 
@@ -282,7 +215,7 @@ public final class CborDecoder: Decoder {
 
     /// An integer, or a bignum, that is not negative and fits.
     public fn decodeUInt() throws(SerializeError) -> U64 {
-        guard let found = document.integer(node, tagged: tagged) else {
+        guard let found = document.integer(node, tagged: outer) else {
             throw mismatch("an unsigned integer")
         }
 
@@ -444,189 +377,7 @@ public final class CborDecoder: Decoder {
             return .Map(entries: rest)
         }
 
-        return cborValue(document, tagged)
-    }
-
-    // ---- Sequences -----------------------------------------------------------
-
-    /// The array's elements, in order.
-    public fn decodeSequence() throws(SerializeError) -> CborDecoder[] {
-        try expect(.Array, "an array")
-        var all: CborDecoder[] = []
-        all.reserveCapacity(document.count(node))
-        let end = document.afters[node]
-        var child = node + 1
-        while child < end {
-            all.append(CborDecoder(document, child, parent: self, key: none, index: all.count, scope: scope?.element(all.count)))
-            child = document.afters[child]
-        }
-
-        return all
-    }
-
-    /// The array's elements, each decoded where it lies.
-    public fn decodeElements<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T[] {
-        try expect(.Array, "an array")
-        var all: T[] = []
-        all.reserveCapacity(document.count(node))
-        let end = document.afters[node]
-        var child = node + 1
-        while child < end {
-            all.append(try T.decode(from: CborDecoder(document, child, parent: self, key: none, index: all.count, scope: scope?.element(all.count))))
-            child = document.afters[child]
-        }
-
-        return all
-    }
-
-    public fn element(_ index: Int) -> CborDecoder {
-        var found = -1
-        if holds(.Array) && index >= 0 {
-            let end = document.afters[node]
-            found = node + 1
-            var i = 0
-            while found < end && i < index {
-                found = document.afters[found]
-                i += 1
-            }
-
-            if found >= end {
-                found = -1
-            }
-        }
-
-        return CborDecoder(document, found, parent: self, key: none, index: index, scope: found < 0 ? none : scope?.element(index))
-    }
-
-    // ---- Maps and structs ----------------------------------------------------
-
-    /// The map's entries, in order, a key's that is there twice too, of
-    /// which the last counts. An integer key is its digits: a map that has it
-    /// and the text of them is an error, as is a key that is neither text nor
-    /// an integer.
-    public fn decodeMap() throws(SerializeError) -> DecodedMember<CborDecoder>[] {
-        try expect(.Map, "a map")
-        var all: DecodedMember<CborDecoder>[] = []
-        var texts = 0
-        var integers = 0
-        let end = document.afters[node]
-        var child = node + 1
-        while child < end {
-            let value = document.afters[child]
-            guard let name = document.name(child) else {
-                throw invalid("a key is neither a string nor an integer")
-            }
-
-            if document.kind(child) == .Text {
-                texts += 1
-            } else {
-                integers += 1
-            }
-
-            if !excludes(name, isInteger: document.kind(child) != .Text) {
-                all.append(DecodedMember { key: name, value: CborDecoder(document, value, parent: self, key: name, index: -1, scope: scope?.member(name)) })
-            }
-
-            child = document.afters[value]
-        }
-
-        if texts > 0 && integers > 0 {
-            try requireDistinctNames()
-        }
-
-        return all
-    }
-
-    // Throws where an integer key and a text key of the map have one name.
-    fn requireDistinctNames() throws(SerializeError) {
-        if let name = document.sharedName(node) {
-            throw invalid("the key '\(name)' is there as an integer and as text")
-        }
-    }
-
-    /// Throws unless the value is a map.
-    public fn beginStruct(_ name: String) throws(SerializeError) {
-        try expect(.Map, "a map (\(name))")
-    }
-
-    /// The value of the last entry of that key, as a Dictionary has it too,
-    /// or a missing decoder when the map has none (or this is not a map). The
-    /// digits of an integer name that key, where no text is them.
-    public fn field(_ key: String) -> CborDecoder {
-        if holds(.Map) && !excludes(key) {
-            var value = document.find(key, in: node)
-            if value < 0 && !excludes(key, isInteger: true) {
-                value = document.findInteger(named: key, in: node)
-            }
-
-            if value >= 0 {
-                return CborDecoder(document, value, parent: self, key: key, index: -1, scope: scope?.member(key))
-            }
-        }
-
-        return CborDecoder(document, -1, parent: self, key: key, index: -1)
-    }
-
-    /// The value of the last entry of that number, an integer, where the key
-    /// has one: the text of its digits is another key.
-    public fn field(_ key: FieldKey) -> CborDecoder {
-        guard let number = key.number else {
-            return field(key.name)
-        }
-
-        let value = holds(.Map) && !excludes(key.name, isInteger: true) ? document.find(number, in: node) : -1
-        return CborDecoder(document, value, parent: self, key: key.name, index: -1, scope: value < 0 ? none : scope?.member(key.name))
-    }
-
-    public fn hasField(_ key: String) -> Bool {
-        return !field(key).isMissing
-    }
-
-    fn excludes(_ key: String, isInteger: Bool = false) -> Bool {
-        return scope?.excludes(key, isInteger: isInteger) ?? false
-    }
-
-    public fn excluding(_ keys: String[]) -> CborDecoder {
-        return CborDecoder(document, tagged, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
-    }
-
-    /// The same by the fields' keys: a number is the integer key alone, and
-    /// the text of its digits is still there.
-    public fn excluding(_ keys: FieldKey[]) -> CborDecoder {
-        return CborDecoder(document, tagged, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
-    }
-
-    // ---- Unions --------------------------------------------------------------
-
-    // Whether this is a case with a payload: a map of one entry, by text.
-    fn holdsCase() -> Bool {
-        return holds(.Map) && document.hasOneEntry(node) && document.kind(node + 1) == .Text
-    }
-
-    /// Text for a case that carries nothing, or the one key of a map whose
-    /// value is its payload.
-    public fn caseName() throws(SerializeError) -> String {
-        if holds(.Text) {
-            return document.string(node)
-        }
-
-        if holdsCase() {
-            let name = document.string(node + 1)
-            _ = scope?.member(name)
-            return name
-        }
-
-        throw mismatch("a case's name, or a map of one entry")
-    }
-
-    /// The value of the map's one entry; missing for a case written as text.
-    public fn casePayload() -> CborDecoder {
-        if holdsCase() {
-            let name = document.string(node + 1)
-            return CborDecoder(document, node + 2, parent: self, key: name, index: -1, scope: scope?.member(name))
-        }
-
-        return CborDecoder(document, -1, parent: self, key: none, index: -1)
+        return cborValue(document, outer)
     }
 }
 

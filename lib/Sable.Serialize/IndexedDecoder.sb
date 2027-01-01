@@ -1,0 +1,292 @@
+module Sable.Serialize
+
+import Sable.Serialize.Json
+
+// The decoder of a value in an IndexedDocument: what is the same of every
+// format that has one, which is all but its scalars and its extensions.
+package protocol IndexedDecoder: Decoder {
+    associatedtype Document: IndexedDocument
+
+    var document: Document { get }
+
+    // The value's node, or -1 for a field that is not there, and the one that
+    // what belongs to the value begins at: its tags, where the format has
+    // them.
+    var node: Int { get }
+    var outer: Int { get }
+
+    // The decoder this one's value is in, and the step from there: a member's
+    // key, or an element's index.
+    var parent: Self? { get }
+    var key: String? { get }
+    var index: Int { get }
+
+    // The members left out and those read, none of either almost always.
+    var scope: MemberScope? { get }
+
+    // What the value is, as an error says it: "a map", "a string", …;
+    // "nothing" for a missing one.
+    var kindName: String { get }
+
+    init(_ document: Document, _ node: Int, parent: Self?, key: String?, index: Int, scope: MemberScope?)
+}
+
+extension IndexedDecoder {
+    /// Where the value is, from the document's root.
+    public var path: String {
+        get {
+            if let parent = parent {
+                if let key = key {
+                    return parent.path + jsonPathKey(key)
+                }
+
+                return index >= 0 ? parent.path + "[\(index)]" : parent.path
+            }
+
+            return "$"
+        }
+    }
+
+    /// Throws `UnknownMember` for the first member of a map in the value
+    /// that nothing has read, where it was parsed to refuse one
+    /// (`rejectUnknownMembers`): what `decode` asks once the type is
+    /// decoded, of the maps in the value too.
+    public fn requireEveryMemberRead() throws(SerializeError) {
+        if let scope = scope {
+            try scope.requireEveryMemberRead(of: Self(document, outer, parent: parent, key: key, index: index, scope: none))
+        }
+    }
+
+    /// Where reading stands: how much has been read, where unknown members
+    /// are refused.
+    public fn checkpoint() -> Int {
+        return scope?.checkpoint ?? 0
+    }
+
+    /// What was read since the checkpoint is unread again.
+    public fn rollBack(to checkpoint: Int) {
+        scope?.rollBack(to: checkpoint)
+    }
+
+    // ---- What it holds -------------------------------------------------------
+
+    public var isMissing: Bool => node < 0
+
+    package fn holds(_ kind: Document.Kind) -> Bool {
+        return node >= 0 && document.kind(node) == kind
+    }
+
+    /// How many elements or entries the value has; 0 for any other.
+    public var count: Int => holds(Document.arrayKind) || holds(Document.mapKind) ? document.count(node) : 0
+
+    public fn mismatch(_ expected: String) -> SerializeError {
+        if node < 0 {
+            return .MissingField(path: path)
+        }
+
+        return .TypeMismatch(path: path, expected: expected, found: kindName)
+    }
+
+    public fn invalid(_ reason: String) -> SerializeError {
+        return .InvalidValue(path: path, reason: reason)
+    }
+
+    public fn unknownCase(_ name: String) -> SerializeError {
+        return .UnknownCase(path: path, name: name)
+    }
+
+    package fn expect(_ kind: Document.Kind, _ expected: String) throws(SerializeError) {
+        if !holds(kind) {
+            throw mismatch(expected)
+        }
+    }
+
+    // ---- Sequences -----------------------------------------------------------
+
+    /// The array's elements, in order.
+    public fn decodeSequence() throws(SerializeError) -> Self[] {
+        try expect(Document.arrayKind, "an array")
+        var all: Self[] = []
+        all.reserveCapacity(document.count(node))
+        let end = document.afters[node]
+        var child = node + 1
+        while child < end {
+            all.append(Self(document, child, parent: self, key: none, index: all.count, scope: scope?.element(all.count)))
+            child = document.afters[child]
+        }
+
+        return all
+    }
+
+    /// The array's elements, each decoded where it lies.
+    public fn decodeElements<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T[] {
+        try expect(Document.arrayKind, "an array")
+        var all: T[] = []
+        all.reserveCapacity(document.count(node))
+        let end = document.afters[node]
+        var child = node + 1
+        while child < end {
+            all.append(try T.decode(from: Self(document, child, parent: self, key: none, index: all.count, scope: scope?.element(all.count))))
+            child = document.afters[child]
+        }
+
+        return all
+    }
+
+    // The array's element, or -1.
+    package fn node(at index: Int) -> Int {
+        if !holds(Document.arrayKind) || index < 0 {
+            return -1
+        }
+
+        let end = document.afters[node]
+        var found = node + 1
+        var i = 0
+        while found < end && i < index {
+            found = document.afters[found]
+            i += 1
+        }
+
+        return found < end ? found : -1
+    }
+
+    public fn element(_ index: Int) -> Self {
+        let found = self.node(at: index)
+        return Self(document, found, parent: self, key: none, index: index, scope: found < 0 ? none : scope?.element(index))
+    }
+
+    // ---- Maps and structs ----------------------------------------------------
+
+    /// The map's entries, in order, a key's that is there twice too, of
+    /// which the last counts. An integer key is its digits: a map that has it
+    /// and the text of them is an error, as is a key that is neither text nor
+    /// an integer.
+    public fn decodeMap() throws(SerializeError) -> DecodedMember<Self>[] {
+        try expect(Document.mapKind, "a map")
+        var all: DecodedMember<Self>[] = []
+        var texts = 0
+        var integers = 0
+        let end = document.afters[node]
+        var child = node + 1
+        while child < end {
+            let value = document.afters[child]
+            guard let name = document.name(child) else {
+                throw invalid("a key is neither a string nor an integer")
+            }
+
+            if document.kind(child) == Document.textKind {
+                texts += 1
+            } else {
+                integers += 1
+            }
+
+            if !excludes(name, isInteger: document.kind(child) != Document.textKind) {
+                all.append(DecodedMember { key: name, value: Self(document, value, parent: self, key: name, index: -1, scope: scope?.member(name)) })
+            }
+
+            child = document.afters[value]
+        }
+
+        if texts > 0 && integers > 0 {
+            try requireDistinctNames()
+        }
+
+        return all
+    }
+
+    // Throws where an integer key and a text key of the map have one name.
+    package fn requireDistinctNames() throws(SerializeError) {
+        if let name = document.sharedName(node) {
+            throw invalid("the key '\(name)' is there as an integer and as text")
+        }
+    }
+
+    /// Throws unless the value is a map.
+    public fn beginStruct(_ name: String) throws(SerializeError) {
+        try expect(Document.mapKind, "a map (\(name))")
+    }
+
+    /// The value of the last entry of that key, as a Dictionary has it too,
+    /// or a missing decoder when the map has none (or this is not a map). The
+    /// digits of an integer name that key, where no text is them.
+    public fn field(_ key: String) -> Self {
+        if holds(Document.mapKind) && !excludes(key) {
+            var value = document.find(key, in: node)
+            if value < 0 && !excludes(key, isInteger: true) {
+                value = document.findInteger(named: key, in: node)
+            }
+
+            if value >= 0 {
+                return Self(document, value, parent: self, key: key, index: -1, scope: scope?.member(key))
+            }
+        }
+
+        return Self(document, -1, parent: self, key: key, index: -1, scope: none)
+    }
+
+    /// The value of the last entry of that number, an integer, where the key
+    /// has one: the text of its digits is another key.
+    public fn field(_ key: FieldKey) -> Self {
+        return member(key)
+    }
+
+    package fn member(_ key: FieldKey) -> Self {
+        guard let number = key.number else {
+            return field(key.name)
+        }
+
+        let value = holds(Document.mapKind) && !excludes(key.name, isInteger: true) ? document.find(number, in: node) : -1
+        return Self(document, value, parent: self, key: key.name, index: -1, scope: value < 0 ? none : scope?.member(key.name))
+    }
+
+    public fn hasField(_ key: String) -> Bool {
+        return !field(key).isMissing
+    }
+
+    package fn excludes(_ key: String, isInteger: Bool = false) -> Bool {
+        return scope?.excludes(key, isInteger: isInteger) ?? false
+    }
+
+    public fn excluding(_ keys: String[]) -> Self {
+        return Self(document, outer, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
+    }
+
+    /// The same by the fields' keys: a number is the integer key alone, and
+    /// the text of its digits is still there.
+    public fn excluding(_ keys: FieldKey[]) -> Self {
+        return Self(document, outer, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
+    }
+
+    // ---- Unions --------------------------------------------------------------
+
+    // Whether this is a case with a payload: a map of one entry, by text.
+    package fn holdsCase() -> Bool {
+        return holds(Document.mapKind) && document.hasOneEntry(node) && document.kind(node + 1) == Document.textKind
+    }
+
+    /// Text for a case that carries nothing, or the one key of a map whose
+    /// value is its payload.
+    public fn caseName() throws(SerializeError) -> String {
+        if holds(Document.textKind) {
+            return document.string(node)
+        }
+
+        if holdsCase() {
+            let name = document.string(node + 1)
+            _ = scope?.member(name)
+            return name
+        }
+
+        throw mismatch("a case's name, or a map of one entry")
+    }
+
+    /// The value of the map's one entry; missing for a case written as text.
+    public fn casePayload() -> Self {
+        if holdsCase() {
+            let name = document.string(node + 1)
+            return Self(document, node + 2, parent: self, key: name, index: -1, scope: scope?.member(name))
+        }
+
+        return Self(document, -1, parent: self, key: none, index: -1, scope: none)
+    }
+}

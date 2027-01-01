@@ -991,7 +991,9 @@ there were too few samples to tell of one or nothing was compared: no baseline
 is kept, or none of the benchmarks run is in it. A file that is no baseline of
 this format, or has no benchmark in it, is an error (exit 1) that names it, and
 a baseline beside several jobs, which are compared with the first of them, is
-refused (exit 2). What a benchmark computed (`Bencher.check`) must be
+refused (exit 2), as `--save-baseline` is: a baseline is of one job, `--job
+fast=-O3 --save-baseline fast`, and a later run of that job is held against
+it. What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
 `--apart` builds each benchmark chosen as a program that has no other

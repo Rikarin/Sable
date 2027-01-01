@@ -7410,7 +7410,8 @@ the usage of the command it was made in and a pointer to that one's
   said to be of `--port`, `<file>` or, from the environment,
   `PORT (--port)`, whether the parser or a typed `value(_:as:)` finds it.
 - **Response files.** With `responseFiles()`, `@path` is the file's words,
-  split at spaces outside quotes, `#` lines left out, as .NET reads them.
+  split at spaces outside quotes, `#` lines left out, as .NET reads them;
+  `@@user` is the argument `@user`, and what follows `--` is taken as it is.
 - **Progress.** `ProgressBar` is indicatif's (#711): a line redrawn in
   place at most ten times a second (a `Clock`'s time, `TestClock` in a
   test), its label, a bar of block characters where the locale is UTF-8

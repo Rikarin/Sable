@@ -1,7 +1,9 @@
 module ProtoValuesTests
 
-// Messages as values: dynamic ones compared, copied and shown.
+// Messages as values: dynamic ones compared, copied and shown; what Struct,
+// Value and FieldMask are made of and give.
 
+import Sable.Serialize.Json
 import Sable.Serialize.Protobuf
 import Sable.Testing
 
@@ -222,4 +224,87 @@ fn aMessageShowsItsTypeAndWhatIsSet() {
     odd.color = V.Color(rawValue: 9)
     odd.unknownFields = [0xF8, 0x07, 0x01]
     expect("\(dynamic(odd))" == "val.All(color: 9, unknownFields: [248, 7, 1])")
+}
+
+// ---- Struct, Value and ListValue -------------------------------------------------
+
+@test(arguments: [
+    "null", "true", "-0.5", "\"text\"", "[]", "{}", "{\"a\":[1.5,{\"b\":null}],\"c\":\"d\"}",
+])
+fn aValueIsMadeOfJsonAndGivesIt(_ text: String) throws {
+    let tree = try JsonValue.parse(text)
+    let value = ProtoStructValue(tree)
+    expect(value.json == tree)
+    expect(try value.jsonString() == text && ProtoStructValue.parse(json: text) == value)
+}
+
+@test
+fn aValuesNumberIsTheNearestDouble() throws {
+    let value = ProtoStructValue(try JsonValue.parse("[9007199254740993, 1e400, -1e400]"))
+    guard case .ListValue(let list)? = value.kind else {
+        fail("a list")
+    }
+
+    expect(list.values[0].kind == .NumberValue(9007199254740992))
+    expect(list.values[1].kind == .NumberValue(F64.infinity) && list.values[2].kind == .NumberValue(-F64.infinity))
+    expectThrows(ProtoError.self) { _ = try value.jsonString() }
+    expect(ProtoStructValue().json == .Null)
+    expect(ProtoStructValue(try JsonValue.parse("{\"a\":1,\"a\":2}")).json.text() == "{\"a\":2}")
+}
+
+// ---- Field masks -------------------------------------------------------------------
+
+@test(arguments: [
+    (["a"], "a", true), (["a"], "a.b.c", true), (["a.b"], "a", false), (["a"], "ab", false), ([], "a", false), (["x", "a.b"], "a.b.c", true), (["a.b"], "a.c", false),
+    (["ab"], "a", false),
+])
+fn aMaskHasWhatIsUnderItsPaths(_ paths: String[], _ path: String, _ has: Bool) {
+    expect(ProtoFieldMask(paths).contains(path) == has)
+}
+
+@test
+fn masksArePutTogether() {
+    let one = ProtoFieldMask(["b.c", "a", "d_e", "b.c", "d", "b.c.x"])
+    let two = ProtoFieldMask(["d.f", "b", "a.z", "g"])
+    expect(one.union(two).paths == ["a", "b", "d", "d_e", "g"] && two.union(one).paths == one.union(two).paths)
+    expect(one.intersection(two).paths == ["a.z", "b.c", "d.f"] && two.intersection(one).paths == ["a.z", "b.c", "d.f"])
+    expect(one.union(ProtoFieldMask()).paths == ["a", "b.c", "d", "d_e"] && one.intersection(ProtoFieldMask()).paths.isEmpty)
+}
+
+@test
+fn aMasksFieldsAreCopied() throws {
+    let source = sample()
+    var target = V.All()
+    target.id = 1
+    target.tags = [9, 9, 9]
+    target.size = 5
+    target.which = .Name("n")
+    target.unknownFields = [0xF8, 0x07, 0x01]
+    try ProtoFieldMask(["tags", "inner.a", "id", "by", "at.seconds", "one.b", "one", "id"]).merge(from: source, into: &target)
+    expect(target.id == 7 && target.tags == [1, -2] && target.size == 5 && target.by == source.by && target.which == .Inner(inner(3)))
+    expect(target.at == ProtoTimestamp(seconds: 1) && target.one == none && target.unknownFields == [0xF8, 0x07, 0x01] && target.x == 0.0)
+
+    // What is not set in the source is not in the target either, and what
+    // is in no message of either makes none.
+    target.one = inner(1, "b")
+    target.one!.c = 4
+    target.maybe = 3
+    try ProtoFieldMask(["one.b", "one.c", "tags", "name", "one.deeper.a"]).merge(from: V.All(), into: &target)
+    expect(target.one == inner(1) && target.tags.isEmpty && target.maybe == 3 && target.which == .Inner(inner(3)))
+    try ProtoFieldMask().merge(from: source, into: &target)
+    expect(target.maybe == 3)
+}
+
+@test(arguments: [
+    ("nme", "the path 'nme': val.All has no field 'nme'"),
+    ("one.z", "the path 'one.z': val.Inner has no field 'z'"),
+    ("id.a", "the path 'id.a': 'id' of val.All is not a message, and has no fields"),
+    ("many.a", "the path 'many.a': 'many' of val.All is not a message, and has no fields"),
+    ("one..a", "the path 'one..a': val.Inner has no field ''"),
+    ("", "the path '': val.All has no field ''"),
+])
+fn aMasksWrongPathIsSaid(_ path: String, _ why: String) {
+    var target = V.All()
+    let error = require(expectThrows(ProtoError.self) { try ProtoFieldMask(["id", path]).merge(from: sample(), into: &target) })
+    expect(error.description() == why && target == V.All())
 }

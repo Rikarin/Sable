@@ -5,14 +5,20 @@ module Sable.Math
 /// FFTW's plan): the forward transform Xₖ = Σ xⱼ e^(-2πi jk/n), unscaled, and
 /// the inverse with e^(+2πi jk/n), scaled by 1/n unless asked not to be.
 ///
-/// A fast transform of any count: decimation in time, a stage for each of
-/// the count's factors, fours first, then a two, threes, fives and any other
-/// primes, whose stages take p² products a group (so a count that is a large
-/// prime takes n² time). The roots of unity are worked out once, in F64, and
-/// rounded to the float. An element's error is about the float's epsilon
-/// times the largest element times log n. An unscaled sum past the float's
-/// greatest number, 65504 for an F16, is infinite, and what it was added to
-/// infinite or NaN; the scaled inverse is right wherever its own numbers fit.
+/// A fast transform of any count, in n log n time: decimation in time, a
+/// stage for each of the count's factors, fours first, then a two, threes,
+/// fives and any other primes. A small prime's stage sums its products; one
+/// past 50 is a convolution (Bluestein's), for which the plan keeps about
+/// five to nine times as many numbers as the prime. The roots of unity are
+/// worked out once, in F64, and rounded to the float. An element's error is
+/// about the float's epsilon times the largest element times log n. An
+/// unscaled sum past the float's greatest number, 65504 for an F16, is
+/// infinite, and what it was added to infinite or NaN; the scaled inverse is
+/// right wherever its own numbers fit.
+///
+/// Real numbers have transforms of their own, `forward(real:into:)` and
+/// `inverse(_:intoReal:)` (NumPy's `rfft` and `irfft`): the spectrum's second
+/// half repeats the first's conjugates, and is left out.
 ///
 /// ```sable
 /// let plan = FourierTransform<F64>(count: 4)
@@ -28,11 +34,16 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
     /// How many numbers it transforms.
     public let count: Int
 
-    // The radix of each stage, the first outermost.
+    // The radix of each stage, the first outermost; and of a transform of
+    // half the count, where it is even: one of real numbers.
     let radices: Int[]
+    let halfRadices: Int[]
 
     // e^(-2πi k/count) for each k below count.
     let roots: Complex<T>[]
+
+    // The transforms of the primes past greatestSummedPrime, the least first.
+    let chirps: ChirpTransform[]
 
     /// A plan for transforms of the count, which is 1 or more.
     public init(count: Int) {
@@ -41,33 +52,16 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
         }
 
         self.count = count
-        var radices: Int[] = []
-        var rest = count
-        while rest % 4 == 0 {
-            radices.append(4)
-            rest /= 4
-        }
-
-        if rest % 2 == 0 {
-            radices.append(2)
-            rest /= 2
-        }
-
-        var p = 3
-        while rest > 1 {
-            while rest % p == 0 {
-                radices.append(p)
-                rest /= p
-            }
-
-            p += 2
-            if p * p > rest && rest > 1 {
-                radices.append(rest)
-                rest = 1
+        radices = primeRadices(of: count)
+        halfRadices = count % 2 == 0 ? primeRadices(of: count / 2) : []
+        var chirps: ChirpTransform[] = []
+        for p in radices {
+            if p > greatestSummedPrime && (chirps.last?.count ?? 0) != p {
+                chirps.append(ChirpTransform(count: p))
             }
         }
 
-        self.radices = radices
+        self.chirps = chirps
         var roots: Complex<T>[] = []
         roots.reserveCapacity(count)
         for k in 0..<count {
@@ -81,9 +75,60 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
     /// Writes the transform of x to the destination: Xₖ = Σ xⱼ e^(-2πi jk/n),
     /// unscaled. Traps unless x has the plan's count and the destination at
     /// least as many.
-    public fn forward(_ x: Complex<T>[:], into destination: inout Complex<T>[]) {
-        check(x.count, destination.count)
-        stage(x, 0, 1, &destination, 0, count, 0, inverse: false, shrinks: false)
+    public fn forward(_ x: Complex<T>[:], into destination: inout Complex<T>[:]) {
+        check(x.count, destination.count, count)
+        transform(ComplexNumbers(x: x), radices, count, &destination, inverse: false, shrinks: false)
+    }
+
+    /// Writes the first half of the transform of real numbers, and its middle:
+    /// the n/2 + 1 numbers (rounded down) that the others repeat, as
+    /// Xₙ₋ₖ is Xₖ's conjugate (NumPy's `rfft`), unscaled. Of an even count it
+    /// is a complex transform of half as many numbers, and about half the
+    /// work; of an odd one, the whole transform. Traps unless x has the plan's
+    /// count and the destination room for n/2 + 1.
+    ///
+    /// ```sable
+    /// let plan = FourierTransform<F64>(count: 4)
+    /// var spectrum = Complex<F64>[](repeating: .zero, count: 3)
+    /// plan.forward(real: [1, 2, 3, 4], into: &spectrum)
+    /// assert(spectrum == [Complex(10, 0), Complex(-2, 2), Complex(-2, 0)])
+    /// ```
+    public fn forward(real x: T[:], into destination: inout Complex<T>[:]) {
+        let half = count / 2
+        check(x.count, destination.count, half + 1)
+        if count % 2 != 0 {
+            var whole = Complex<T>[](repeating: .zero, count: count)
+            transform(RealNumbers(x: x), radices, count, &whole, inverse: false, shrinks: false)
+            destination[0] = Complex(whole[0].real, T.zero)
+            for k in 1..<half + 1 {
+                destination[k] = whole[k]
+            }
+
+            return
+        }
+
+        // z = the evens + i the odds: Z = E + iO, E and O the two's transforms,
+        // each the conjugate of itself the other way round, and X = E + wO.
+        transform(RealPairs(x: x), halfRadices, half, &destination, inverse: false, shrinks: false)
+        let first = destination[0]
+        destination[0] = Complex(first.real + first.imaginary, T.zero)
+        destination[half] = Complex(first.real - first.imaginary, T.zero)
+        let two = T.one + T.one
+        var k = 1
+        while k < half - k {
+            let a = Complex(destination[k].real / two, destination[k].imaginary / two)
+            let b = Complex(destination[half - k].real / two, destination[half - k].imaginary / two)
+            let even = Complex(a.real + b.real, a.imaginary - b.imaginary)
+            let odd = times(Complex(a.imaginary + b.imaginary, b.real - a.real), roots[k])
+            destination[k] = Complex(even.real + odd.real, even.imaginary + odd.imaginary)
+            destination[half - k] = Complex(even.real - odd.real, odd.imaginary - even.imaginary)
+            k += 1
+        }
+
+        // The middle's w is -i: exact, as the root's cosine is not.
+        if half > 0 && half % 2 == 0 {
+            destination[half / 2] = Complex(destination[half / 2].real, -destination[half / 2].imaginary)
+        }
     }
 
     /// Writes the inverse transform of x to the destination: xⱼ = (1/n) Σ Xₖ
@@ -98,27 +143,72 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
     /// plan.inverse(x, into: &y, scaled: false)
     /// assert(y == [Complex(4, 0), Complex(-2, 0)])
     /// ```
-    public fn inverse(_ x: Complex<T>[:], into destination: inout Complex<T>[], scaled: Bool = true) {
-        check(x.count, destination.count)
-        let scale = T.rounding(wideValue: 1.0 / F64(count))
-        // 1/n is subnormal in an F16 past 16384 numbers, and has few digits.
-        if scaled && !scale.isNormal {
-            inverseInSteps(x, &destination)
+    public fn inverse(_ x: Complex<T>[:], into destination: inout Complex<T>[:], scaled: Bool = true) {
+        check(x.count, destination.count, count)
+        inverse(ComplexNumbers(x: x), radices, count, &destination, scaled: scaled)
+    }
+
+    /// Writes the real numbers whose transform the spectrum is the first half
+    /// and middle of, as `forward(real:into:)` gives it: its n/2 + 1 numbers,
+    /// rounded down (NumPy's `irfft`), over n, or not if not 'scaled'. The
+    /// first number of a real signal's spectrum is real, and of an even count
+    /// the last is: their imaginary parts are not read. Traps unless the
+    /// spectrum has n/2 + 1 numbers and the destination room for the plan's
+    /// count.
+    ///
+    /// ```sable
+    /// let plan = FourierTransform<F64>(count: 4)
+    /// var x: F64[] = [0, 0, 0, 0]
+    /// plan.inverse([Complex(10, 0), Complex(-2, 2), Complex(-2, 0)], intoReal: &x)
+    /// assert(x == [1, 2, 3, 4])
+    /// ```
+    public fn inverse(_ spectrum: Complex<T>[:], intoReal destination: inout T[:], scaled: Bool = true) {
+        let half = count / 2
+        if spectrum.count != half + 1 {
+            preconditionFailure("a real transform's spectrum of \(spectrum.count) numbers, not \(half + 1), by a plan for \(count)")
+        }
+
+        checkRoom(destination.count, count)
+        if count % 2 != 0 {
+            var whole = Complex<T>[](repeating: .zero, count: count)
+            inverse(RealSpectrum(half: spectrum, count: count), radices, count, &whole, scaled: scaled)
+            for j in 0..<count {
+                destination[j] = whole[j].real
+            }
+
             return
         }
 
-        stage(x, 0, 1, &destination, 0, count, 0, inverse: true, shrinks: false)
+        var pairs = Complex<T>[](repeating: .zero, count: half)
+        inverse(PairedSpectrum(half: spectrum, roots: roots, share: T.one), halfRadices, half, &pairs, scaled: scaled)
+        for j in 0..<half {
+            destination[2 * j] = pairs[j].real
+            destination[2 * j + 1] = pairs[j].imaginary
+        }
+    }
+
+    /// The inverse of the source's n numbers, over the plan's count if it is
+    /// 'scaled'.
+    fn inverse<S: FourierSource>(_ x: S, _ radices: Int[], _ n: Int, _ destination: inout Complex<T>[:], scaled: Bool) where S.Number == T {
+        let scale = T.rounding(wideValue: 1.0 / F64(count))
+        // 1/n is subnormal in an F16 past 16384 numbers, and has few digits.
+        if scaled && !scale.isNormal {
+            inverseInSteps(x, radices, n, &destination)
+            return
+        }
+
+        transform(x, radices, n, &destination, inverse: true, shrinks: false)
         if scaled {
             var fits = true
-            for i in 0..<count {
+            for i in 0..<n {
                 let sum = destination[i]
                 fits = fits && sum.isFinite
                 destination[i] = Complex(sum.real * scale, sum.imaginary * scale)
             }
 
             // A sum past the greatest number may have had a mean that is not.
-            if !fits && (0..<count).allSatisfy({ x[$0].isFinite }) {
-                inverseInSteps(x, &destination)
+            if !fits && (0..<n).allSatisfy({ x.lessened[$0].isFinite }) {
+                inverseInSteps(x, radices, n, &destination)
             }
         }
     }
@@ -127,15 +217,15 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
     /// that leaves its sums no greater than their inputs, and by what is left
     /// of the count at the end: no sum overflows on the way.
     @inline(never)
-    fn inverseInSteps(_ x: Complex<T>[:], _ destination: inout Complex<T>[]) {
-        stage(x, 0, 1, &destination, 0, count, 0, inverse: true, shrinks: true)
-        var rest = 1.0 / F64(count)
+    fn inverseInSteps<S: FourierSource>(_ x: S, _ radices: Int[], _ n: Int, _ destination: inout Complex<T>[:]) where S.Number == T {
+        transform(x.lessened, radices, n, &destination, inverse: true, shrinks: true)
+        var rest = S.lessening / F64(count)
         for level in 0..<radices.count {
-            rest = rest / shrinkage(level).wideValue
+            rest = rest / shrinkage(radices, level).wideValue
         }
 
         let scale = T.rounding(wideValue: rest)
-        for i in 0..<count {
+        for i in 0..<n {
             destination[i] = Complex(destination[i].real * scale, destination[i].imaginary * scale)
         }
     }
@@ -144,26 +234,35 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
     /// power of two that is at most one over its radix, and a half more at
     /// the innermost one, as a part of a number turned is up to √2 times the
     /// greater of its parts.
-    fn shrinkage(_ level: Int) -> T {
+    fn shrinkage(_ radices: Int[], _ level: Int) -> T {
         let bits = Int.bitWidth - (radices[level] - 1).leadingZeroCount
         return T.one.scaled(byPowerOfTwo: 0 - bits - (level == radices.count - 1 ? 1 : 0))
     }
 
-    fn check(_ given: Int, _ room: Int) {
+    fn check(_ given: Int, _ room: Int, _ wanted: Int) {
         if given != count {
             preconditionFailure("a Fourier transform of \(given) numbers by a plan for \(count)")
         }
 
-        if room < count {
-            preconditionFailure("a destination of \(room) numbers for \(count)")
-        }
+        checkRoom(room, wanted)
+    }
+
+    /// The transform of the source's n numbers, which the radices multiply up
+    /// to, with what its stages of primes past five need.
+    @inline(always)
+    fn transform<S: FourierSource>(_ x: S, _ radices: Int[], _ n: Int, _ destination: inout Complex<T>[:], inverse: Bool, shrinks: Bool) where S.Number == T {
+        // The radices rise from the third on: the last is the greatest prime.
+        let most = radices.last ?? 1
+        let size = most > greatestSummedPrime ? (chirps.last?.size ?? 0) : 0
+        var room = FourierRoom(twiddled: Complex<T>[](repeating: .zero, count: most > 5 ? most : 0), points: Complex<F64>[](repeating: .zero, count: size), spectrum: Complex<F64>[](repeating: .zero, count: size))
+        stage(x, radices, 0, 1, &destination, 0, n, 0, &room, inverse: inverse, shrinks: shrinks)
     }
 
     /// The transform of the n numbers of x from 'from', every 'stride'th, to
     /// the destination from 'to': the radix's transforms of n/p numbers each,
     /// then p-point transforms across them, the inputs of each scaled down
     /// first if it 'shrinks' (inverseInSteps).
-    fn stage(_ x: Complex<T>[:], _ from: Int, _ stride: Int, _ destination: inout Complex<T>[], _ to: Int, _ n: Int, _ level: Int, inverse: Bool, shrinks: Bool) {
+    fn stage<S: FourierSource>(_ x: S, _ radices: Int[], _ from: Int, _ stride: Int, _ destination: inout Complex<T>[:], _ to: Int, _ n: Int, _ level: Int, _ room: inout FourierRoom<T>, inverse: Bool, shrinks: Bool) where S.Number == T {
         if n == 1 {
             destination[to] = x[from]
             return
@@ -172,11 +271,11 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
         let p = radices[level]
         let m = n / p
         for r in 0..<p {
-            stage(x, from + r * stride, stride * p, &destination, to + r * m, m, level + 1, inverse: inverse, shrinks: shrinks)
+            stage(x, radices, from + r * stride, stride * p, &destination, to + r * m, m, level + 1, &room, inverse: inverse, shrinks: shrinks)
         }
 
         if shrinks {
-            let share = shrinkage(level)
+            let share = shrinkage(radices, level)
             for i in to..<to + n {
                 destination[i] = Complex(destination[i].real * share, destination[i].imaginary * share)
             }
@@ -233,20 +332,23 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
             return
         }
 
-        var twiddled = Complex<T>[](repeating: zero, count: p)
         for k in 0..<m {
             for r in 0..<p {
-                twiddled[r] = times(destination[to + r * m + k], root(r * k * unit, inverse))
+                room.twiddled[r] = times(destination[to + r * m + k], root(r * k * unit, inverse))
             }
 
-            combine(twiddled, p, &destination, to + k, m, unit, inverse)
+            if p <= greatestSummedPrime {
+                combine(room.twiddled[..<p], p, &destination, to + k, m, unit, inverse)
+            } else if let chirp = chirps.first(where: { $0.count == p }) {
+                chirp.transform(&room, &destination, to + k, m, inverse: inverse)
+            }
         }
     }
 
     /// Writes the p-point transform of the twiddled inputs to the
     /// destination from 'to', m apart.
     @inline(always)
-    fn combine(_ twiddled: Complex<T>[:], _ p: Int, _ destination: inout Complex<T>[], _ to: Int, _ m: Int, _ unit: Int, _ inverse: Bool) {
+    fn combine(_ twiddled: Complex<T>[:], _ p: Int, _ destination: inout Complex<T>[:], _ to: Int, _ m: Int, _ unit: Int, _ inverse: Bool) {
         for q in 0..<p {
             var sum = twiddled[0]
             for r in 1..<p {
@@ -269,4 +371,220 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
 @inline(always)
 fn times<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: Complex<T>, _ b: Complex<T>) -> Complex<T> {
     return Complex(a.real * b.real - a.imaginary * b.imaginary, a.real * b.imaginary + a.imaginary * b.real)
+}
+
+/// The greatest prime whose transform is summed, of p² products: a
+/// convolution takes less time past about here.
+let greatestSummedPrime = 50
+
+/// The factors of a count, in the order their stages go: fours, a two, and
+/// the odd primes from the least up.
+fn primeRadices(of count: Int) -> Int[] {
+    var radices: Int[] = []
+    var rest = count
+    while rest % 4 == 0 {
+        radices.append(4)
+        rest /= 4
+    }
+
+    if rest % 2 == 0 {
+        radices.append(2)
+        rest /= 2
+    }
+
+    var p = 3
+    while rest > 1 {
+        while rest % p == 0 {
+            radices.append(p)
+            rest /= p
+        }
+
+        p += 2
+        if p * p > rest && rest > 1 {
+            radices.append(rest)
+            rest = 1
+        }
+    }
+
+    return radices
+}
+
+/// What the stages of primes past five work in, made once a transform.
+struct FourierRoom<T: BinaryFloatingPoint & ElementaryFunctions> {
+    var twiddled: Complex<T>[]
+
+    // A chirp transform's, of its size.
+    var points: Complex<F64>[]
+    var spectrum: Complex<F64>[]
+}
+
+/// The transform of a prime count of numbers as a convolution (Bluestein's):
+/// jk is (j² + k² - (k - j)²) / 2, so Xₖ = cₖ Σ (xⱼ cⱼ) conj cₖ₋ⱼ with the chirp cₖ =
+/// e^(-πi k²/p), and the convolution is done by transforms of a power of two
+/// that has room for it. In F64 whatever the float.
+struct ChirpTransform {
+    let count: Int
+
+    // The power of two, at least 2 count - 1, and its plan: an array of the
+    // one, as a plan holds these.
+    let size: Int
+    let plan: FourierTransform<F64>[]
+
+    // cₖ, and the transform of its conjugates over the size.
+    let chirp: Complex<F64>[]
+    let kernel: Complex<F64>[]
+
+    init(count p: Int) {
+        var size = 1
+        while size < 2 * p - 1 {
+            size *= 2
+        }
+
+        var chirp: Complex<F64>[] = []
+        chirp.reserveCapacity(p)
+        var conjugates = Complex<F64>[](repeating: .zero, count: size)
+        for k in 0..<p {
+            // The square modulo 2p, so that the angle is exact.
+            let angle = F64.pi * F64(k * k % (2 * p)) / F64(p)
+            let (c, s) = (F64.cos(angle) / F64(size), F64.sin(angle) / F64(size))
+            chirp.append(Complex(.cos(-angle), .sin(-angle)))
+            conjugates[k] = Complex(c, s)
+            conjugates[(size - k) % size] = Complex(c, s)
+        }
+
+        let plan = FourierTransform<F64>(count: size)
+        var kernel = Complex<F64>[](repeating: .zero, count: size)
+        plan.forward(conjugates, into: &kernel)
+        self.count = p
+        self.size = size
+        self.plan = [plan]
+        self.chirp = chirp
+        self.kernel = kernel
+    }
+
+    /// Writes the transform of the room's twiddled numbers to the destination
+    /// from 'to', m apart.
+    fn transform<T: BinaryFloatingPoint & ElementaryFunctions>(_ room: inout FourierRoom<T>, _ destination: inout Complex<T>[:], _ to: Int, _ m: Int, inverse: Bool) {
+        // By a power of two to about 1, so that no sum on the way overflows
+        // where the transform's own do not.
+        var most = 0.0
+        for j in 0..<count {
+            most = most.maximumNumber(room.twiddled[j].real.wideValue.abs()).maximumNumber(room.twiddled[j].imaginary.wideValue.abs())
+        }
+
+        let exponent = most.isFinite && most > 0 ? most.exponent.max(-1000) : 0
+        let down = 1.0.scaled(byPowerOfTwo: -exponent)
+        // The inverse is the forward transform of conjugates, conjugated.
+        let sign = inverse ? -1.0 : 1.0
+        for j in 0..<count {
+            let x = room.twiddled[j]
+            room.points[j] = times(Complex(x.real.wideValue * down, x.imaginary.wideValue * down * sign), chirp[j])
+        }
+
+        for j in count..<size {
+            room.points[j] = .zero
+        }
+
+        plan[0].forward(room.points[..<size], into: &room.spectrum[..<size])
+        for j in 0..<size {
+            room.spectrum[j] = times(room.spectrum[j], kernel[j])
+        }
+
+        plan[0].inverse(room.spectrum[..<size], into: &room.points[..<size], scaled: false)
+        for k in 0..<count {
+            let y = times(room.points[k], chirp[k])
+            destination[to + k * m] = Complex(T.rounding(wideValue: y.real.scaled(byPowerOfTwo: exponent)), T.rounding(wideValue: (y.imaginary * sign).scaled(byPowerOfTwo: exponent)))
+        }
+    }
+}
+
+/// Where a transform's numbers come from, one at a time.
+protocol FourierSource {
+    associatedtype Number: BinaryFloatingPoint & ElementaryFunctions
+
+    subscript(_ index: Int) -> Complex<Number> { get }
+
+    /// The numbers over the 'lessening', where one may be greater than those
+    /// it is made of, and else as they are.
+    var lessened: Self { get }
+
+    static var lessening: F64 { get }
+}
+
+extension FourierSource {
+    var lessened: Self => self
+    static var lessening: F64 => 1
+}
+
+/// Numbers that are complex already.
+struct ComplexNumbers<T: BinaryFloatingPoint & ElementaryFunctions>: FourierSource {
+    alias Number = T
+
+    let x: Complex<T>[:]
+
+    subscript(_ index: Int) -> Complex<T> => x[index]
+}
+
+/// Real numbers, one a complex one.
+struct RealNumbers<T: BinaryFloatingPoint & ElementaryFunctions>: FourierSource {
+    alias Number = T
+
+    let x: T[:]
+
+    subscript(_ index: Int) -> Complex<T> => Complex(x[index], T.zero)
+}
+
+/// Real numbers, two a complex one.
+struct RealPairs<T: BinaryFloatingPoint & ElementaryFunctions>: FourierSource {
+    alias Number = T
+
+    let x: T[:]
+
+    subscript(_ index: Int) -> Complex<T> => Complex(x[2 * index], x[2 * index + 1])
+}
+
+/// The whole spectrum of an odd count of real numbers, from its first half.
+struct RealSpectrum<T: BinaryFloatingPoint & ElementaryFunctions>: FourierSource {
+    alias Number = T
+
+    let half: Complex<T>[:]
+    let count: Int
+
+    subscript(_ index: Int) -> Complex<T> {
+        get {
+            if index == 0 {
+                return Complex(half[0].real, T.zero)
+            }
+
+            return index < half.count ? half[index] : Complex(half[count - index].real, -half[count - index].imaginary)
+        }
+    }
+}
+
+/// The spectrum of an even count of real numbers taken as pairs, unscaled:
+/// Zₖ = (Xₖ + conj Xₕ₋ₖ) + i conj wₖ (Xₖ - conj Xₕ₋ₖ), h half the count.
+struct PairedSpectrum<T: BinaryFloatingPoint & ElementaryFunctions>: FourierSource {
+    alias Number = T
+
+    let half: Complex<T>[:]
+    let roots: Complex<T>[]
+    let share: T
+
+    static var lessening: F64 => 4
+
+    var lessened: PairedSpectrum<T> => PairedSpectrum(half: half, roots: roots, share: T.one / T.rounding(wideValue: 4))
+
+    subscript(_ index: Int) -> Complex<T> {
+        get {
+            let h = half.count - 1
+            let ends = index == 0
+            let a = Complex(half[index].real * share, ends ? T.zero : half[index].imaginary * share)
+            let b = Complex(half[h - index].real * share, ends ? T.zero : half[h - index].imaginary * share)
+            let even = Complex(a.real + b.real, a.imaginary - b.imaginary)
+            let w = roots[index]
+            // i (a - conj b) conj w.
+            let odd = times(Complex(-(a.imaginary + b.imaginary), a.real - b.real), Complex(w.real, -w.imaginary))
+            return Complex(even.real + odd.real, even.imaginary + odd.imaginary)
+        }
+    }
 }

@@ -40,6 +40,22 @@ public final class AsnWriter {
         written.reserveCapacity(capacity)
     }
 
+    /// How many bytes are written so far. Of what is begun and not ended,
+    /// its length is not written yet, which may be more bytes than the one
+    /// that is counted for it.
+    ///
+    /// ```sable
+    /// let writer = AsnWriter(rules: .Der)
+    /// try! writer.writeInt(1)
+    /// assert(writer.count == 3)
+    /// ```
+    public var count: Int => written.count
+
+    /// Makes room for so many bytes in all, as `capacity:` does.
+    public fn reserveCapacity(_ count: Int) {
+        written.reserveCapacity(count)
+    }
+
     /// What is written: an error while something begun is not ended.
     public fn bytes() throws(AsnError) -> U8[] {
         if !frames.isEmpty {
@@ -237,11 +253,7 @@ public final class AsnWriter {
     /// An INTEGER, whose two's complement those bytes are, the most
     /// significant first: as few as hold it, or it is an error.
     public fn writeIntegerBytes(_ bytes: U8[:], tag: AsnTag = .integer) throws(AsnError) {
-        if bytes.isEmpty || (bytes.count > 1 && ((bytes[0] == 0 && bytes[1] < 0x80) || (bytes[0] == 0xFF && bytes[1] >= 0x80))) {
-            throw .Invalid(reason: "an integer's bytes are as few as hold it")
-        }
-
-        try primitive(tag, 2, bytes)
+        try integerBytes(bytes, tag, 2)
     }
 
     /// An INTEGER, not negative, whose magnitude those bytes are, the most
@@ -276,9 +288,23 @@ public final class AsnWriter {
         try int(value, tag, 10)
     }
 
+    /// An ENUMERATED, whose two's complement those bytes are, as
+    /// `writeIntegerBytes` has an INTEGER's.
+    ///
+    /// ```sable
+    /// let writer = AsnWriter(rules: .Der)
+    /// try! writer.writeEnumeratedBytes([0x00, 0x80])
+    /// assert(try! writer.bytes() == [0x0A, 0x02, 0x00, 0x80])
+    /// ```
+    public fn writeEnumeratedBytes(_ bytes: U8[:], tag: AsnTag = .enumerated) throws(AsnError) {
+        try integerBytes(bytes, tag, 10)
+    }
+
     /// A REAL, in base 2.
     public fn writeReal(_ value: F64, tag: AsnTag = .real) throws(AsnError) {
-        try primitive(tag, 9, encodeReal(value))
+        let contents = try open(tag, 9)
+        appendReal(&written, value)
+        close(contents)
     }
 
     // ---- Object identifiers --------------------------------------------------
@@ -315,9 +341,14 @@ public final class AsnWriter {
 
     // A value is about to be written in what is open.
     fn item() {
+        item(at: written.count)
+    }
+
+    // A value that starts there is in what is open.
+    fn item(at start: Int) {
         let last = frames.count - 1
         if last >= 0 && frames[last].kind.keepsStarts {
-            frames[last].starts.append(written.count)
+            frames[last].starts.append(start)
         }
     }
 
@@ -328,6 +359,28 @@ public final class AsnWriter {
         tag.append(to: &written, constructed: false)
         AsnLength.append(&written, contents.count)
         written.append(contentsOf: contents)
+    }
+
+    // The tag of a value of fewer than 128 bytes, which are written next, and
+    // then `close` with where they start, which this gives.
+    fn open(_ tag: AsnTag, _ own: Int) throws(AsnError) -> Int {
+        try checkOwn(tag, own)
+        item()
+        tag.append(to: &written, constructed: false)
+        written.append(0)
+        return written.count
+    }
+
+    fn close(_ contents: Int) {
+        written[contents - 1] = U8(written.count - contents)
+    }
+
+    fn integerBytes(_ bytes: U8[:], _ tag: AsnTag, _ own: Int) throws(AsnError) {
+        if bytes.isEmpty || (bytes.count > 1 && ((bytes[0] == 0 && bytes[1] < 0x80) || (bytes[0] == 0xFF && bytes[1] >= 0x80))) {
+            throw .Invalid(reason: "an integer's bytes are as few as hold it")
+        }
+
+        try primitive(tag, own, bytes)
     }
 
     fn int(_ value: Int, _ tag: AsnTag, _ own: Int) throws(AsnError) {

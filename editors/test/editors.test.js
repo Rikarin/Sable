@@ -788,3 +788,17 @@ test("Vim highlights the three forms of documentation, and a line of slashes as 
   assert.equal(vimGroups(text, "Returns")[4], "sableDocKeyword");
   assert.equal(vimGroups(text, "let$")[5], doc);
 });
+
+test("Vim ends an interpolation at the ')' of its own", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `let i = "\\(max(max(1, 2), 3)) let"
+let s = "\\(f(g(1), "two")) let"
+let l = "\\(f(of: g(get: 1), at: (2))) let"
+let n = "\\(f("\\(g(1)) two", 2)) let"
+let a = "\\((1)) let \\(f()) let"
+`;
+  assert.deepEqual(vimGroups(text, "let\"$"), Array(5).fill("sableString"));
+  assert.deepEqual(vimGroups(text, "two"), ["-", "sableString", "-", "sableString", "-"]);
+  assert.deepEqual(vimGroups(text, ") let"), Array(5).fill("sableInterpolationDelimiter"));
+  assert.equal(vimGroups(text, "get:")[2], "sableLabelName");
+  assert.equal(vimGroups(text, "at:")[2], "sableLabelName");
+});

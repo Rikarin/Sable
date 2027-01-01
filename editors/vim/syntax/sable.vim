@@ -70,10 +70,12 @@ syn match sableNumber "\<\d[0-9_]*\(\.\d[0-9_]*\)\=\([eE][+-]\=\d[0-9_]*\)\=\>"
 
 " Strings: escapes and \( interpolation \) in plain ones; raw ones
 " (#"…"#, #"""…"""#) take neither. An interpolation has one line, even in a
-" string of several; only such a string in it has more.
+" string of several; only such a string in it has more. The groups named after
+" TOP are those left out of it, so the parentheses in one, which are balanced,
+" say themselves what they are in.
 syn match  sableEscape        contained "\\\([nrt0\\\"']\|u{\x\+}\)"
-syn region sableInterpolation contained matchgroup=sableInterpolationDelimiter start="\\(.\@=" end=")" end="$"me=e-1 contains=TOP,sableInterpolationParens
-syn region sableInterpolationParens contained transparent start="(.\@=" end=")" end="$"me=e-1 contains=TOP,sableInterpolationParens
+syn region sableInterpolation contained matchgroup=sableInterpolationDelimiter start="\\(.\@=" end=")" end="$"me=e-1 contains=TOP
+syn region sableInterpolationParens contained containedin=sableInterpolation,sableInterpolationParens transparent start="(.\@=" end=")" end="$"me=e-1 contains=TOP
 syn region sableString        start=+"+ skip=+\\\\\|\\"+ end=+"+ end=+$+ oneline contains=sableEscape,sableInterpolation,@Spell
 syn region sableRawString     start=+\z(#\+\)"+ end=+"\z1+ end=+$+ oneline
 " After the one-line forms: of two regions that start at a place, the last wins.

@@ -2221,3 +2221,67 @@ fn theKeepAliveHearsAFramesPayload(_ stops: Bool) async throws {
         await keeping.value
     }
 }
+
+// #5047: a payload is unmasked eight bytes at a time, from any place in the
+// key: whole, and in parts that come as they are sent.
+@test(arguments: [0, 1, 7, 8, 9, 31, 125, 126, 1000, 70000, 300_001])
+fn aMaskedPayloadIsReadWholeAndInParts(_ count: Int) async throws {
+    let key: U8[] = [0xA1, 0x02, 0xF3, 0x64]
+    var payload: U8[] = []
+    for i in 0..<count {
+        payload.append(U8((i * 7 + i >> 8) & 0xFF))
+    }
+
+    var frame: U8[] = [0x82]
+    if count < 126 {
+        frame.append(U8(0x80 | count))
+    } else {
+        frame.append(0xFF)
+        for shift in 0..<8 {
+            frame.append(U8(count >> (56 - 8 * shift) & 0xFF))
+        }
+    }
+
+    frame.append(contentsOf: key)
+    for i in 0..<count {
+        frame.append(payload[i] ^ key[i & 3])
+    }
+
+    for streamed in [false, true] {
+        let piped = Piped()
+        let sent = frame
+        let writing = Task.spawn {
+            // Parts of 1, 2, 3 and so on, so that they begin anywhere.
+            var at = 0
+            var part = 1
+            while at < sent.count {
+                let end = at + part < sent.count ? at + part : sent.count
+                try? await piped.input.writer.write(sent[at..<end].toArray())
+                at = end
+                part += 1
+            }
+        }
+
+        var got: U8[] = []
+        if streamed {
+            let (type, reader) = try await piped.socket.receiveStream()!
+            expect(type == .binary)
+            got = try await rest(reader, 4096)
+        } else {
+            // Room for a part of it is there already.
+            got.reserveCapacity(count / 2 + 1)
+            expect(try await piped.socket.receive(into: &got) == .binary)
+        }
+
+        await writing.value
+        expect(got == payload)
+    }
+}
+
+@test(arguments: [0, 1, 5, 8, 13, 64, 1001])
+fn aClientMasksWhatItSends(_ count: Int) async throws {
+    let (client, server) = try await pair()
+    let payload = U8[](repeating: 0x5A, count: count)
+    try await client.send(.Binary(payload))
+    expect(try await server.receive() == .Binary(payload))
+}

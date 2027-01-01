@@ -4151,7 +4151,9 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   text (`LKind.text`); `@tokens(open: "OpenParen", op: "Plus|Star")` on a
   node names the kinds a token slot holds, which `make` checks and, for one
   kind with a text, fills in by default; `@body("block")` names the slots
-  top-level equivalence passes over (`LKind.isBody`). `tests/lib/Sable.Syntax/Calc.sb` is a language described
+  top-level equivalence passes over (`LKind.isBody`). On a `@base` case both
+  say it of every node of the category; a node's own `@tokens` for a slot wins
+  over the category's. `tests/lib/Sable.Syntax/Calc.sb` is a language described
   this way, with a parser that reparses incrementally.
 - **Shared views and shared slots.** `@kinds("UnaryPlus", "UnaryMinus")` on a
   node case gives several kinds one view, whose `make` takes the kind. `@base`

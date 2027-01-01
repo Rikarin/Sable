@@ -2136,9 +2136,12 @@ Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
                     JsonSchema, JSON Pointer, merge patches, JsonPatch
                     (RFC 6902), JsonLogFormatter
 Sable.Serialize.Toml TOML 1.1 read, and written as 1.0 readers take it:
-                    Toml, TomlValue, TomlEncoder and
+                    Toml (from text and bytes, laid out by
+                    TomlPrintOptions), TomlValue, TomlEncoder and
                     TomlDecoder, and TomlDocument, which
-                    edits a text and keeps its comments and layout
+                    edits a text and keeps its comments and layout: a
+                    value set, added, inserted, renamed or taken out, the
+                    comments above it and after it, and many at once (edit)
 Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
                     escape, header, trimming, comments, flexible records):
                     CsvReader a record at a time over text, bytes, or bytes

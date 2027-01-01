@@ -13,17 +13,128 @@ fn tomlPath(_ keys: String[]) -> String {
 
 // A value where one goes after '=' or in an array, all on one line.
 fn tomlInline(_ value: TomlValue) -> String {
-    return match value {
-        case .Text(let text)       => TomlText.quoted(text)
-        case .Integer(let integer) => "\(integer)"
-        case .Float(let float)     => tomlFloat(float)
-        case .Bool(let bool)       => bool ? "true" : "false"
-        case .Array(let items)     => "[" + items.map({ tomlInline($0) }).joined(separator: ", ") + "]"
-        case .Table(let table) => table.isEmpty
-            ? "{}"
-            : "{ " + table.entries.map({ TomlText.key($0.key) + " = " + tomlInline($0.value) }).joined(separator: ", ") + " }"
-        case _ => value.text!
+    if case .Integer(let integer) = value {
+        return "\(integer)"
     }
+
+    if case .Text(let text) = value {
+        return TomlText.quoted(text)
+    }
+
+    var written: U8[] = []
+    _ = appendToml(&written, value, .max)
+    return asciiText(written, 0)
+}
+
+// The value on one line after what is written; false, with part of it there,
+// as soon as there are more than 'limit' bytes.
+fn appendToml(_ to: inout U8[], _ value: TomlValue, _ limit: Int) -> Bool {
+    match value {
+        case .Text(let text)       => to.append(utf8: TomlText.quoted(text))
+        case .Integer(let integer) => to.append(utf8: "\(integer)")
+        case .Float(let float)     => to.append(utf8: tomlFloat(float))
+        case .Bool(let bool)       => to.append(utf8: bool ? "true" : "false")
+        case .Array(let items) => {
+            to.append(0x5B)
+            for i in 0..<items.count {
+                if i > 0 {
+                    to.append(utf8: ", ")
+                }
+
+                if !appendToml(&to, items[i], limit) {
+                    return false
+                }
+            }
+
+            to.append(0x5D)
+        }
+        case .Table(let table) => {
+            var isFirst = true
+            for entry in table.entries {
+                to.append(utf8: isFirst ? "{ " : ", ")
+                isFirst = false
+                to.append(utf8: TomlText.key(entry.key))
+                to.append(utf8: " = ")
+                if !appendToml(&to, entry.value, limit) {
+                    return false
+                }
+            }
+
+            to.append(utf8: isFirst ? "{}" : " }")
+        }
+        case _ => to.append(utf8: value.text!)
+    }
+
+    return to.count <= limit
+}
+
+// The value after what is written, on a line that started there, by the
+// options; 'level' is how many arrays over several lines it is in.
+fn appendToml(_ to: inout U8[], _ value: TomlValue, _ options: TomlPrintOptions, _ lineStart: Int, _ level: Int) {
+    if options.multilineStrings, case .Text(let text) = value, text.contains("\n") {
+        appendMultiline(&to, text)
+        return
+    }
+
+    guard case .Array(let items) = value, !items.isEmpty else {
+        _ = appendToml(&to, value, .max)
+        return
+    }
+
+    // On one line where it fits, with the comma after it, and has no string
+    // over several.
+    let start = to.count
+    let limit = options.width.map({ lineStart + $0 - (level > 0 ? 1 : 0) }) ?? Int.max
+    if !(options.multilineStrings && hasLineBreak(value)) && appendToml(&to, value, limit) {
+        return
+    }
+
+    to.removeLast(to.count - start)
+    to.append(0x5B)
+    for item in items {
+        to.append(0x0A)
+        let line = to.count
+        to.append(repeating: 0x20, count: (level + 1) * 4)
+        appendToml(&to, item, options, line, level + 1)
+        to.append(0x2C)
+    }
+
+    to.append(0x0A)
+    to.append(repeating: 0x20, count: level * 4)
+    to.append(0x5D)
+}
+
+// Whether a string in the array, or in those in it, has a line break.
+fn hasLineBreak(_ value: TomlValue) -> Bool {
+    return match value {
+        case .Text(let text)   => text.contains("\n")
+        case .Array(let items) => items.contains(where: { hasLineBreak($0) })
+        case _                 => false
+    }
+}
+
+// The text between three quotes, its line breaks as they are. A quote needs
+// an escape where three would be together, or at the end.
+fn appendMultiline(_ to: inout U8[], _ text: String) {
+    to.append(utf8: "\"\"\"\n")
+    let bytes = text.utf8
+    let count = bytes.count
+    var quotes = 0
+    for i in 0..<count {
+        let byte = bytes[i]
+        quotes = byte == 0x22 ? quotes + 1 : 0
+        if byte == 0x22 && (quotes == 3 || i == count - 1) {
+            to.append(utf8: "\\\"")
+            quotes = 0
+        } else if isControl(byte) && byte != 0x0A || byte == 0x5C {
+            let escaped = TomlText.quoted(asciiText([byte], 0))
+            to.append(contentsOf: escaped.utf8Bytes()[1..<(escaped.utf8Count - 1)])
+        } else {
+            to.append(byte)
+        }
+    }
+
+    to.append(utf8: "\"\"\"")
 }
 
 fn tomlFloat(_ value: F64) -> String {
@@ -49,10 +160,14 @@ fn isTableArray(_ value: TomlValue) -> Bool {
 
 // The table's own values, and then the tables in it; a line break between
 // them and what is written before.
-fn writeTomlTable(_ to: inout U8[], _ table: TomlTable, _ path: String[], _ newline: String) {
+fn writeTomlTable(_ to: inout U8[], _ table: TomlTable, _ path: String[], _ newline: String, _ options: TomlPrintOptions = TomlPrintOptions()) {
     for entry in table.entries {
         if entry.value.table == none && !isTableArray(entry.value) {
-            to.append(utf8: TomlText.key(entry.key) + " = " + tomlInline(entry.value) + newline)
+            let line = to.count
+            to.append(utf8: TomlText.key(entry.key))
+            to.append(utf8: " = ")
+            appendToml(&to, entry.value, options, line, 0)
+            to.append(utf8: newline)
         }
     }
 
@@ -66,11 +181,11 @@ fn writeTomlTable(_ to: inout U8[], _ table: TomlTable, _ path: String[], _ newl
                 writeTomlHeader(&to, "[" + tomlPath(below) + "]", newline)
             }
 
-            writeTomlTable(&to, inner, below, newline)
+            writeTomlTable(&to, inner, below, newline, options)
         } else if isTableArray(entry.value) {
             for item in entry.value.items! {
                 writeTomlHeader(&to, "[[" + tomlPath(below) + "]]", newline)
-                writeTomlTable(&to, item.table!, below, newline)
+                writeTomlTable(&to, item.table!, below, newline, options)
             }
         }
     }

@@ -844,3 +844,69 @@ fn aSyntaxErrorHasItsPlaceAsAValue() {
     expect(at == Position(offset: 6, line: 2, column: 1))
     expect(reason.contains("line 2, column 1: "))
 }
+
+@test(arguments: [
+    // As many bytes on the line as the width, and one less.
+    ("a = [1, 2]", 10, "a = [1, 2]\n"),
+    ("a = [1, 2]", 9, "a = [\n    1,\n    2,\n]\n"),
+    ("a = []\nbb = \"0123456789\"", 1, "a = []\nbb = \"0123456789\"\n"),
+    // One in another, where it and its comma do not fit.
+    ("a = [[1, 2], [3, 4], []]", 11, "a = [\n    [1, 2],\n    [3, 4],\n    [],\n]\n"),
+    ("a = [[1, 2], [3]]", 10, "a = [\n    [\n        1,\n        2,\n    ],\n    [3],\n]\n"),
+    // An inline table has one line.
+    ("a = [1, { b = [1, 2, 3], c = 1 }]", 10, "a = [\n    1,\n    { b = [1, 2, 3], c = 1 },\n]\n"),
+    ("[t]\na = [1, 2]\n[[u]]\na = [1, 2]", 5, "[t]\na = [\n    1,\n    2,\n]\n\n[[u]]\na = [\n    1,\n    2,\n]\n"),
+])
+fn aLongArrayGoesOverSeveralLines(_ text: String, _ width: Int, _ written: String) throws {
+    let table = try Toml.parse(text)
+    let options = TomlPrintOptions(width: width)
+    assertEqual(try Toml.write(table, options: options), written)
+    assertEqual(try Toml.parse(written), table)
+    // Without one it is written as it was.
+    assertEqual(try Toml.write(table), try Toml.write(table, options: TomlPrintOptions(width: 1000)))
+}
+
+@test(arguments: [
+    ("one\ntwo", "\"\"\"\none\ntwo\"\"\""),
+    ("\n", "\"\"\"\n\n\"\"\""),
+    ("a\"b\"\"c\"\"\"d\"\"\"\"\n", "\"\"\"\na\"b\"\"c\"\"\\\"d\"\"\\\"\"\n\"\"\""),
+    ("a\n\"\"", "\"\"\"\na\n\"\\\"\"\"\""),
+    ("a\r\n\t\\b\u{0}é", "\"\"\"\na\\r\n\t\\\\b\\u0000é\"\"\""),
+    ("one \"line\"", "\"one \\\"line\\\"\""),
+])
+fn aStringOfSeveralLinesIsWrittenOverThem(_ text: String, _ written: String) throws {
+    let options = TomlPrintOptions(multilineStrings: true)
+    assertEqual(try Toml.encode(["a": text], options: options), "a = " + written + "\n")
+    assertEqual(try Toml.decode([String: String].self, from: "a = " + written), ["a": text])
+    let nested = ["a": [[text]]]
+    assertEqual(try Toml.decode([String: String[][]].self, from: try Toml.encode(nested, options: options)), nested)
+}
+
+@test
+fn inAnInlineTableAStringHasOneLine() throws {
+    let table = try Toml.parse("a = [1, { b = 'x', c = \"y\\nz\" }]\nd = ['1', \"2\\n\"]")
+    assertEqual(
+        try Toml.write(table, options: TomlPrintOptions(multilineStrings: true)),
+        "a = [1, { b = \"x\", c = \"y\\nz\" }]\nd = [\n    \"1\",\n    \"\"\"\n2\n\"\"\",\n]\n")
+}
+
+@test
+fn whatIsWrittenByAnyOptionsIsReadBack() {
+    forAll { (texts: String[][], width: U8, multiline: Bool) in
+        let options = TomlPrintOptions(width: Int(width) % 60, multilineStrings: multiline)
+        let value = ["a b": texts]
+        let bytes = try Toml.encodeBytes(value, options: options)
+        assertEqual(try Toml.decode([String: String[][]].self, fromBytes: bytes), value)
+        assertEqual(try String.fromUtf8(bytes), try Toml.encode(value, options: options))
+        assertEqual((try TomlDocument.parse(bytes: bytes)).table(), try Toml.parse(bytes: bytes))
+    }
+}
+
+@test
+fn bytesOfAPartOfAnArrayAreRead() throws {
+    let bytes = "xxa = 1\nyy".utf8Bytes()
+    expect(try Toml.decode([String: Int].self, fromBytes: bytes[2..<8]) == ["a": 1])
+    expect(try Toml.parse(bytes: bytes[2..<8])["a"]?.int == 1)
+    expect(try TomlDocument.parse(bytes: bytes[2..<8]).text() == "a = 1\n")
+    expectThrows(saying: "line 1, column 2: ill-formed UTF-8") { _ = try TomlDocument.parse(bytes: [0x61, 0xFF]) }
+}

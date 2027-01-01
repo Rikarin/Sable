@@ -888,3 +888,49 @@ fn eachRecipientOfOneAgreementDecrypts() throws {
 
     expectThrows { _ = try message.decrypt(with: EcdsaPrivateKey<P256>.generate().anyKey) }
 }
+
+// What is read prints as a line of what it is, without its bytes, and is
+// equal to what is read from the same.
+@test
+fn whatIsSignedPrintsAsALine() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true)
+    builder.keyUsage = [.DigitalSignature, .KeyCertSign, .CrlSign]
+    builder.purposes = [.timeStamping]
+    let root = try builder.selfSigned(with: key)
+    let time = UtcDateTime.fromUnix(1_800_000_000)
+
+    var lists = CertificateRevocationListBuilder(number: 7)
+    lists.revoke(root)
+    let list = try lists.issued(by: root, signingKey: key)
+    assertEqual("\(list:?)", "CertificateRevocationList(CN=Root, number 7, 1 revoked)")
+    expect(try CertificateRevocationList.parse(der: list.der) == list)
+    expect(try lists.issued(by: root, signingKey: key) == list && CertificateRevocationListBuilder(after: list).issued(by: root, signingKey: key) != list)
+
+    let signed = try CmsSignedData.sign(U8[](repeating: 1, count: 1024), key: key, certificate: root)
+    assertEqual("\(signed:?)", "CmsSignedData(1 signer, 1024 bytes)")
+    assertEqual("\(try CmsSignedData.sign([1], key: key, certificate: root, detached: true):?)", "CmsSignedData(1 signer, detached)")
+    assertEqual("\(signed.signers[0]:?)", "CmsSigner(CN=Root, SignatureAlgorithm.Ed25519)")
+    let again = try CmsSignedData.parse(der: signed.der)
+    expect(again == signed && again.signers == signed.signers && again.hashValue == signed.hashValue)
+    let two = try signed.addingSigner(key: key, certificate: root)
+    expect(two != signed)
+    assertEqual("\(two:?)", "CmsSignedData(2 signers, 1024 bytes)")
+
+    let ec = EcdsaPrivateKey<P256>.generate().anyKey
+    let recipient = try CertificateBuilder(subject: DistinguishedName(commonName: "x")).selfSigned(with: ec)
+    let sealed = try CmsEnvelopedData.encrypt([1, 2, 3], to: [recipient])
+    assertEqual("\(sealed:?)", "CmsEnvelopedData(1 recipient, 3 bytes)")
+    expect(try CmsEnvelopedData.parse(der: sealed.der) == sealed && CmsEnvelopedData.encrypt([1, 2, 3], to: [recipient]) != sealed)
+
+    let request = try CertificateRequest.make(subject: DistinguishedName(commonName: "x"), names: [], key: ec)
+    expect(try CertificateRequest.parse(der: request.der) == request && CertificateRequest.make(subject: DistinguishedName(commonName: "y"), names: [], key: ec) != request)
+
+    let response = try OcspResponse.issue([OcspAnswer(try OcspCertificateId(root, issuer: root), .Good, thisUpdate: time, nextUpdate: none)], by: root, signingKey: key, at: time)
+    expect("\(response:?)".hasPrefix("OcspResponse(by the key ") && "\(response:?)".hasSuffix(", 1 answer)"), "\(response:?)")
+    expect(try OcspResponse.parse(der: response.der) == response)
+
+    let token = try TimestampToken.issue(for: try TimestampRequest(hashing: [1]), key: key, certificate: root, serialNumber: [7], time: time, policy: ObjectIdentifier([1, 2, 3]))
+    assertEqual("\(token:?)", "TimestampToken(\(time), 1.2.3)")
+    expect(try TimestampToken.parse(der: token.der) == token)
+}

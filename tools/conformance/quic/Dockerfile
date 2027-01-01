@@ -8,19 +8,14 @@
 # README.md beside it says how the runner is pointed at the image.
 FROM ubuntu:24.04 AS build
 
-# The pin's version; .github/workflows/quic-interop.yml passes it from
-# tools/bootstrap/release.txt.
-ARG VERSION=0.18.0
-
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang lld libc6-dev ca-certificates curl \
+    && apt-get install -y --no-install-recommends clang lld libc6-dev ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
 
-# The released compiler, by its install script, which checks the archive
-# against the release's SHA256SUMS.
-RUN curl -fsSL "https://github.com/Rikarin/Sable/releases/download/v$VERSION/install.sh" -o /tmp/install.sh \
-    && SABLE_HOME=/opt/sable sh /tmp/install.sh --version "$VERSION" \
-    && ln -s /opt/sable/bin/sable /usr/local/bin/sable \
+# The released compiler release.txt pins, checked against the checksum there
+# and the release's own.
+COPY tools/bootstrap/bootstrap.py tools/bootstrap/release.txt /tools/bootstrap/
+RUN ln -s "$(python3 -I /tools/bootstrap/bootstrap.py fetch --into /opt/sable)" /usr/local/bin/sable \
     && sable --version
 
 WORKDIR /src

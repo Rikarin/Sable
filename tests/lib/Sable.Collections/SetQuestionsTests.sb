@@ -1,0 +1,167 @@
+module SetQuestionsTests
+
+// What Set, OrderedSet, FrozenSet and SortedSet can all be asked, by the same
+// names (#4637): the member equal to a value, the algebra of two sets, and
+// that with any sequence.
+
+import CollectionsSupport
+import Sable.Collections
+import Sable.Testing
+
+/// Equal to another of its number, whatever its mark.
+struct Marked: Hashable, Comparable {
+    let number: Int
+    let mark: String
+
+    init(_ number: Int, _ mark: String) {
+        self.number = number
+        self.mark = mark
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(number)
+    }
+
+    operator == (lhs: Marked, rhs: Marked) -> Bool => lhs.number == rhs.number
+    operator < (lhs: Marked, rhs: Marked) -> Bool => lhs.number < rhs.number
+}
+
+fn marked(_ numbers: Range<Int>, _ mark: String) -> Marked[] => numbers.map { Marked($0, mark) }.toArray()
+
+@derive(Equatable)
+union Broken: Error { At(Int) }
+
+/// 0, 1, ... and an error in place of 'failAt'.
+fn numbers(failAt: Int) throws(Broken) -> some Sequence<Int> {
+    var i = 0
+    while i < failAt {
+        yield i
+        i += 1
+    }
+
+    throw .At(failAt)
+}
+
+@test
+fn aMemberIsTheOneThatWasPutIn() {
+    let asked = Marked(2, "asked")
+    let missing = Marked(9, "asked")
+    let set = Set(marked(0..<5, "held"))
+    expect(set.member(equalTo: asked)?.mark == "held" && set.member(equalTo: missing) == none)
+    let ordered = OrderedSet(marked(0..<5, "held"))
+    expect(ordered.member(equalTo: asked)?.mark == "held" && ordered.member(equalTo: missing) == none)
+    let frozen = FrozenSet(marked(0..<5, "held"))
+    expect(frozen.member(equalTo: asked)?.mark == "held" && frozen.member(equalTo: missing) == none)
+    let sorted = SortedSet(marked(0..<50, "held"))
+    expect(sorted.member(equalTo: asked)?.mark == "held" && sorted.member(equalTo: Marked(50, "asked")) == none)
+    expect(Set<Int>().member(equalTo: 1) == none && OrderedSet<Int>().member(equalTo: 1) == none)
+    expect(FrozenSet<Int>().member(equalTo: 1) == none && SortedSet<Int>().member(equalTo: 1) == none)
+}
+
+@test
+fn anOrderedSetCombinesAsASetDoesInOrder() {
+    let values = many(Gen.number(in: 0...99), upTo: 80)
+    forAll(values, values, cases: 40) { left, right in
+        let a = OrderedSet(left)
+        let b = OrderedSet(right)
+        let x = Set(left)
+        let y = Set(right)
+        fn check(_ made: OrderedSet<Int>, _ inPlace: (inout OrderedSet<Int>) -> Void, _ expected: Set<Int>) {
+            var changed = a
+            inPlace(&changed)
+            expect(made.toArray() == expected.toArray() && changed == made)
+            // Found where it is, and added to as any is.
+            for (i, value) in made.enumerated() {
+                expect(changed.index(of: value) == i)
+            }
+
+            expect(changed.append(1000) && changed.index(of: 1000) == made.count)
+        }
+
+        check(a.union(b), { $0.formUnion(b) }, x.union(y))
+        check(a.intersection(b), { $0.formIntersection(b) }, x.intersection(y))
+        check(a.subtracting(b), { $0.subtract(b) }, x.subtracting(y))
+        check(a.symmetricDifference(b), { $0.formSymmetricDifference(b) }, x.symmetricDifference(y))
+        check(a.union(right), { $0.formUnion(right) }, x.union(right))
+        check(a.subtracting(b), { $0.subtract(right) }, x.subtracting(y))
+        expect(a.isSubset(of: b) == x.isSubset(of: y) && a.isSuperset(of: b) == x.isSuperset(of: y))
+        expect(a.isStrictSubset(of: b) == x.isStrictSubset(of: y) && a.isStrictSuperset(of: b) == x.isStrictSuperset(of: y))
+        expect(a.isDisjoint(with: b) == x.isDisjoint(with: y))
+    }
+}
+
+@test
+fn setsCompareAlikeWhateverTheirType() {
+    let pairs: (Int[], Int[])[] = [([], []), ([], [1]), ([1, 2], [2, 1]), ([1, 2], [3, 2, 1]), ([1, 2], [3, 4, 5]), ([1, 2], [2, 3]), ([5], [])]
+    for (one, two) in pairs {
+        for (left, right) in [(one, two), (two, one)] {
+            let isSubset = left.allSatisfy { right.contains($0) }
+            let isStrict = isSubset && left.count < right.count
+            let isDisjoint = !left.contains(where: { right.contains($0) })
+            let (a, b) = (OrderedSet(left), OrderedSet(right))
+            expect(a.isSubset(of: b) == isSubset && b.isSuperset(of: a) == isSubset && a.isDisjoint(with: b) == isDisjoint)
+            expect(a.isStrictSubset(of: b) == isStrict && b.isStrictSuperset(of: a) == isStrict)
+            let (f, g) = (FrozenSet(left), FrozenSet(right))
+            expect(f.isSubset(of: g) == isSubset && g.isSuperset(of: f) == isSubset && f.isDisjoint(with: g) == isDisjoint)
+            expect(f.isStrictSubset(of: g) == isStrict && g.isStrictSuperset(of: f) == isStrict)
+            let (s, t) = (SortedSet(left), SortedSet(right))
+            expect(s.isSubset(of: t) == isSubset && t.isSuperset(of: s) == isSubset && s.isDisjoint(with: t) == isDisjoint)
+            expect(s.isStrictSubset(of: t) == isStrict && t.isStrictSuperset(of: s) == isStrict)
+        }
+    }
+}
+
+@test
+fn aSetThatIgnoresCaseIsNoStrictSubsetOfOneOfItsTexts() {
+    let plain = FrozenSet(["get"])
+    let folded = FrozenSet(ignoringAsciiCase: ["GET"])
+    // Of each other only as the one that ignores case tells them apart.
+    expect(plain.isStrictSubset(of: folded) && folded.isStrictSuperset(of: plain))
+    expect(!folded.isStrictSubset(of: plain) && !folded.isStrictSubset(of: folded))
+}
+
+@test
+fn aUnionWithAnySequenceKeepsTheMembersThereAre() {
+    let held = marked(0..<3, "held")
+    let given = [Marked(2, "given"), Marked(7, "given"), Marked(7, "again")]
+    let set = Set(held).union(given)
+    expect(set.map { $0.mark } == ["held", "held", "held", "given"])
+    let ordered = OrderedSet(held).union(given.lazy.map { $0 })
+    expect(ordered.map { $0.mark } == ["held", "held", "held", "given"])
+    // Few into many, many into few, and about as many.
+    for count in [1, 3, 20] {
+        let sorted = SortedSet(marked(0..<count, "held")).union(given)
+        expect(sorted.member(equalTo: Marked(0, ""))!.mark == "held")
+        expect(sorted.member(equalTo: Marked(2, ""))!.mark == (count > 2 ? "held" : "given"))
+        expect(sorted.member(equalTo: Marked(7, ""))!.mark == (count > 7 ? "held" : "given"))
+    }
+
+    var left = Set(0..<9)
+    left.subtract([1, 2, 3].lazy.map { $0 * 2 })
+    expect(left.toArray() == [0, 1, 3, 5, 7, 8])
+    left.subtract(left.lazy.filter { $0 > 2 })
+    expect(left.toArray() == [0, 1])
+}
+
+@test
+fn aSequenceThatThrowsPartWayLeavesTheSetWhole() {
+    var set = Set([1, 100])
+    expectThrows(Broken.At(3)) { try set.formUnion(numbers(failAt: 3)) }
+    expect(set.toArray() == [1, 100, 0, 2])
+    expectThrows(Broken.At(2)) { try set.subtract(numbers(failAt: 2)) }
+    expect(set.toArray().sorted() == [2, 100])
+    expectThrows(Broken.At(2)) { _ = try set.union(numbers(failAt: 2)) }
+
+    var ordered = OrderedSet([1, 100])
+    expectThrows(Broken.At(3)) { try ordered.formUnion(numbers(failAt: 3)) }
+    expect(ordered.toArray() == [1, 100, 0, 2])
+    expectThrows(Broken.At(2)) { try ordered.subtract(numbers(failAt: 2)) }
+    expectThrows(Broken.At(2)) { _ = try ordered.union(numbers(failAt: 2)) }
+    expect(ordered.toArray() == [1, 100, 0, 2])
+
+    var sorted = SortedSet([1, 100])
+    expectThrows(Broken.At(3)) { try sorted.formUnion(numbers(failAt: 3)) }
+    expectThrows(Broken.At(3)) { try sorted.subtract(numbers(failAt: 3)) }
+    expectThrows(Broken.At(3)) { _ = try sorted.union(numbers(failAt: 3)) }
+    expect(sorted.toArray() == [1, 100])
+}

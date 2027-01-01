@@ -23,7 +23,8 @@ bytes to a line. A record holds, in base-32 digits '0' (0) to 'O' (31):
 where its name starts in the pool (4 digits), how long it is (1), whether
 it is also a reference without its ';' (1: the legacy ones), and its one or
 two code points (5 each, the second 0 when there is none). Records are in
-the order of their names' bytes, so a name is found by bisection.
+the order of their names' bytes, so a name is found by bisection, from
+where its first letter's begin.
 """
 
 import argparse
@@ -87,6 +88,11 @@ def entities(path):
         pool += name
     width = len(records[0])
     body = "".join(records)
+    firsts = [name[0] for name in sorted(names, key=lambda n: n.encode("ascii"))]
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    if not set(firsts) <= set(alphabet):
+        raise ValueError("a name does not begin with a letter")
+    letters = "".join(digits(sum(first < letter for first in firsts), 3) for letter in alphabet) + digits(len(records), 3)
     out = [
         "module Sable.Text",
         "",
@@ -97,8 +103,11 @@ def entities(path):
         f"const htmlEntityNamesPerLine = {NAMES_PER_LINE}",
         f"const htmlEntityRecordWidth = {width}",
         "",
+        '// The first record of each letter\'s names, "A" to "Z" and "a" to "z", and',
+        "// past the last's, 3 digits each.",
+        f'const htmlEntityLetters = "{letters}"',
+        "",
         f"// The named character references, {len(records)} records of {width} digits.",
-        f"const htmlEntityCount = {len(records)}",
         'const htmlEntityTable = """',
         lines(body, width * RECORDS_PER_LINE),
         '    """',

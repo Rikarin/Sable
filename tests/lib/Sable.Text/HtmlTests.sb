@@ -119,3 +119,94 @@ fn anIdentifierIsEscapedAsCssEscapeDoes(_ text: String, _ escaped: String) {
 fn aStringIsQuotedAndEscaped(_ text: String, _ escaped: String) {
     expect(Css.escapeString(text) == escaped)
 }
+
+// #4694: the names tried are the whole one and those short enough for a
+// legacy one, and the longest is still taken.
+@test
+fn aNameRunIntoLettersIsTheLongestLegacyOne() {
+    let names = [("lt", "<"), ("not", "¬"), ("amp", "&"), ("copy", "©"), ("aacute", "á"), ("frac12", "½"), ("yacute", "ý")]
+    for (name, character) in names {
+        for count in 0..<32 {
+            let tail = "z".repeated(count)
+            for after in ["", " ", ";", "é"] {
+                let expected = count == 0 && after == ";" ? character : character + tail + after
+                expect(Html.unescape("&" + name + tail + after) == expected, "\(name) \(count)")
+            }
+
+            expect(Html.unescape("&" + name + tail + "=", inAttribute: true) == "&" + name + tail + "=")
+        }
+    }
+
+    for count in 0..<40 {
+        let text = "?a=1&" + "z".repeated(count)
+        expect(Html.unescape(text + "=2") == text + "=2" && Html.unescape(text + ";") == text + ";")
+    }
+
+    expect(Html.unescape("&CounterClockwiseContourIntegral") == "&CounterClockwiseContourIntegral")
+}
+
+/// The text escaped for CSS a character at a time, as the CSSOM says.
+fn cssByCharacter(_ text: String, identifier: Bool) -> String {
+    var made = identifier ? "" : "\""
+    var index = 0
+    for character in text {
+        let code = character.codePoint
+        let digit = code >= 0x30 && code <= 0x39
+        let first = index == 0 || (index == 1 && text.hasPrefix("-"))
+        if code == 0 {
+            made += "\u{FFFD}"
+        } else if code < 0x20 || code == 0x7F || (identifier ? digit && first : "<>&'".contains(character)) {
+            made += "\\\(code:x) "
+        } else if identifier ? code < 0x80 && !digit && !character.isAsciiLetter && character != '_' && (character != '-' || text == "-") : code == 0x22 || code == 0x5C {
+            made += "\\\(character)"
+        } else {
+            made += "\(character)"
+        }
+
+        index += 1
+    }
+
+    return identifier ? made : made + "\""
+}
+
+@test
+fn cssIsEscapedAsACharacterAtATimeWouldBe() {
+    let pieces = Gen.element(of: ["a", "Z", "0", "9", "-", "_", " ", "\"", "\\", "<", ">", "&", "'", "\u{0}", "\n", "\u{F}", "\u{10}", "\u{7F}", "\u{80}", "é", "日", "😀", "e\u{301}", "plain text"] as String[])
+    forAll(pieces.array(count: 0...12).map { $0.joined() }, cases: 1000) { text in
+        for identifier in [false, true] {
+            let expected = cssByCharacter(text, identifier: identifier)
+            let escaped = identifier ? Css.escapeIdentifier(text) : Css.escapeString(text)
+            expect(escaped == expected && escaped.count == expected.count)
+            let builder = TextBuilder("é")
+            if identifier {
+                Css.escapeIdentifier(text, into: builder)
+            } else {
+                Css.escapeString(text, into: builder)
+            }
+
+            expect(builder.build() == "é" + expected && builder.count == expected.count + 1 && builder.utf8Count == expected.utf8Count + 2)
+        }
+
+        let builder = TextBuilder("=")
+        Html.escapeAttribute(text, into: builder)
+        expect(builder.build() == "=" + Html.escapeAttribute(text))
+    }
+}
+
+// #4698.
+@test
+fn whatIsEscapedForCssIsOneAllocation() {
+    for text in ["a b", "a\n\n\n\nb", "abcdefg", "-", "1<2&3", "\u{0}"] {
+        var made = ""
+        expect(allocations(during: { made = Css.escapeIdentifier(text) }) <= 1, text)
+        expect(allocations(during: { made = Css.escapeString(text) }) == 1, text)
+        let builder = TextBuilder(capacity: 200)
+        assertNoAllocations {
+            Css.escapeIdentifier(text, into: builder)
+            Css.escapeString(text, into: builder)
+            Html.escapeAttribute(text, into: builder)
+        }
+
+        expect(builder.build().contains(made))
+    }
+}

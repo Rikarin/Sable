@@ -2,9 +2,15 @@ using System.Net;
 using System.Text.Encodings.Web;
 
 // Port of html-encode.sb.
-[Benchmark("library/html-encode")]
+[Benchmark("library/html-encode", "escape")]
+[Benchmark("library/html-encode", "urls")]
 static class LibraryHtmlEncode {
-    public static string Run() {
+    public static Func<string> Setup(string what) {
+        var text = string.Concat(Enumerable.Repeat("https://example.com/search?query=abc&session=def&language=en&page=3&sorting=asc ", 12000));
+        return what == "urls" ? () => WebUtility.HtmlDecode(text).Length.ToString() : Run;
+    }
+
+    static string Run() {
         checked {
             var encoder = HtmlEncoder.Default;
             long total = 0;

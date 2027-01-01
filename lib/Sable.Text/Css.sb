@@ -17,89 +17,171 @@ public struct Css {
     /// letters, digits, '-' and '_' after a '\\'. The text itself, with
     /// nothing allocated, when nothing in it is escaped.
     public static fn escapeIdentifier(_ text: String) -> String {
-        if isIdentifier(text) {
-            return text
-        }
+        let (bytes, _) = cssAdded(text, identifier: true)
+        return bytes == 0 ? text : cssEscaped(text, identifier: true, adding: bytes)
+    }
 
-        let escaped = TextBuilder()
-        var index = 0
-        var dashFirst = false
-        for character in text {
-            let code = character.codePoint
-            let digit = code >= 0x30 && code <= 0x39
-            if code == 0 {
-                escaped.append('\u{FFFD}')
-            } else if code < 0x20 || code == 0x7F || (digit && (index == 0 || (index == 1 && dashFirst))) {
-                escaped.append(cssHexEscape(code))
-            } else if code == 0x2D && index == 0 && text.utf8Count == 1 {
-                escaped.append("\\-")
-            } else if code >= 0x80 || code == 0x2D || code == 0x5F || isAlphanumeric(U8(code)) {
-                escaped.append(character)
-            } else {
-                escaped.append('\\')
-                escaped.append(character)
-            }
-
-            if index == 0 {
-                dashFirst = code == 0x2D
-            }
-
-            index += 1
-        }
-
-        return escaped.build()
+    /// The same added at the builder's end, with no String made of it.
+    ///
+    /// ```sable
+    /// let sheet = TextBuilder("#")
+    /// Css.escapeIdentifier("a b", into: sheet)
+    /// assert(sheet.build() == "#a\\ b")
+    /// ```
+    public static fn escapeIdentifier(_ text: String, into builder: TextBuilder) {
+        builder.appendCss(text, identifier: true)
     }
 
     /// The text as a string in double quotes: '"' and '\\' after a '\\',
     /// and, so that it is safe in a style element or attribute too, '<',
     /// '>', '&' and '\'' as `\hh `.
     public static fn escapeString(_ text: String) -> String {
-        let escaped = TextBuilder()
-        escaped.append('"')
-        for character in text {
-            let code = character.codePoint
-            if code == 0 {
-                escaped.append('\u{FFFD}')
-            } else if code < 0x20 || code == 0x7F || code == 0x3C || code == 0x3E || code == 0x26 || code == 0x27 {
-                escaped.append(cssHexEscape(code))
-            } else if code == 0x22 || code == 0x5C {
-                escaped.append('\\')
-                escaped.append(character)
-            } else {
-                escaped.append(character)
+        let (bytes, _) = cssAdded(text, identifier: false)
+        return cssEscaped(text, identifier: false, adding: bytes)
+    }
+
+    /// The same added at the builder's end, with no String made of it.
+    ///
+    /// ```sable
+    /// let sheet = TextBuilder("content: ")
+    /// Css.escapeString("1 < 2", into: sheet)
+    /// assert(sheet.build() == "content: \"1 \\3c  2\"")
+    /// ```
+    public static fn escapeString(_ text: String, into builder: TextBuilder) {
+        builder.appendCss(text, identifier: false)
+    }
+}
+
+extension TextBuilder {
+    /// The text escaped for CSS, an identifier or a string with its quotes,
+    /// added at the end.
+    fn appendCss(_ text: String, identifier: Bool) {
+        let (bytes, characters) = cssAdded(text, identifier: identifier)
+        if bytes == 0 {
+            append(text)
+            return
+        }
+
+        appendWritten(scalars: text.count + characters) { tail in
+            tail.reserveCapacity(tail.count + text.utf8Count + bytes)
+            writeCss(text, identifier: identifier, into: &tail)
+        }
+    }
+}
+
+/// How a byte of a text is written in CSS.
+enum CssForm {
+    AsItIs
+
+    /// After a '\\'.
+    Escaped
+
+    /// As '\\', its hexadecimal digits and a space.
+    Number
+
+    /// U+0000, as U+FFFD.
+    Replaced
+}
+
+/// How the byte at the offset is written, in an identifier or in a string.
+@inline(always)
+fn cssForm(_ text: String, _ at: Int, identifier: Bool) -> CssForm {
+    let byte = text.utf8[at]
+    if byte >= 0x80 {
+        return .AsItIs
+    }
+
+    if byte < 0x20 || byte == 0x7F {
+        return byte == 0 ? .Replaced : .Number
+    }
+
+    if !identifier {
+        return match byte {
+            case 0x22, 0x5C             => .Escaped
+            case 0x26, 0x27, 0x3C, 0x3E => .Number
+            default                     => .AsItIs
+        }
+    }
+
+    // A digit is no start, nor after a first '-'; and a '-' is no
+    // identifier alone.
+    if byte >= 0x30 && byte <= 0x39 {
+        return at == 0 || (at == 1 && text.utf8[0] == 0x2D) ? .Number : .AsItIs
+    }
+
+    if byte == 0x2D {
+        return text.utf8Count == 1 ? .Escaped : .AsItIs
+    }
+
+    return byte == 0x5F || isAlphanumeric(byte) ? .AsItIs : .Escaped
+}
+
+/// How many bytes, and how many characters, the text's escapes (and a
+/// string's quotes) add to it: 0 bytes where it is written as it is.
+fn cssAdded(_ text: String, identifier: Bool) -> (bytes: Int, characters: Int) {
+    var bytes = identifier ? 0 : 2
+    var characters = bytes
+    for i in 0..<text.utf8Count {
+        match cssForm(text, i, identifier: identifier) {
+            case .AsItIs => { }
+            case .Escaped => {
+                bytes += 1
+                characters += 1
+            }
+            case .Number => {
+                let more = text.utf8[i] < 0x10 ? 2 : 3
+                bytes += more
+                characters += more
+            }
+            case .Replaced => {
+                bytes += 2
             }
         }
+    }
 
-        escaped.append('"')
-        return escaped.build()
+    return (bytes: bytes, characters: characters)
+}
+
+/// The text escaped, which adds so many bytes to it.
+fn cssEscaped(_ text: String, identifier: Bool, adding bytes: Int) -> String {
+    unsafe {
+        // An escape is written by words, for which a writer keeps the room.
+        var writer = StringWriter.allocate(capacity: text.utf8Count + bytes)
+        writeCss(text, identifier: identifier, into: &writer)
+        return writer.finish()
     }
 }
 
-// Whether the text is an identifier as it is: letters, digits, '-', '_' and
-// what is past ASCII, no digit first or after a first '-', and not '-' alone.
-fn isIdentifier(_ text: String) -> Bool {
-    let bytes = text.utf8
-    let end = text.utf8Count
-    if end == 1 && bytes[0] == 0x2D {
-        return false
+/// The text escaped at the writer's end, what needs no escape a run at once.
+fn writeCss(_ text: String, identifier: Bool, into writer: inout StringWriter) {
+    if !identifier {
+        writer.append(byte: 0x22)
     }
 
-    for i in 0..<end {
-        let byte = bytes[i]
-        let digit = byte >= 0x30 && byte <= 0x39
-        if digit && (i == 0 || (i == 1 && bytes[0] == 0x2D)) {
-            return false
+    var run = 0
+    for i in 0..<text.utf8Count {
+        let form = cssForm(text, i, identifier: identifier)
+        if form == .AsItIs {
+            continue
         }
 
-        if byte < 0x80 && byte != 0x2D && byte != 0x5F && !isAlphanumeric(byte) {
-            return false
+        writer.append(utf8: text, from: run, to: i)
+        let byte = text.utf8[i]
+        if form == .Escaped {
+            writer.append(word: 0x5C | U64(byte) << 8, length: 2)
+        } else if form == .Replaced {
+            writer.append(word: 0xBD_BFEF, length: 3)
+        } else if byte < 0x10 {
+            writer.append(word: 0x20_005C | U64(hexLowerDigits[Int(byte)]) << 8, length: 3)
+        } else {
+            writer.append(word: 0x2000_005C | U64(hexLowerDigits[Int(byte >> 4)]) << 8 | U64(hexLowerDigits[Int(byte & 15)]) << 16, length: 4)
         }
+
+        run = i + 1
     }
 
-    return true
-}
-
-// The code point as '\\', its lower-case hexadecimal digits and a space.
-fn cssHexEscape(_ code: Int) -> String {
-    return "\\\(code:x) "
+    writer.append(utf8: text, from: run, to: text.utf8Count)
+    if !identifier {
+        writer.append(byte: 0x22)
+    }
 }

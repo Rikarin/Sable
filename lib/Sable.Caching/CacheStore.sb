@@ -90,6 +90,9 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // lets go.
     var changed: Bool = false
 
+    // The last number given to an entry (`entries`).
+    var numbered: Int = 0
+
     // Its share of the cache's capacity, and that; and where the room that
     // the parts have in common is.
     let share: Int
@@ -1473,6 +1476,39 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         return removed
     }
 
+    // The entries that have not expired, each node with a number that no
+    // other entry has had, by which it is known once the lock is taken again:
+    // its memory may be another's by then. A node in the table is in no chain,
+    // and has it in the word of those.
+    fn entries(_ now: Duration) -> NumberedEntry<Key, Value>[] {
+        var all: NumberedEntry<Key, Value>[] = []
+        for node in nodes() where !CacheStore.isExpired(node, now) {
+            if CacheStore.word(node, nodeNext) == 0 {
+                numbered += 1
+                CacheStore.setWord(node, nodeNext, numbered)
+            }
+
+            all.append(NumberedEntry { key: CacheStore.keyOf(node), value: CacheStore.valueOf(node), node: node, number: CacheStore.word(node, nodeNext) })
+        }
+
+        return all
+    }
+
+    // The nodes taken out that are still the entries of the numbers, which
+    // what is there now is asked for, not the nodes, as they may be freed.
+    fn remove(_ chosen: (Int, Int)[]) -> Int {
+        let numbers = Dictionary(uniqueKeysWithValues: chosen)
+        var removed = 0
+        for node in nodes() {
+            if let number = numbers[node], CacheStore.word(node, nodeNext) == number {
+                drop(node, .Removed)
+                removed += 1
+            }
+        }
+
+        return removed
+    }
+
     fn clear() {
         for node in nodes() {
             drop(node, .Removed)
@@ -1545,7 +1581,8 @@ const releasing = 2
 const sequential = 4
 
 // A node's words: its key's hash; which list it is in, and its place in
-// the list's ring; the next in a chain of nodes taken out; its size; when
+// the list's ring; the next in a chain of nodes taken out, and the number of
+// one that is in the table, once it has one (`entries`); its size; when
 // it goes, whatever is read, and for how long unread, Int.max for never;
 // when it was last read; whether it was read since the hand last passed.
 const nodeHash = 0
@@ -1682,6 +1719,14 @@ struct Leaving<Key, Value> {
     var isQuiet: Bool = false
 
     init() { }
+}
+
+// An entry as it was under the lock, to be known again under it.
+struct NumberedEntry<Key, Value> {
+    let key: Key
+    let value: Value
+    let node: Int
+    let number: Int
 }
 
 // An entry that left, and why.

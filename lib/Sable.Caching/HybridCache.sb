@@ -1,5 +1,6 @@
 module Sable.Caching
 
+import Sable.Collections
 import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Serialize
@@ -35,8 +36,13 @@ import Sable.Time
 ///
 /// `getOrCreate` goes on without a distributed cache that fails: what it
 /// cannot read is made, and kept in memory alone, and `onFailure` is told
-/// the error. `set`, `remove` and `removeByTag` throw it, once memory is
+/// the error. `get` throws it, as whether there is a value is not known; and
+/// `set`, `remove` and `removeByTag` do, once memory is
 /// changed: the other processes were not told.
+///
+/// Memory is a `MemoryCache`, with the `capacity`, the `eviction`, the `name`
+/// and the `meter` of one: with a meter, its hits and misses are in the
+/// program's metrics.
 ///
 /// With a `logger`, a warning is written as the distributed cache begins to
 /// fail, with the operation (`get`, `set` or `remove`) and the error but not
@@ -92,40 +98,53 @@ public final class HybridCache {
         entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)),
         localOptions: CacheEntryOptions? = none,
         capacity: Int? = none,
+        eviction: CacheEviction = .WTinyLfu,
+        name: String = "",
+        meter: Meter? = none,
         clock: C,
         onFailure: @Sendable ((any Error) -> Void)? = none,
         logger: Logger? = none
     ) where C.Instant == UtcDateTime {
-        self.init(distributed, entryOptions, localOptions, capacity, clock, { clock.now().unixMilliseconds }, onFailure, logger)
+        let kept = localOptions ?? entryOptions
+        self.init(distributed, entryOptions, kept, MemoryCache(capacity: capacity, eviction: eviction, entryOptions: kept, name: name, meter: meter, clock: clock), { clock.now().unixMilliseconds }, onFailure, logger)
     }
 
     /// An empty one, on the system's clocks: memory's on the monotonic one,
     /// which setting the date does not move.
+    ///
+    /// ```sable
+    /// let meter = Meter("shop")
+    /// let cache = HybridCache(capacity: 1000, eviction: .Lru, name: "prices", meter: meter)
+    /// assert(cache.local.name == "prices" && cache.local.eviction == .Lru && cache.local.capacity == 1000)
+    /// ```
     public convenience init(
         distributed: (any DistributedCache)? = none,
         entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)),
         localOptions: CacheEntryOptions? = none,
         capacity: Int? = none,
+        eviction: CacheEviction = .WTinyLfu,
+        name: String = "",
+        meter: Meter? = none,
         onFailure: @Sendable ((any Error) -> Void)? = none,
         logger: Logger? = none
     ) {
-        self.init(distributed, entryOptions, localOptions, capacity, MonotonicClock(), { UtcDateTime.now().unixMilliseconds }, onFailure, logger)
+        let kept = localOptions ?? entryOptions
+        self.init(distributed, entryOptions, kept, MemoryCache(capacity: capacity, eviction: eviction, entryOptions: kept, name: name, meter: meter), { UtcDateTime.now().unixMilliseconds }, onFailure, logger)
     }
 
-    init<C: Clock>(
+    init(
         _ distributed: (any DistributedCache)?,
         _ entryOptions: CacheEntryOptions,
-        _ localOptions: CacheEntryOptions?,
-        _ capacity: Int?,
-        _ clock: C,
+        _ localOptions: CacheEntryOptions,
+        _ local: MemoryCache<String, HybridEntry>,
         _ moment: @escaping @Sendable () -> Int,
         _ onFailure: @Sendable ((any Error) -> Void)?,
         _ logger: Logger?
     ) {
         self.distributed = distributed
         self.entryOptions = entryOptions
-        self.localOptions = localOptions ?? entryOptions
-        local = MemoryCache(capacity: capacity, entryOptions: localOptions ?? entryOptions, clock: clock)
+        self.localOptions = localOptions
+        self.local = local
         state = Mutex(HybridState())
         self.moment = moment
         self.onFailure = onFailure
@@ -134,6 +153,49 @@ public final class HybridCache {
         } else {
             shared = distributed
         }
+    }
+
+    /// The key's value: from memory, else from the distributed cache, which
+    /// memory then keeps it of. None, if neither has one, it is no `T`, or one
+    /// of its tags was removed since it was set; nothing is made, and what is
+    /// being made for the key is not waited for.
+    ///
+    /// ```sable
+    /// let cache = HybridCache(distributed: MemoryDistributedCache())
+    /// assert(try! await cache.get("price:42", as: Int.self) == none)
+    /// try! await cache.set("price:42", 1999, tags: ["prices"])
+    /// assert(try! await cache.get("price:42", as: Int.self) == 1999)
+    /// try! await cache.removeByTag("prices")
+    /// assert(try! await cache.get("price:42", as: Int.self) == none)
+    /// ```
+    public async fn get<T: Serializable & Sendable>(_ key: String, as type: T.Type) throws -> T? {
+        if let found = fresh(local.get(key), type) {
+            return found
+        }
+
+        guard let distributed = shared else {
+            return none
+        }
+
+        // What is read is kept only if nobody made, set or removed the key
+        // meanwhile.
+        let flight = SharedFlight<HybridEntry>()
+        state.withLock { (held: inout HybridState) in
+            if held.flights[key] == none {
+                held.flights[key] = HybridFlight { flight: flight, stamps: [], isRead: true }
+            }
+        }
+
+        defer {
+            landed(key, flight)
+        }
+
+        guard let bytes = try await distributed.get(key), let (entry, expires) = try await decoded(bytes, type, distributed), entry.isGood else {
+            return none
+        }
+
+        keep(key, flight, entry, none, until: expires)
+        return entry.value as? T
     }
 
     /// The key's value: from memory, else from the distributed cache, else
@@ -147,18 +209,21 @@ public final class HybridCache {
     /// It is made in a task of its own, with the task-locals of the first who
     /// asked: a caller that is canceled ends its own wait, with
     /// CancellationError, and not that of the others. Once all of them are,
-    /// the making is canceled, and who asks next has it made anew.
+    /// the making is canceled, and who asks next has it made anew. Of the
+    /// `levels`, it reads and sets those alone; who asks as it is made is
+    /// given it, whatever levels it was made for.
     public async fn getOrCreate<T: Serializable & Sendable>(
         _ key: String,
         tags: String[] = [],
         options: CacheEntryOptions? = none,
+        levels: CacheLevels = .Both,
         _ make: @escaping @Sendable async () throws -> T
     ) throws -> T {
-        if let found = fresh(local.get(key), T.self) {
+        if levels.hasMemory, let found = fresh(local.get(key), T.self) {
             return found
         }
 
-        return try await create(key, tags, options, make, { ($0, options) })
+        return try await create(key, tags, options, levels, make, { ($0, options) })
     }
 
     /// The same, where the value made says how long it is good for, or how
@@ -176,13 +241,14 @@ public final class HybridCache {
     public async fn getOrCreateWithOptions<T: Serializable & Sendable>(
         _ key: String,
         tags: String[] = [],
+        levels: CacheLevels = .Both,
         _ make: @escaping @Sendable async () throws -> (T, CacheEntryOptions)
     ) throws -> T {
-        if let found = fresh(local.get(key), T.self) {
+        if levels.hasMemory, let found = fresh(local.get(key), T.self) {
             return found
         }
 
-        return try await create(key, tags, none, make, { ($0.0, $0.1) })
+        return try await create(key, tags, none, levels, make, { ($0.0, $0.1) })
     }
 
     // The value, which memory has not: what the closure makes says it, and
@@ -191,6 +257,7 @@ public final class HybridCache {
         _ key: String,
         _ tags: String[],
         _ options: CacheEntryOptions?,
+        _ levels: CacheLevels,
         _ make: @escaping @Sendable async () throws -> Made,
         _ said: @escaping @Sendable (Made) -> (T, CacheEntryOptions?)
     ) throws -> T {
@@ -199,8 +266,9 @@ public final class HybridCache {
             try Task.checkCancellation()
             let (flight, reply, isOwn) = state.withLock { (held: inout HybridState) in
                 // One whose tag has been removed since is of what was there
-                // before: it goes on for those who wait for it.
-                if let flying = held.flights[key], flying.stamps.allSatisfy({ $0.isGood }), let reply = flying.flight.join() {
+                // before: it goes on for those who wait for it. One that only
+                // reads lands nowhere.
+                if let flying = held.flights[key], !flying.isRead, flying.stamps.allSatisfy({ $0.isGood }), let reply = flying.flight.join() {
                     return (flying.flight, reply, false)
                 }
 
@@ -210,7 +278,7 @@ public final class HybridCache {
             }
 
             if isOwn {
-                flight.start { await self.fly(key, flight, tags, options, make, said) }
+                flight.start { await self.fly(key, flight, tags, options, levels, make, said) }
                 return (try await flight.value(reply)).value as! T
             }
 
@@ -228,11 +296,12 @@ public final class HybridCache {
         _ flight: SharedFlight<HybridEntry>,
         _ tags: String[],
         _ options: CacheEntryOptions?,
+        _ levels: CacheLevels,
         _ make: async () throws -> Made,
         _ said: (Made) -> (T, CacheEntryOptions?)
     ) {
         do {
-            let entry = try await read(key, flight, tags, options, make, said)
+            let entry = try await read(key, flight, tags, options, levels, make, said)
             landed(key, flight)
             flight.land(.Ok(entry))
         } catch {
@@ -249,14 +318,18 @@ public final class HybridCache {
         _ flight: SharedFlight<HybridEntry>,
         _ tags: String[],
         _ options: CacheEntryOptions?,
+        _ levels: CacheLevels,
         _ make: async () throws -> Made,
         _ said: (Made) -> (T, CacheEntryOptions?)
     ) throws -> HybridEntry {
-        var shared = self.shared
+        var shared = levels.hasDistributed ? self.shared : none
         if let distributed = shared {
             do {
                 if let bytes = try await distributed.get(key), let (entry, expires) = try await decoded(bytes, T.self, distributed), hold(key, flight, entry.stamps) {
-                    keep(key, flight, entry, options, until: expires)
+                    if levels.hasMemory {
+                        keep(key, flight, entry, options, until: expires)
+                    }
+
                     return entry
                 }
             } catch {
@@ -286,7 +359,7 @@ public final class HybridCache {
             return entry
         }
 
-        local.set(key, entry, options: inMemory(lasts))
+        setLocal(key, entry, lasts, levels)
         do {
             if let distributed = shared, let bytes = bytes {
                 try await distributed.set(key, bytes, options: lasts ?? entryOptions)
@@ -334,6 +407,16 @@ public final class HybridCache {
         }
     }
 
+    // The entry set in memory; or, where it is not to be there, the one of
+    // before taken out.
+    fn setLocal(_ key: String, _ entry: HybridEntry, _ options: CacheEntryOptions?, _ levels: CacheLevels) {
+        if levels.hasMemory {
+            local.set(key, entry, options: inMemory(options))
+        } else {
+            local.remove(key)
+        }
+    }
+
     // An error of the distributed cache that `getOrCreate` goes on without,
     // told of; but for one that came as nobody waits any more.
     fn goOn(without error: any Error) throws {
@@ -356,11 +439,13 @@ public final class HybridCache {
         return after == .max ? .max : moment().saturatingAdd(after.totalMilliseconds)
     }
 
-    /// Sets the key's value in both, with the tags. One that cannot be
+    /// Sets the key's value in both, or in the one that `levels` says, with
+    /// the tags. One that cannot be
     /// encoded for the distributed cache changes neither, and throws.
-    public async fn set<T: Serializable & Sendable>(_ key: String, _ value: T, tags: String[] = [], options: CacheEntryOptions? = none) throws {
+    public async fn set<T: Serializable & Sendable>(_ key: String, _ value: T, tags: String[] = [], options: CacheEntryOptions? = none, levels: CacheLevels = .Both) throws {
+        let shared = levels.hasDistributed ? self.shared : none
         let entry = HybridEntry(value: value, stamps: try await stamps(of: tags, shared))
-        let bytes = distributed == none ? none : try HybridCache.payload(entry, value, expires: expiry(options))
+        let bytes = shared == none ? none : try HybridCache.payload(entry, value, expires: expiry(options))
         // Until it is in both, whoever asks is given it, and does not read
         // the old one from the distributed cache.
         let flight = SharedFlight<HybridEntry>()
@@ -370,7 +455,7 @@ public final class HybridCache {
             landed(key, flight)
         }
 
-        local.set(key, entry, options: inMemory(options))
+        setLocal(key, entry, options, levels)
         if let shared = shared, let bytes = bytes {
             try await shared.set(key, bytes, options: options ?? entryOptions)
         }
@@ -378,33 +463,117 @@ public final class HybridCache {
 
     /// Takes the key's entry out of both.
     public async fn remove(_ key: String) throws {
-        supersede(key)
-        local.remove(key)
-        // Whoever asked meanwhile may have read the old one from the
-        // distributed cache.
-        defer {
+        try await remove([key])
+    }
+
+    /// Takes each key's entry out of both: of memory at once, and of the
+    /// distributed cache several at a time. Where that fails for one, the
+    /// others are taken out still, and the first's error is thrown.
+    ///
+    /// ```sable
+    /// let cache = HybridCache()
+    /// try! await cache.set("a", 1)
+    /// try! await cache.set("b", 2)
+    /// try! await cache.remove(["a", "b"])
+    /// assert(cache.local.count == 0)
+    /// ```
+    public async fn remove(_ keys: String[]) throws {
+        for key in keys {
             supersede(key)
             local.remove(key)
         }
 
-        try await shared?.remove(key)
+        // Whoever asked meanwhile may have read the old one from the
+        // distributed cache.
+        defer {
+            for key in keys {
+                supersede(key)
+                local.remove(key)
+            }
+        }
+
+        if let shared = shared {
+            try await HybridCache.each(of: keys) { key in try await shared.remove(key) }
+        }
     }
 
     /// Makes every entry that had the tag, as it was set, gone.
     public async fn removeByTag(_ name: String) throws {
-        let tag = self.tag(name)
-        tag.begin()
-        defer {
-            tag.end()
+        try await removeByTags([name])
+    }
+
+    /// Makes every entry that had any of the tags, as it was set, gone: as
+    /// `removeByTag` of each, several at a time. Where the distributed cache
+    /// fails for one, it is told of the others still, and the first's error
+    /// is thrown.
+    ///
+    /// ```sable
+    /// let cache = HybridCache()
+    /// try! await cache.set("a", 1, tags: ["prices"])
+    /// try! await cache.set("b", 2, tags: ["stock", "eu"])
+    /// try! await cache.removeByTags(["prices", "stock"])
+    /// assert(try! await cache.get("a", as: Int.self) == none && await cache.get("b", as: Int.self) == none)
+    /// ```
+    public async fn removeByTags(_ names: String[]) throws {
+        let tags = Set(names).map { self.tag($0) }
+        for tag in tags {
+            tag.begin()
+            // At once in memory; and again once what others made of the stamp
+            // is known, so that this is a later one.
+            tag.renew(moment())
         }
 
-        // At once in memory; and again once what others made of the stamp is
-        // known, so that this is a later one.
-        tag.renew(moment())
+        defer {
+            for tag in tags {
+                tag.end()
+            }
+        }
+
         if let shared = shared {
-            let theirs = CacheStamp.of(try await shared.get(tag.key))
-            let stamp = tag.renew(theirs == none || theirs!.moment < moment() ? moment() : theirs!.moment + 1)
-            try await shared.set(tag.key, stamp.bytes, options: CacheEntryOptions())
+            try await HybridCache.each(of: tags) { tag in
+                let theirs = CacheStamp.of(try await shared.get(tag.key))
+                let stamp = tag.renew(theirs == none || theirs!.moment < self.moment() ? self.moment() : theirs!.moment + 1)
+                try await shared.set(tag.key, stamp.bytes, options: CacheEntryOptions())
+            }
+        }
+    }
+
+    // The closure for each, so many at a time; each is done though another
+    // throws, and then what the first of them threw is.
+    static async fn each<Item: Sendable>(of items: Item[], _ one: @escaping @Sendable async (Item) throws -> Void) throws {
+        if items.count == 1 {
+            try await one(items[0])
+            return
+        }
+
+        let failures = await withTaskGroup(of: (Int, (any Error)?).self) { group in
+            var failures = (any Error)?[](repeating: none, count: items.count)
+            for (i, item) in items.enumerated() {
+                if i >= mostAsked, let (k, failure) = await group.next() {
+                    failures[k] = failure
+                }
+
+                group.spawn {
+                    do {
+                        try await one(item)
+                        return (i, none)
+                    } catch {
+                        return (i, error)
+                    }
+                }
+            }
+
+            while let (k, failure) = await group.next() {
+                failures[k] = failure
+            }
+
+            return failures
+        }
+
+        for failure in failures {
+            if let error = failure {
+                throw error
+            }
         }
     }
 
@@ -525,7 +694,7 @@ public final class HybridCache {
             }
 
             if !stamps.isEmpty && held.flights[key]?.flight === flight {
-                held.flights[key] = HybridFlight { flight: flight, stamps: stamps }
+                held.flights[key]!.stamps = stamps
             }
 
             return true
@@ -664,7 +833,10 @@ const mostAsked = 64
 // for, once they are known.
 struct HybridFlight {
     let flight: SharedFlight<HybridEntry>
-    let stamps: HybridStamp[]
+    var stamps: HybridStamp[]
+
+    // Whether it is `get`'s, which is there to know that the key changed.
+    var isRead: Bool = false
 }
 
 struct HybridState {

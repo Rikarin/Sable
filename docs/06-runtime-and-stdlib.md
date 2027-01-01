@@ -6208,6 +6208,8 @@ known only as `any Request`.
   one's task-locals, as a `HybridCache`'s is: a caller canceled stops waiting
   and leaves the others be, and once all of them are, the making is canceled.
   Time is a `Clock`'s, so a `TestClock` expires entries in a test.
+  `keys()` are those it holds, and `removeAll(where:)` lets go of a group,
+  its closure run without the lock.
   `statistics` are .NET's `MemoryCacheStatistics`; with a `Meter`,
   `cache.requests` (hit, miss) and `cache.evictions` are counted. A read takes
   no lock, as .NET's does: an entry is a node of raw memory whose key and
@@ -6259,6 +6261,10 @@ known only as `any Request`.
     `addHybridCache` takes from the services' LoggerFactory, is told once as
     the distributed cache begins to fail, with the operation and the error
     and never the key, and once as that has worked again for ten seconds.
+  - `get(_:as:)` only reads; `remove` and `removeByTags` take several;
+    `levels:` (`CacheLevels`) has `getOrCreate` and `set` leave memory or the
+    distributed cache out. `capacity`, `eviction`, `name` and `meter` are its
+    memory's.
 - **`getOrCreateWithOptions`**, of both, takes the options from the closure,
   with the value: a token that says when it expires. It has a name of its
   own, as a closure's result does not choose between two overloads.

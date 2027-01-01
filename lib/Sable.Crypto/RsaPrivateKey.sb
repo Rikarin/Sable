@@ -47,16 +47,18 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
     /// to three. What is checked, and an `InvalidKey` error: that they go
     /// together, and that the primes are, each by Miller and Rabin's test of
     /// sixteen random bases, which one in 2^32 of those someone looked for
-    /// passes. That takes a few times as long as a signature. The private
+    /// passes. That takes a few times as long as a signature. The primes may
+    /// differ in length, as those of a modulus of 2049 bits do, but by no more
+    /// than a step of 64 bits: a key whose primes are further apart is an
+    /// `InvalidKey` error too, though it may be a sound one. The private
     /// exponent must be under the modulus, as RFC 8017 has it, or it could
     /// not be written again.
     public init(modulus: U8[:], exponent: U64, privateExponent: U8[:], prime1: U8[:], prime2: U8[:], exponent1: U8[:], exponent2: U8[:], coefficient: U8[:], otherPrimes: RsaOtherPrime[:] = []) throws(CryptoError) {
         let publicKey = try RsaPublicKey(modulus: modulus, exponent: exponent)
         let first = stripped(prime1)
         let second = stripped(prime2)
-        let half = (first.count + 7) / 8
-        if first.isEmpty || second.isEmpty || (second.count + 7) / 8 != half || (first[first.count - 1] & second[second.count - 1] & 1) == 0 {
-            throw .InvalidKey(reason: "RSA primes that are not odd, or not as long as each other")
+        if first.isEmpty || second.isEmpty || (first[first.count - 1] & second[second.count - 1] & 1) == 0 {
+            throw .InvalidKey(reason: "RSA primes that are not odd")
         }
 
         let primes = 2 + otherPrimes.count
@@ -64,20 +66,38 @@ public struct RsaPrivateKey: Equatable, Debug, Sendable {
             throw .InvalidKey(reason: "an RSA key of \(primes) primes, more than five")
         }
 
+        // Each prime is in as many limbs as the longest takes: a modulus of
+        // 2049 bits has primes of 1025 and of 1024, which are 17 limbs and 16.
+        let firstLimbs = (first.count + 7) / 8
+        let secondLimbs = (second.count + 7) / 8
+        var half = firstLimbs > secondLimbs ? firstLimbs : secondLimbs
+        var least = firstLimbs < secondLimbs ? firstLimbs : secondLimbs
+        var limbs = firstLimbs + secondLimbs
+        for other in otherPrimes {
+            let count = (stripped(other.prime).count + 7) / 8
+            half = count > half ? count : half
+            least = count < least ? count : least
+            limbs += count
+        }
+
         // Of primes that go with the modulus the limbs are its own, or up to
         // one more for each after the first: nothing is worked out with any
         // others, whose length alone would take long.
         let n = publicKey.number.count
-        if primes * half > n + primes - 1 {
+        if limbs > n + primes - 1 {
             throw .InvalidKey(reason: "RSA primes longer than their modulus")
         }
 
-        if stripped(privateExponent).count > 8 * n || primes * half < n || stripped(exponent1).count > 8 * half || stripped(exponent2).count > 8 * half || stripped(coefficient).count > 8 * half {
+        if half - least > 1 {
+            throw .InvalidKey(reason: "RSA primes of lengths further apart than the library has")
+        }
+
+        if stripped(privateExponent).count > 8 * n || limbs < n || stripped(exponent1).count > 8 * half || stripped(exponent2).count > 8 * half || stripped(coefficient).count > 8 * half {
             throw .InvalidKey(reason: "an RSA key's numbers longer than its modulus")
         }
 
-        let p = MontgomeryModulus(bigEndian: first)
-        let q = MontgomeryModulus(bigEndian: second)
+        let p = MontgomeryModulus(bigEndian: first, limbs: half)
+        let q = MontgomeryModulus(bigEndian: second, limbs: half)
         let others = otherPrimes.isEmpty ? none : try RsaMorePrimes(otherPrimes, after: p, q)
         let memory = SecretMemory(count: 8 * (n + 3 * half))
         unsafe {
@@ -553,7 +573,7 @@ final class RsaPrivateNumbers {
     let q: MontgomeryModulus
 
     /// d, d mod p - 1, d mod q - 1, and q⁻¹ mod p as a Montgomery number: d
-    /// as long as the modulus, the others as long as a prime.
+    /// as long as the modulus, the others as long as the longest prime.
     let memory: SecretMemory
 
     /// The primes after the first two, where there are any.

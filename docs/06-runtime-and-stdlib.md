@@ -5734,7 +5734,8 @@ provider.withScope { scope in
   error of `@container` and of `build` (#2989).
 - **`@container`** (the same) is a Sendable struct or class. It has the
   package's `@injectable` types, the fragments it includes, and its own
-  functions marked `@singleton`, `@scoped` or `@transient`. Files compiled
+  functions marked `@singleton`, `@scoped` or `@transient`, which take no
+  argument: a key is `@keyed(key)`'s beside them (S3232). Files compiled
   with no manifest are no package: there it has the types of the files in
   its own file's directory and under it, so that directories checked or
   tested together (`sable check tests/lib`) find what each alone does

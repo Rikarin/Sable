@@ -1,5 +1,6 @@
 module Sable.Security
 
+import Sable.Collections
 import Sable.Concurrency
 import Sable.Serialize.Json
 
@@ -139,7 +140,8 @@ public protocol UserStore: Sendable {
 
 /// A `UserStore` in the process's memory: what a test gives a
 /// `UserManager`, and what one process alone uses. Addresses unique, unless
-/// told.
+/// told. It finds a user by id, name, address and passkey without looking
+/// at the others.
 ///
 /// ```sable
 /// let store = MemoryUserStore()
@@ -149,123 +151,201 @@ public protocol UserStore: Sendable {
 /// ```
 @immutable
 public final class MemoryUserStore: UserStore {
-    let users: Mutex<User[]>
+    let users: Mutex<UserTable>
 
     /// Whether two users may not have one address.
     public let uniqueEmails: Bool
 
     /// An empty store.
     public init(uniqueEmails: Bool = true) {
-        users = Mutex([])
+        users = Mutex(UserTable())
         self.uniqueEmails = uniqueEmails
     }
 
     /// How many users it has.
-    public var count: Int => users.withLock { $0.count }
+    public var count: Int => users.withLock { $0.ids.count }
 
     /// Its users, in the order they were made.
-    public var all: User[] => users.withLock { $0 }
+    public var all: User[] => users.withLock { $0.all }
 
     public async fn create(_ user: User) throws(IdentityError) {
-        try users.withLock { (all: inout User[]) throws(IdentityError) in
-            for other in all {
-                if other.id == user.id {
-                    throw .ConcurrencyFailure
-                }
+        try users.withLock { (table: inout UserTable) throws(IdentityError) in
+            if table.ids[user.id] != none {
+                throw .ConcurrencyFailure
             }
 
-            try check(user, among: all, was: none)
-            all.append(user)
+            try check(user, in: table, was: none)
+            table.append(user)
         }
     }
 
     public async fn update(_ user: User, expectedStamp: String) throws(IdentityError) {
-        try users.withLock { (all: inout User[]) throws(IdentityError) in
-            var at = -1
-            for i in 0..<all.count {
-                if all[i].id == user.id {
-                    at = i
-                }
-            }
-
-            if at < 0 || all[at].concurrencyStamp != expectedStamp {
+        try users.withLock { (table: inout UserTable) throws(IdentityError) in
+            guard let at = table.ids[user.id], let before = table.slots[at], before.concurrencyStamp == expectedStamp else {
                 throw .ConcurrencyFailure
             }
 
-            try check(user, among: all, was: all[at])
-            all[at] = user
+            try check(user, in: table, was: before)
+            table.replace(at, before, by: user)
         }
     }
 
     public async fn delete(id: String) throws(IdentityError) {
-        users.withLock { (all: inout User[]) in
-            var kept: User[] = []
-            for user in all {
-                if user.id != id {
-                    kept.append(user)
-                }
-            }
-
-            all = kept
-        }
+        users.withLock { (table: inout UserTable) in table.remove(id) }
     }
 
     public async fn findById(_ id: String) throws(IdentityError) -> User? {
-        return users.withLock { (all: inout User[]) in
-            all.first { $0.id == id }
-        }
+        return users.withLock { (table: inout UserTable) in table.user(table.ids[id]) }
     }
 
     public async fn findByName(_ normalized: String) throws(IdentityError) -> User? {
-        return users.withLock { (all: inout User[]) in
-            all.first { $0.normalizedUserName == normalized }
-        }
+        return users.withLock { (table: inout UserTable) in table.user(table.names[normalized]) }
     }
 
     public async fn findByEmail(_ normalized: String) throws(IdentityError) -> User? {
-        return users.withLock { (all: inout User[]) in
-            all.first { $0.normalizedEmail == normalized }
-        }
+        return users.withLock { (table: inout UserTable) in table.user(table.emails[normalized]?.first) }
     }
 
     public async fn findByPasskey(_ credentialId: U8[]) throws(IdentityError) -> User? {
-        return users.withLock { (all: inout User[]) in
-            all.first { $0.passkey(credentialId) != none }
-        }
+        return users.withLock { (table: inout UserTable) in table.user(table.passkeys[credentialId]) }
     }
 
     public async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
-        return users.withLock { (all: inout User[]) in
-            all.filter { $0.roles.contains { normalizedName($0) == normalized } }
+        return users.withLock { (table: inout UserTable) in
+            table.all.filter { $0.roles.contains { normalizedName($0) == normalized } }
         }
     }
 
     // Throws if another user has the user's name, address, or a passkey, or
     // if a name or address the user did not have is another's address or name.
-    fn check(_ user: User, among all: User[:], was before: User?) throws(IdentityError) {
-        let names = namesChanged(user, since: before)
-        for other in all {
-            if other.id != user.id {
-                if other.normalizedUserName == user.normalizedUserName {
-                    throw .DuplicateUserName(userName: user.userName)
-                }
+    fn check(_ user: User, in table: UserTable, was before: User?) throws(IdentityError) {
+        let own = table.ids[user.id]
+        let name = user.normalizedUserName
+        let address = user.normalizedEmail
+        if let holder = table.names[name], holder != own {
+            throw .DuplicateUserName(userName: user.userName)
+        }
 
-                for passkey in user.passkeys {
-                    if other.passkey(passkey.credentialId) != none {
-                        throw .DuplicatePasskey
-                    }
-                }
-
-                if let email = user.email {
-                    if uniqueEmails && other.normalizedEmail == user.normalizedEmail {
-                        throw .DuplicateEmail(email: email)
-                    }
-                }
-
-                if names {
-                    try refuseShadowing(user, other)
-                }
+        for passkey in user.passkeys {
+            if let holder = table.passkeys[passkey.credentialId], holder != own {
+                throw .DuplicatePasskey
             }
+        }
+
+        if uniqueEmails, let address, let holders = table.emails[address] {
+            if holders.contains(where: { $0 != own }) {
+                throw .DuplicateEmail(email: user.email!)
+            }
+        }
+
+        if namesChanged(user, since: before) {
+            if let holder = table.emails[name]?.first(where: { $0 != own }) {
+                try refuseShadowing(user, table.slots[holder]!)
+            }
+
+            if let address, let holder = table.names[address], holder != own {
+                try refuseShadowing(user, table.slots[holder]!)
+            }
+        }
+    }
+}
+
+// The users of a `MemoryUserStore`, each in a slot of its own in the order
+// they were made, and where each is by what it is looked up by.
+struct UserTable {
+    // None where a user was deleted.
+    var slots: User?[] = []
+    var ids = SortedDictionary<String, Int>()
+    var names: [String: Int] = [:]
+
+    // Of each address its users, in the order they were made: one, where
+    // addresses are unique.
+    var emails: [String: Int[]] = [:]
+    var passkeys: [U8[]: Int] = [:]
+
+    var all: User[] => slots.compactMap { $0 }
+
+    fn user(_ at: Int?) -> User? => at.flatMap { slots[$0] }
+
+    mutating fn append(_ user: User) {
+        let at = slots.count
+        slots.append(user)
+        ids[user.id] = at
+        names[user.normalizedUserName] = at
+        addEmail(user.normalizedEmail, at)
+        for passkey in user.passkeys {
+            passkeys[passkey.credentialId] = at
+        }
+    }
+
+    // The user in place of the one of its id, which is there.
+    mutating fn replace(_ at: Int, _ before: User, by user: User) {
+        slots[at] = user
+        if user.userName != before.userName {
+            names.remove(before.normalizedUserName)
+            names[user.normalizedUserName] = at
+        }
+
+        if user.email != before.email {
+            removeEmail(before.normalizedEmail, at)
+            addEmail(user.normalizedEmail, at)
+        }
+
+        if user.passkeys.isEmpty && before.passkeys.isEmpty {
+            return
+        }
+
+        for passkey in before.passkeys {
+            passkeys.remove(passkey.credentialId)
+        }
+
+        for passkey in user.passkeys {
+            passkeys[passkey.credentialId] = at
+        }
+    }
+
+    mutating fn remove(_ id: String) {
+        guard let at = ids.remove(id), let user = slots[at] else {
+            return
+        }
+
+        slots[at] = none
+        names.remove(user.normalizedUserName)
+        removeEmail(user.normalizedEmail, at)
+        for passkey in user.passkeys {
+            passkeys.remove(passkey.credentialId)
+        }
+
+        // Half of the slots empty: the users move together, in their order.
+        if slots.count > 64 && ids.count < slots.count / 2 {
+            let kept = all
+            self = UserTable()
+            for user in kept {
+                append(user)
+            }
+        }
+    }
+
+    mutating fn addEmail(_ address: String?, _ at: Int) {
+        guard let address else {
+            return
+        }
+
+        var holders = emails[address] ?? []
+        holders.insert(at, at: holders.firstIndex(where: { $0 > at }) ?? holders.count)
+        emails[address] = holders
+    }
+
+    mutating fn removeEmail(_ address: String?, _ at: Int) {
+        guard let address, var holders = emails[address] else {
+            return
+        }
+
+        holders.removeAll(where: { $0 == at })
+        if holders.isEmpty {
+            emails.remove(address)
+        } else {
+            emails[address] = holders
         }
     }
 }

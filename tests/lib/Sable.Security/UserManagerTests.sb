@@ -910,3 +910,112 @@ fn aTextOfAUserThatLostAFieldIsRefused() throws {
         expect((try? Json.decode(Role.self, from: kept)) == none, name)
     }
 }
+
+// ---- What a store looks users up by --------------------------------------------------------
+
+fn passkey(_ id: U8[]) -> Passkey {
+    let made = fullUser().passkeys[0]
+    return Passkey {
+        credentialId: id,
+        publicKey: made.publicKey,
+        algorithm: made.algorithm,
+        signCount: made.signCount,
+        aaguid: made.aaguid,
+        transports: made.transports,
+        isBackupEligible: made.isBackupEligible,
+        isBackedUp: made.isBackedUp,
+        isUserVerified: made.isUserVerified,
+        attestationFormat: made.attestationFormat,
+        createdAt: made.createdAt,
+        lastUsedAt: none,
+        name: none,
+    }
+}
+
+/// What a user was looked up by is no longer theirs once changed, and what it
+/// is changed to is; the others keep theirs, and the users their order.
+@test
+async fn aUserChangedIsFoundByWhatIsNowTheirs() throws {
+    let store = MemoryUserStore()
+    for i in 0..<5 {
+        var user = User(id: "u\(i)", userName: "user\(i)", email: "user\(i)@example.com")
+        user.passkeys = [passkey([U8(i)])]
+        try await store.create(user)
+    }
+
+    var third = try await store.findById("u2")!
+    third.userName = "Three"
+    third.email = "three@example.com"
+    third.passkeys = [passkey([2]), passkey([77])]
+    try await store.update(third, expectedStamp: third.concurrencyStamp)
+    expect((try await store.findByName("USER2")) == none && (try await store.findByEmail("USER2@EXAMPLE.COM")) == none)
+    expect(try await store.findByName("THREE") == third && try await store.findByEmail("THREE@EXAMPLE.COM") == third)
+    expect(try await store.findByPasskey([2]) == third && try await store.findByPasskey([77]) == third)
+    third.email = none
+    third.passkeys = [passkey([77])]
+    try await store.update(third, expectedStamp: third.concurrencyStamp)
+    expect((try await store.findByEmail("THREE@EXAMPLE.COM")) == none && (try await store.findByPasskey([2])) == none)
+    assertEqual(store.all.map { $0.id }, ["u0", "u1", "u2", "u3", "u4"])
+
+    // What one gave up another may have; what one has, none other may.
+    var fourth = try await store.findById("u3")!
+    fourth.userName = "user2"
+    fourth.passkeys = [passkey([2])]
+    try await store.update(fourth, expectedStamp: fourth.concurrencyStamp)
+    var taking = fourth
+    taking.passkeys = [passkey([2]), passkey([77])]
+    await expectThrows(IdentityError.DuplicatePasskey) { try await store.update(taking, expectedStamp: taking.concurrencyStamp) }
+    taking = fourth
+    taking.userName = "THREE"
+    await expectThrows(IdentityError.DuplicateUserName(userName: "THREE")) { try await store.update(taking, expectedStamp: taking.concurrencyStamp) }
+    expect(try await store.findByName("USER2") == fourth)
+    try await store.delete(id: "u3")
+    expect((try await store.findById("u3")) == none && (try await store.findByName("USER2")) == none && (try await store.findByPasskey([2])) == none)
+    try await store.delete(id: "u3")
+    expect(store.count == 4)
+}
+
+/// The first user of an address several have is the one made first, whenever
+/// they came by it.
+@test
+async fn theFirstOfAnAddressManyHaveIsFound() throws {
+    let store = MemoryUserStore(uniqueEmails: false)
+    for (id, email) in [("a", "x@example.com"), ("b", "y@example.com"), ("c", "y@example.com")] {
+        try await store.create(User(id: id, userName: id, email: email))
+    }
+
+    expect(try await store.findByEmail("Y@EXAMPLE.COM")?.id == "b")
+    var first = try await store.findById("a")!
+    first.email = "y@example.com"
+    try await store.update(first, expectedStamp: first.concurrencyStamp)
+    expect(try await store.findByEmail("Y@EXAMPLE.COM")?.id == "a")
+    try await store.delete(id: "a")
+    expect(try await store.findByEmail("Y@EXAMPLE.COM")?.id == "b")
+    try await store.delete(id: "b")
+    try await store.delete(id: "c")
+    expect((try await store.findByEmail("Y@EXAMPLE.COM")) == none)
+}
+
+/// Users deleted leave the others found as before, in their order.
+@test
+async fn aStoreOfManyDeletedKeepsTheOthers() throws {
+    let store = MemoryUserStore()
+    for i in 0..<200 {
+        try await store.create(User(id: "u\(i)", userName: "user\(i)", email: "user\(i)@example.com"))
+    }
+
+    for i in 0..<200 {
+        if i % 9 != 0 {
+            try await store.delete(id: "u\(i)")
+        }
+    }
+
+    assertEqual(store.all.map { $0.id }, (0..<200).filter { $0 % 9 == 0 }.map { "u\($0)" })
+    for i in 0..<200 {
+        let found = try await store.findByName("USER\(i)")
+        expect((found?.id == "u\(i)") == (i % 9 == 0) && found == (try await store.findByEmail("USER\(i)@EXAMPLE.COM")) && found == (try await store.findById("u\(i)")))
+    }
+
+    try await store.create(User(id: "u1", userName: "user1"))
+    expect(store.count == 24 && store.all.last?.id == "u1")
+}

@@ -61,7 +61,7 @@ struct BenchOptions {
     static let usage: String = """
         usage: <harness> [filter...] [--filter <expression>...] [--exact] [--list] [--quick] [--samples <n>] [--sample-ms <n>]
                          [--warm-up-ms <n>] [--budget-ms <n>] [--metric wall|processor] [--outliers remove-upper|remove-all|keep]
-                         [--launches <n>] [--counters] [--in-process] [--save-baseline <name>] [--baseline <name or file>]
+                         [--launches <n>] [--counters] [--in-process] [--save-baseline <name or file>] [--baseline <name or file>]
                          [--baseline-dir <path>] [--threshold <percent>] [--fail-on-regression] [--markdown <path>] [--csv <path>]
                          [--json <path>] [--history <path>] [--events]
 
@@ -96,6 +96,11 @@ struct BenchOptions {
             }
         }
 
+        if options.jobs.count > 1 && options.baseline != none {
+            Runtime.writeError("'--baseline' does not go with several '--job's, which are compared with the first of them\n")
+            return none
+        }
+
         return options
     }
 
@@ -106,28 +111,71 @@ struct BenchOptions {
         ].contains(option)
     }
 
+    // The most samples or launches, and the longest time in milliseconds,
+    // 10,000 days, as the command's own options have it.
+    static let mostRuns: Int = 1_000_000
+    static let mostMilliseconds: F64 = 864e9
+
+    // The value of an option of how many: none, having said why, for no such
+    // number.
+    static fn runs(_ option: String, _ value: String) -> Int? {
+        if let number = try? Int.parse(value), number >= 1 && number <= mostRuns {
+            return number
+        }
+
+        _ = refused(option, "a whole number from 1 to \(mostRuns)", value)
+        return none
+    }
+
+    // Milliseconds as nanoseconds, in the same way.
+    static fn nanoseconds(_ option: String, _ value: String, zero: Bool = false) -> Int? {
+        if let number = try? F64.parse(value), (zero ? number >= 0.0 : number > 0.0) && number <= mostMilliseconds {
+            return Int((number * 1e6).rounded(.ToNearestOrEven))
+        }
+
+        _ = refused(option, "a number of milliseconds \(zero ? "from 0" : "above 0,") up to \(Int(mostMilliseconds))", value)
+        return none
+    }
+
+    // Says what the option takes: false, for what reads it to give.
+    static fn refused(_ option: String, _ wanted: String, _ value: String) -> Bool {
+        Runtime.writeError("'\(option)' takes \(wanted), not '\(value)'\n")
+        return false
+    }
+
     mutating fn read(_ option: String, _ value: String) -> Bool {
-        let number = (try? F64.parse(value)) ?? -1.0
         var understood = true
         match option {
-            case "--list"                          => { list = true }
-            case "--describe"                      => { describe = true }
-            case "--exact"                         => { exact = true }
-            case "--in-process"                    => { inProcess = true }
-            case "--run-bench"                     => { only = value }
-            case "--save-baseline"                 => { saveBaseline = value }
-            case "--baseline"                      => { baseline = value }
-            case "--baseline-dir"                  => { directory = value }
-            case "--fail-on-regression"            => { failOnRegression = true }
-            case "--markdown"                      => { markdown = value }
-            case "--csv"                           => { csv = value }
-            case "--json"                          => { json = value }
-            case "--events"                        => { events = true }
-            case "--history"                       => { history = value }
-            case "--stamp"                         => { stamp = value }
-            case "--launches" where number >= 1.0  => { launches = Int(number) }
-            case "--threshold" where number >= 0.0 => { threshold = number / 100.0 }
-            case "--job"                           => { understood = readJob(value) }
+            case "--list"               => { list = true }
+            case "--describe"           => { describe = true }
+            case "--exact"              => { exact = true }
+            case "--in-process"         => { inProcess = true }
+            case "--run-bench"          => { only = value }
+            case "--save-baseline"      => { saveBaseline = value }
+            case "--baseline"           => { baseline = value }
+            case "--baseline-dir"       => { directory = value }
+            case "--fail-on-regression" => { failOnRegression = true }
+            case "--markdown"           => { markdown = value }
+            case "--csv"                => { csv = value }
+            case "--json"               => { json = value }
+            case "--events"             => { events = true }
+            case "--history"            => { history = value }
+            case "--stamp"              => { stamp = value }
+            case "--launches" => {
+                guard let number = BenchOptions.runs(option, value) else {
+                    return false
+                }
+
+                launches = number
+            }
+            case "--threshold" => {
+                guard let number = try? F64.parse(value), number >= 0.0 && number <= 1e6 else {
+                    return BenchOptions.refused(option, "a number of percent from 0 to 1000000", value)
+                }
+
+                threshold = number / 100.0
+            }
+            case "--job" => { understood = readJob(value) }
             case "--filter" => {
                 // Several select what any of them does.
                 do {
@@ -138,7 +186,7 @@ struct BenchOptions {
                     return false
                 }
             }
-            default => { return readSetting(option, value, number) }
+            default => { return readSetting(option, value) }
         }
 
         if !understood {
@@ -149,20 +197,36 @@ struct BenchOptions {
     }
 
     // What a benchmark's own process is given too.
-    mutating fn readSetting(_ option: String, _ value: String, _ number: F64) -> Bool {
+    mutating fn readSetting(_ option: String, _ value: String) -> Bool {
         match option {
-            case "--quick"                                                => { quicken() }
-            case "--counters"                                             => { settings.countsInstructions = true }
-            case "--samples" where number >= 1.0                          => { settings.samples = Int(number) }
-            case "--sample-ms" where number > 0.0                         => { settings.sampleNanoseconds = Int(number * 1e6) }
-            case "--warm-up-ms" where number >= 0.0                       => { settings.warmUpNanoseconds = Int(number * 1e6) }
-            case "--budget-ms" where number > 0.0                         => { settings.budgetNanoseconds = Int(number * 1e6) }
+            case "--quick"    => { quicken() }
+            case "--counters" => { settings.countsInstructions = true }
+            case "--samples" => {
+                guard let number = BenchOptions.runs(option, value) else {
+                    return false
+                }
+
+                settings.samples = number
+            }
+            case "--sample-ms", "--warm-up-ms", "--budget-ms" => {
+                guard let time = BenchOptions.nanoseconds(option, value, zero: option == "--warm-up-ms") else {
+                    return false
+                }
+
+                match option {
+                    case "--sample-ms"  => { settings.sampleNanoseconds = time }
+                    case "--warm-up-ms" => { settings.warmUpNanoseconds = time }
+                    default             => { settings.budgetNanoseconds = time }
+                }
+            }
             case "--metric" where value == "wall" || value == "processor" => { settings.usesProcessorTime = value == "processor" }
+            case "--metric"                                               => { return BenchOptions.refused(option, "wall or processor", value) }
             case "--outliers" where value == "keep"                       => { settings.outliers = .Keep }
             case "--outliers" where value == "remove-upper"               => { settings.outliers = .RemoveUpper }
             case "--outliers" where value == "remove-all"                 => { settings.outliers = .RemoveAll }
+            case "--outliers"                                             => { return BenchOptions.refused(option, "remove-upper, remove-all or keep", value) }
             default => {
-                Runtime.writeError("unknown option '\(value.isEmpty ? option : option + " " + value)'\n\(BenchOptions.usage)")
+                Runtime.writeError("unknown option '\(option)'\n\(BenchOptions.usage)")
                 return false
             }
         }
@@ -228,9 +292,10 @@ struct BenchOptions {
 /// operation takes and allocates; keeps the results where the options say,
 /// and compares them with a baseline or a job. Gives the exit code: 0; 1
 /// when a benchmark failed, or one computed something else in another
-/// process, a baseline is not there or a file cannot be written, or (with
-/// '--fail-on-regression') one is slower, or has too few samples to tell; 2
-/// for arguments it does not understand.
+/// process, a baseline is not there or is none, or a file cannot be written,
+/// or (with '--fail-on-regression') one is slower, or has too few samples to
+/// tell, or there was nothing to compare any with; 2 for arguments it does
+/// not understand.
 public async fn runBenchmarks(_ benches: BenchCase[]) -> Int {
     guard let options = BenchOptions.parse() else {
         return 2
@@ -256,7 +321,7 @@ public async fn runBenchmarks(_ benches: BenchCase[]) -> Int {
             }
         }
 
-        Runtime.writeError("no benchmark named '\(name)'\n")
+        Runtime.writeError(noBenchmark(name) + "\n")
         return 3
     }
 
@@ -303,12 +368,22 @@ public async fn runBenchmarks(_ benches: BenchCase[]) -> Int {
     return await BenchRun(options).run(chosen)
 }
 
+// What a harness says that has no benchmark of the name it is to run: the one
+// that started it, which may be of another version (`--job old=sable=...`),
+// knows it by this.
+fn noBenchmark(_ name: String) -> String {
+    return "no benchmark named '\(name)'"
+}
+
 /// The run of the benchmarks chosen.
 class BenchRun {
     let options: BenchOptions
     let jobs: BenchJob[]
     var results: BenchResult[] = []
     var regressions: Int = 0
+
+    // How many were held against a baseline's or another job's.
+    var comparisons: Int = 0
 
     // The comparisons of too few samples to tell a regression.
     var untold: Int = 0
@@ -362,7 +437,22 @@ class BenchRun {
             Runtime.writeError("'--fail-on-regression' cannot tell of \(untold) benchmark\(plural(untold)): seven samples on each side are the fewest that may\n")
         }
 
-        return failures > 0 || (options.failOnRegression && regressions + untold > 0) ? 1 : 0
+        // With no benchmark chosen there was nothing to do.
+        let comparedNothing = comparisons == 0 && !chosen.isEmpty
+        if options.failOnRegression && comparedNothing {
+            Runtime.writeError("'--fail-on-regression' compared nothing: \(whyNothing())\n")
+        }
+
+        return failures > 0 || (options.failOnRegression && (regressions + untold > 0 || comparedNothing)) ? 1 : 0
+    }
+
+    // Why no benchmark was compared with anything.
+    fn whyNothing() -> String {
+        if jobs.count > 1 {
+            return "no benchmark was measured as two jobs"
+        }
+
+        return againstName.isEmpty ? "there is no baseline at \(baselinePath("default", in: options.directory))" : "no benchmark measured is in the baseline '\(againstName)'"
     }
 
     // A line of the run's text, which its events stand in place of.
@@ -393,16 +483,29 @@ class BenchRun {
         }
 
         let name = options.baseline ?? "default"
-        let path = name.contains("/") || name.hasSuffix(".txt") ? name : pathInside(options.directory, name + ".txt")
-        if let text = Runtime.readFile(path) {
-            against = parseBaseline(text)
-            againstName = name
-        } else if options.baseline != none {
+        let path = baselinePath(name, in: options.directory)
+        guard let text = Runtime.readFile(path) else {
+            if options.baseline == none {
+                return true
+            }
+
             Runtime.writeError("no baseline '\(name)' at \(path)\n")
             return false
         }
 
-        return true
+        do {
+            against = try parseBaseline(text)
+            againstName = name
+            return true
+        } catch {
+            // One nobody named, which this run writes anew, is in no one's way.
+            if options.baseline == none && options.saveBaseline.map({ baselinePath($0, in: options.directory) }) == path {
+                return true
+            }
+
+            Runtime.writeError("\(path) is no baseline to compare with: \(error.message)\n")
+            return false
+        }
     }
 
     // The benchmark as each job, one launch of each and then the next: what
@@ -435,13 +538,14 @@ class BenchRun {
             }
         }
 
-        var first: BenchMeasurement? = none
+        // The first job that measured it, which the others are compared with.
+        var first: (job: String, measurement: BenchMeasurement)? = none
         for j in 0..<jobs.count {
             guard let one = measured[j] else {
                 continue
             }
 
-            if let before = first {
+            if let before = first?.measurement {
                 if before.check != one.check {
                     differs(bench, before.check, one.check)
                 }
@@ -449,12 +553,12 @@ class BenchRun {
 
             report(bench, one, jobs[j].name, first)
             if first == none {
-                first = one
+                first = (job: jobs[j].name, measurement: one)
             }
         }
     }
 
-    fn report(_ bench: BenchCase, _ measurement: BenchMeasurement, _ job: String, _ first: BenchMeasurement?) {
+    fn report(_ bench: BenchCase, _ measurement: BenchMeasurement, _ job: String, _ first: (job: String, measurement: BenchMeasurement)?) {
         let settings = options.settings
         let times = measurement.nanoseconds(processor: settings.usesProcessorTime)
         var result = BenchResult {
@@ -462,15 +566,13 @@ class BenchRun {
             statistics: BenchStatistics(times, outliers: settings.outliers), comparison: none
         }
         var line = "bench \(bench.name)\(job.isEmpty ? "" : " [\(job)]") ... \(benchLine(result))"
-        var earlier = first
-        if earlier == none {
-            earlier = against.first(where: { $0.name == bench.name })
-        }
+        let earlier = first?.measurement ?? against.first(where: { $0.name == bench.name })
 
         if let before = earlier {
+            comparisons += 1
             let comparison = BenchComparison(before.nanoseconds(processor: settings.usesProcessorTime), times, threshold: options.threshold)
             result.comparison = comparison
-            line += "; " + comparison.description(of: first != none ? jobs[0].name : "baseline")
+            line += "; " + comparison.description(of: first?.job ?? "baseline")
             if comparison.verdict == .Regressed {
                 regressions += 1
             } else if comparison.verdict == .TooFewSamples {
@@ -531,7 +633,9 @@ class BenchRun {
             }
         }
 
-        if status == 3 {
+        // Its harness has none of that name: it says so, as a benchmark that
+        // itself ends with 3 does not.
+        if status == 3 && errors.lines().contains(noBenchmark(bench.name)) {
             ended(bench, job.name, "notMeasured", "not there", "not there")
             return none
         }
@@ -550,16 +654,15 @@ class BenchRun {
         return none
     }
 
-    // The files asked for.
+    // The files asked for, each of them tried: whether all were written.
     fn write() -> Bool {
         var ok = true
         if let name = options.saveBaseline {
-            let path = pathInside(options.directory, name + ".txt")
-            if (options.directory.isEmpty || makeDirectories(options.directory)) && Runtime.writeFile(path, formatBaseline(results), false) {
+            let path = baselinePath(name, in: options.directory)
+            if save(path, formatBaseline(results), false) {
                 say("saved baseline '\(name)' to \(path)")
                 tell("message", "\"text\":\(jsonText("saved baseline '\(name)' to \(path)"))")
             } else {
-                Runtime.writeError("cannot write the baseline to \(path)\n")
                 ok = false
             }
         }
@@ -570,20 +673,22 @@ class BenchRun {
         ]
         for (path, text) in files {
             if let path {
-                ok = ok && save(path, text, false)
+                ok = save(path, text, false) && ok
             }
         }
 
         if let path = options.history {
             let isNew = !Runtime.fileExists(path)
-            ok = ok && save(path, (isNew ? benchHistoryHeader : "") + benchHistory(results, options.stamp), true)
+            ok = save(path, (isNew ? benchHistoryHeader : "") + benchHistory(results, options.stamp), true) && ok
         }
 
         return ok
     }
 
+    // The file, and the directories above it that are missing; that it cannot
+    // be is said.
     fn save(_ path: String, _ text: String, _ append: Bool) -> Bool {
-        if Runtime.writeFile(path, text, append) {
+        if makeDirectories(above: path) && Runtime.writeFile(path, text, append) {
             return true
         }
 
@@ -626,4 +731,13 @@ fn makeDirectories(_ path: String) -> Bool {
     } catch {
         return false
     }
+}
+
+/// The same of the directories a file is in.
+fn makeDirectories(above file: String) -> Bool {
+    guard let directory = FilePath(file).parent, !directory.isEmpty else {
+        return true
+    }
+
+    return makeDirectories("\(directory)")
 }

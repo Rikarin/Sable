@@ -949,3 +949,214 @@ fn everyCodeIsReadAsLengthOne(_ bits: Int) throws {
     var reader = BitReader(writer.takeBytes())
     expect((try Vector4.unpack(.Unit(bits: bits), from: &reader).length - 1).abs() < 1e-6)
 }
+
+// A length, or the steps of a unit, past F64's range would write a NaN or an
+// infinity for a step (#5328).
+@test(traps: "a quantized value's range is from 1e-290 to F64's greatest long, not inf")
+fn aRangeLongerThanF64HoldsPacksNothing() {
+    var writer = BitWriter()
+    (1.6e308 as F64).pack(.Quantized(-1.7e308...1.7e308, bits: 8), into: &writer)
+}
+
+@test(traps: "a quantized value's range is from 1e-290 to F64's greatest long, not inf")
+fn aRangeLongerThanF64HoldsUnpacksNothing() {
+    var reader = BitReader([0, 1])
+    _ = try? F64.unpack(.Quantized(-1.7e308...1.7e308, bits: 8), from: &reader)
+}
+
+@test(traps: "a quantized value's range is from 1e-290 to F64's greatest long, not ")
+fn aRangeTooShortForItsStepsPacksNothing() {
+    var writer = BitWriter()
+    (1e-310 as F64).pack(.Quantized(0.0...1e-309, bits: 32), into: &writer)
+}
+
+@test(traps: "a quantized value's range is from 1e-290 to F64's greatest long, not inf")
+fn aVectorsRangeIsOneAFloatTakes() {
+    var writer = BitWriter()
+    Vector2(1, 2).pack(.Quantized(-1.7e308...1.7e308, bits: 8), into: &writer)
+}
+
+@test
+fn theLongestAndTheShortestRangesArePacked() throws {
+    for (range, bits) in [(-8.9e307...8.9e307, 32), (-8.9e307...8.9e307, 1), (0.0...1e-290, 32), (0.0...1e-290, 1), (1.0...1.0000000000000002, 32)] {
+        let precision: FloatPrecision = .Quantized(range, bits: bits)
+        let middle = range.lowerBound / 2 + range.upperBound / 2
+        for value in [range.lowerBound, middle, range.upperBound] {
+            var writer = BitWriter()
+            value.pack(precision, into: &writer)
+            var reader = BitReader(writer.takeBytes())
+            let back = try F64.unpack(precision, from: &reader)
+            let half = (range.upperBound - range.lowerBound) / F64((1 << bits) - 1) / 2
+            expect(back >= range.lowerBound && back <= range.upperBound && (back - value).abs() <= half * 1.001, "\(value) in \(range)")
+        }
+    }
+}
+
+// ---- Every bit of a NaN --------------------------------------------------------
+
+let signalingNaN: F32 = .fromBits(0x7F80_0001)
+
+// The bits of the F32s a value's bits are.
+fn words(_ count: Int, _ body: (inout BitWriter) -> Void) throws -> U64[] {
+    var writer = BitWriter()
+    body(&writer)
+    expect(writer.bitCount == count * 32)
+    var reader = BitReader(writer.takeBytes())
+    var all: U64[] = []
+    for _ in 0..<count {
+        all.append(try reader.read(bits: 32))
+    }
+
+    return all
+}
+
+@test
+fn everyBitOfASignalingNaNIsKept() throws {
+    let s = signalingNaN
+    let nan: U64 = 0x7F80_0001
+    let one: U64 = 0x3F80_0000
+    expect(try words(1, { s.pack(into: &$0) }) == [nan])
+    expect(try words(1, { s.pack(.Full, into: &$0) }) == [nan])
+    expect(try words(2, { Vector2(s, 1).pack(into: &$0) }) == [nan, one])
+    // The components past y are set where the value is: on x86-64 a struct a
+    // function returns has its third and fourth float quieted on the way.
+    var three = Vector3(1, s, 1)
+    three.z = s
+    expect(try words(3, { three.pack(.Full, into: &$0) }) == [one, nan, nan])
+    var four = Vector4(1, 1, 1, 1)
+    four.z = s
+    four.w = s
+    expect(try words(4, { four.pack(into: &$0) }) == [one, one, nan, nan])
+    var turned = Quaternion(s, 1, 1, 1)
+    turned.w = s
+    expect(try words(4, { turned.pack(into: &$0) }) == [nan, one, one, nan])
+
+    var bytes: U8[] = []
+    for _ in 0..<4 {
+        bytes.append(contentsOf: [0x01, 0x00, 0x80, 0x7F])
+    }
+
+    var reader = BitReader(bytes)
+    expect(try F32.unpack(.Full, from: &reader).bits == 0x7F80_0001)
+    expect(try Vector3.unpack(from: &reader).y.bits == 0x7F80_0001)
+    reader = BitReader(bytes)
+    expect(try Vector4.unpack(from: &reader).x.bits == 0x7F80_0001)
+    reader = BitReader(bytes)
+    expect(try Quaternion.unpack(from: &reader).y.bits == 0x7F80_0001)
+    reader = BitReader(bytes)
+    expect(try Vector2.unpack(from: &reader).y.bits == 0x7F80_0001)
+}
+
+@test
+fn aNaNThatBecomesAnotherIsAChange() throws {
+    let s = signalingNaN
+    let quiet = F32.fromBits(0x7FC0_0001)
+    let (float, floatBits) = try roundTrip(s, against: quiet)
+    expect(float.bits == s.bits && floatBits == 33)
+    let (two, twoBits) = try roundTrip(Vector2(1, s), against: Vector2(1, quiet))
+    expect(two.y.bits == s.bits && twoBits == 65)
+    let (three, threeBits) = try roundTrip(Vector3(s, 1, 1), against: Vector3(quiet, 1, 1))
+    expect(three.x.bits == s.bits && threeBits == 97)
+    let (four, fourBits) = try roundTrip(Vector4(s, 1, 1, 1), against: Vector4(quiet, 1, 1, 1))
+    expect(four.x.bits == s.bits && fourBits == 129)
+    let (turned, turnedBits) = try roundTrip(Quaternion(s, 0, 0, 1), against: Quaternion(quiet, 0, 0, 1))
+    expect(turned.x.bits == s.bits && turnedBits == 129)
+    let (same, sameBits) = try roundTrip(s, against: s)
+    expect(same.bits == s.bits && sameBits == 1)
+}
+
+// ---- A value refused moves nothing (#5327) ----------------------------------------
+
+// Every way the bits of a value can end too early: the reader is where the
+// value began, which is not at a byte.
+fn staysAtEachEnd<T>(_ name: String, _ written: (inout BitWriter) -> Void, _ read: (inout BitReader) throws(BitReadError) -> T) {
+    var writer = BitWriter()
+    writer.write(bits: 0b101, count: 3)
+    written(&writer)
+    let bits = writer.bitCount
+    let bytes = writer.takeBytes()
+    for kept in 1..<bytes.count {
+        var reader = BitReader(bytes[..<kept])
+        _ = try! reader.read(bits: 3)
+        if (try? read(&reader)) == none {
+            expect(reader.position == 3, "\(name) in \(kept) bytes")
+        } else {
+            expect(kept * 8 >= bits, "\(name) in \(kept) bytes")
+        }
+    }
+
+    // Whole, it is read, and is all there is.
+    var whole = BitReader(bytes)
+    _ = try! whole.read(bits: 3)
+    expect((try? read(&whole)) != none && whole.position == bits, name)
+}
+
+@test
+fn aValueWhoseBitsEndLeavesTheReaderWhereItBegan() {
+    let v = Vector3(1, 2, 3)
+    let q = Quaternion(0, 0.6, 0, 0.8)
+    for precision in [IntegerPrecision.Full, .VarInt, .Ranged(0...100_000_000)] {
+        staysAtEachEnd("Int \(precision)", { 77_777_777.pack(precision, into: &$0) }, { r in try Int.unpack(precision, from: &r) })
+        staysAtEachEnd("Int \(precision) against", { 77_777_777.pack(precision, into: &$0, against: 5) }, { r in try Int.unpack(precision, from: &r, against: 5) })
+        staysAtEachEnd("U32 \(precision)", { (77_777_777 as U32).pack(precision, into: &$0) }, { r in try U32.unpack(precision, from: &r) })
+        staysAtEachEnd("U32 \(precision) against", { (77_777_777 as U32).pack(precision, into: &$0, against: 5) }, { r in try U32.unpack(precision, from: &r, against: 5) })
+    }
+
+    for precision in [FloatPrecision.Full, .Half, .Quantized(0...8, bits: 20)] {
+        staysAtEachEnd("F32 \(precision) against", { (2.5 as F32).pack(precision, into: &$0, against: 1) }, { r in try F32.unpack(precision, from: &r, against: 1) })
+        staysAtEachEnd("F64 \(precision) against", { 2.5.pack(precision, into: &$0, against: 1) }, { r in try F64.unpack(precision, from: &r, against: 1) })
+    }
+
+    for precision in [VectorPrecision.Full, .Half, .Quantized(0...8, bits: 20), .Unit(bits: 12)] {
+        staysAtEachEnd("Vector3 \(precision)", { v.pack(precision, into: &$0) }, { r in try Vector3.unpack(precision, from: &r) })
+        staysAtEachEnd("Vector3 \(precision) against", { v.pack(precision, into: &$0, against: .zero) }, { r in try Vector3.unpack(precision, from: &r, against: .zero) })
+    }
+
+    for precision in [RotationPrecision.Full, .Half, .SmallestThree(bits: 12)] {
+        staysAtEachEnd("Quaternion \(precision)", { q.pack(precision, into: &$0) }, { r in try Quaternion.unpack(precision, from: &r) })
+        staysAtEachEnd("Quaternion \(precision) against", { q.pack(precision, into: &$0, against: .identity) }, { r in try Quaternion.unpack(precision, from: &r, against: .identity) })
+    }
+
+    let many: U32[] = [1, 2, 3, 4]
+    let texts = ["a", none, "bcd"]
+    let long: Int? = 5
+    staysAtEachEnd("String", { "héllo".pack(into: &$0) }, { r in try String.unpack(from: &r) })
+    staysAtEachEnd("String against", { "héllo".pack(into: &$0, against: "a") }, { r in try String.unpack(from: &r, against: "a") })
+    staysAtEachEnd("Int?", { long.pack(into: &$0) }, { r in try Int?.unpack(from: &r) })
+    staysAtEachEnd("Int? against none", { long.pack(into: &$0, against: none) }, { r in try Int?.unpack(from: &r, against: none) })
+    staysAtEachEnd("Int? against", { long.pack(into: &$0, against: 1 << 40) }, { r in try Int?.unpack(from: &r, against: 1 << 40) })
+    staysAtEachEnd("array", { many.pack(into: &$0) }, { r in try U32[].unpack(from: &r) })
+    staysAtEachEnd("array of optionals", { texts.pack(into: &$0) }, { r in try String?[].unpack(from: &r) })
+    staysAtEachEnd("array against a longer", { many.pack(into: &$0, against: [1]) }, { r in try U32[].unpack(from: &r, against: [1]) })
+    staysAtEachEnd("array against", { many.pack(into: &$0, against: [9, 1000, 3, 90000]) }, { r in try U32[].unpack(from: &r, against: [9, 1000, 3, 90000]) })
+}
+
+@test
+fn anElementRefusedLeavesTheReaderWhereItsArrayBegan() {
+    // Two strings, the second not UTF-8.
+    let bytes: U8[] = [2, 1, 0x61, 1, 0xFF]
+    var reader = BitReader(bytes)
+    let error = expectThrows(BitReadError.self) { _ = try String[].unpack(from: &reader) }
+    expect(error == .Invalid(at: 24, reason: "text that is not UTF-8"))
+    expect(reader.position == 0)
+    // What is there may be read as another type then.
+    expect((try? U8[].unpack(from: &reader)) == [1, 0x61])
+}
+
+@test
+fn thePositionIsSet() throws {
+    var reader = BitReader([0b1010_0101, 0xFF])
+    _ = try reader.read(bits: 12)
+    reader.position = 4
+    expect(try reader.read(bits: 4) == 0b1010)
+    reader.position = 16
+    expect(reader.remaining == 0)
+    reader.position = 0
+    expect(try reader.read(bits: 4) == 0b0101)
+}
+
+@test(traps: "a BitReader of 16 bits has no position 17")
+fn aPositionPastTheEndIsNone() {
+    var reader = BitReader([1, 2])
+    reader.position = 17
+}

@@ -972,3 +972,382 @@ fn messagesInRingsHoldOneAnother() throws {
     expect("\(Rings.Middle())".contains("leftBox") && "\(Rings.Middle())".contains("rightBox") && !"\(Rings.Middle())".contains("afterBox"))
     expect("\(Rings.Alone())".contains("aloneBox") && !"\(Rings.Alone())".contains("afterBox"))
 }
+
+// ---- The ends of an enum's numbers (#5348) ------------------------------------------
+
+@protobuf(source: """
+    syntax = "proto3";
+    package ends;
+    enum End { NONE = 0; LEAST = -2147483648; GREATEST = 0x7FFFFFFF; EIGHT = 010; }
+    message M { repeated End ends = 1; }
+    """)
+enum Ends { }
+
+@test
+fn anEnumHasTheLeastAndTheGreatestNumber() throws {
+    var message = Ends.M()
+    message.ends = [.least, .greatest, .eight]
+    expect(message.ends.map { $0.rawValue }.toArray() == [.min, .max, 8])
+    let json = try message.jsonString()
+    expect(json == "{\"ends\":[\"LEAST\",\"GREATEST\",\"EIGHT\"]}")
+    expect(try Ends.M.parse(json: json) == message && try Ends.M.parse(message.serializedBytes()) == message)
+}
+
+// ---- A byte order mark (#5349) ------------------------------------------------------
+
+@protobuf(source: "\u{FEFF}syntax = \"proto3\";\npackage marked;\nmessage M { int32 x = 1; }")
+enum Marked { }
+
+@test
+fn aFileThatBeginsWithAByteOrderMarkIsRead() throws {
+    expect(try Marked.M.parse([0x08, 0x05]).x == 5)
+}
+
+// ---- A packed field at the limit of depth (#5364) ------------------------------------
+
+@protobuf(source: """
+    syntax = "proto2";
+    package deep;
+    message N { optional N child = 1; repeated int32 n = 2; optional int32 one = 3; extensions 4; }
+    extend N { repeated int32 more = 4 [packed = true]; }
+    """)
+enum Deep { }
+
+@test(arguments: [[0x18 as U8, 0x01], [0x10, 0x01], [0x12, 0x01, 0x01], [0x22, 0x01, 0x01]])
+fn aMessageAtTheLimitIsReadHoweverItsNumbersArePacked(_ innermost: U8[]) throws {
+    var bytes = innermost
+    for _ in 0..<100 {
+        var writer = ProtoWriter()
+        writer.writeBytes(1, bytes)
+        bytes = writer.bytes
+    }
+
+    var read = try Deep.N.parse(bytes)
+    for _ in 0..<100 {
+        read = read.child!
+    }
+
+    expect(read.one == 1 || read.n == [1] || read.more == [1])
+    let dynamic = try ProtoMessage.parse(bytes, as: Deep.N.protoDescriptor, registry: Deep.protoRegistry())
+    expect(dynamic.value("child").message != none)
+    let flat = try Deep.N.parse(innermost, maximumDepth: 0)
+    expect(flat == read)
+    expectThrows(saying: "byte 236: messages nest deeper than 99") { _ = try Deep.N.parse(bytes, maximumDepth: 99) }
+    expectThrows(saying: "byte 236: messages nest deeper than 99") {
+        _ = try ProtoMessage.parse(bytes, as: Deep.N.protoDescriptor, registry: Deep.protoRegistry(), maximumDepth: 99)
+    }
+}
+
+// ---- A map's keys are compared as what they are (#5358) -------------------------------
+
+@protobuf(source: """
+    syntax = "proto3";
+    package keyed;
+    enum Kind { NONE = 0; ONE = 1; }
+    message Item { int32 a = 1; }
+    message M {
+      map<int32, int32> numbers = 1;
+      map<uint64, string> wide = 2;
+      map<bool, int32> flags = 3;
+      map<string, Kind> kinds = 4;
+      map<string, int32> texts = 5;
+      map<sint64, Item> items = 6;
+    }
+    """)
+enum Keyed { }
+
+// What the JSON is read as and written again, or the error, by the
+// generated code and by the descriptor, which must agree.
+fn bothRead<M: ProtoCodable>(_ json: String, as type: M.Type, _ options: ProtoJsonOptions = ProtoJsonOptions()) -> String {
+    var generated = ""
+    do {
+        generated = try M.parse(json: json, options: options).jsonString(options: options)
+    } catch {
+        generated = error.description()
+    }
+
+    var dynamic = ""
+    do {
+        let read = try ProtoJson.read(json, as: M.protoDescriptor, registry: M.protoRegistry, options: options)
+        dynamic = try ProtoJson.write(read, options: options)
+    } catch {
+        dynamic = error.description()
+    }
+
+    expect(generated == dynamic)
+    return generated
+}
+
+@test(arguments: [
+    ("{\"numbers\":{\"1\":1,\"1\":2}}", "$.numbers['1']: the key is given twice"),
+    ("{\"numbers\":{\"1\":1,\"01\":2}}", "$.numbers['01']: the key is given twice"),
+    ("{\"numbers\":{\"1\":1,\"1.0\":2}}", "$.numbers['1.0']: the key is given twice"),
+    ("{\"numbers\":{\"10\":1,\"1e1\":2}}", "$.numbers['1e1']: the key is given twice"),
+    ("{\"numbers\":{\"1\":1,\"+1\":2}}", "$.numbers['+1']: the key is given twice"),
+    ("{\"numbers\":{\"1\":1,\"-1\":2}}", "{\"numbers\":{\"1\":1,\"-1\":2}}"),
+    ("{\"wide\":{\"18446744073709551615\":\"a\",\"018446744073709551615\":\"b\"}}", "$.wide['018446744073709551615']: the key is given twice"),
+    ("{\"flags\":{\"true\":1,\"false\":2}}", "{\"flags\":{\"true\":1,\"false\":2}}"),
+    ("{\"flags\":{\"true\":1,\"true\":2}}", "$.flags.true: the key is given twice"),
+    ("{\"kinds\":{\"a\":\"ONE\",\"a\":\"NONE\"}}", "$.kinds.a: the key is given twice"),
+    ("{\"texts\":{\"1\":1,\"01\":2}}", "{\"texts\":{\"1\":1,\"01\":2}}"),
+    ("{\"texts\":{\"a\":1,\"\\u0061\":2}}", "$.texts.a: the key is given twice"),
+    ("{\"items\":{\"5\":{\"a\":1},\"05\":{\"a\":2}}}", "$.items['05']: the key is given twice"),
+    // What else is wrong of such an entry is said first.
+    ("{\"items\":{\"5\":{\"a\":1},\"05\":null}}", "$.items['05']: a map's value cannot be null"),
+    ("{\"items\":{\"5\":{\"a\":1},\"05\":{\"a\":\"x\"}}}", "$.items['05'].a: expected an integer, not x"),
+])
+fn aMapsKeyGivenTwiceIsRefusedHoweverItIsWritten(_ json: String, _ read: String) {
+    expect(bothRead(json, as: Keyed.M.self) == read)
+}
+
+@test(arguments: [
+    ("{\"kinds\":{\"a\":\"ONE\",\"b\":\"TWO\",\"c\":\"NONE\"}}", "{\"kinds\":{\"a\":\"ONE\",\"c\":\"NONE\"}}"),
+    ("{\"kinds\":{\"a\":\"TWO\",\"a\":\"ONE\"}}", "$.kinds.a: the key is given twice"),
+    ("{\"kinds\":{\"a\":\"ONE\",\"a\":\"TWO\"}}", "$.kinds.a: the key is given twice"),
+    ("{\"kinds\":{\"a\":\"TWO\",\"a\":\"THREE\"}}", "$.kinds.a: the key is given twice"),
+])
+fn aKeyWhoseValueIsIgnoredIsGivenToo(_ json: String, _ read: String) {
+    var options = ProtoJsonOptions()
+    options.ignoreUnknownFields = true
+    expect(bothRead(json, as: Keyed.M.self, options) == read)
+}
+
+@test
+fn aMapReadFromJsonIsMergedIntoTheOneThereIs() throws {
+    var message = Keyed.M()
+    message.numbers = [1: 1, 2: 2]
+    var input = ProtoJsonIn("{\"numbers\":{\"2\":20,\"3\":30}}")
+    try message.mergeJson(from: &input)
+    expect(message.numbers == [1: 1, 2: 20, 3: 30])
+}
+
+// ---- A JSON name that is another field's name (#5359) ----------------------------------
+
+@protobuf(source: """
+    syntax = "proto2";
+    package named;
+    message Swapped {
+      optional int32 a = 1 [json_name = "b"];
+      optional int32 b = 2 [json_name = "a"];
+      optional int32 c = 3 [json_name = "d"];
+      optional int32 d_d = 4 [json_name = "c"];
+    }
+    message Shared {
+      option deprecated_legacy_json_field_conflicts = true;
+      optional int32 a_b = 1;
+      optional int32 aB = 2;
+    }
+    """)
+enum Named { }
+
+@test
+fn aFieldsOwnNameIsBeforeAnothersJsonName() throws {
+    let message = ProtoMessage(Named.Swapped.protoDescriptor)
+    message.set("a", .Signed(value: 1))
+    message.set("b", .Signed(value: 2))
+    message.set("c", .Signed(value: 3))
+    message.set("d", .Signed(value: 30))
+    expect(message.value("a").int == 1 && message.value("b").int == 2 && message.value("c").int == 30)
+    expect(message.serialize() == [0x08, 1, 0x10, 2, 0x18, 30])
+    message.clear("b")
+    expect(message.has("a") && !message.has("b") && message.get("b") == none)
+    expect(message.descriptor.field(named: "b")!.number == 2 && message.descriptor.field(named: "d")!.number == 3)
+}
+
+@test(arguments: [
+    ("{\"b\":1,\"a\":2,\"d\":3,\"c\":4}", "{\"b\":1,\"a\":2,\"d\":3,\"c\":4}"),
+    ("{\"a\":2}", "{\"a\":2}"),
+    ("{\"c\":4,\"d_d\":4}", "$.d_d: the field is given twice"),
+    ("{\"a\":2,\"a\":2}", "$.a: the field is given twice"),
+])
+fn jsonPrefersTheJsonName(_ json: String, _ read: String) {
+    expect(bothRead(json, as: Named.Swapped.self) == read)
+}
+
+@test
+fn aSwappedNameIsReadAsTheFieldItIsOf() throws {
+    let read = try Named.Swapped.parse(json: "{\"a\":2,\"c\":4}")
+    expect(read.a == none && read.b == 2 && read.c == none && read.dD == 4)
+    // Of two fields of one JSON name, which proto2 may have, the first.
+    let shared = try Named.Shared.parse(json: "{\"aB\":5}")
+    expect(shared.serializedBytes() == [0x08, 5])
+    expect(try ProtoJson.read("{\"aB\":5}", as: Named.Shared.protoDescriptor).serialize() == [0x08, 5])
+    let message = ProtoMessage(Named.Shared.protoDescriptor)
+    message.set("aB", .Signed(value: 6))
+    expect(message.serialize() == [0x10, 6])
+}
+
+// ---- A float is the nearest to its number (#5382) -------------------------------------
+
+@test(arguments: [
+    // Just below the middle of two floats, which a double rounds to it.
+    ("1.00000017881393432617187499", "1.0000001"), ("-1.00000017881393432617187499", "-1.0000001"),
+    ("1.00000017881393432617187500", "1.0000002"), ("0.1", "0.1"), ("16777217", "16777216.0"),
+    // Just below the middle of the greatest and what is past it.
+    ("340282356779733661637539395458142568447.9", "3.4028235e+38"),
+])
+fn aFloatIsRoundedOnce(_ written: String, _ read: String) throws {
+    for text in [written, "\"\(written)\""] {
+        let json = try ProtoJson.write(try ProtoJson.read("{\"fFloat\":\(text)}", as: Gen.All.protoDescriptor, registry: Gen.protoRegistry()))
+        expect(json == "{\"fFloat\":\(read)}")
+        expect(bothRead("{\"fFloat\":\(text)}", as: Gen.All.self) == json)
+        expect(try ProtoFloatValue.parse(json: text).value == F32.parse(written))
+    }
+}
+
+@test(arguments: ["340282356779733661637539395458142568448", "1e39", "1e400", "nan", "", "x", "1 "])
+fn aFloatPastTheGreatestOrOfNoNumberIsRefused(_ written: String) {
+    let said = bothRead("{\"fFloat\":\"\(written)\"}", as: Gen.All.self)
+    expect(said.hasPrefix("$.fFloat: ") && said.contains("number"))
+}
+
+// ---- Where an error is (#5360) ------------------------------------------------------
+
+@protobuf(source: """
+    syntax = "proto3";
+    package placed;
+    import "google/protobuf/any.proto";
+    import "google/protobuf/duration.proto";
+    import "google/protobuf/struct.proto";
+    import "google/protobuf/timestamp.proto";
+    message E { int32 n = 1; repeated uint64 many = 2; map<string, E> by = 3; google.protobuf.Timestamp at_end = 4; }
+    message M {
+      repeated E es = 2;
+      google.protobuf.Timestamp at = 3;
+      map<string, google.protobuf.Duration> took = 4;
+      repeated google.protobuf.Timestamp times = 5;
+      google.protobuf.Any any = 6;
+      google.protobuf.Struct tree = 7;
+      repeated google.protobuf.Value values = 8;
+    }
+    """)
+enum Placed { }
+
+// The path of the error reading the JSON gives, and its reason.
+fn placeRead(_ json: String, generated: Bool) -> (String, String) {
+    do {
+        if generated {
+            _ = try Placed.M.parse(json: json)
+        } else {
+            _ = try ProtoJson.read(json, as: Placed.M.protoDescriptor, registry: Placed.protoRegistry())
+        }
+    } catch {
+        if case .Json(let path, let reason) = error {
+            return (path, reason)
+        }
+    }
+
+    return ("", "read")
+}
+
+@test(arguments: [
+    ("{\"es\":[{},{},{\"n\":\"x\"}]}", "$.es[2].n"), ("{\"es\":[{},{},5]}", "$.es[2]"), ("{\"es\":[null]}", "$.es[0]"), ("{\"es\":{}}", "$.es"),
+    ("{\"es\":[{\"many\":[1,2]},{\"many\":[\"1\",\"2\",\"-3\"]}]}", "$.es[1].many[2]"), ("{\"es\":[{\"many\":[]},{\"many\":5}]}", "$.es[1].many"),
+    ("{\"es\":[{},{\"by\":{\"a\":{\"by\":{\"b c\":{\"many\":[true]}}}}}]}", "$.es[1].by.a.by['b c'].many[0]"), ("{\"es\":[{}],\"no\":1}", "$.no"),
+    ("{\"es\":[{\"by\":{\"[1]\":{\"n\":1.5}}}]}", "$.es[0].by['[1]'].n"), ("{\"es\":[],\"at\":\"x\"}", "$.at"), ("{\"took\":{\"a\":\"1s\",\"b\":\"1\"}}", "$.took.b"),
+    ("{\"took\":{\"a\":null}}", "$.took.a"), ("{\"times\":[\"2024-01-01T00:00:00Z\",\"x\"]}", "$.times[1]"), ("[]", "$"),
+    ("{\"any\":{}}", ""), ("{\"any\":{\"@type\":\"x/placed.E\",\"many\":[1,true]}}", "$.any.many[1]"), ("{\"any\":{\"@type\":5}}", "$.any['@type']"),
+    ("{\"any\":{\"@type\":\"x/google.protobuf.Duration\",\"value\":\"1\"}}", "$.any.value"), ("{\"tree\":{\"a\":[{},{\"b\":1,\"b\":2}]}}", "$.tree.a[1].b"),
+    ("{\"values\":[[],[1,[1e999]]]}", "$.values[1][1][0]"),
+    // The text itself, whose line and column the reason has.
+    ("{\"es\":[{\"n\":tru}]}", "$"), ("{\"es\":[{},", "$"), ("{\"es\":[]} 5", "$"), ("", "$"), ("{\"es\":[{\"n\":\"\\q\"}]}", "$"), ("{\"es\":[{\"n\" 1}]}", "$"),
+])
+fn anErrorReadingJsonSaysWhere(_ json: String, _ path: String) {
+    let (generated, reason) = placeRead(json, generated: true)
+    let (dynamic, _) = placeRead(json, generated: false)
+    expect(generated == path && dynamic == path, "\(reason)")
+}
+
+fn placeWritten(_ body: () throws(ProtoError) -> String) -> String {
+    do {
+        return try body()
+    } catch {
+        return error.description()
+    }
+}
+
+@test(arguments: ["at", "es", "inner", "took", "times", "any", "in an any", "value", "values"])
+fn anErrorWritingJsonSaysWhere(_ wrong: String) throws {
+    let late = ProtoTimestamp(seconds: 253402300800, nanos: 0)
+    var message = Placed.M()
+    var element = Placed.E()
+    var path = ""
+    match wrong {
+        case "at" => {
+            message.es = [element]
+            message.at = late
+            path = "$.at"
+        }
+        case "es" => {
+            element.atEnd = late
+            message.es = [Placed.E(), Placed.E(), element]
+            path = "$.es[2].atEnd"
+        }
+        case "inner" => {
+            element.atEnd = late
+            var holder = Placed.E()
+            holder.by["[a] b"] = element
+            message.es = [Placed.E(), holder]
+            path = "$.es[1].by['[a] b'].atEnd"
+        }
+        case "took" => {
+            message.took = ["a": ProtoDuration(seconds: 1, nanos: -1)]
+            path = "$.took.a"
+        }
+        case "times" => {
+            message.times = [ProtoTimestamp(), late]
+            path = "$.times[1]"
+        }
+        case "any" => {
+            var any = ProtoAny()
+            any.typeUrl = "x/placed.No"
+            message.any = any
+            path = "$.any"
+        }
+        case "in an any" => {
+            element.atEnd = late
+            message.any = ProtoAny(packing: element)
+            path = "$.any.atEnd"
+        }
+        case "value" => {
+            message.any = ProtoAny(packing: late)
+            path = "$.any.value"
+        }
+        case _ => {
+            var number = ProtoStructValue()
+            number.kind = .NumberValue(.nan)
+            message.values = [ProtoStructValue(), number]
+            message.values[0].kind = .StringValue("a")
+            path = "$.values[1]"
+        }
+    }
+
+    let generated = placeWritten { () throws(ProtoError) in try message.jsonString() }
+    let dynamic = try ProtoMessage.parse(message.serializedBytes(), as: Placed.M.protoDescriptor, registry: Placed.protoRegistry())
+    expect(generated.hasPrefix(path + ": "))
+    expect(placeWritten({ () throws(ProtoError) in try ProtoJson.write(dynamic) }) == generated)
+}
+
+@test
+fn readingAndWritingJsonMakesNoStringForItsPaths() throws {
+    // A thousand integers as strings: the string of each is made, and no
+    // other.
+    let json = "{\"many\":[" + (0..<1000).map { "\"\($0)\"" }.joined(separator: ",") + "]}"
+    var before = Runtime.allocationCount()
+    let generated = try Placed.E.parse(json: json)
+    var made = Runtime.allocationCount() - before
+    expect(made < 1100)
+    before = Runtime.allocationCount()
+    let dynamic = try ProtoJson.read(json, as: Placed.E.protoDescriptor)
+    made = Runtime.allocationCount() - before
+    expect(made < 1200)
+    before = Runtime.allocationCount()
+    let written = try generated.jsonString()
+    made = Runtime.allocationCount() - before
+    expect(made < 1100)
+    before = Runtime.allocationCount()
+    let writtenAgain = try ProtoJson.write(dynamic)
+    made = Runtime.allocationCount() - before
+    expect(made < 1100)
+    expect(written == json && writtenAgain == json)
+}

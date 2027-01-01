@@ -530,6 +530,10 @@ for an `inout` or `out` argument, while `peek(m)` takes the plain argument.
 Anywhere else `&expr` makes a reference value, root-checked like any other:
 `let first = &bag.items[0]` is an `Item&`.
 
+An argument for a `T&` parameter that is no place (`peek(n + 1)`, `peek(xs[1])`)
+is a value the call holds in a temporary for as long as it takes, whether a
+function is called by its name or as a value.
+
 A `@noncopy` value an `inout` parameter refers to may be read, called on and
 passed on to what borrows it, and replaced, but not moved out: the caller
 still has it. So may a closure that does not escape, or a local function, use
@@ -667,6 +671,8 @@ such a build does with it is limited as follows:
 - **After a panic** that `Task.catchingPanic` catches, a place that was lent to
   a call which did not return holds what the call had there as it stopped, moved
   back as if it had returned: whole, whatever it is, and let go of once (#3402).
+  An array or a slice a range of which was lent has its elements, as the call
+  had them; a slice the call put in the range's place is not stored over it.
   A field of the value that the call had assigned and that is counted is the one
   assigned; one that holds nothing counted may still be the one before it. What
   something else stored in the place meanwhile is leaked, as is what the calls

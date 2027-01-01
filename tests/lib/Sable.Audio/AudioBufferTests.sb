@@ -131,3 +131,107 @@ fn aNegativeChannelTraps() {
 fn anErrorSaysWhatWentWrong(_ error: (AudioError, String)) {
     assertEqual(error.0.description(), error.1)
 }
+
+@test(arguments: [(48000, 44100), (44100, 48000), (48000, 16000), (8000, 48000)])
+fn aSteadyLevelResampledIsSteady(_ rates: (Int, Int)) {
+    let (from, to) = rates
+    let ones = AudioBuffer(samples: F32[](repeating: 1, count: 4000), channels: 1, sampleRate: from)
+    for quality in [2, 3, 4, 16, 64] {
+        let steady = ones.resampled(to: to, quality: quality).samples
+        for i in steady.count / 3..<steady.count * 2 / 3 {
+            let sample = steady[i]
+            expect((sample - 1).abs() < 0.000001, "at \(i), quality \(quality)")
+        }
+    }
+}
+
+@test
+fn whatIsBeforeTheFirstSampleIsSilence() {
+    // Not left out of what the weights add up to: at the start the filter
+    // reaches as much of the silence as of the ones.
+    let start = AudioBuffer(samples: F32[](repeating: 1, count: 4000), channels: 1, sampleRate: 48000).resampled(to: 16000).samples[0]
+    expect(start > 0.6 && start < 0.7)
+}
+
+fn frame(_ samples: F32[]) -> AudioBuffer {
+    return AudioBuffer(samples: samples, channels: samples.count, sampleRate: 8000)
+}
+
+@test
+fn framesAreCutAndJoined() {
+    let sound = AudioBuffer(samples: [1, 2, 3, 4, 5, 6], channels: 2, sampleRate: 8000)
+    expect(sound.frames(0..<3) == sound && sound.frames(1..<1).frameCount == 0)
+    var joined = sound.frames(2..<3)
+    joined.append(contentsOf: sound.frames(0..<2))
+    expect(joined.samples == [5, 6, 1, 2, 3, 4] && joined.channels == 2 && joined.sampleRate == 8000)
+}
+
+@test(traps: "AudioBuffer.frames: 1..<4 of 3 frames")
+fn framesPastTheLastTrap() {
+    _ = AudioBuffer(silence: 3, channels: 2, sampleRate: 8000).frames(1..<4)
+}
+
+@test(traps: "AudioBuffer.append: 1 channels after 2")
+fn joiningOtherChannelsTraps() {
+    var sound = AudioBuffer(silence: 3, channels: 2, sampleRate: 8000)
+    sound.append(contentsOf: AudioBuffer(silence: 3, channels: 1, sampleRate: 8000))
+}
+
+@test(traps: "AudioBuffer.append: a rate of 16000 after 8000")
+fn joiningAnotherRateTraps() {
+    var sound = AudioBuffer(silence: 3, channels: 2, sampleRate: 8000)
+    sound.append(contentsOf: AudioBuffer(silence: 3, channels: 2, sampleRate: 16000))
+}
+
+@test
+fn channelsGoToTheSpeakersTheyAreFor() {
+    let two = AudioBuffer(samples: [1, 0.5, -1, 0], channels: 2, sampleRate: 8000)
+    expect(two.converted(toChannels: 2) == two)
+    expect(two.converted(toChannels: 1).samples == [0.75, -0.5])
+    expect(two.converted(toChannels: 6).samples == [1, 0.5, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0])
+    expect(frame([0.5]).converted(toChannels: 2).samples == [0.5, 0.5])
+    expect(frame([0.5]).converted(toChannels: 6).samples == F32[](repeating: 0.5, count: 6))
+
+    // Left, right, center, back left, back right: there is a low one before
+    // the back in 6.
+    expect(frame([1, 2, 3, 4, 5]).converted(toChannels: 6).samples == [1, 2, 3, 0, 4, 5])
+    expect(frame([1, 2, 3, 9, 4, 5]).converted(toChannels: 5).samples == [1, 2, 3, 4, 5])
+
+    // The back and the sides stand in for each other: 7 has a back center
+    // and the sides, 8 both.
+    let seven = frame([0, 0, 0, 0, 1, 0, 0])
+    let six = seven.converted(toChannels: 6).samples
+    expect(six[4] == six[5] && (six[4] - 0.41421354).abs() < 0.00001)
+    expect(frame([0, 0, 0, 0, 0, 1, 0]).converted(toChannels: 8).samples == [0, 0, 0, 0, 0, 0, 1, 0])
+    expect(frame([0, 0, 0, 0, 1, 0, 1, 0]).converted(toChannels: 6).samples == [0, 0, 0, 0, 1, 0])
+    expect(frame([1, 0, 0, 0, 0, 0]).converted(toChannels: 7).samples == [1, 0, 0, 0, 0, 0, 0])
+    expect(frame([0, 0, 0, 0, 0, 1]).converted(toChannels: 7).samples == [0, 0, 0, 0, 0, 0, 1])
+
+    // Past 8 nothing says what they are.
+    expect(frame([1, 2, 3, 4, 5, 6, 7, 8, 9]).converted(toChannels: 3).samples == [1, 2, 3])
+    expect(frame([1, 2]).converted(toChannels: 9).samples == [1, 2, 0, 0, 0, 0, 0, 0, 0])
+}
+
+@test
+fn fullScaleInEveryChannelStaysWithin() {
+    for from in 1...9 {
+        for to in 1...9 {
+            let loud = frame(F32[](repeating: 1, count: from)).converted(toChannels: to)
+            assertEqual(loud.channels, to)
+            let most = loud.samples.max() ?? 0
+            expect(most > 0.999 && most < 1.000001 && (loud.samples.min() ?? -1) >= 0, "\(from) to \(to)")
+        }
+    }
+
+    // Center and back 3 dB down beside the front, in stereo and in one.
+    let half = F32(0.5).squareRoot()
+    let stereo = frame([1, 0, 0, 1, 0, 0]).converted(toChannels: 2).samples
+    expect((stereo[0] - 1 / (1 + 2 * half)).abs() < 0.00001 && stereo[1] == 0)
+    let one = frame([1, 0, 0, 1, 0, 0]).converted(toChannels: 1).samples
+    expect((one[0] - stereo[0] / 2).abs() < 0.00001)
+}
+
+@test(traps: "AudioBuffer.converted: 0 channels")
+fn noChannelsTrap() {
+    _ = frame([1]).converted(toChannels: 0)
+}

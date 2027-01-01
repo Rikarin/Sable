@@ -25,7 +25,7 @@ module Sable.Data
 /// let connection = try! await Connection.open(driver, ConnectionString())
 /// let transaction = try! await connection.begin()
 /// try! await transaction.savepoint("before")
-/// _ = try! await connection.execute("DELETE FROM parts")
+/// try! await connection.execute("DELETE FROM parts")
 /// try! await transaction.rollback(toSavepoint: "before")
 /// try! await transaction.commit()
 /// assert(!transaction.isActive && !connection.inTransaction)
@@ -59,8 +59,9 @@ public final class DataTransaction {
         }
     }
 
-    /// Whether it is open: neither committed nor rolled back.
-    public var isActive: Bool => !ended
+    /// Whether it is open: neither committed nor rolled back, nor lost as its
+    /// connection was closed or broken.
+    public var isActive: Bool => !ended && connection.isOpen
 
     /// Its savepoints, the first marked first.
     public var savepoints: String[] => marks
@@ -156,7 +157,8 @@ public final class DataTransaction {
     /// it did is undone and the transaction goes on; rows it left open are
     /// closed first. A nested transaction. Where it cannot be undone, the
     /// closure's error is thrown all the same, and `commit()` then rolls the
-    /// transaction back and throws.
+    /// transaction back and throws. The savepoint is `sable_sp1`, or of the
+    /// next number that no savepoint of the transaction has.
     ///
     /// ```sable
     /// let driver = TestDriver()
@@ -168,11 +170,10 @@ public final class DataTransaction {
     ///     }
     ///     assert(inserted == none && transaction.isActive)
     /// }
-    /// assert(driver.log.suffix(3) == ["rollback to sp1", "release sp1", "commit"])
+    /// assert(driver.log.suffix(3) == ["rollback to sable_sp1", "release sable_sp1", "commit"])
     /// ```
     public fn withSavepoint<R>(_ body: async () throws -> R) async throws -> R {
-        counter += 1
-        let name = "sp\(counter)"
+        let name = nextMark()
         try await savepoint(name)
         do {
             let result = try await body()
@@ -188,6 +189,18 @@ public final class DataTransaction {
             }
 
             throw error
+        }
+    }
+
+    // A name for a savepoint that none marked has, whatever its case: where
+    // one of a name takes the place of another (MySQL), the program's stays.
+    fn nextMark() -> String {
+        while true {
+            counter += 1
+            let name = "sable_sp\(counter)"
+            if !marks.contains(where: { $0.lowercased() == name }) {
+                return name
+            }
         }
     }
 

@@ -571,9 +571,9 @@ module.exports = grammar({
     _literal: ($) =>
       choice($.integer_literal, $.float_literal, $.string_literal, $.raw_string_literal, $.multiline_string_literal, $.character_literal, $.boolean_literal, $.none),
 
-    integer_literal: (_) => token(choice(/0x[0-9A-Fa-f_]+/, /0o[0-7_]+/, /0b[01_]+/, /[0-9][0-9_]*/)),
+    integer_literal: (_) => token(choice(/0[xX][0-9A-Fa-f_]+/, /0[oO][0-7_]+/, /0[bB][01_]+/, /[0-9][0-9_]*/)),
     float_literal: (_) =>
-      token(choice(/[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?/, /[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/, /0x[0-9A-Fa-f_]+(\.[0-9A-Fa-f_]+)?[pP][+-]?[0-9][0-9_]*/)),
+      token(choice(/[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?/, /[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/, /0[xX][0-9A-Fa-f_]+(\.[0-9A-Fa-f_]+)?[pP][+-]?[0-9][0-9_]*/)),
     boolean_literal: (_) => choice("true", "false"),
     none: (_) => "none",
 

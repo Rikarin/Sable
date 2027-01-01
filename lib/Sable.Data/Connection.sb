@@ -80,8 +80,10 @@ public final class Connection: StatementRunner {
     // where only the one task that has the connection uses it.
     var turn: ConnectionTurn? = none
 
-    // The connections of its data source that are enlisted, if it is one's.
+    // The connections of its data source that are enlisted, if it is one's;
+    // and how often that had been cleared as this one was opened.
     var keeper: EnlistedConnections? = none
+    var clearing: Int = 0
 
     // The rows being read, by their serial, or 0, and the driver's; and rows
     // whose closing threw, to close before the next statement.
@@ -129,8 +131,9 @@ public final class Connection: StatementRunner {
     /// what is open on it unknown (a rollback, say). It runs nothing more.
     public var isBroken: Bool => broken
 
-    /// Whether a transaction is open on it.
-    public var inTransaction: Bool => transactionSerial != 0
+    /// Whether a transaction is open on it; false once it is closed or
+    /// broken.
+    public var inTransaction: Bool => isOpen && transactionSerial != 0
 
     /// Whether rows of a statement are being read from it.
     public var isReading: Bool => streamSerial != 0 && streamSerial != droppedStream.load()
@@ -142,6 +145,7 @@ public final class Connection: StatementRunner {
 
     /// Runs the statement: how many rows it changed, or -1 where the
     /// database does not say. Rows it gives are skipped.
+    @discardable
     public fn execute(_ statement: Statement) async throws -> Int {
         return try await inTurn {
             try await ready()
@@ -229,6 +233,7 @@ public final class Connection: StatementRunner {
     /// let counts = try! await connection.executeBatch([Statement("UPDATE a SET x = 1"), Statement("UPDATE b SET y = 2")])
     /// assert(counts == [2, 0])
     /// ```
+    @discardable
     public fn executeBatch(_ statements: Statement[]) async throws -> Int[] {
         return try await inTurn {
             try await ready()
@@ -265,7 +270,7 @@ public final class Connection: StatementRunner {
     /// let driver = TestDriver()
     /// let connection = try! await Connection.open(driver, ConnectionString())
     /// let transaction = try! await connection.begin(TransactionOptions(isolation: .Serializable))
-    /// _ = try! await connection.execute("INSERT INTO log VALUES (1)")
+    /// try! await connection.execute("INSERT INTO log VALUES (1)")
     /// try! await transaction.commit()
     /// assert(driver.log == ["connect", "begin serializable", "INSERT INTO log VALUES (1)", "commit"])
     /// ```
@@ -316,13 +321,15 @@ public final class Connection: StatementRunner {
         let transaction = try await begin(options)
         do {
             let result = try await body(transaction)
-            if transaction.isActive {
+            // One lost with the connection was not committed, which this
+            // throws.
+            if !transaction.ended {
                 try await transaction.commit()
             }
 
             return result
         } catch {
-            if transaction.isActive {
+            if !transaction.ended {
                 await transaction.rollBackQuietly()
             }
 
@@ -368,7 +375,8 @@ public final class Connection: StatementRunner {
     }
 
     /// Closes it: rows still open are closed, and a transaction still
-    /// open is rolled back by the database. Closing it again does nothing.
+    /// open is rolled back by the database. It is closed to the end in a task
+    /// that is canceled too. Closing it again does nothing.
     public fn close() async {
         await enter()
         defer {
@@ -387,7 +395,7 @@ public final class Connection: StatementRunner {
         openResult = none
         abandonedResults = []
         closedStatements.withLock { $0 = [] }
-        await link.close()
+        await withTaskCancellationShield { await link.close() }
     }
 
     // ---- Whose turn it is -----------------------------------------------------

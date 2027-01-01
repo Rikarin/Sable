@@ -43,6 +43,10 @@ class Uri {
 
   static parse(text) {
     const url = new URL(text);
+    if (process.platform === "win32" && /^file:\/\/\/[a-z]:/i.test(text)) {
+      return Uri.file(require("url").fileURLToPath(url));
+    }
+
     return new Uri(url.protocol.replace(/:$/, ""), decodeURIComponent(url.pathname));
   }
 
@@ -262,6 +266,12 @@ function createTestController(id, label) {
   return controller;
 }
 
+/** Whether a watcher's glob, any directory's names or every file, has a file. */
+function globHas(glob, file) {
+  const names = glob.replace(/^\*\*\//, "").replace(/^\{(.*)\}$/, "$1").split(",");
+  return names.some((name) => new RegExp(`^${name.replaceAll(".", "\\.").replaceAll("*", ".*")}$`).test(path.basename(file)));
+}
+
 /**
  * A fresh `vscode` with folders, settings and an active editor as given.
  * @param {{ folders?: string[], settings?: Record<string, unknown>, folderSettings?: Record<string, Record<string, unknown>>, extensions?: string[], answer?: (text: string, choices: string[]) => string | undefined }} [world]
@@ -290,11 +300,32 @@ function create(world = {}) {
     saveListeners: new EventEmitter(),
     changeListeners: new EventEmitter(),
     editorListeners: new EventEmitter(),
+    folderListeners: new EventEmitter(),
+    trustListeners: new EventEmitter(),
+    // The user trusts the workspace, which `world.untrusted` says they do not yet.
+    trust: () => {
+      workspace.isTrusted = true;
+      return recorded.trustListeners.fire();
+    },
+    // Opens or closes folders, as the user does, and says so.
+    setFolders: (paths) => {
+      folders.splice(0, folders.length, ...paths.map(folderAt));
+      workspace.workspaceFolders = folders.length > 0 ? folders : undefined;
+      return recorded.folderListeners.fire({});
+    },
+    // Tells the watchers of the workspace of a file: each whose glob has it, and that takes the kind.
+    onDisk: (kind, file) =>
+      recorded.watchers
+        .filter((w) => !w.disposed && !w.ignored[["create", "change", "delete"].indexOf(kind)] && globHas(w.glob, file))
+        .forEach((w) => w.fire(kind, Uri.file(file))),
     statusItems: [],
     statusBarItems: [],
     // Tree views' data providers, by view id; quick picks, as each was shown.
     treeProviders: new Map(),
     quickPicks: [],
+    // Documents made without a file, and what gives those of a scheme of the extension's own.
+    untitled: [],
+    contentProviders: new Map(),
     // What was shown in an editor: each Uri.
     shown: [],
     // File system watchers: each has `fire(kind, uri)`, kind "change", "create" or "delete".
@@ -307,12 +338,15 @@ function create(world = {}) {
     sent: [],
   };
 
-  const folders = (world.folders ?? []).map((folder, index) => ({ uri: Uri.file(folder), name: path.basename(folder), index }));
+  const folderAt = (folder, index) => ({ uri: Uri.file(folder), name: path.basename(folder), index });
+  const folders = (world.folders ?? []).map(folderAt);
   const settings = { ...(world.settings ?? {}) };
   const folderSettings = world.folderSettings ?? {};
 
   const workspace = {
     workspaceFolders: folders.length > 0 ? folders : undefined,
+    isTrusted: !world.untrusted,
+    onDidGrantWorkspaceTrust: recorded.trustListeners.event,
     getWorkspaceFolder(uri) {
       // The deepest folder holding it, as VS Code answers.
       return folders
@@ -336,7 +370,8 @@ function create(world = {}) {
       // Only the globs the extension uses: every package manifest, and with workspace.sb; every source.
       const all = glob === "**/*.sb";
       const names = all ? [] : { "**/package.sb": ["package.sb"], "**/{package.sb,workspace.sb}": ["package.sb", "workspace.sb"] }[glob];
-      if (!names || !exclude.includes("target")) {
+      const excluded = /^\*\*\/\{?([^{}/]+)\}?\/\*\*$/.exec(exclude)?.[1].split(",");
+      if (!names || !excluded) {
         throw new Error(`the mock does not know the glob ${glob}`);
       }
 
@@ -345,7 +380,7 @@ function create(world = {}) {
         for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
           const full = path.join(directory, entry.name);
           if (entry.isDirectory()) {
-            if (!["target", "vendor", "node_modules", ".git"].includes(entry.name)) {
+            if (!excluded.includes(entry.name)) {
               walk(full);
             }
           } else if (names.includes(entry.name) || (all && entry.name.endsWith(".sb"))) {
@@ -360,22 +395,32 @@ function create(world = {}) {
     onDidSaveTextDocument: recorded.saveListeners.event,
     onDidChangeTextDocument: recorded.changeListeners.event,
     textDocuments: world.documents ?? [],
-    onDidChangeWorkspaceFolders: new EventEmitter().event,
-    createFileSystemWatcher: (glob) => {
+    onDidChangeWorkspaceFolders: recorded.folderListeners.event,
+    createFileSystemWatcher: (glob, ...ignored) => {
       const events = { change: new EventEmitter(), create: new EventEmitter(), delete: new EventEmitter() };
       const watcher = {
         glob,
+        // Whether it leaves out what is made, changed and deleted.
+        ignored: ignored.map(Boolean),
+        disposed: false,
         onDidChange: events.change.event,
         onDidCreate: events.create.event,
         onDidDelete: events.delete.event,
         fire: (kind, uri) => events[kind].fire(uri),
-        dispose() {},
+        dispose() {
+          watcher.disposed = true;
+        },
       };
       recorded.watchers.push(watcher);
       return watcher;
     },
     saveAll: async () => true,
-    openTextDocument: async (options) => ({ uri: new Uri("untitled", "/explain"), ...options }),
+    openTextDocument: async (options) => {
+      const document = { uri: new Uri("untitled", "/Untitled-1"), ...options };
+      recorded.untitled.push(document);
+      return document;
+    },
+    registerTextDocumentContentProvider: (scheme, provider) => (recorded.contentProviders.set(scheme, provider), new Disposable(() => recorded.contentProviders.delete(scheme))),
   };
 
   // The user's answer to a message: `world.answer`'s, or none, as when it is dismissed.
@@ -387,7 +432,7 @@ function create(world = {}) {
   const window = {
     activeTextEditor: world.editor,
     onDidChangeActiveTextEditor: recorded.editorListeners.event,
-    createOutputChannel: (name) => ({ name, text: "", append(t) { this.text += t; }, appendLine(t) { this.text += `${t}\n`; }, show() {}, dispose() {} }),
+    createOutputChannel: (name) => ({ name, text: "", append(t) { this.text += t; }, appendLine(t) { this.text += `${t}\n`; }, clear() { this.text = ""; }, show() {}, dispose() {} }),
     createStatusBarItem: (id) => {
       const item = { id, visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {} };
       recorded.statusBarItems.push(item);
@@ -559,11 +604,18 @@ function create(world = {}) {
 
       onDidChangeState(listener) {
         this.stateListeners.push(listener);
-        return new Disposable();
+        return new Disposable(() => (this.stateListeners = this.stateListeners.filter((l) => l !== listener)));
       }
 
+      // `world.start(client)` may throw, as where the program is not there.
       async start() {
         this.stateListeners.forEach((l) => l({ oldState: 1, newState: 3 }));
+        try {
+          await world.start?.(this);
+        } catch (error) {
+          this.stateListeners.forEach((l) => l({ oldState: 3, newState: 1 }));
+          throw error;
+        }
         this.running = true;
         this.stateListeners.forEach((l) => l({ oldState: 3, newState: 2 }));
       }
@@ -648,6 +700,7 @@ function context(storage, state = {}) {
     storageUri: Uri.file(path.join(storage, "workspace")),
     logUri: Uri.file(path.join(storage, "logs")),
     extensionUri: Uri.file(path.join(__dirname, "..")),
+    extension: { packageJSON: JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")) },
   };
 }
 

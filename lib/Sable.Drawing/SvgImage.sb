@@ -1,5 +1,6 @@
 module Sable.Drawing
 
+import Sable.IO.Compression
 import Sable.Math.Geometry
 import Sable.Text
 
@@ -92,6 +93,11 @@ struct SvgImage {
     var isKept: Bool = true
     var url: String = ""
     var data: U8[]? = none
+
+    /// What there was left to read a document with, and what it left: it is
+    /// read again as it was the first time.
+    var before: SvgReadingLeft? = none
+    var after: SvgReadingLeft? = none
 }
 
 extension SvgDocument {
@@ -179,6 +185,7 @@ extension SvgRender {
             var r = SvgRender(inner, found.kept!, nesting: nesting + 1, searched: searched)
             r.makesPixels = makesPixels
             r.keptBytes = keptBytes
+            r.left = found.isKept ? left : found.after ?? left
             r.ctms = [ctm]
             r.drawn = drawn
             r.filterPixels = filterPixels
@@ -198,6 +205,7 @@ extension SvgRender {
             searched = r.searched
             if found.isKept {
                 keptBytes = r.keptBytes
+                left = r.left
             }
 
             popTransform(&sink)
@@ -241,12 +249,12 @@ extension SvgRender {
 
         var found = SvgImage()
         if let (data, isSvg) = decodeDataUrl(href) {
-            found = read(data, isSvg)
+            found = read(data, isSvg, left)
             found.url = href
         } else if href.hasPrefix("#") {
             return none
         } else if let data = kept.options.resources(href) {
-            found = read(data, false)
+            found = read(data, false, left)
             if !found.isKept && keep(data.count) {
                 found.data = data
             }
@@ -254,6 +262,7 @@ extension SvgRender {
             found.url = href
         }
 
+        left = found.after ?? left
         let k = kept.images.count
         kept.images.append(found)
         kept.hrefs[href] = k
@@ -283,23 +292,35 @@ extension SvgRender {
         }
 
         drawn += 1 + found.size / 4096
+        let before = found.before ?? left
         if let data = found.data {
-            return read(data, false)
+            return read(data, false, before)
         }
 
         if let (data, isSvg) = decodeDataUrl(found.url) {
-            return read(data, isSvg)
+            return read(data, isSvg, before)
         }
 
-        return kept.options.resources(found.url).map { read($0, false) }
+        return kept.options.resources(found.url).map { read($0, false, before) }
     }
 
     /// The image or the document of the bytes, and whether there is room to
-    /// keep it.
-    mutating fn read(_ bytes: U8[], _ isSvg: Bool) -> SvgImage {
+    /// keep it. A document is read with the options this one was, and no more
+    /// than what is left of them.
+    mutating fn read(_ bytes: U8[], _ isSvg: Bool, _ left: SvgReadingLeft) -> SvgImage {
         var found = SvgImage()
         if isSvg || looksLikeXml(bytes) || isGzip(bytes) {
-            guard let document = try? SvgDocument.parse(bytes: bytes) else { return found }
+            var options = doc.reading.options
+            options.maxElements = left.elements
+            options.maxDecompressedLength = left.decompressed.max(0)
+            if left.elements <= 0 {
+                kept.reached |= .Reading
+                return found
+            }
+
+            guard let document = parse(bytes, options) else { return found }
+            found.before = left
+            found.after = document.reading.left
             found.size = document.keptSize
             found.width = document.size.pixels.width
             found.height = document.size.pixels.height
@@ -319,6 +340,32 @@ extension SvgRender {
 
         found.isKept = keep(found.size)
         return found
+    }
+
+    /// The document of the bytes; none where they are not one, or are more
+    /// than it may be decompressed to.
+    mutating fn parse(_ bytes: U8[], _ options: SvgOptions) -> SvgDocument? {
+        var text = bytes
+        var decompressed = 0
+        if isGzip(bytes) {
+            do {
+                text = try Gzip.decompress(bytes, limits: DecompressionLimits(maximumLength: options.maxDecompressedLength))
+                decompressed = text.count
+            } catch {
+                if error == .LimitExceeded {
+                    kept.reached |= .Reading
+                }
+
+                return none
+            }
+        }
+
+        guard let document = try? SvgDocument.parse(text, options, decompressed: decompressed) else { return none }
+        if document.reading.isCut {
+            kept.reached |= .Reading
+        }
+
+        return document
     }
 
     /// Whether there is room to keep so many bytes more, which are then kept.

@@ -1863,12 +1863,14 @@ typedef struct IoSource {
     uint8_t ready;              // REACTOR_* reported and not yet used up
     uint8_t ecn;                // NET_OPTION_ECN's: 4 and the codepoint, or 0
     uint8_t coalesce;           // NET_OPTION_COALESCE's
+    bool held;                  // whether the next receive is to fail as 'failure' says
     int32_t users;              // calls on it now
     int64_t generation;
     int64_t closing;            // the handle whose close goes on, or 0
     int64_t index;              // in the table
     uint64_t ticks[2];          // reports, to read and to write
     SableTask *waiter[2];       // the tasks waiting to read, to write, through 'next_io'
+    NetFailure failure;
     struct IoSource *next_free;
 } IoSource;
 
@@ -1995,6 +1997,7 @@ static int64_t io_source_open(PlatformSocket socket, uint8_t kind, uint8_t ready
     source->ready = ready;
     source->ecn = 0;
     source->coalesce = 0;
+    source->held = false;
     source->waiter[0] = source->waiter[1] = NULL;
     int64_t handle = source_handle(source);
     spin_unlock(&source->lock);
@@ -2198,6 +2201,33 @@ static void io_would_block(IoSource *source, int direction, uint64_t ticks) {
     }
 
     spin_unlock(&source->lock);
+}
+
+// A failure that came after datagrams a receive gives, which the socket will
+// not report again: kept for the next receive.
+static void io_hold_failure(IoSource *source, NetFailure failure) {
+    spin_lock(&source->lock);
+    source->failure = failure;
+    __atomic_store_n(&source->held, true, __ATOMIC_RELEASE);
+    spin_unlock(&source->lock);
+}
+
+// Whether a receive is to report a failure kept, and no other after it:
+// net_last_failure says it then.
+static bool io_take_failure(IoSource *source) {
+    if (!__atomic_load_n(&source->held, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+
+    spin_lock(&source->lock);
+    bool taken = source->held;
+    if (taken) {
+        net_last_failure = source->failure;
+        __atomic_store_n(&source->held, false, __ATOMIC_RELEASE);
+    }
+
+    spin_unlock(&source->lock);
+    return taken;
 }
 
 // Under the source's lock: the reactor asked to report what its tasks

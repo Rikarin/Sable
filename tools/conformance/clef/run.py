@@ -13,7 +13,8 @@ template; each line must be the event's level and message. 'seq' sends the
 events to a Seq server's /ingest/clef (Sable.Logging.Http's SeqSink), then reads
 them back from its /api/events, a bounded number of times while Seq
 indexes them; each must be there, of its level, its message rendered by
-Seq the same.
+Seq the same, and no other. They have a property Run of this run's own, so
+that what an earlier run left in the same Seq is not taken for them.
 
 clef-tool and Seq are given by whoever runs this; nothing else is run. A
 message may come back with text quoted (Serilog's default) or not ({:l}):
@@ -29,6 +30,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import common  # noqa: E402
@@ -85,28 +87,34 @@ def run_clef(tool, events):
 
 
 def run_seq(url, events):
-    url = url.rstrip("/")
-    done = subprocess.run([str(events), "seq", url], check=True, stdout=subprocess.PIPE)
+    url, mark = url.rstrip("/"), uuid.uuid4().hex
+    done = subprocess.run([str(events), "seq", url, mark], check=True, stdout=subprocess.PIPE)
     wants = expected(done.stdout.decode("utf-8").splitlines())
     found = []
-    query = urllib.parse.urlencode({"count": 100, "render": "true", "filter": 'Application = "clef-conformance"'})
+    query = urllib.parse.urlencode({"count": 100, "render": "true", "filter": f'Application = "clef-conformance" and Run = "{mark}"'})
     for _ in range(60):
         with urllib.request.urlopen(f"{url}/api/events?{query}") as response:
             found = json.loads(response.read().decode("utf-8"))
         if len(found) >= len(wants):
             break
         time.sleep(1)
-    by_message = {}
+    left = []
     for event in found:
         rendered = event.get("RenderedMessage")
         if rendered is None:
             rendered = "".join(t.get("Text", t.get("FormattedValue", "")) for t in event.get("MessageTemplateTokens", []))
-        by_message.setdefault(rendered, []).append(event.get("Level", "Information"))
-    results = []
+        left.append((event.get("Level", "Information"), rendered))
+    results, missed = [], []
     for want in wants:
-        levels = [level for form in want[1:] for level in by_message.get(form, [])]
-        ok = want[0] in levels
-        results.append((ok, f"{want[0]} {want[1]!r}" + ("" if ok else f": Seq has {sorted(by_message)[:3]}…")))
+        at = next((i for i, (level, message) in enumerate(left) if same(want, level, message)), None)
+        if at is None:
+            missed.append(want)
+        else:
+            del left[at]
+            results.append((True, f"{want[0]} {want[1]!r}"))
+    # What is left is no event that was sent, or one that came twice.
+    results += [(False, f"{want[0]} {want[1]!r}: not among the {len(found)} events Seq has of this run") for want in missed]
+    results += [(False, f"{level} {message!r}: Seq has it, and it was not sent, or not so often") for level, message in left]
     return tally(results)
 
 

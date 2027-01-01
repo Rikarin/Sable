@@ -767,8 +767,8 @@ async fn aValueIsMadeThoughTheDistributedCacheFails(fails: Touched[], tags: Stri
     assertEqual(made.load(), 1)
     assertEqual(told.load(), 1)
     // Not asked again and again by one call: a server that is away takes a
-    // while to be found so.
-    expect(shared.asked.load() <= 3)
+    // while to be found so. The tags are asked about together.
+    expect(shared.asked.load() <= 5)
     // Back again, it is shared.
     shared.fails.withLock { $0 = [] }
     try await cache.remove("k")
@@ -957,4 +957,156 @@ async fn aValueMadeSaysHowLongItLasts() throws {
     assertEqual(try await one.getOrCreateWithOptions("token") { aToken("c", 60) }, "b")
     try await one.removeByTag("t")
     assertEqual(try await one.getOrCreateWithOptions("token") { aToken("c", 60) }, "c")
+}
+
+// Those who ask after a removal by tag, while what was there before is still
+// being made, share one new making, and it is kept; those who asked before
+// get what was being made.
+@test(arguments: [true, false])
+async fn whoAsksAfterATagsRemovalSharesOneMaking(isShared: Bool) throws {
+    let shared = MemoryDistributedCache()
+    let cache = HybridCache(distributed: isShared ? shared : none)
+    let reached = Promise<Bool, Never>()
+    let gates = [Promise<Bool, Never>(), Promise<Bool, Never>()]
+    let made = Atomic(0)
+    let ask: (Int) -> Task<String> = { gate in
+        Task.spawn {
+            try! await cache.getOrCreate("k", tags: ["t"]) {
+                made.add(1)
+                reached.succeed(true)
+                _ = await gates[gate].value()
+                return "\(gate)"
+            }
+        }
+    }
+
+    let before = [ask(0)]
+    _ = await reached.value()
+    let joined = ask(0)
+    await Task.settle()
+    try await cache.removeByTag("t")
+    let after = (0..<10).map { _ in ask(1) }
+    await Task.settle()
+    gates[0].succeed(true)
+    expect(await before[0].value == "0")
+    expect(await joined.value == "0")
+    await Task.settle()
+    gates[1].succeed(true)
+    for task in after {
+        expect(await task.value == "1")
+    }
+
+    expect(made.load() == 2)
+    expect(try await cache.getOrCreate("k", tags: ["t"]) { "2" } == "1")
+    if isShared {
+        expect(try await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { "3" } == "1")
+    }
+}
+
+// Those who want a type that what is being made is not make theirs once.
+@test
+async fn waitersOfAnotherTypeShareOneMaking() throws {
+    let cache = HybridCache()
+    let gate = Promise<Int, Never>()
+    let first = Task.spawn {
+        try! await cache.getOrCreate("k") { await gate.value() }
+    }
+
+    await Task.settle()
+    let made = Atomic(0)
+    let others = (0..<5).map { _ in
+        Task.spawn {
+            try! await cache.getOrCreate("k") {
+                made.add(1)
+                await Task.settle()
+                return "text"
+            }
+        }
+    }
+
+    await Task.settle()
+    gate.succeed(1)
+    expect(await first.value == 1)
+    for task in others {
+        expect(await task.value == "text")
+    }
+
+    expect(made.load() == 1)
+    expect(try await cache.getOrCreate("k") { "again" } == "text")
+}
+
+// An entry with options of its own goes by the tokens of the memory's too.
+@test
+async fn aTokenOfTheLocalOptionsExpiresAnEntryWithItsOwn() throws {
+    let source = CancellationTokenSource()
+    let own = CancellationTokenSource()
+    let cache = HybridCache(localOptions: CacheEntryOptions(expiresAfter: .minutes(5), expiresWhen: [source.token]))
+    try await cache.set("x", 1)
+    try await cache.set("y", 1, options: CacheEntryOptions(expiresAfter: .minutes(1)))
+    try await cache.set("z", 1, options: CacheEntryOptions(expiresWhen: [own.token]))
+    own.cancel()
+    expect(cache.local.contains("x") && cache.local.contains("y") && !cache.local.contains("z"))
+    try await cache.set("z", 1, options: CacheEntryOptions(expiresWhen: [CancellationTokenSource().token]))
+    source.cancel()
+    expect(!cache.local.contains("x") && !cache.local.contains("y") && !cache.local.contains("z"))
+}
+
+// A distributed cache that answers no read of a tag's stamp until so many
+// have been asked for.
+@immutable
+final class Together: DistributedCache {
+    let inner: MemoryDistributedCache
+    let wanted: Int
+    let asked: Atomic<Int>
+    let gate: Promise<Bool, Never>
+
+    init(_ inner: MemoryDistributedCache, _ wanted: Int) {
+        self.inner = inner
+        self.wanted = wanted
+        asked = Atomic(0)
+        gate = Promise()
+    }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        if key.hasPrefix("\u{1}tag:") {
+            if asked.add(1) + 1 == wanted {
+                gate.succeed(true)
+            }
+
+            _ = await gate.value()
+        }
+
+        return try await inner.get(key)
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws { try await inner.set(key, value, options: options) }
+    async fn refresh(_ key: String) throws { }
+    async fn remove(_ key: String) throws { try await inner.remove(key) }
+}
+
+// The stamps of an entry's tags are all asked for at a time, before it is
+// made and as it is read.
+@test(timeout: .seconds(30))
+async fn theTagsOfAnEntryAreAskedForTogether() throws {
+    let inner = MemoryDistributedCache()
+    let tags = ["a", "b", "c", "d", "e"]
+    let maker = Together(inner, 5)
+    expect(try await HybridCache(distributed: maker).getOrCreate("k", tags: tags) { 1 } == 1)
+    let reader = Together(inner, 5)
+    let cache = HybridCache(distributed: reader)
+    expect(try await cache.getOrCreate("k") { 2 } == 1)
+    expect(maker.asked.load() == 5 && reader.asked.load() == 5)
+    expect(cache.local.get("k")!.tags == tags)
+}
+
+// Of more tags than are asked for at a time, each still has its own stamp.
+@test
+async fn anEntryOfManyTagsGoesWithAnyOfThem() throws {
+    let shared = MemoryDistributedCache()
+    let tags = (0..<200).map { "t\($0 % 199)" }
+    let cache = HybridCache(distributed: shared)
+    try await cache.set("k", 1, tags: tags)
+    expect(try await HybridCache(distributed: shared).getOrCreate("k") { 2 } == 1)
+    try await cache.removeByTag("t150")
+    expect(try await HybridCache(distributed: shared).getOrCreate("k") { 2 } == 2)
 }

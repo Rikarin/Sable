@@ -5,7 +5,8 @@
     tools/affected-tests.py --run            ...and runs it
     tools/affected-tests.py --base REF       changed since REF (default: the
                                              merge base with origin/master)
-    tools/affected-tests.py --files A B ...  for these files instead
+    tools/affected-tests.py --files A B ...  for these files instead (their
+                                             paths from where it is run)
     tools/affected-tests.py --modes default  library modes to run (default:
                                              default)
     tools/affected-tests.py --benchmarks     the benchmarks it can reach
@@ -42,12 +43,17 @@ and new files. Each changed file is mapped to what tests it:
   --list --json`'s selection, run in lib/ (docs/05 §5.2.17), when a
   compiler is built and the change is a branch's; else this script's own
   scan of the library's imports;
+- a file a reach of lib/package.sb names to the tests of the modules it
+  names;
 - a file a case of tests/compiler names, `{root}/<path>` in it or in its
   '//@ files:', itself, by a directory it is in or by a pattern, to that
   case's file (#4196); but for the cases marked nightly and the one that
   reads every file of the repository to test the parser;
-- docs, the spec, examples, benchmarks and the syntax's sources to the test
-  files that check them.
+- a Markdown file with a ```sable block to the test file that parses each
+  such block of the repository, and docs/diagnostics/ to the one that runs its
+  examples;
+- examples, benchmarks, the debuggers' formatters, the tests' own programs and
+  the syntax's sources to the test files that check them (PATH_TESTS).
 
 `--benchmarks` prints instead the benchmarks (benchmarks/library/ and
 programs/) the change can reach, which tools/bench/compare.py --base times
@@ -62,8 +68,8 @@ else the release one's). They test this checkout's lib/ and runtime/, not
 the copies the `sable` was built with: SABLE_LIBRARY_SOURCE is set to the
 checkout, unless it is set already. The plan is a floor, not a ceiling: AGENTS.md still
 asks for every test whose expected text a change alters (grep tests/ for the
-old text), and CI runs the rest. A file nothing maps is listed, so it is
-seen rather than skipped. Runs under `nice`, one after another; exits 1 if
+old text), and CI runs the rest. A file nothing maps is listed, a Markdown file
+too, so it is seen rather than skipped. Runs under `nice`, one after another; exits 1 if
 anything fails.
 """
 
@@ -112,8 +118,8 @@ LIBRARY_INTERFACE = ["symbols/core-library.sb", "symbols/library-source.sb",
 RUNTIME_SMOKE = ["codegen/native-tests.sb", "codegen/panic-tests.sb",
                  "codegen/runtime-profile-tests.sb", "codegen/library-tests.sb"]
 
-# The library modules a runtime file serves (by its name, after 'platform_'
-# and the OS are taken off). Files not here serve Sable.Core.
+# The library modules a runtime file serves, by the first word of its name
+# (runtime_word). Those of CORE_RUNTIME serve Sable.Core.
 RUNTIME_MODULES = {
     "net": ["Sable.Net"],
     "ipc": ["Sable.IO.Ipc", "Sable.IO.Ports"],
@@ -126,13 +132,38 @@ RUNTIME_MODULES = {
     "parallel": ["Sable.Concurrency"], "watchdog": ["Sable.Concurrency"],
     "foreign": ["Sable.Concurrency", "Sable.Interop"],
     "topology": ["Sable.Concurrency"],
-    "crypto": ["Sable.Crypto"], "ciphers": ["Sable.Crypto"], "cipher": ["Sable.Crypto"],
-    "trust": ["Sable.Crypto.X509"],
+    "crypto": ["Sable.Crypto"], "ciphers": ["Sable.Crypto"],
+    "trust": ["Sable.Crypto.X509"], "keystore": ["Sable.Crypto", "Sable.Crypto.X509"],
     "processor": ["Sable.Core", "Sable.IO.Hashing", "Sable.Crypto"],
-    "codecs": ["Sable.IO.Compression"],
     "dlpack": ["Sable.Math.Tensors"],
-    "validation": ["Sable.Text", "Sable.Core"],
+    "audio": ["Sable.Audio"],
+    "plugins": ["Sable.Interop"],
+    "diagnostics": ["Sable.Diagnostics"],
 }
+# The runtime files that serve Sable.Core, by the same word: what every program
+# has, and what the compiler calls for it.
+CORE_RUNTIME = {"arrays", "console", "coverage", "exclusivity", "executors", "hashing", "inline", "internal", "leaks", "lines",
+                "memory", "metadata", "objects", "page", "parent", "platform", "posix", "profile", "random", "references",
+                "runtime", "session", "streams", "strings", "symbols", "traps", "wasi", "wide", "win32"}
+
+
+def runtime_word(stem: str) -> str:
+    """The word a runtime file is known by: its name's first, after
+    'platform_' or 'sable_' ('platform_ipc_posix' -> 'ipc'; 'platform_posix' ->
+    'posix')."""
+    return re.sub(r"^(platform|sable)_", "", stem).split("_")[0]
+
+
+def built_elsewhere(stem: str) -> bool:
+    """Whether only another system than this one builds the runtime file."""
+    windows = sys.platform == "win32"
+    return stem.endswith("_wasi") or stem.endswith("_win32") and not windows or stem.endswith("_posix") and windows
+
+
+def modules_served(stem: str) -> list[str]:
+    """The library modules a runtime file serves; Sable.Core for one that is
+    in neither list, which plan_for says."""
+    return RUNTIME_MODULES.get(runtime_word(stem), ["Sable.Core"])
 
 # Other paths, by prefix, to test files of tests/compiler.
 PATH_TESTS = [
@@ -193,6 +224,16 @@ def paths_named(text: str) -> list[str]:
     return sorted(pattern for pattern in found if not pattern.startswith("**"))
 
 
+def reaches_named(manifest: str) -> list[tuple[list[re.Pattern], list[str]]]:
+    """The reaches of lib/package.sb that name modules' tests: the files each
+    names, and the modules (docs/05 §5.2.17)."""
+    found = []
+    for code, tests in re.findall(r"TestReach \{ code: \[([^\]]*)\], tests: \[([^\]]*)\] \}", manifest):
+        paths = [matcher(path.removeprefix("../").rstrip("/")) for path in re.findall(r'"([^"]*)"', code)]
+        found.append((paths, re.findall(r'"\.\./tests/lib/([^"/]+)', tests)))
+    return found
+
+
 def words(name: str) -> set[str]:
     """'StackPromotionTests' -> {'stack', 'promotion'}; 'platform_ipc_posix' -> {'ipc'};
     a plural is its singular too: 'LintsMore' -> {'lints', 'lint', 'more'}."""
@@ -215,13 +256,30 @@ def default_base() -> str | None:
     return None
 
 
+def names(listed: str) -> set[str]:
+    """The paths git lists with -z: each ended by a NUL and as it is, neither
+    quoted nor escaped, whatever is in it."""
+    return {path for path in listed.split("\0") if path}
+
+
 def changed_files(base: str | None) -> list[str]:
+    """The files that differ from the base; one that was moved under both its
+    names, as the module it left has lost it."""
     if base is None:
         base = default_base()
-    files = set(git("diff", "--name-only", f"{base}...HEAD").split()) if base else set()
-    files |= set(git("diff", "--name-only", "HEAD").split())
-    files |= set(git("ls-files", "--others", "--exclude-standard").split())
+    files = names(git("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")) if base else set()
+    files |= names(git("diff", "--name-only", "--no-renames", "-z", "HEAD"))
+    files |= names(git("ls-files", "--others", "--exclude-standard", "-z"))
     return sorted(files)
+
+
+def repository_path(name: str) -> str:
+    """A path as a shell gives it (from the current directory, whole, with
+    '\\' on Windows) as git writes it: from the repository's root, with '/'."""
+    path = Path(name).resolve()
+    if not path.is_relative_to(ROOT) or path == ROOT:
+        raise ValueError(f"--files: {name} is no file of the repository ({ROOT})")
+    return path.relative_to(ROOT).as_posix()
 
 
 class Index:
@@ -240,6 +298,7 @@ class Index:
                 for m in IMPORT.finditer(path.read_text(encoding="utf-8", errors="replace")):
                     if m.group(1) != module:
                         self.imports[module].add(m.group(1))
+        self.reaches = reaches_named((ROOT / "lib/package.sb").read_text(encoding="utf-8"))
 
     def importers(self, module: str) -> set[str]:
         """Every module that imports `module`, directly or through another."""
@@ -286,6 +345,16 @@ def library_selection(base: str | None) -> dict[str, set[str]] | None:
         if test["kind"] == "program" and reason.startswith(("lib/", "tests/lib/")):
             reached[test["name"].rsplit("/", 1)[-1]].add(reason)
     return reached
+
+
+# Parses every ```sable block of the repository's Markdown.
+MARKDOWN_BLOCKS = "syntax/roundtrip-corpus.sb"
+
+
+def has_sable_block(file: str) -> bool:
+    """Whether the Markdown file, as it is now, has a ```sable block."""
+    path = ROOT / file
+    return path.is_file() and re.search(r"^\s*```sable", path.read_text(encoding="utf-8", errors="replace"), re.M) is not None
 
 
 class Plan:
@@ -379,6 +448,9 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
         for test in index.naming(f):
             plan.add_test(test, f)
             mapped = True
+        if f.endswith(".md") and has_sable_block(f):
+            plan.add_test(MARKDOWN_BLOCKS, f)
+            mapped = True
         if f.startswith(SYNTAX_SOURCES):
             plan.generated = True
 
@@ -414,10 +486,11 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
                 plan.add_test(test, f"{f} (a runtime change)")
             for test in index.by_words(name, ["codegen"]):
                 plan.add_test(test, f)
-            key = name.split("_")[0]
-            for module in RUNTIME_MODULES.get(key, ["Sable.Core"]):
+            for module in modules_served(m.group(1)):
                 plan.add_module(module, f)
-            if m.group(1).endswith("win32") or m.group(1).endswith("wasi") or "_posix" in m.group(1):
+            if runtime_word(m.group(1)) not in CORE_RUNTIME | set(RUNTIME_MODULES):
+                plan.unmapped.append(f"{f}: neither RUNTIME_MODULES nor CORE_RUNTIME says which library modules use it; Sable.Core's tests are run")
+            if built_elsewhere(m.group(1)):
                 plan.unmapped.append(f"{f}: only another OS builds this; CI is the check")
             mapped = True
 
@@ -440,6 +513,12 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
                         plan.add_test(test, f)
             mapped = True
 
+        for paths, modules in index.reaches:
+            if any(path.fullmatch(f) for path in paths):
+                for module in modules:
+                    plan.add_module(module, f)
+                mapped = True
+
         m = re.match(r"tests/lib/(Sable\.[A-Za-z0-9.]+?)/", f)
         if m:
             plan.add_module(m.group(1), f)
@@ -447,7 +526,7 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
 
         if f in ("tools/stdlib-coverage.sh", "tools/stdlib-coverage.thresholds"):
             mapped = True   # checked by the coverage runs the plan has, if any
-        if not mapped and not f.endswith(".md"):
+        if not mapped:
             plan.unmapped.append(f"{f}: nothing here maps it to tests")
     if end_to_end:
         why = end_to_end if isinstance(end_to_end, str) else "the compiler's code generator changed"
@@ -503,9 +582,7 @@ def benchmarks_for(files: list[str], index: Index) -> Reach:
             reach.everything = reach.everything or f"{f} (a compiler change)"
         m = re.match(r"runtime/(.+)\.[ch]$", f)
         if m:
-            name = re.sub(r"^platform_|_(posix|win32|wasi)$", "", m.group(1))
-            name = re.sub(r"_(posix|win32|wasi)$", "", name)
-            for module in RUNTIME_MODULES.get(name.split("_")[0], ["Sable.Core"]):
+            for module in modules_served(m.group(1)):
                 module_changed(module, f)
         m = re.match(r"lib/(Sable\.[A-Za-z0-9.]+?)/", f)
         if m and m.group(1) in index.modules:
@@ -548,6 +625,8 @@ def show(plan: Plan, modes: list[str]) -> None:
         section("Generated:     sable run tools/syntax/generate.sb -- --check")
     if plan.fmt:
         section("Formatting:    sable fmt --check")
+    if not (plan.tests or plan.unit_tests or plan.modules or plan.importers or plan.docs or plan.coverage or plan.generated or plan.fmt):
+        section("Nothing to run: no test here is mapped to the change.")
     if plan.unmapped:
         section("Not mapped, or not checked here:")
         for line in plan.unmapped:
@@ -613,7 +692,13 @@ def main() -> int:
         parser.error(f"unknown mode {unknown[0]!r}: the modes are {', '.join(MODES)}")
     # What `sable` embeds is the library it was built with, not the changed one.
     os.environ.setdefault("SABLE_LIBRARY_SOURCE", str(ROOT))
-    files = args.files if args.files else changed_files(args.base)
+    try:
+        files = [repository_path(name) for name in args.files] if args.files else changed_files(args.base)
+    except ValueError as e:
+        parser.error(str(e))
+    for name in files if args.files else []:
+        if not (ROOT / name).exists():
+            print(f"({name} is not there: planned as a file that was removed)")
     if not files:
         print("Nothing has changed.")
         return 0

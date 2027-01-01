@@ -131,6 +131,45 @@ fn objectsGivenAsTheirBaseClassAreGivenAwayInWorkThatGrowsWithThem() {
     expect(work[1] < 5 * work[0], "\(work)")
 }
 
+/// Of two objects given away in one block, the second is after the place the
+/// first was destroyed at, which is looked at as any other.
+@test
+fn twoObjectsAreGivenAsTheirBaseClassWhereOneIsReleasedBeforeTheOther() {
+    let silModule = passInput(
+        """
+        sil_class A { v: $Int } deinit @A.deinit
+
+        sil_class B : A { w: $Int }
+
+        sil @f : $() -> () {
+        bb0:
+          %0 = alloc_stack $A
+          %1 = alloc_stack $A
+          %2 = alloc_ref $B
+          %3 = alloc_ref $B
+          %4 = upcast %2 : $A
+          %5 = copy_value %4
+          %6 = upcast %3 : $A
+          %7 = copy_value %6
+          store %5 to [init] %0
+          store %7 to [init] %1
+          destroy_value %2
+          destroy_value %3
+          destroy_addr %1
+          destroy_addr %0
+          dealloc_stack %1
+          dealloc_stack %0
+          return
+        }
+
+        """
+    )
+    let function = require(silModule.find("f"))
+    _ = OwnUpcasts.own(function)
+    expect(count(function, { $0 is OwnedUpcastInst }) == 2)
+    expect(count(function, { $0 is CopyValueInst || $0 is DestroyValueInst || $0 is IntegerLiteralInst }) == 0, SilPrinter.print(silModule))
+}
+
 /// A function, 'f', of 'n' integers written into one array of bytes, each
 /// through a view made of the whole of it for that.
 fn writes(_ n: Int) -> SilModule {
@@ -1474,7 +1513,7 @@ fn aClassAddedIsAmongTheSubclasses() {
 
 /// 'g[i][j] = v' as j goes, for 'n' of them, with something more done in
 /// each turn.
-fn rowWritten(_ more: String = "") -> SilModule {
+fn rowWritten(_ more: String = "", first: String = "") -> SilModule {
     return passInput("""
         sil @f : $(*[[Int]], Int, Int, Int, [Int]) -> () {
         bb0(%0 : $*[[Int]], %1 : $Int, %2 : $Int, %3 : $Int, %4 : $[Int]):
@@ -1484,12 +1523,17 @@ fn rowWritten(_ more: String = "") -> SilModule {
           %7 = builtin "cmp_lt_Int"(%6, %2) : $Bool
           cond_br %7, bb2, bb3
         bb2:
-          %8 = builtin "array_element_addr"(%0, %1) : $*[Int]
+        \(first)  %8 = builtin "array_element_addr"(%0, %1) : $*[Int]
           builtin "array_set"(%8, %6, %3) : $()
           %9 = integer_literal $Int, 1
           %10 = builtin "add_Int"(%6, %9) : $Int
         \(more)  br bb1(%10)
         bb3:
+          return
+        }
+
+        sil @told : $() -> () {
+        bb0:
           return
         }
         """)
@@ -1519,8 +1563,17 @@ fn builtinsAfterHoisting(_ silModule: SilModule) -> (loop: String[], before: Str
 
 // Each write asked of both arrays (#4322).
 @test
-fn aRowIsMadeUniqueBeforeTheLoopThatWritesIt() {
+fn aRowIsTakenBeforeTheLoopThatWritesIt() {
     let found = builtinsAfterHoisting(rowWritten())
+    expect(found.loop == ["array_set_unique"])
+    expect(found.before == ["array_make_unique", "array_element_addr_unique", "array_make_unique"])
+}
+
+// Where the loop does something before it asks for the row, which may trap,
+// the row is asked for there.
+@test
+fn aRowAskedForAfterSomethingElseIsMadeUniqueBeforeTheLoop() {
+    let found = builtinsAfterHoisting(rowWritten(first: "  %12 = function_ref @told : $() -> ()\n  apply %12() : $()\n"))
     expect(found.loop == ["array_element_addr_unique", "array_set_unique"])
     expect(found.before == ["array_make_unique", "array_count", "array_element_addr_unique", "array_make_unique"])
 }

@@ -161,6 +161,10 @@ extension QuicEngine {
             throw .Transport(.protocolViolation, reason: "stream \(id) in more than \(maxStreamRanges) pieces", byPeer: false)
         }
 
+        if buffer.readable > 0 || buffer.isFinished {
+            noteChange(QuicWaiters.readKey(id))
+        }
+
         let discarding = buffer.isDiscarding
         stream.receive = buffer
         if discarding {
@@ -202,6 +206,7 @@ extension QuicEngine {
         if stream.peerResetCode == none {
             stream.peerResetCode = code
             abortedStreams?.append(id)
+            noteChange(QuicWaiters.readKey(id))
             // What was not read is let go: `read` throws from now on.
             buffer.highest = finalSize
             buffer.finalSize = finalSize
@@ -231,6 +236,7 @@ extension QuicEngine {
             abortedStreams?.append(id)
         }
 
+        noteChange(QuicWaiters.writeKey(id))
         stream.stoppedCode = code
         if stream.resetCode == none && !(stream.send!.finalSize != none && stream.send!.isAllAcked) {
             if !stream.send!.isFlushed {
@@ -294,16 +300,11 @@ extension QuicEngine {
             throw error ?? QuicError.Closed
         }
 
-        if peerParameters == none || (spaces[2].writeKeys == none && !canSendEarlyData) {
+        if !mayOpenStream(bidirectional: bidirectional) {
             return none
         }
 
         let opened = bidirectional ? openedBidi : openedUni
-        let most = bidirectional ? peerMaxBidi : peerMaxUni
-        if opened >= most {
-            return none
-        }
-
         let id = opened << 2 | (bidirectional ? 0 : 2) | (isClient ? 0 : 1)
         if bidirectional {
             openedBidi += 1
@@ -313,6 +314,16 @@ extension QuicEngine {
 
         streams[id] = newStream(id)
         return id
+    }
+
+    /// Whether the handshake is far enough, and the peer's limit lets this
+    /// end open another stream.
+    fn mayOpenStream(bidirectional: Bool) -> Bool {
+        if peerParameters == none || (spaces[2].writeKeys == none && !canSendEarlyData) {
+            return false
+        }
+
+        return bidirectional ? openedBidi < peerMaxBidi : openedUni < peerMaxUni
     }
 
     /// The next stream the peer opened that is not yet accepted, if any.
@@ -343,6 +354,7 @@ extension QuicEngine {
         try checkSending(id)
         var stream = streams.remove(id)!
         stream.send!.finish()
+        noteChange(QuicWaiters.writeKey(id))
         keep(id, stream)
     }
 
@@ -519,6 +531,7 @@ extension QuicEngine {
             stream.cutCode = -1
             stream.resetCode = errorCode
             stream.resetPending = true
+            noteChange(QuicWaiters.writeKey(id))
         }
 
         putBack(id, stream)
@@ -535,6 +548,7 @@ extension QuicEngine {
 
         if stream.receive != none && stream.stopSendingCode == none {
             stream.stopSendingCode = errorCode
+            noteChange(QuicWaiters.readKey(id))
             // Taken out, so that it is not copied to change it.
             var buffer = stream.receive!
             stream.receive = none

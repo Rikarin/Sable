@@ -34,9 +34,46 @@ function grammarWords() {
   return [...words];
 }
 
+/** The words the VS Code grammar marks as reserved: they declare nothing. */
+function reservedWords() {
+  const rule = grammar.repository.keywords.patterns.find((p) => p.name === "invalid.illegal.reserved.sable");
+  return /\(([\w|]+)\)/.exec(rule.match)[1].split("|");
+}
+
 test("Sublime's grammar is the VS Code grammar, regenerated", () => {
   const { generate, target } = require("../sublime/generate");
   assert.equal(fs.readFileSync(target, "utf8"), generate(), "run 'node editors/sublime/generate.js'");
+});
+
+test("the VS Code grammar has the compiler's keywords, reserved words and directives", () => {
+  const syntax = path.join(editors, "..", "compiler", "src", "Syntax");
+  const kinds = fs.readFileSync(path.join(syntax, "SyntaxKinds.txt"), "utf8");
+  const facts = fs.readFileSync(path.join(syntax, "SyntaxFacts.sb"), "utf8");
+  const quoted = (text) => [...text.matchAll(/"(\w+)"/g)].map((m) => m[1]);
+
+  // An accessor's keyword is one only where an accessor begins, by a rule of its own.
+  const accessors = /\\b\(([\w|]+)\)/.exec(grammar.repository.declarations.patterns.find((p) => p.name === "storage.type.accessor.sable").match)[1].split("|");
+  const builtinTypes = /\\b\(([\w|]+)\)/.exec(grammar.repository.types.patterns[0].match)[1].split("|");
+  const words = [...grammarWords().filter((w) => !builtinTypes.includes(w)), ...accessors];
+
+  const keywords = [...kinds.matchAll(/^\w+Keyword = \d+ "(\w+)"/gm)].map((m) => m[1]);
+  const future = quoted(/fn isFutureReserved\(.*\n(.*)\n/.exec(facts)[1]);
+  assert.ok(keywords.length > 80 && future.length > 5, "found the compiler's words");
+  assert.deepEqual(words.sort(), [...keywords, ...future].sort());
+
+  const directives = quoted(/let directiveNames: String\[\] = \[(.*)\]/.exec(facts)[1]);
+  const highlighted = JSON.stringify(grammar.repository.directives).matchAll(/#\(?(?:\?:)?([\w|]+)\)/g);
+  assert.deepEqual([...highlighted].flatMap((m) => m[1].split("|")).sort(), directives.sort());
+
+  const builtins = quoted(/let builtinNames: String\[\] = \[(.*)\]/.exec(facts)[1]);
+  assert.deepEqual(/#\(([\w|]+)\)/.exec(grammar.repository.builtins.match)[1].split("|"), builtins);
+  const vimBuiltins = fs.readFileSync(path.join(editors, "vim", "syntax", "sable.vim"), "utf8").match(/^syn match sableBuiltin .*#\\\((.*)\\\)/m);
+  assert.deepEqual(vimBuiltins?.[1].split("\\|"), builtins);
+
+  for (const file of ["vim/syntax/sable.vim", "emacs/sable-mode.el"]) {
+    const line = fs.readFileSync(path.join(editors, file), "utf8").split("\n").find((l) => /endif.*error/.test(l));
+    assert.deepEqual(directives.filter((d) => !new RegExp(`\\b${d}\\b`).test(line.replaceAll("\\|", " "))), [], file);
+  }
 });
 
 test("Vim highlights every keyword the VS Code grammar does", () => {
@@ -93,6 +130,7 @@ function vim(commands) {
   const out = path.join(work, "out.txt");
   fs.writeFileSync(script, `
 set nocompatible
+set encoding=utf-8
 let &runtimepath = ${vimPath(path.join(editors, "vim"))} . ',' . &runtimepath
 filetype plugin indent on
 syntax on
@@ -205,6 +243,49 @@ let s = [in: 1]
 
   const accessors = "cache.get(key)\nget(key)\nget => 1\nset(value) {\nlet s = Shape.none\n";
   assert.deepEqual(vimGroups(accessors, "get\\|set\\|none"), ["sableMember", "", "sableAccessor", "sableAccessor", "sableNone"]);
+});
+
+test("Vim highlights a directive, a documentation keyword, a hexadecimal float and a reserved word", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `#warning("w")
+/// - parameter a: x
+/// - Returns: x
+let macro = 0x1.8p3
+let b = 0x1p-3
+let c = 0xFF.byteSwapped
+typealias X = Int
+f(ref: 1, x.borrowing)
+`;
+  assert.equal(vimGroups(text, "warning")[0], "sableDirective");
+  assert.deepEqual(vimGroups(text, "parameter\\|Returns").slice(1, 3), ["sableDocKeyword", "sableDocKeyword"]);
+  assert.equal(vimGroups(text, "macro")[3], "");
+  assert.deepEqual(vimGroups(text, "8p3\\|-3\\|byte").slice(3, 6), ["sableNumber", "sableNumber", "sableMember"]);
+  assert.equal(vimGroups(text, "typealias")[6], "sableReserved");
+  assert.equal(vimGroups(text, "ref")[7], "sableLabelName");
+  assert.equal(vimGroups(text, "borrowing")[7], "sableMember");
+});
+
+test("Vim highlights the name a function or a type is declared by", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `fn first() { }
+public static fn  second<T>() { }
+fn \`first\`() { }
+let first = 1
+fn(first)
+fn in() { }
+`;
+  assert.deepEqual(vimGroups(text, "first\\|second\\|\\<in\\>"), ["sableFunction", "sableFunction", "sableFunction", "", "", "sableFunction"]);
+  assert.equal(vimGroups(text, "() { }")[0], "", "the name alone");
+
+  const types = `public struct Point { }
+enum small { }
+extension Demo.Point: P { }
+alias Pair<T> = (T, T)
+class
+Point()
+struct Fn { fn point() { } }
+`;
+  const declared = "sableTypeDecl";
+  assert.deepEqual(vimGroups(types, "Point\\|small\\|Pair\\|Fn"), [declared, declared, declared, declared, "-", "sableType", declared]);
+  assert.equal(vimGroups(types, "point")[6], "sableFunction");
 });
 
 test("Vim ends a block comment at its '*/', after a '//' in it and after the comments in it", { skip: !has("vim") && "vim is not installed" }, () => {
@@ -417,6 +498,79 @@ let long = xs.first
   assert.equal(emacs("fn f() {\n}\n", '(end-of-line) (newline-and-indent) (insert "a +") (newline-and-indent) (insert "b") (newline-and-indent) (insert "c")'), "fn f() {\n    a +\n        b\n    c\n}\n");
 });
 
+/** The face, in Emacs, of the first place the word is at on each line: '-' where it is not, '' for none. */
+function emacsFaces(text, word) {
+  return emacs(text, `(font-lock-ensure)
+    (let ((faces nil) (case-fold-search nil))
+      (goto-char (point-min))
+      (while (not (eobp))
+        (push (if (search-forward ${JSON.stringify(word)} (line-end-position) t)
+                  (let ((face (get-text-property (match-beginning 0) 'face)))
+                    (format "%s" (or (if (consp face) (car face) face) "")))
+                "-")
+              faces)
+        (forward-line))
+      (erase-buffer)
+      (insert (mapconcat #'identity (nreverse faces) "\\n")))`).split("\n");
+}
+
+const STRING = "font-lock-string-face";
+const KEYWORD = "font-lock-keyword-face";
+
+test("Emacs ends a string where the compiler does, a multi-line and a raw one too", { skip: !has("emacs") && "emacs is not installed" }, () => {
+  const text = `let a = """
+    he said "let \\""" let
+    1 let
+    """; let b = 1
+let c = #"let \\"#; let d = 1
+let e = ##"a "# let"##; let f = 1
+let g = #"""
+    "let \\"""
+    let \\
+    """#; let h = 1
+let i = #"""#; let j = 1
+let k = "let \\"let"; let l = '"'; let m = "" // " let
+let n = #"never let
+let o = 1
+`;
+  const faces = [KEYWORD, STRING, STRING, KEYWORD, KEYWORD, KEYWORD, KEYWORD, STRING, STRING, KEYWORD, KEYWORD, KEYWORD, KEYWORD, KEYWORD];
+  assert.deepEqual(emacsFaces(text, "let"), faces);
+  assert.deepEqual(emacsFaces(text, '"let').slice(1, 2), [STRING]);
+  assert.equal(emacsFaces(text, "let \\")[4], STRING);
+  assert.equal(emacsFaces(text, "let d")[4], KEYWORD);
+  assert.equal(emacsFaces(text, 'let"')[5], STRING);
+  assert.equal(emacsFaces(text, "let f")[5], KEYWORD);
+  assert.equal(emacsFaces(text, "let j")[10], KEYWORD);
+  assert.equal(emacsFaces(text, "let m")[11], KEYWORD);
+});
+
+test("Emacs highlights a keyword as a name in a label, after a '.' and in backticks", { skip: !has("emacs") && "emacs is not installed" }, () => {
+  const text = `step(from: 0, in: 3)
+fn f(in place: Int)
+let v = x.in + y?.in
+let v = \`in\`
+for x in xs {
+for x in 0...in
+    in: 3,
+let s = [in: 1]
+`;
+  assert.deepEqual(emacsFaces(text, "in"), ["", "", "", "", KEYWORD, KEYWORD, "", KEYWORD]);
+
+  const accessors = "cache.get(key)\nget(key)\nget => 1\nget(value) {\n";
+  assert.deepEqual(emacsFaces(accessors, "get"), ["", "", KEYWORD, KEYWORD]);
+  assert.deepEqual(emacsFaces("Shape.none\n", "none"), ["font-lock-constant-face"]);
+  assert.deepEqual(emacsFaces("x.default\ndefault: f()\n", "default"), ["", KEYWORD]);
+});
+
+test("Emacs highlights a directive, a documentation keyword, a hexadecimal float and a reserved word", { skip: !has("emacs") && "emacs is not installed" }, () => {
+  assert.deepEqual(emacsFaces('#warning("w")\n', "warning"), ["font-lock-preprocessor-face"]);
+  assert.deepEqual(emacsFaces("/// - parameter a: x\n/// - Parameter a: x\n", "arameter"), ["font-lock-doc-markup-face", "font-lock-doc-markup-face"]);
+  assert.deepEqual(emacsFaces("let macro = 0x1.8p3\n", "macro"), ["font-lock-variable-name-face"]);
+  assert.deepEqual(emacsFaces("let macro = 0x1.8p3\n", "8p3"), ["font-lock-constant-face"]);
+  assert.deepEqual(emacsFaces("typealias X = Int\n", "typealias"), ["font-lock-warning-face"]);
+  assert.deepEqual(emacsFaces("fn in() { }\n", "in"), ["font-lock-function-name-face"]);
+});
+
 // ---- The tree-sitter grammar ----------------------------------------------
 
 /**
@@ -512,10 +666,19 @@ test("the tree-sitter grammar has the syntax added since it was written", () => 
 
 test("the tree-sitter grammar has every keyword of the VS Code grammar", () => {
   const { strings } = readTreeSitterGrammar();
-  const reserved = new Set(["macro", "trait", "impl", "become", "effect", "handler"]);
+  const reserved = new Set(reservedWords());
   const builtinTypes = new Set(["Int", "UInt", "I8", "I16", "I32", "I64", "I128", "U8", "U16", "U32", "U64", "U128", "F16", "F32", "F64", "Bool", "Char", "String", "Never", "Void"]);
   const missing = grammarWords().filter((w) => !reserved.has(w) && !builtinTypes.has(w) && !strings.has(w));
   assert.deepEqual(missing, []);
+});
+
+test("a label of the tree-sitter grammar is a name, whatever keyword it is", () => {
+  const { rules } = readTreeSitterGrammar();
+  const [name, keyword] = rules.get("_label").members;
+  assert.equal(name.name, "identifier");
+  assert.ok(keyword.type === "ALIAS" && keyword.named && keyword.value === "identifier", "a keyword is an identifier there");
+  const query = fs.readFileSync(path.join(editors, "tree-sitter-sable", "queries", "highlights.scm"), "utf8");
+  assert.ok(query.includes("(argument label: (identifier) @label)"), "which has a label's highlighting");
 });
 
 test("the highlight queries name only the grammar's nodes, fields and tokens", () => {
@@ -556,5 +719,72 @@ test(
     for (const [capture, text] of [["comment", "/* outer /* inner */ http://x */"], ["string.special", "08x"], ["type", "Reflection"], ["string", '#"a "quoted" \\n"#']]) {
       assert.ok(query.stdout.split("\n").some((l) => l.includes(` ${capture}, `) && l.includes(`text: \`${text}\``)), `${text} is a ${capture}`);
     }
+
+    const label = path.join(work, "label.sb");
+    fs.writeFileSync(label, "let a = f(get: 1)\n");
+    const captures = cp.spawnSync("tree-sitter", ["query", path.join("queries", "highlights.scm"), label], { cwd: work, encoding: "utf8" });
+    assert.match(captures.stdout, / label, .*text: `get`/);
+    assert.doesNotMatch(captures.stdout, / keyword\.modifier, .*text: `get`/);
   },
 );
+
+test("Vim ends an interpolation at the end of its line", { skip: !has("vim") && "vim is not installed" }, () => {
+  const storage = "sableStorage";
+  for (const line of ['print("a \\(foo(', 'print("a \\(foo((1)', 'print("a \\(foo', 'print("a \\(', 'print("\\(f("b', 'print(#"a']) {
+    assert.deepEqual(vimGroups(`${line}\nlet a = 1\n`, "let"), ["-", storage], line);
+  }
+  assert.deepEqual(vimGroups('let t = """\n    \\(foo(\n    let\n    """\nlet a = 1\n', "let"), [storage, "-", "sableString", "-", storage]);
+  assert.deepEqual(vimGroups('let t = "\\(f("""\n    let\n    """)) let"\nlet a = 1\n', "let"), [storage, "sableString", "sableString", storage]);
+});
+
+test("Vim ends a multi-line string at a delimiter that is the first text on its line", { skip: !has("vim") && "vim is not installed" }, () => {
+  const storage = "sableStorage";
+  assert.deepEqual(vimGroups('let t = """\n    say """ let\n    """\nlet a = 1\n', "let"), [storage, "sableString", "-", storage]);
+  assert.deepEqual(vimGroups('let t = #"""\n    say """# let\n    """#\nlet a = 1\n', "let"), [storage, "sableRawString", "-", storage]);
+  assert.deepEqual(vimGroups('q = #"""# + let\nq = #"""text"""# + let\n', "let"), [storage, storage]);
+});
+
+test("Vim indents what follows a multi-line string with quotes in the middle of a line, and a raw string of a quote", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = 'fn f() {\n    let t = """\n        say """ { twice\n        """\n    let q = #"""#\n    let b = #"""\n        say """# {\n        """#\n    g()\n}\n';
+  const lines = vim(`
+execute 'edit' ${vimPath(sableFile(text.replace("    let b", "let b").replace("    g()", "g()")))}
+normal! gg=G
+let s:r = getline(1, '$')
+`);
+  assert.equal(lines.join("\n") + "\n", text);
+});
+
+test("Vim highlights a name with letters outside ASCII whole", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `fn größer() { }
+struct Größe { }
+extension Demo.Größe { }
+let x: Größe = 1
+f(größe: 1)
+x.größe
+@größe
+let ifü = 1
+if x { }
+`;
+  const groups = ["sableFunction", "sableTypeDecl", "sableTypeDecl", "sableType", "sableLabelName", "sableMember", "sableAttribute"];
+  assert.deepEqual(vimGroups(text, "e\\>\\|er\\>").slice(0, 7), groups, "their last letters");
+  assert.deepEqual(vimGroups(text, "[Gg]rö").slice(0, 7), groups);
+  assert.deepEqual(vimGroups(text, "if").slice(7), ["", "sableConditional"]);
+});
+
+test("Vim highlights what begins with a '#' in an expression", { skip: !has("vim") && "vim is not installed" }, () => {
+  assert.deepEqual(vimGroups('let f = #file\nif #available(macos: "14", *) { }\n#if DEBUG\n', "file\\|available\\|if"), ["sableBuiltin", "sableConditional", "sableDirective"]);
+  assert.equal(vimGroups("if #available(a) { }\n", "available")[0], "sableBuiltin");
+});
+
+test("Vim highlights a number whose prefix is a capital letter", { skip: !has("vim") && "vim is not installed" }, () => {
+  assert.deepEqual(vimGroups("0XFE\n0X1.8P3\n0B11\n0O17\n", ".$"), ["sableNumber", "sableNumber", "sableNumber", "sableNumber"]);
+});
+
+test("Vim highlights the three forms of documentation, and a line of slashes as a comment", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = "/// let\n//! let\n////// let\n/** let `a`\n  * - Returns: let\n  /* let */ let\n*/ let\n/**/ let\n// let\n";
+  const doc = "sableDocComment";
+  assert.deepEqual(vimGroups(text, "let"), [doc, doc, "sableComment", doc, doc, "sableBlockComment", "sableStorage", "sableStorage", "sableComment"]);
+  assert.equal(vimGroups(text, "`a`")[3], "sableDocCode");
+  assert.equal(vimGroups(text, "Returns")[4], "sableDocKeyword");
+  assert.equal(vimGroups(text, "let$")[5], doc);
+});

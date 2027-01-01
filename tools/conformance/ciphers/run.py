@@ -13,7 +13,7 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, nist_files, nist_name
 
 tally = Tally()
 # Each: the part of the suite, what a failure is called, what the answer must
@@ -65,7 +65,7 @@ def records(path):
 
 
 def cavp(root):
-    for path in sorted(root.rglob("*.rsp")) + sorted(root.rglob("KW*_A?_???*.txt")):
+    for path in nist_files(tally, "CAVP", "ciphers", sorted(root.rglob("*.rsp")) + sorted(root.rglob("KW*_A?_???*.txt"))):
         stem = path.stem
         part = f"CAVP {stem}"
         if stem.startswith(("CFB1GFS", "CFB1Key", "CFB1Var", "CFB1MMT", "CFB1MCT", "OFB")):
@@ -103,8 +103,8 @@ def cavp(root):
 # ---- ACVP ---------------------------------------------------------------------
 
 def acvp(root):
-    for path in sorted(root.glob("ACVP-AES-*.json")):
-        name = path.stem[len("ACVP-AES-"):-len("-1.0")]
+    for path in nist_files(tally, "ACVP", "ciphers", sorted(root.rglob("*.json"))):
+        name = nist_name(path)[len("ACVP-AES-"):-len("-1.0")]
         part = f"ACVP AES-{name}"
         for group in json.loads(path.read_text(encoding="utf-8"))["testGroups"]:
             direction = group["direction"]

@@ -716,3 +716,40 @@ fn serverNameHasANameWithoutItsDotAndNoAddress(_ host: String, _ name: String) {
         expect(sent == joined([0, U8(bytes.count + 3), 0, 0, U8(bytes.count)], bytes), "\(sent:?)")
     }
 }
+
+/// A HelloRetryRequest's cookie that leaves no room for the hello's own
+/// extensions is refused; one that leaves some is sent back.
+@test(arguments: [60000, 65450])
+fn aCookieTooLongToSendBackIsRefused(_ count: Int) throws {
+    var client = TlsClientConnection(host: "localhost", options: TlsClientOptions(trust: .Pinned([])))
+    _ = client.takeOutgoing()
+    var message = retryRequest(group: 0x17, cookie: false)[5...].toArray()
+    let end = message.count
+    // Two lengths in big-endian order, the extension's and the cookie's.
+    message.append(contentsOf: [0, 44, U8((count + 2) >> 8), U8((count + 2) & 0xFF), U8(count >> 8), U8(count & 0xFF)])
+    message.append(repeating: 9, count: count)
+    let body = message.count - 4
+    message[1] = U8(body >> 16)
+    message[2] = U8(body >> 8 & 0xFF)
+    message[3] = U8(body & 0xFF)
+    // Where the extensions' length is, before the twelve bytes of two.
+    let extensions = message.count - end + 12
+    message[end - 14] = U8(extensions >> 8)
+    message[end - 13] = U8(extensions & 0xFF)
+    var records: U8[] = []
+    var at = 0
+    while at < message.count {
+        let part = message[at..<(at + 16384).min(other: message.count)]
+        records.append(contentsOf: [22, 3, 3, U8(part.count >> 8), U8(part.count & 0xFF)])
+        records.append(contentsOf: part)
+        at += part.count
+    }
+
+    if count == 60000 {
+        try client.receive(records)
+        expect(client.takeOutgoing().count > count)
+    } else {
+        let error = expectThrows(TlsError.self) { try client.receive(records) }
+        expect(error?.alert == .illegalParameter, "\(error:?)")
+    }
+}

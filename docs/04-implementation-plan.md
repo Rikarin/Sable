@@ -3421,7 +3421,9 @@ member at a time.
   only when the requested range has a function returning a reference or a `&`.
   An editor that takes `workspace/inlayHint/refresh` is sent one when their
   settings change, and when a change in one file led to a new analysis of
-  others that are open (#4450).
+  others that are open (#4450); one that takes `workspace/codeLens/refresh` is
+  sent that for the same change and for one in a package that uses an open
+  file (#6773), and both when the targets change.
 
 The semantic model grew what an editor needs (`SemanticModel.Tooling.cs`,
 `tests/compiler/symbols/tooling.sb`): member models, which bind one
@@ -3644,7 +3646,7 @@ any test.
   a variable written and never read is one never read. The type checker
   warns of a checked cast or an `is` whose answer the types give (S3240,
   S3241) and an `await` over nothing that suspends (S3242, the twin of
-  S3036), and refuses `x == none` of an `x` that cannot be none (S3009). Then `redundant_types` (S3340, #795: a type
+  S3036) and a statement that is only a name or a value (S3243), and refuses `x == none` of an `x` that cannot be none (S3009). Then `redundant_types` (S3340, #795: a type
   written where it would be inferred the same without it: a closure's
   parameter and result types, a local's annotation, generic arguments, a
   no-op `as`, `.Some(x)`, a type before an implicit member; each is checked

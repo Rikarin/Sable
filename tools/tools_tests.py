@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Tests of the scripts that run the tests, with no `sable`: what
-tools/library-tests.py leaves out, and how it stops what hangs; and what
+tools/library-tests.py leaves out, how it stops what hangs, and what it makes
+of a unit with no tests; what tools/check-jobs.py refuses and finds different; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
-on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
+on; what tools/process_tree.py ends; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
 tools/conformance/otel/run.py reads of a collector's log; what
-tools/conformance/http/run.py makes of a report with nothing in it;
+tools/conformance/http/run.py makes of a report with nothing in it; which events
+tools/conformance/clef/run.py takes for its own; which generators
+tools/conformance/random/run.py passes;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
+of a file whose bytes no command says, and
 the conformance scripts of data that is not there;
 what tools/bench/compare.py makes of a time the system measures as 0, and what
 fails its comparison with a base; where tools/bench/arc_overhead.py finds
@@ -35,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -59,6 +64,8 @@ commands = load("bench/commands.py")
 lsp_bench = load("lsp-bench.py")
 select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
+process_tree = compiler_tests.process_tree
+check_jobs = load("check-jobs.py")
 compare = load("bench/compare.py")
 sizes = compare.sizes
 arc_overhead = load("bench/arc_overhead.py")
@@ -125,6 +132,91 @@ class AUnitThatHangs(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertFalse(runs(child))
+
+
+class AUnitWithNoTests(unittest.TestCase):
+    """#6021: `sable test` calls a run of no test ok, and so did the script."""
+
+    def ran(self, counts):
+        said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with tempfile.TemporaryDirectory() as scratch:
+            sable = os.path.join(scratch, "sable.py")
+            with open(sable, "w", encoding="utf-8") as f:
+                f.write(f"print('running tests')\nprint('test result: ok. {counts}; finished in 119.10 µs')\n")
+            runner = " ".join(f"'{part}'" for part in (sys.executable, "-I", "-X", "utf8", sable))
+            with contextlib.redirect_stdout(said):
+                status = library_tests.main(["--sable", runner, "--modes", "doc", "Sable.Core"])
+        said.seek(0)
+        return status, said.read()
+
+    def test_it_fails_and_says_so(self):
+        for counts in ("0 passed; 0 failed; 0 filtered out", "0 passed; 0 failed; 12 filtered out"):
+            status, said = self.ran(counts)
+            self.assertEqual(status, 1)
+            self.assertIn("FAIL Sable.Core:doc", said)
+            self.assertIn("Sable.Core:doc has no tests", said)
+
+    def test_one_that_passed_or_skipped_a_test_does_not(self):
+        for counts in ("10 passed; 0 failed; 0 filtered out", "0 passed; 0 failed; 10 skipped; 0 filtered out"):
+            status, said = self.ran(counts)
+            self.assertEqual(status, 0, said)
+            self.assertIn("1 passed, 0 failed, 0 skipped of 1 units", said)
+
+    def test_nor_does_one_whose_tests_are_named_as_left_out(self):
+        with mock.patch.object(library_tests, "SKIPS", [("Sable.Core:doc", None, "a reason", ["aTest"])]):
+            self.assertEqual(self.ran("0 passed; 0 failed; 1 filtered out")[0], 0)
+
+
+class ChecksHeldToOneThread(unittest.TestCase):
+    """tools/check-jobs.py with stand-ins for its runs of `sable check` (#6067)."""
+
+    def held(self, *arguments, runs=()):
+        """Its exit status and what it says, its runs after the first, warm, one
+        ending as `runs` say: (exit status, standard output, standard error)."""
+        runs = iter([(0, "", ""), *runs])
+        said = io.StringIO()
+        with (
+            mock.patch.object(check_jobs, "run", lambda *_: (*next(runs), 0.0)),
+            mock.patch.object(sys, "argv", ["check-jobs.py", "--sable", sys.executable, *arguments]),
+            contextlib.redirect_stdout(said), contextlib.redirect_stderr(said),
+        ):
+            try:
+                return check_jobs.main(), said.getvalue()
+            except SystemExit as end:
+                return end.code, said.getvalue()
+
+    def test_what_checks_nothing_is_bad_usage(self):
+        for arguments, why in (
+            (["examples/no-such-example.sb"], "no such file or directory: examples/no-such-example.sb"),
+            (["--runs", "0", "examples/01-hello.sb"], "--runs is 1 at least"),
+            (["--jobs", "1", "examples/01-hello.sb"], "--jobs is 2 at least"),
+            (["--timings", "examples/01-hello.sb"], "examples/01-hello.sb is no package"),
+        ):
+            with self.subTest(arguments):
+                status, said = self.held(*arguments, runs=[(0, "", "")] * 2)
+                self.assertEqual(status, 2)
+                self.assertIn(why, said)
+
+    def test_the_same_twice_passes(self):
+        for end in ((0, "", ""), (1, "", "error: one\n")):
+            self.assertEqual(self.held("lib", runs=[end, end])[0], 0)
+        self.assertEqual(self.held("--timings", "lib", runs=[(0, "", "")] * 2)[0], 0)
+
+    def test_an_end_that_is_no_checks_fails_though_both_are_the_same(self):
+        status, said = self.held("lib", runs=[(2, "", "usage: sable\n")] * 2)
+        self.assertEqual(status, 1)
+        self.assertIn("lib: -j 4 exit 2, which is no end of a check:\n    usage: sable\n", said)
+
+    def test_a_difference_shows_its_line_and_its_stream(self):
+        for one, four, shown in (
+            ((1, "", "a\nb\n"), (1, "", "a\nc\n"), "line 2 of standard error:\n    -j 1: 'b'\n    -j 4: 'c'\n"),
+            ((1, "", "a\nb"), (1, "", "a"), "line 2 of standard error:\n    -j 1: 'b'\n    -j 4: (no such line)\n"),
+            ((1, "a", ""), (1, "", "a"), "line 1 of standard output:\n    -j 1: 'a'\n    -j 4: ''\n  line 1 of standard error:"),
+            ((1, "", "a\n"), (1, "", "a"), "line 2 of standard error:\n    -j 1: ''\n    -j 4: (no such line)\n"),
+        ):
+            status, said = self.held("lib", runs=[one, four])
+            self.assertEqual(status, 1)
+            self.assertIn(shown, said)
 
 
 class ATiffTooLargeForTheReader(unittest.TestCase):
@@ -205,13 +297,20 @@ class WhatAChangeRuns(unittest.TestCase):
             self.assertEqual(affected_tests.main(), 0)
         return said.getvalue(), commands
 
+    def test_markdown_is_run_or_said(self):
+        said, _ = self.ran("--files", "docs/05-toolchain.md")
+        self.assertRegex(said, r"syntax/roundtrip-corpus\.sb +<- docs/05-toolchain\.md")
+        said, _ = self.ran("--files", "AGENTS.md")
+        self.assertIn("Nothing to run: no test here is mapped to the change.", said)
+        self.assertIn("  AGENTS.md: nothing here maps it to tests", said)
+
     def test_every_step_tests_the_checkouts_library(self):
         _, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run")
         self.assertTrue(any("tests/lib/Sable.Mediator" in command for command, _ in commands))
         self.assertEqual({library for _, library in commands}, {str(affected_tests.ROOT)})
 
     def test_the_selections_are_made_with_it_too(self):
-        _, commands = self.ran("--base", "HEAD", answers={(affected_tests.ROOT.name, "diff"): "lib/Sable.Mediator/Mediator.sb\n",
+        _, commands = self.ran("--base", "HEAD", answers={(affected_tests.ROOT.name, "diff"): "lib/Sable.Mediator/Mediator.sb\0",
                                                           ("lib", "test"): '{"everything": "a test", "tests": []}'})
         selections = [library for command, library in commands if "--affected" in command]
         self.assertEqual(selections, [str(affected_tests.ROOT)] * 2)
@@ -232,7 +331,7 @@ class WhatAChangeRuns(unittest.TestCase):
     def selected(self, tests):
         name = affected_tests.ROOT.name
         return self.ran("--base", "HEAD", "--run", answers={
-            (name, "diff"): "compiler/src/Driver/Build/AffectedScopes.sb\n",
+            (name, "diff"): "compiler/src/Driver/Build/AffectedScopes.sb\0",
             ("lib", "test"): '{"everything": null, "tests": []}',
             ("compiler", "test"): json.dumps({"everything": None, "reached": [], "tests": tests})})
 
@@ -246,6 +345,83 @@ class WhatAChangeRuns(unittest.TestCase):
         said, commands = self.selected([])
         self.assertNotIn("unit tests", said)
         self.assertNotIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
+
+
+class WhichFilesChanged(unittest.TestCase):
+    """The files tools/affected-tests.py plans for, from git and as given."""
+
+    def test_a_file_that_was_moved_is_changed_under_both_its_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            for name in ("lib/Sable.IO/X.sb", "lib/Sable.IO/Y.sb"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(f"module {name}\n" * 9, encoding="utf-8")
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+            (root / "lib/Sable.Text").mkdir()
+            os.replace(root / "lib/Sable.IO/X.sb", root / "lib/Sable.Text/X.sb")
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "two"], check=True)
+            os.replace(root / "lib/Sable.IO/Y.sb", root / "lib/Sable.Text/Y.sb")
+            subprocess.run([*git, "add", "."], check=True)
+            (root / "a file.txt").write_text("", encoding="utf-8")
+            (root / "é.txt").write_text("", encoding="utf-8")
+            with mock.patch.object(affected_tests, "ROOT", root):
+                self.assertEqual(affected_tests.changed_files("HEAD~1"),
+                                 ["a file.txt", "lib/Sable.IO/X.sb", "lib/Sable.IO/Y.sb", "lib/Sable.Text/X.sb", "lib/Sable.Text/Y.sb", "é.txt"])
+
+    def test_a_name_is_taken_as_a_shell_gives_it(self):
+        root = affected_tests.ROOT
+        spelled = [("lib/Sable.Audio/WavFile.sb", root), ("./lib/Sable.Audio/WavFile.sb", root), (str(root / "lib/Sable.Audio/WavFile.sb"), root),
+                   ("../lib/Sable.Audio/WavFile.sb", root / "tests"), ("WavFile.sb", root / "lib/Sable.Audio")]
+        if os.name == "nt":
+            spelled.append((".\\lib\\Sable.Audio\\WavFile.sb", root))
+        for name, directory in spelled:
+            with self.subTest(name), contextlib.chdir(directory):
+                self.assertEqual(affected_tests.repository_path(name), "lib/Sable.Audio/WavFile.sb")
+        for name in ("../elsewhere.sb", "."):
+            with self.assertRaisesRegex(ValueError, "is no file of the repository"), contextlib.chdir(root):
+                affected_tests.repository_path(name)
+
+    def test_one_outside_the_repository_is_an_error(self):
+        said = io.StringIO()
+        with mock.patch.object(sys, "argv", ["affected-tests.py", "--files", str(affected_tests.ROOT.parent / "x.sb")]), \
+                contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as end:
+            affected_tests.main()
+        self.assertEqual(end.exception.code, 2)
+        self.assertIn("is no file of the repository", said.getvalue())
+
+
+class WhatARuntimeFileServes(unittest.TestCase):
+    index = affected_tests.Index()
+
+    def planned(self, *files, system=sys.platform):
+        with mock.patch.object(affected_tests.sys, "platform", system):
+            return affected_tests.plan_for(list(files), self.index, end_to_end=False, unit_tests={})
+
+    def test_the_modules_that_use_it_are_run(self):
+        for file, modules in (("audio", {"Sable.Audio"}), ("keystore", {"Sable.Crypto", "Sable.Crypto.X509"}), ("plugins", {"Sable.Interop"}),
+                              ("diagnostics", {"Sable.Diagnostics"}), ("platform_ipc_posix", {"Sable.IO.Ipc", "Sable.IO.Ports"}),
+                              ("platform_posix", {"Sable.Core"}), ("sable_runtime", {"Sable.Core"})):
+            self.assertEqual(set(self.planned(f"runtime/{file}.c").modules), modules, file)
+        reach = affected_tests.benchmarks_for(["runtime/audio.c"], self.index)
+        self.assertIsNone(reach.everything)
+
+    def test_every_file_is_in_one_list_and_a_new_one_is_said(self):
+        stems = {path.stem for pattern in ("*.c", "*.h") for path in (affected_tests.ROOT / "runtime").glob(pattern)}
+        words = {affected_tests.runtime_word(stem) for stem in stems}
+        self.assertEqual(words, set(affected_tests.RUNTIME_MODULES) | affected_tests.CORE_RUNTIME)
+        self.assertEqual(set(affected_tests.RUNTIME_MODULES) & affected_tests.CORE_RUNTIME, set())
+        self.assertRegex(self.planned("runtime/novel.c").unmapped[0], "^runtime/novel.c: neither RUNTIME_MODULES nor CORE_RUNTIME")
+
+    def test_only_what_another_system_builds_is_left_to_ci(self):
+        for system, elsewhere in (("win32", {"platform_posix", "platform_ipc_posix", "platform_wasi"}), ("linux", {"platform_win32", "platform_fs_win32", "platform_wasi"}),
+                                  ("darwin", {"platform_win32", "platform_fs_win32", "platform_wasi"})):
+            files = [f"runtime/{stem}.c" for stem in ("platform_posix", "platform_ipc_posix", "platform_win32", "platform_fs_win32", "platform_wasi", "net")]
+            self.assertEqual(self.planned(*files, system=system).unmapped,
+                             [f"{file}: only another OS builds this; CI is the check" for file in files if pathlib.Path(file).stem in elsewhere], system)
 
 
 class WhatACaseReadsRunsIt(unittest.TestCase):
@@ -286,6 +462,33 @@ class WhatACaseReadsRunsIt(unittest.TestCase):
         self.assertTrue(any_depth.fullmatch("examples/a.sb") and any_depth.fullmatch("examples/ssg/src/a.sb"))
         self.assertTrue(affected_tests.matcher("lib").fullmatch("lib/Sable.IO/File.sb"))
         self.assertFalse(affected_tests.matcher("lib").fullmatch("library/File.sb"))
+
+
+class WhatALibraryTestReadsRunsIt(unittest.TestCase):
+    """A file out of tests/lib a test of the library reads is one a reach of
+    lib/package.sb names, and its change runs the module's tests (#5958)."""
+
+    index = affected_tests.Index()
+
+    def modules(self, file):
+        return affected_tests.plan_for([file], self.index, end_to_end=False, unit_tests={}).modules
+
+    def test_a_reach_names_each_file_read(self):
+        read = 0
+        for test in sorted((affected_tests.ROOT / "tests/lib").glob("*/*.sb")):
+            for path in re.findall(r'"\.\./\.\./\.\./([^"]+)"', test.read_text(encoding="utf-8")):
+                if (affected_tests.ROOT / path).is_file():
+                    read += 1
+                    self.assertIn(test.parent.name, self.modules(path), f"{test.name} reads {path}: name it in a reach of lib/package.sb")
+        self.assertGreater(read, 0)
+
+    def test_what_a_reach_selects_is_run_and_nothing_is_unmapped(self):
+        file = "tools/fuzz/targets/fuzz/FuzzDrawing.ico/regression-e2816a46"
+        lib = {"tests": [{"name": "tests/lib/Sable.Drawing", "kind": "program", "reason": file}], "everything": None}
+        chosen = select.choose([file], lib, {"tests": [], "reached": []}, ["Sable.Drawing", "Sable.Text"])
+        self.assertEqual(chosen.library, {"Sable.Drawing": file})
+        self.assertEqual(chosen.unmapped, [])
+        self.assertNotIn("Sable.Drawing", self.modules("tools/fuzz/targets/fuzz/FuzzText.csv/seed"))
 
 
 class WhichSystemsAChangeRunsOn(unittest.TestCase):
@@ -374,6 +577,176 @@ class ABackgroundProgramsReader(unittest.TestCase):
         said, match = background.wait(re.compile("ready"), time.monotonic() + 60)
         self.assertIsNone(match)
         self.assertIn("one\n(the runner could not read its stdout: ValueError: no buffer)", said)
+
+
+# Starts a process that holds its output and says its own number, and hangs
+# with it, or with 'leaves' ends at once.
+STARTS_ANOTHER = """
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+print(child.pid, flush=True)
+if "leaves" not in sys.argv:
+    time.sleep(600)
+"""
+
+
+class WhatNamesTheCompiler(unittest.TestCase):
+    """#6022: $SABLE and --sable, a path with a space and no extension."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.home = pathlib.Path(scratch.name).resolve() / "sp ace"
+        self.home.mkdir()
+        self.file = self.home / ("sable.cmd" if os.name == "nt" else "sable")
+        self.file.write_text("@echo test result: ok. 1 passed\n" if os.name == "nt" else "#!/bin/sh\necho 'test result: ok. 1 passed'\n", encoding="utf-8")
+        self.file.chmod(0o755)
+
+    def test_it_is_a_path_then_a_command_and_its_arguments(self):
+        command = compiler_tests.sable_executable.command
+        self.assertEqual(command(str(self.home / "sable")), [str(self.file)])
+        self.assertEqual(command((self.home / "sable").as_posix()), [str(self.file)])
+        with mock.patch.dict(os.environ, {"PATH": str(self.home)}):
+            self.assertEqual(command("sable"), [str(self.file)])
+        python = pathlib.Path(sys.executable).as_posix()
+        self.assertEqual(command(f"'{python}' -I 'a script.py'"), [python, "-I", "a script.py"])
+        for none in (str(self.home / "other"), "no-such-command -x", "it's", ""):
+            self.assertIsNone(command(none), none)
+
+    def test_both_scripts_run_it(self):
+        test = self.home / "one.sb"
+        test.write_text("//" + "@ run: check\n//" + "@ view: none\n", encoding="utf-8")
+        given = str(self.home / "sable")
+        for environment, option in ((given, []), ("elsewhere", ["--sable", given])):
+            with mock.patch.dict(os.environ, {"SABLE": environment}):
+                for script, arguments, says in ((library_tests, ["--modes", "default", "Sable.Text"], "ok   Sable.Text:default"),
+                                                (compiler_tests, [str(test)], "1 passed, 0 failed, 0 skipped")):
+                    said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                    with contextlib.redirect_stdout(said):
+                        self.assertEqual(script.main([*option, *arguments]), 0)
+                    said.seek(0)
+                    self.assertIn(says, said.read())
+
+
+class TheFilesOfACase(unittest.TestCase):
+    """#6017: 'files:' read and cut the whole repository to name its cases."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = scratch.name
+        for patch in (mock.patch.object(compiler_tests, "ROOT", self.root), mock.patch.object(compiler_tests, "read_text", side_effect=self.read)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.was_read = []
+        for name, holds in (("a.sb", b"0123456789" * 4), ("short.sb", "ab\u00e9".encode()), ("empty.sb", b""), ("bad.sb", b"\xff"),
+                            ("b.md", b"```sable\nlet a\n```\n```sable whole\nf()\n```\n"), ("none.md", b"text\n")):
+            with open(os.path.join(self.root, name), "wb") as f:
+                f.write(holds)
+        compiler_tests.file_text.cache_clear()
+        compiler_tests.file_blocks.cache_clear()
+
+    def read(self, path):
+        self.was_read.append(os.path.basename(path))
+        with open(path, encoding="utf-8", newline="") as f:
+            return f.read()
+
+    def cases(self, **directives):
+        return compiler_tests.files_cases("t.sb", compiler_tests.Case("t.sb", "t", {"run": "check", "files": "*.sb *.md", **directives}, []))
+
+    def test_the_cases_are_named_with_no_more_read_than_that_needs(self):
+        cases = self.cases(cuts="4")
+        self.assertEqual([case.name for case in cases], [
+            "a.sb", "b.md#0", "b.md#1", "bad.sb", "empty.sb", "short.sb", "a.sb@1/4", "a.sb@2/4", "a.sb@3/4",
+            *(f"b.md#{n}@{k}/4" for n in (0, 1) for k in (1, 2, 3)), "short.sb@2/4", "short.sb@3/4"])
+        self.assertNotIn("a.sb", self.was_read)
+        texts = {case.name: case.read() for case in cases if case.name != "bad.sb"}
+        self.assertEqual([texts[name] for name in ("a.sb@1/4", "a.sb", "b.md#1", "b.md#1@2/4", "short.sb@2/4", "short.sb@3/4", "empty.sb")],
+                         ["0123456789", "0123456789" * 4, "f()\n", "f(", "a", "ab", ""])
+        self.assertEqual([case.name for case in self.cases(files="b.md", blocks="whole")], ["b.md#top"])
+
+    def test_a_file_that_is_not_utf_8_fails_its_own_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            silent = os.path.join(directory, "silent.py")
+            open(silent, "w", encoding="utf-8").close()
+            for batch in ("0", "10"):
+                cases = self.cases(files="a.sb bad.sb short.sb", view="none", batch=batch)
+                results = [result for unit in compiler_tests.units(cases) for result in compiler_tests.run_unit(unit, [sys.executable, "-I", silent], False)]
+                self.assertEqual({result.case.name: result.failure and result.failure.split(":")[0] for result in results},
+                                 {"a.sb": None, "short.sb": None, "bad.sb": "bad.sb is not a UTF-8 text file"}, batch)
+
+
+class TheShardsWeights(unittest.TestCase):
+    def test_a_record_that_cannot_be_read_writes_nothing(self):
+        """#6012: it was passed over, and the weights written without it."""
+        with tempfile.TemporaryDirectory() as directory:
+            record, out = os.path.join(directory, "r1.txt"), os.path.join(directory, "weights.txt")
+            with open(record, "w", encoding="utf-8") as f:
+                f.write("2.4 tests/compiler/a.sb\n")
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+                self.assertEqual(compiler_tests.weigh([record, record + ".gone"], out, ""), 2)
+                self.assertFalse(os.path.exists(out))
+                self.assertIn("r1.txt.gone cannot be read", said.getvalue())
+                self.assertEqual(compiler_tests.weigh([record], out, ""), 0)
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "2 tests/compiler/a.sb\n")
+
+
+class AProgramAndWhatItStarted(unittest.TestCase):
+    """#6007: tools/process_tree.py, which runs the cases' programs."""
+
+    def gone(self, pid):
+        for _ in range(50):  # the system may take a moment to end it
+            if not runs(pid):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def test_both_end_at_the_limit(self):
+        with self.assertRaises(subprocess.TimeoutExpired) as past:
+            process_tree.run([sys.executable, "-I", "-c", STARTS_ANOTHER], 10)
+        self.assertTrue(self.gone(int(past.exception.output)))
+
+    def test_what_a_program_left_holds_its_output_no_longer_once_it_is_ended(self):
+        program = process_tree.Program([sys.executable, "-I", "-c", STARTS_ANOTHER, "leaves"], stdout=subprocess.PIPE)
+        child = int(program.stdout.readline())
+        self.assertEqual(program.wait(), 0)
+        self.assertTrue(runs(child))
+        program.end()
+        self.assertTrue(self.gone(child))
+        self.assertEqual(program.stdout.read(), b"")
+        program.stdout.close()
+        self.assertEqual(program.returncode, 0)
+
+    def test_what_a_program_leaves_as_it_ends_runs_on(self):
+        done = process_tree.run([sys.executable, "-I", "-c", """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(child.pid)
+"""], 600)
+        child = int(done.stdout)
+        try:
+            self.assertTrue(runs(child))
+        finally:
+            os.kill(child, 9 if os.name != "nt" else 15)
+
+    def test_an_interrupted_script_ends_all_and_starts_no_more(self):
+        program = process_tree.Program([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+        with mock.patch.object(process_tree, "_stopped", False):
+            process_tree.stop()
+            self.assertIsNotNone(program.returncode)
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                process_tree.Program([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+
+    @unittest.skipIf(os.name == "nt", "a job object is no number that may be another's")
+    def test_a_number_given_to_another_since_is_left_alone(self):
+        program = process_tree.Program([sys.executable, "-I", "-c", "pass"])
+        program.wait()
+        program.pid = os.getpid()
+        with mock.patch.object(process_tree.os, "killpg") as ended:
+            program.end()
+        ended.assert_not_called()
 
 
 class AConsoleEventsSender(unittest.TestCase):
@@ -715,6 +1088,110 @@ class ATimeTheSystemMeasuresAsNothing(unittest.TestCase):
         self.assertEqual(len(list(benchmark.unmeasured())), 1)
 
 
+class EventsSeqHasAlready(unittest.TestCase):
+    """#6080: conformance/clef/run.py against a stand-in for Seq, which keeps
+    what every run sends, and a stand-in for events.sb."""
+
+    WANTED = [["Information", "one", "one", "one"], ["Error", "two", "two", "two"], ["Error", "two", "two", "two"]]
+
+    def setUp(self):
+        self.clef = load("conformance/clef/run.py")
+        self.stored = []
+
+    def run_once(self, changed=lambda events: events):
+        """The run's exit status and what it says, Seq given the events `changed` makes of those wanted."""
+        def sent(command, **_):
+            name, seq, url, *mark = command
+            self.assertEqual((name, seq, url), ("events", "seq", "http://127.0.0.1:1"))
+            self.stored += [{"Level": level, "RenderedMessage": message, "Run": "".join(mark)} for level, message, *_ in changed(self.WANTED)]
+            return subprocess.CompletedProcess(command, 0, "".join(json.dumps(want) + "\n" for want in self.WANTED).encode())
+
+        def opened(url):
+            asked = self.clef.urllib.parse.parse_qs(self.clef.urllib.parse.urlsplit(url).query)["filter"][0]
+            run = re.search(r'Run = "(\w+)"', asked)
+            return io.BytesIO(json.dumps([event for event in self.stored if run is None or event["Run"] == run[1]]).encode())
+
+        said = io.StringIO()
+        with mock.patch.object(self.clef.subprocess, "run", sent), mock.patch.object(self.clef.urllib.request, "urlopen", opened), \
+                mock.patch.object(self.clef.time, "sleep"), contextlib.redirect_stdout(said):
+            return self.clef.run_seq("http://127.0.0.1:1/", "events"), said.getvalue()
+
+    def test_a_wrong_event_fails_in_the_second_run_too(self):
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertEqual(self.run_once()[0], 0)
+        status, said = self.run_once(lambda events: [["Warning", *events[0][1:]], *events[1:]])
+        self.assertEqual(status, 1)
+        self.assertIn("FAILED Information 'one': not among the 3 events Seq has of this run", said)
+        self.assertIn("FAILED Warning 'one': Seq has it, and it was not sent", said)
+
+    def test_as_many_must_come_back_as_were_sent(self):
+        self.assertEqual(self.run_once(lambda events: events[:2])[0], 1)
+        self.assertEqual(self.run_once(lambda events: [*events, events[0]])[0], 1)
+
+
+class AGeneratorThatWasNotTested(unittest.TestCase):
+    """#6102: conformance/random/run.py with stand-ins: a program that streams
+    without end, or not at all, and a PractRand that reads some of it."""
+
+    PROGRAM = """
+import sys
+if sys.argv[1] == "floats":
+    sys.exit("no floats")
+while True:
+    sys.stdout.buffer.write(bytes(65536))
+"""
+    # It reads 1 MB, or what there is, and says a report of the size given.
+    PRACTRAND = """
+import sys
+read = len(sys.stdin.buffer.read(1 << 20))
+print("rng=RNG_stdin64, seed=unknown\\nlength= 512 megabytes (2^29 bytes), time= 1 seconds\\n  no anomalies")
+print("length= SAID, time= 2 seconds\\n  no anomalies" if read else "length= 0 bytes")
+"""
+
+    def run_script(self, *arguments, said="1 gigabyte (2^30 bytes)"):
+        random, output = load("conformance/random/run.py"), io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(random, "build", lambda _: "program"),
+            mock.patch.object(sys, "argv", ["run.py", "RNG_test", *arguments]),
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(output),
+            self.assertRaises(SystemExit) as end,
+        ):
+            sources = {"program": self.PROGRAM, "RNG_test": self.PRACTRAND.replace("SAID", said)}
+            for name, source in sources.items():
+                pathlib.Path(directory, name + ".py").write_text(source, encoding="utf-8")
+
+            def standing_in(real):
+                return lambda command, **options: real([sys.executable, "-I", os.path.join(directory, pathlib.Path(command[0]).name + ".py"), *command[1:]], **options)
+
+            # Of the script alone: `run` starts what it runs by the real `Popen`.
+            its_own = types.SimpleNamespace(**{**vars(subprocess), "Popen": standing_in(subprocess.Popen), "run": standing_in(subprocess.run)})
+            with mock.patch.object(random, "subprocess", its_own):
+                random.main()
+        return end.exception.code, output.getvalue()
+
+    def test_one_tested_to_the_size_asked_for_passes(self):
+        code, said = self.run_script("--size", "1GB", "pcg64")
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r"pcg64 +1 passed +0 failed")
+
+    def test_a_program_that_ended_first_fails_with_what_it_said(self):
+        code, said = self.run_script("--size", "1GB", "floats")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL floats: the program ended with 1 before PractRand did, saying: no floats", said)
+
+    def test_a_report_of_another_size_fails(self):
+        code, said = self.run_script("--size", "8GB", "pcg64")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL pcg64: the last result is of 1073741824 bytes, not 8589934592", said)
+
+    def test_a_name_there_is_not_is_refused(self):
+        for arguments, why in ((["pcg64", "pgc64"], "no generator 'pgc64'"), (["--size", "much", "pcg64"], "'much' is no size")):
+            code, said = self.run_script(*arguments)
+            self.assertEqual(code, 2)
+            self.assertIn(why, said)
+
+
 class AnHttpReportWithNothingInIt(unittest.TestCase):
     """conformance/http/run.py's count of stand-ins for h2spec and REDbot."""
 
@@ -801,6 +1278,58 @@ class ACompressorThatFailsAtOneLevel(unittest.TestCase):
         self.assertEqual(self.tallied(None), [[10, 0], [10, 0]])
         self.assertEqual(self.tallied(5), [[9, 1], [10, 0]])
         self.assertEqual(self.tallied(0), [[9, 1], [10, 0]])
+
+
+class BytesThatWereNotCompared(unittest.TestCase):
+    """#6081: conformance/compression/run.py counted a file as passed that was
+    read, though no command said what it holds."""
+
+    CODE = "import gzip, sys; data = gzip.decompress(open(sys.argv[1], 'rb').read()); sys.exit(1) if data == b'refused' else sys.stdout.buffer.write(data)"
+
+    def tallied(self, commands, wrong=()):
+        """The counts, by part, of zstd's and xz's files, here gzip's under
+        those names: with these commands there, and the files of `wrong` read
+        by Sable as something else."""
+        script = load("conformance/compression/run.py")
+
+        def question(asked, codec, source, target, level=None):
+            if asked == "dictionary":
+                return "1"
+            data = pathlib.Path(source).read_bytes()
+            data = gzip.compress(data) if asked == "compress" else gzip.decompress(data)
+            pathlib.Path(target).write_bytes(b"something else" if pathlib.Path(source).name in wrong else data)
+            return str(len(data))
+
+        tally = script.Tally()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(script, "LEVELS", {"zstd": range(1, 3)}),
+            mock.patch.object(script, "READERS", {codec: [sys.executable, "-I", "-c", self.CODE] for codec in ("zstd", "xz", "lzma", "lzip")}),
+            mock.patch.object(script.shutil, "which", lambda name: name if name in commands else None),
+        ):
+            data = pathlib.Path(directory)
+            for name, holds in (("zstd/tests/golden-decompression/a.zst", b"a"), ("zstd/tests/golden-dictionaries/d", b"d"), ("xz/tests/files/good-a.xz", b"a"),
+                                ("xz/tests/files/good-b.xz", b"refused"), ("xz/tests/files/good-a.lzma", b"a"), ("xz/tests/files/good-a.lz", b"a")):
+                (data / name).parent.mkdir(parents=True, exist_ok=True)
+                (data / name).write_bytes(gzip.compress(holds))
+            (data / "zstd/tests/golden-decompression-errors").mkdir()
+            (data / "zstd/tests/golden-compression").mkdir()
+            script.check_zstd(question, data, tally, data)
+            script.check_xz(question, data, tally, data)
+        return {part: (passed, failed, sum(skipped.values())) for part, (passed, failed, skipped) in tally.parts.items()}, tally
+
+    def test_with_no_command_a_file_read_is_a_skip_that_says_so(self):
+        counts, tally = self.tallied(())
+        self.assertEqual(counts, {"zstd frames": (0, 0, 1), "xz good files": (0, 0, 2), "lzma good files": (0, 0, 1), "lzip good files": (0, 0, 1)})
+        self.assertEqual(list(tally.part("lzip good files")[2]), ["read, its bytes not compared: no lzip command"])
+
+    def test_a_command_says_what_a_file_holds(self):
+        counts, tally = self.tallied(("zstd", "xz", "lzip"))
+        self.assertEqual(counts, {"zstd frames": (1, 0, 0), "xz good files": (1, 0, 1), "lzma good files": (1, 0, 0), "lzip good files": (1, 0, 0)})
+        self.assertEqual(list(tally.part("xz good files")[2]), ["read, its bytes not compared: xz refuses it"])
+        counts, _ = self.tallied(("zstd", "xz", "lzip"), wrong=("a.zst", "good-a.lz"))
+        self.assertEqual((counts["zstd frames"], counts["lzip good files"]), ((0, 1, 0), (0, 1, 0)))
 
 
 def in_the_systems_encoding(source):
@@ -973,6 +1502,114 @@ class DataThatIsNotThere(unittest.TestCase):
             self.assertEqual(self.run_script("xml/xslt-run.py", empty)[0], 0)
             code, _ = self.run_script("drawing/run.py", "--webp", nowhere)
             self.assertEqual(code, f"no WebP in {nowhere}")
+
+    # A silent frame of Layer III, MPEG-1, 128 kbit/s at 44100 Hz.
+    FRAME = b"\xff\xfb\x90\x00" + bytes(413)
+
+    def audio(self, directory, *arguments, qualities="0.5 0.5"):
+        """conformance/audio/run.py, its decoder a stand-in that writes one
+        silent sample of each file, and finds the Opus vectors' `qualities`."""
+        def answer(line):
+            kind, *words = line.split("\t")
+            if kind == "opus":
+                return f"ok 40 0 {qualities if 'testvector02' in words[1] else '0.0 -3.5'}"
+            pathlib.Path(words[1]).write_bytes(bytes(2))
+            return "ok 44100 1 1"
+
+        with mock.patch.object(tempfile, "tempdir", str(directory)):
+            return self.run_script("audio/run.py", *arguments, answer=answer)
+
+    def test_an_audio_suite_that_is_not_there_takes_no_other_with_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = pathlib.Path(directory, "mp3 dir")
+            data.mkdir()
+            (data / "a.mp3").write_bytes(self.FRAME)
+            (data / "a.pcm").write_bytes(bytes(2))
+            nowhere = data / "nowhere"
+            code, said = self.audio(directory, nowhere, "--opus", nowhere, "--vorbis", nowhere, nowhere, "--mp3", data)
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, r"mp3 +1 passed +0 failed +0 skipped")
+            for part in ("flac", "opus", "vorbis"):
+                self.assertRegex(said, rf"{part} +0 passed +0 failed +1 skipped  \(1 no .*nowhere")
+            self.assertEqual([path.name for path in pathlib.Path(directory).iterdir()], ["mp3 dir"], "a run leaves nothing")
+            for part in (["--opus", nowhere], ["--mp3", nowhere], ["--vorbis", nowhere, nowhere], [nowhere]):
+                self.assertEqual(self.audio(directory, *part)[0], 1)
+
+    def test_a_layer_3_stream_is_found_behind_a_large_tag_and_another_file_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, size = pathlib.Path(directory, "mp3"), 128 << 10
+            data.mkdir()
+            tag = b"ID3\3\0\0" + bytes(size >> 7 * (3 - i) & 0x7F for i in range(4)) + bytes(size)
+            for name, holds in (("cover.mp3", tag + self.FRAME), ("cover.pcm", bytes(2)), ("cut.mp3", tag[:1000]), ("other.bin", b"RIFF")):
+                (data / name).write_bytes(holds)
+            code, said = self.audio(directory, "--mp3", data)
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, r"mp3 +1 passed +0 failed +2 skipped  \(2 taken for no Layer III stream")
+            (data / "cover.mp3").unlink()
+            self.assertEqual(self.audio(directory, "--mp3", data)[0], 1)
+
+    def test_an_opus_vector_passes_by_a_quality_of_0_or_more(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for vector in ("testvector01.bit", "testvector02.bit"):
+                pathlib.Path(directory, vector).write_bytes(b"")
+            for qualities, code in (("0.0 -7", 0), ("-0.09 -0.09", 1), ("nan nan", 1), ("length-5-not-4 1.5", 0), ("length-5-not-4 length-5-not-4", 1)):
+                with self.subTest(qualities):
+                    ended, said = self.audio(directory, "--opus", directory, qualities=qualities)
+                    self.assertEqual(ended, code, said)
+                    self.assertRegex(said, rf"opus +{4 - 2 * code} passed +{2 * code} failed")
+                    if code:
+                        self.assertIn(f"FAIL opus: testvector02 stereo: ok 40 0 {qualities} ", said)
+
+    def test_crypto_and_ciphers_share_one_directory(self):
+        """#6104: each ended at the first file of the other's."""
+        with tempfile.TemporaryDirectory() as directory:
+            data = pathlib.Path(directory)
+            sha = "[L = 32]\n\nLen = 8\nMsg = d3\nMD = 28\n\n"
+            gcm = f"[Keylen = 128]\n\nCount = 0\nKey = {'0' * 32}\nIV = {'0' * 24}\nCT = \nAAD = \nTag = {'1' * 32}\nPT = \n\n"
+            tests = {"SHA2-256-1.0": {"testType": "AFT", "tests": [{"tcId": 1, "len": 8, "msg": "D3", "md": "28"}]},
+                     "ACVP-AES-ECB-1.0": {"testType": "AFT", "direction": "encrypt", "tests": [{"tcId": 1, "key": "00", "pt": "11", "ct": "22"}]}}
+            files = {"cavp/shabytetestvectors/SHA256ShortMsg.rsp": sha, "cavp/gcmtestvectors/gcmDecrypt128.rsp": gcm, "cavp/HMAC.rsp": "",
+                     "cavp/KAT_AES/CBCGFSbox128.rsp": "", "cavp/KAT_AES/CFB1MCT128.rsp": "", "cavp/ccmtestvectors/DVPT128.rsp": "", "cavp/SHAKE128VariableOut.rsp": "",
+                     **{f"acvp/{name}.json": json.dumps({"testGroups": [group]}) for name, group in tests.items()}}
+            for name, holds in files.items():
+                (data / name).parent.mkdir(parents=True, exist_ok=True)
+                (data / name).write_text(holds, encoding="utf-8")
+            answers = {"hash": "28", "open": "-", "mode": "22"}
+            for script, parts in (("crypto/run.py", ("CAVP SHA256ShortMsg", "ACVP SHA2-256-1.0")), ("ciphers/run.py", ("CAVP gcmDecrypt128", "ACVP AES-ECB"))):
+                with self.subTest(script):
+                    code, said = self.run_script(script, data, answer=lambda line: answers[line.split(" ")[0]])
+                    self.assertEqual(code, 0, said)
+                    for part in parts:
+                        self.assertRegex(said, rf"(?m)^{part} +1 passed +0 failed +0 skipped$")
+                    self.assertNotIn("no script knows", said)
+            (data / "cavp" / "Other.rsp").write_text(sha, encoding="utf-8")
+            (data / "acvp" / "ACVP-TDES-ECB-1.0.json").write_text(json.dumps({"testGroups": [{}]}), encoding="utf-8")
+            for script in ("crypto/run.py", "ciphers/run.py"):
+                _, said = self.run_script(script, data, answer=lambda line: answers[line.split(" ")[0]])
+                self.assertRegex(said, r"(?m)^CAVP: .*Other\.rsp is no file of these suites, by its name$")
+                self.assertRegex(said, r"(?m)^ACVP: .*ACVP-TDES-ECB-1\.0\.json is no file")
+
+    def test_a_path_with_a_space_is_one_word_of_a_request(self):
+        asked = []
+
+        def answer(line):
+            asked.append(line)
+            return "0 0 0 1"
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = pathlib.Path(directory).resolve() / "my data"
+            (data / "case").mkdir(parents=True)
+            (data / "xmlconf.xml").write_text('<!ENTITY a SYSTEM "a.xml"><TESTSUITE>&a;</TESTSUITE>', encoding="utf-8")
+            (data / "a.xml").write_text('<TEST TYPE="valid" ID="a" URI="a.xml">a</TEST>', encoding="utf-8")
+            for name, holds in (("in.yaml", ""), ("===", "a case"), ("test.event", ""), ("error", "")):
+                (data / "case" / name).write_text(holds, encoding="utf-8")
+            (data / "a_b.mtx").write_text("", encoding="utf-8")
+            with mock.patch.dict(sys.modules, {"matrices": types.SimpleNamespace(MATRICES={"a/b": ("", "a kind", ["lu"])})}):
+                for script, wanted in (("xml/run.py", f"ns\t{data / 'a.xml'}"), ("yaml/run.py", f"events\t{data / 'case' / 'in.yaml'}"),
+                                       ("sparse/run.py", f"lu\t{data / 'a_b.mtx'}")):
+                    asked.clear()
+                    self.run_script(script, data, answer=answer)
+                    self.assertEqual(asked, [wanted])
 
     def test_a_suite_the_script_has_not_is_an_error(self):
         code, said = self.run_script("pqc/run.py", "--only", "mlkme", "nowhere")

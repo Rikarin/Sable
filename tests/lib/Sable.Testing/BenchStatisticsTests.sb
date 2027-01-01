@@ -4,6 +4,7 @@ module BenchStatisticsTests
 // rather than measured: the reference values are SciPy's, R's and the
 // exact fractions.
 
+import Sable.IO
 import Sable.Math
 import Sable.Testing
 
@@ -150,7 +151,7 @@ fn aSmallOrUncertainDifferenceIsWithinNoise() {
 @test
 fn tooFewSamplesAreNoVerdict() {
     assertEqual(BenchComparison([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).verdict, .TooFewSamples)
-    assertEqual(BenchComparison([0.0], [1.0]).description(of: "x"), "+0.00% vs x (too few samples, p = 1.0000)")
+    assertEqual(BenchComparison([0.0], [1.0]).description(of: "x"), "from 0 ns to 1.00 ns vs x (too few samples, p = 1.0000)")
     assertEqual(BenchComparison([], []).verdict, .TooFewSamples)
     assertEqual(BenchComparison(spread(100.0, 1.0, 6), spread(200.0, 1.0, 6)).verdict, .TooFewSamples)
     assertEqual(BenchComparison(spread(100.0, 1.0, 7), spread(200.0, 1.0, 7)).verdict, .Regressed)
@@ -349,7 +350,7 @@ fn results() -> BenchResult[] {
     let statistics = BenchStatistics(m.nanoseconds(processor: false))
     return [
         BenchResult { job: "", location: "m.sb:3", measurement: m, statistics: statistics, comparison: none },
-        BenchResult { job: "", location: "m.sb:9", measurement: measurement("M.g"), statistics: statistics, comparison: BenchComparison([50.0, 51.0], [60.0, 61.0]) },
+        BenchResult { job: "", location: "m.sb:9", measurement: measurement("M.g(\"a|b `c`\")"), statistics: statistics, comparison: BenchComparison([50.0, 51.0], [60.0, 61.0]) },
     ]
 }
 
@@ -360,8 +361,8 @@ fn theReports() {
     assertSnapshot(benchJson(results(), processor: false), named: "json")
     let text = formatBaseline(results())
     assertSnapshot(text, named: "baseline")
-    let back = parseBaseline(text + "nothing\n")
-    assertEqual(back.map { $0.name }, ["M.f(1, 2)", "M.g"])
+    let back = try! parseBaseline(text + "\n# a comment\n")
+    assertEqual(back.map { $0.name }, ["M.f(1, 2)", "M.g(\"a|b `c`\")"])
     assertEqual(back[0].nanoseconds(processor: false), [50.0, 51.0])
     assertEqual(back[0].nanoseconds(processor: true), [100.0, 101.0])
 }
@@ -490,6 +491,9 @@ fn theLinesOfTheReport() {
     expect(benchCsv([one]).contains("\n\"a\"\"b,c\",O3,"))
     expect(benchMarkdown([one]).contains("| `a\"b,c` | O3 | 50.5 ns |"))
     expect(benchMarkdown([one]).contains("| REGRESSED |"))
+    var piped = one
+    piped.job = "a|b"
+    expect(benchMarkdown([piped]).contains("| `a\"b,c` | a\\|b | 50.5 ns |"))
     expect(benchJson([one], processor: true).contains("\"metric\": \"processor\""))
 }
 
@@ -548,4 +552,61 @@ fn interruptedRunsOfTheEmptyBodyTakeNothingMoreOff(_ interrupted: Int) {
     assertEqual(schedule.overheads.count, 5)
     assertEqual(schedule.overhead(processor: false), 0.5)
     assertEqual(schedule.nanoseconds(processor: false)[0], 1.5)
+}
+
+// #5985: what is no baseline is not one of no benchmarks, against which every
+// one would be new.
+@test(arguments: [
+    ("", "it does not begin with '# sable bench baseline 2:'"),
+    ("M.f\t1.000 1.000\n", "it does not begin with '# sable bench baseline 2:'"),
+    ("# sable bench baseline 1: name\nM.f\t1.000 1.000\n", "it is of another format: save it again"),
+    ("# sable bench baseline 2: name\n", "it has no benchmark in it"),
+    ("# sable bench baseline 2: name\nM.f\t1.000 1.000\nM.g\t1.000\n", "line 3 is no benchmark's samples"),
+    ("# sable bench baseline 2: name\nM.f\t1.000 one\n", "line 2 is no benchmark's samples"),
+    ("# sable bench baseline 2: name\nM.f\n", "line 2 is no benchmark's samples"),
+])
+fn aTextThatIsNoBaselineSaysWhy(_ text: String, _ why: String) {
+    let error = require(expectThrows(BenchBaselineError.self) { _ = try parseBaseline(text) })
+    expect(error.message == why)
+}
+
+// #5986: a body no slower than the empty loop has a median of 0 ns, and what
+// takes a millisecond after is no "+0.00%".
+@test
+fn whatTookNothingAndTakesATimeHasRegressed() throws {
+    let nothing = F64[](repeating: 0.0, count: 20)
+    let slower = BenchComparison(nothing, F64[](repeating: 1e6, count: 20))
+    assertEqual(slower.verdict, .Regressed)
+    assertEqual(slower.description(of: "x"), "from 0 ns to 1.00 ms vs x (REGRESSED, p = 0.0000)")
+    assertEqual(BenchComparison(F64[](repeating: 1e6, count: 20), nothing).verdict, .Improved)
+    assertEqual(BenchComparison(nothing, nothing).description(of: "x"), "+0.00% vs x (within noise, p = 1.0000)")
+
+    var result = timed("S.sums", 1e6)
+    result.comparison = slower
+    expect(benchMarkdown([result]).contains("| from 0 ns to 1.00 ms | 0.0000 | REGRESSED |"))
+    expect(benchCsv([result]).hasSuffix(",,,,0.000000,REGRESSED\n"))
+    let json = benchJson([result], processor: false)
+    expect(json.contains("\"ratio\": null, "))
+    expect(!json.contains("inf"))
+}
+
+// #5980: the pilot says what an iteration takes, where there is no warm-up.
+@test(arguments: [(2.0, "ooooo", 1.5), (2000.0, "", 2000.0)])
+fn theLoopIsTakenOutWithNoWarmUpToo(_ cost: F64, _ overheads: String, _ measured: F64) {
+    var settings = BenchSettings()
+    settings.warmUpNanoseconds = 0
+    let (schedule, phases) = run(settings) { phase, count in F64(count) * (phase == .Overhead ? 0.5 : cost) }
+    assertEqual(phases.trimmingPrefix("p".repeated(phases.filter { $0 == 'p' }.count)), overheads + "m".repeated(15) + "a")
+    assertEqual(schedule.nanoseconds(processor: false)[0], measured)
+}
+
+// #5983: the same file for what saves a baseline and what reads it.
+@test(arguments: [
+    ("main", .Posix, "b/main.txt"), ("main.txt", .Posix, "main.txt"), ("a/b", .Posix, "b/a/b.txt"), ("a\\b", .Windows, "b/a\\b.txt"),
+    ("v1.2", .Posix, "b/v1.2.txt"), ("C:\\kept\\main", .Windows, "C:\\kept\\main"), ("\\kept\\main", .Windows, "\\kept\\main"),
+    ("kept\\main.txt", .Windows, "kept\\main.txt"), ("/kept/main", .Posix, "/kept/main"), ("./main", .Posix, "./main"),
+    ("../main", .Posix, "../main"), ("a/../../main", .Posix, "a/../../main"),
+] as (String, PathStyle, String)[])
+fn aBaselineIsKeptUnderItsName(_ name: String, _ style: PathStyle, _ path: String) {
+    expect(baselinePath(name, in: "b", style: style) == path)
 }

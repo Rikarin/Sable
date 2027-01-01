@@ -1,0 +1,111 @@
+module AudioResamplerTests
+
+// AudioResampler (Sable.Audio): a stream resampled in pieces, held to the
+// same whole at once.
+
+import Sable.Audio
+import Sable.Math
+import Sable.Testing
+
+// Something that never repeats, each channel its own.
+fn noise(_ frames: Int, channels: Int, rate: Int) -> AudioBuffer {
+    var samples: F32[] = []
+    var state: U32 = 1
+    for _ in 0..<frames * channels {
+        state = state &* 1664525 &+ 1013904223
+        samples.append(F32(state >> 16) / 32768 - 1)
+    }
+
+    return AudioBuffer(samples: samples, channels: channels, sampleRate: rate)
+}
+
+// The buffer through the resampler, in pieces of these many frames, over and
+// over.
+fn pieces(_ sound: AudioBuffer, _ resampler: inout AudioResampler, _ lengths: Int[]) -> F32[] {
+    var target: F32[] = []
+    var from = 0
+    var turn = 0
+    while from < sound.frameCount {
+        let to = (from + lengths[turn % lengths.count]).min(other: sound.frameCount)
+        target.append(contentsOf: resampler.process(sound.samples[from * sound.channels..<to * sound.channels]))
+        from = to
+        turn += 1
+    }
+
+    target.append(contentsOf: resampler.finish())
+    return target
+}
+
+// The last two have more places between frames than weights are kept for.
+@test(arguments: [(48000, 16000), (16000, 48000), (48000, 44100), (44100, 48000), (8000, 22050), (8000, 8000), (44100, 44101), (96000, 11027)])
+fn piecesOfAnyLengthAreTheWholeAtOnce(_ rates: (Int, Int)) {
+    let (from, to) = rates
+    for channels in 1...2 {
+        let sound = noise(1500, channels: channels, rate: from)
+        for quality in [2, 16] {
+            let whole = sound.resampled(to: to, quality: quality).samples
+            var resampler = AudioResampler(from: from, to: to, channels: channels, quality: quality)
+            expect(whole.count == Int((1500 * F64(to) / F64(from)).rounded()) * channels)
+            for lengths in [[1], [7, 0, 311, 2], [480], [1500]] {
+                // One resampler, that starts anew after each stream.
+                let same = pieces(sound, &resampler, lengths) == whole
+                expect(same, "\(channels) channels at quality \(quality) in pieces of \(lengths)")
+            }
+        }
+    }
+}
+
+@test
+fn inputLongerThanABlockIsNotSeamed() {
+    // `resampled` goes block by block itself.
+    let sound = noise(10000, channels: 1, rate: 48000)
+    var resampler = AudioResampler(from: 48000, to: 44100, channels: 1)
+    var once = resampler.process(sound.samples)
+    once.append(contentsOf: resampler.finish())
+    let same = once == sound.resampled(to: 44100).samples
+    expect(same)
+}
+
+@test
+fn aSampleIsGivenAsSoonAsItsInputIsThere() {
+    var up = AudioResampler(from: 8000, to: 16000, channels: 1, quality: 4)
+    let ones = F32[](repeating: 1, count: 4)
+    // The first reaches 4 frames past its own.
+    expect(up.process(ones).isEmpty)
+    assertEqual(up.process(ones[0..<1]).count, 2)
+    assertEqual(up.process(ones[0..<1]).count, 2)
+    assertEqual(up.finish().count, 8)
+
+    // Nothing in, nothing out, and a stream shorter than the filter.
+    expect(up.process([]).isEmpty && up.finish().isEmpty)
+    expect(up.process(ones[0..<1]).isEmpty && up.finish().count == 2)
+}
+
+@test
+fn blocksOfAToneAreTheTone() {
+    // The issue's: ten blocks of 10 ms, against the tone at the other rate.
+    let tone = AudioBuffer.tone(frequency: 440, seconds: 0.1, sampleRate: 48000)
+    let direct = AudioBuffer.tone(frequency: 440, seconds: 0.1, sampleRate: 16000)
+    var resampler = AudioResampler(from: 48000, to: 16000, channels: 1)
+    let got = pieces(tone, &resampler, [480])
+    assertEqual(got.count, 1600)
+    for i in 32..<1568 {
+        expect((got[i] - direct.samples[i]).abs() < 0.002, "sample \(i)")
+    }
+}
+
+@test(traps: "AudioResampler.process: 3 samples are not frames of 2")
+fn aPieceNotInWholeFramesTraps() {
+    var resampler = AudioResampler(from: 48000, to: 16000, channels: 2)
+    _ = resampler.process([1, 2, 3])
+}
+
+@test(traps: "AudioResampler: a rate of 0")
+fn aRateOfNothingTraps() {
+    _ = AudioResampler(from: 48000, to: 0, channels: 2)
+}
+
+@test(traps: "AudioResampler: a quality of 1")
+fn aQualityOfOneTraps() {
+    _ = AudioResampler(from: 48000, to: 16000, channels: 2, quality: 1)
+}

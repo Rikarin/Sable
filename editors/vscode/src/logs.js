@@ -65,8 +65,9 @@ async function report(context) {
   const settings = vscode.workspace.getConfiguration("sable");
   /** @type {Record<string, unknown>} */
   const shown = {};
-  for (const name of ["path", "server.enable", "inlayHints", "lints.enable", "diagnostics.workspace", "codeLens.enable", "trace.server"]) {
-    shown[`sable.${name}`] = settings.get(name) ?? null;
+  // Every setting there is, as the manifest declares them.
+  for (const name of Object.keys(context.extension?.packageJSON?.contributes?.configuration?.properties ?? {})) {
+    shown[name] = settings.get(name.replace(/^sable\./, "")) ?? null;
   }
 
   const sections = [

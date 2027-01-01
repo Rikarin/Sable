@@ -587,7 +587,9 @@ static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *addre
 // in 'bytes', how many went; received: into slots of 'slot' bytes each, how
 // many came, each one's count, source, truncation, codepoint and segment
 // size as socket_receive gives them ('ecn' and 'segment' of the first say,
-// as there, whether to ask). IO_WOULD_BLOCK or IO_FAILED if none.
+// as there, whether to ask). IO_WOULD_BLOCK or IO_FAILED if none; 'failed'
+// is set, and net_last_failure says how, where a failure the socket will not
+// report again ended it after some had come.
 enum { NET_MANY_MOST = 64 };
 typedef struct {
     int64_t count;
@@ -597,9 +599,9 @@ typedef struct {
     int64_t segment;
 } NetReceived;
 static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn);
-static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received);
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received, bool *failed);
 static int64_t socket_send_each(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn);
-static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received);
+static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received, bool *failed);
 
 enum {
     NET_OPTION_NO_DELAY = 1,
@@ -1234,8 +1236,8 @@ static PlatformPipe process_end(int64_t id);
 // may not be, 3 the signal is not this system's.
 static int process_signal_id(int64_t id, int signal);
 
-// Bytes read (0 at the end) or written; or IO_WOULD_BLOCK, IO_FAILED. A
-// write to a pipe no one reads fails, and raises no signal. A write that
+// Bytes read (0 at the end) or written; or IO_WOULD_BLOCK; or IO_FAILED,
+// net_last_failure saying why. A write to a pipe no one reads fails, and raises no signal. A write that
 // would block is tried again with the same bytes.
 static int64_t pipe_read(PlatformPipe pipe, void *bytes, int64_t size);
 static int64_t pipe_write(PlatformPipe pipe, const void *bytes, int64_t size);

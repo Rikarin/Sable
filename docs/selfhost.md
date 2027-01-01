@@ -2881,6 +2881,23 @@ of `Main`, as the tests are, it could name what they declare, so the program
 without them was checked by itself. With it, a check from nothing costs 133 s
 of processor (50 s), and one after the edit above 14.2 s (12.4 s).
 
+It was checked by itself all the same once the tests had a function called as
+one of the library's is (`type`), or as a type parameter or a local of the
+compiler's (`item`, `count`). What such a word is in a file of the binary is
+asked now. With that, with the text of each file hashed on several threads and
+what it embeds read once, and with the memory of the last package left to the
+end of the process, on Windows with `-j 4`, the machine shared, the lowest of
+three edits and more each:
+
+| `compiler/`, the edit above | wall | processor | peak MB | bodies checked |
+|---|---:|---:|---:|---:|
+| the first after a check from nothing, before | 36.0 s | 68.9 s | 3,149 | 20,076 |
+| after | 5.6 s | 7.8 s | 1,367 | 132 |
+| the ones after it, before | 13.6 s | 15.3 s | 1,651 | 264 |
+| after | 5.1 s | 7.4 s | 1,367 | 132 |
+| a function more, before | 13.9 s | 15.6 s | 1,737 | 264 |
+| after | 9.0 s | 12.7 s | 2,058 | 132 |
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

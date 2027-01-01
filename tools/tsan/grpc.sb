@@ -1,0 +1,137 @@
+module GrpcStress
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Time
+import Sable.Web.Server
+
+// Calls of gRPC canceled, over HTTP/2 and as gRPC-Web, for ThreadSanitizer
+// (tools/tsan/run.sh): as a task of the connection's sends the call's
+// requests, and as another task reads its responses (#6767). What a
+// cancellation lets go of, no other task may be at.
+
+alias Call = GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckResponse>
+
+let method: String = "/grpc.health.v1.Health/Watch"
+
+/// Reads the request until it ends or fails, and says when it has begun and
+/// that it is over.
+@immutable
+final class Listening: HttpServerHandler {
+    let came: Channel<Bool> = Channel()
+    let ended: Channel<Bool> = Channel()
+
+    async fn handle(_ request: HttpServerRequest) throws -> HttpResponse {
+        request.minBodyDataRate = none
+        do {
+            var first = true
+            while !(try await request.body.read(upTo: 4096)).isEmpty {
+                if first {
+                    came.trySend(true)
+                    first = false
+                }
+            }
+        } catch {
+            ended.trySend(false)
+            throw error
+        }
+
+        ended.trySend(true)
+        return HttpResponse(.ok)
+    }
+}
+
+/// Messages without end.
+final class Endless: AsyncReader {
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        await Task.yield()
+        return GrpcFrame.encode(GrpcHealthCheckResponse(status: .Serving).serializedBytes())
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await read(upTo: bytes.count)
+        bytes[0..<got.count] = got[0..<got.count]
+        return got.count
+    }
+}
+
+@immutable
+final class Streaming: HttpServerHandler {
+    async fn handle(_ request: HttpServerRequest) throws -> HttpResponse {
+        return HttpResponse(.ok, body: HttpBody(stream: Endless(), contentType: request.headers["content-type"]))
+    }
+}
+
+/// The calls the closure makes to a server of the app.
+fn withChannel(_ app: any HttpServerHandler, _ web: Bool, _ use: async (GrpcChannel) throws -> ()) async throws {
+    var serverOptions = HttpServerOptions()
+    serverOptions.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: serverOptions, app: app, clock: MonotonicClock())
+    try await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let serving = Task.spawn { try! await server.run(cancellation: token) }
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    options.web = web ? .Binary : none
+    let channel = try GrpcChannel("http://127.0.0.1:\(server.ports[0])", options: options)
+    try await use(channel)
+    channel.close()
+    source.cancel()
+    await serving.value
+}
+
+@main
+fn main() async throws {
+    var wrong = 0
+    for round in 0..<60 {
+        let web = round % 3 == 2
+        let listening = Listening()
+        try await withChannel(listening, web) { channel in
+            for _ in 0..<60 {
+                let call = try await Call.start(channel, method)
+                try await call.send(GrpcHealthCheckRequest(service: "demo"))
+                _ = await listening.came.receive()
+                call.cancel()
+                if await listening.ended.receive() != false {
+                    wrong += 1
+                }
+            }
+        }
+    }
+
+    for round in 0..<6 {
+        try await withChannel(Streaming(), round % 3 == 2) { channel in
+            for i in 0..<30 {
+                let call = try await Call.serverStreaming(channel, method, GrpcHealthCheckRequest(service: "demo"))
+                let begun = Oneshot<Bool>()
+                let reading = Task.spawn {
+                    do {
+                        while try await call.receive() != none {
+                            begun.send(true)
+                        }
+
+                        return false
+                    } catch {
+                        return true
+                    }
+                }
+
+                _ = await begun.receive()
+                for _ in 0..<i % 7 {
+                    await Task.yield()
+                }
+
+                call.cancel()
+                if !(await reading.value) || call.status!.code != .canceled {
+                    wrong += 1
+                }
+            }
+        }
+    }
+
+    print(wrong == 0)
+}

@@ -138,7 +138,8 @@ source has vectors for BLAKE2b, BLAKE3, Argon2id, scrypt or MD5.
 
 ## ciphers: NIST's CAVP and ACVP, and Wycheproof
 
-As for crypto, and in the same directories or others. Of CAVP, unzipped each
+As for crypto, and in the same directories or others: each script takes the
+files that are its own by their names, and says which are neither's. Of CAVP, unzipped each
 in a directory of its own: `mac/gcmtestvectors.zip` (SHA-256 `f9fc479e…26a023`),
 `mac/ccmtestvectors.zip` (`0e3c9676…aa673aa`), `mac/kwtestvectors.zip`
 (`04a4a82e…80dfdf3`), `aes/KAT_AES.zip` (`a203b16c…098eb60`),
@@ -259,7 +260,10 @@ of https://github.com/google/brotli v1.0.9, file by file, as its archives leave
 it out: MIT. `data/compression/xz/tests/files/`, that directory of
 https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.gz
 (SHA-256 `507825b5…795543`): its good, bad and unsupported xz, .lzma and lzip
-files; 0BSD. `data/compression/bzip2/`, `sample1.bz2` to `sample3.ref` of
+files; 0BSD. Neither zstd's frames nor xz's files have what they hold beside
+them: the `zstd`, `xz` and `lzip` commands say it, and a good file that is
+read where its command is not there, or that the command refuses, is counted as
+skipped, its bytes not compared. `data/compression/bzip2/`, `sample1.bz2` to `sample3.ref` of
 https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz (SHA-256
 `ab5a0317…4a2269`); bzip2's license. `data/compression/snappy/`,
 `Isaac.Newton-Opticks.txt` and its `.rawsnappy` from
@@ -1069,5 +1073,7 @@ levels, an error and a trace. Datalust's clef-tool
 Datalust.ClefTool`) reads the file and writes each event's level and message
 as Serilog renders it from `@mt`; Seq (https://datalust.co/seq, its Docker
 image `datalust/seq`, whose terms are accepted to run it) is sent the events
-by `SeqSink` and asked for them back. Each must be of its level and message.
+by `SeqSink` and asked for them back, each with a property `Run` of that run's
+own, so that a Seq used before may be used again. Each must be of its level and
+message, and there must be no other.
 `.github/workflows/telemetry.yml` runs both nightly.

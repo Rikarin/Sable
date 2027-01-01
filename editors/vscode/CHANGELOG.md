@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- In a folder that is not trusted Sable files are highlighted and the snippets work; `sable` is not run
+  there until the folder is trusted.
+- The Test Explorer follows the disk: a package or a test file made, changed, moved or deleted outside the
+  editor, and a folder opened or closed.
+- `/** */` and `//!` are colored as the documentation they are, a line of `////` as a comment, and the code
+  in a ` ```sable ` example of a doc comment as code.
+- A hexadecimal float, `0x1.8p3`, is colored as one number, and `??=`, `&+=`, `&-=` and `&*=` as one operator.
+- `#file`, `#line`, `#column`, `#function`, `#module`, `#expression`, `#available` and `#embed` are colored, and
+  so is a comment after `#if` and `#elseif`.
+- Names with letters outside ASCII, `let größe`, are colored whole.
+- The `\` that joins two lines of a multi-line string is an escape, no longer marked as an error.
+- A `"""` in the middle of a line of a multi-line string is text, and `#"""#` a raw string of one quote.
+- An unfinished `"\(` or `#"` no longer colors what is below it: a hole, a parenthesis in one and a one-line
+  raw string end at the end of their line, as in the compiler.
+- **Move the declaration** offers the workspace's sources alone: no manifest, and nothing under `vendor/` or
+  `node_modules/`.
+- **New Package…** takes a name with an organization, `org/name`.
+- **Collect Logs** writes every `sable.*` setting there is.
+- A long trace in the **Sable** output no longer holds up the other extensions: what Collect Logs keeps is cut
+  once every 4 MB, not at each line.
+- `buildArgs` of a debug configuration goes to the build of a `.sb` file too.
+- **Explain** opens a code's page as a document that is only read: nothing asks to be saved, and a code has one page.
+- **Run** and **Debug** are over the function the program starts in: one marked `@main` on the same line too,
+  and never a method called `main` or one in a comment or a string.
+- The target in the `{}` menu says **no target** while no language server runs, instead of turning forever,
+  and never shows the target of the file left for the one now active.
+- With `sable.lints.enable` off, the lints a `check`, `build`, `test` or `bench` task reports are listed in
+  Problems.
+- The terminal of a `build`, `check`, `test` or `bench` task shows letters outside ASCII whole.
+- A task's run replaces in Problems what that task listed, and no other: a `sable test` that ends well
+  leaves the errors of the `sable build` before it.
+- Debugging a test leaves nothing in the temporary directory: its harness is removed when the last
+  session has ended.
+- The `$sable-test` problem matcher finds a failed test whose argument has a space in it, `each("a b")`.
+- `;` ends a word: a double click on `total` in `var total;` selects the name alone.
 - **Choose What the Package Is Analyzed For…** offers every system `#if os(...)` knows, iOS, Android
   and a browser too, each with its own architectures, and this machine, the default, again.
 - A keyword used as a name is not highlighted as a keyword: a label (`in:`, `for:`), a member

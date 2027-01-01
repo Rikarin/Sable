@@ -222,6 +222,10 @@ static bool pipe_broken(DWORD code) {
     return code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF || code == ERROR_PIPE_NOT_CONNECTED || code == ERROR_NO_DATA;
 }
 
+// Why a read or a write of a pipe failed, kept for the caller to be told
+// (platform_ipc_win32.c has the kinds).
+static int ipc_fail_with(DWORD code);
+
 // Under the pipe's lock: what is read next is in 'bytes', from 'used' on: 1,
 // or 0 at the end of what the other end sends, IO_WOULD_BLOCK or IO_FAILED.
 // A write of nothing is passed over, or (empty) is 1 with nothing there.
@@ -234,9 +238,9 @@ static int pipe_fill(WinPipe *pipe, bool empty) {
         if (!pipe->pending) {
             pipe_operation(pipe);
             // A message longer than the buffer is read in parts (a named pipe's in message mode).
-            if (!ReadFile(pipe->handle, pipe->bytes, WIN_PIPE_BUFFER, NULL, &pipe->operation) && GetLastError() != ERROR_IO_PENDING
-                && GetLastError() != ERROR_MORE_DATA) {
-                return pipe_broken(GetLastError()) ? 0 : IO_FAILED;
+            DWORD code = ReadFile(pipe->handle, pipe->bytes, WIN_PIPE_BUFFER, NULL, &pipe->operation) ? ERROR_SUCCESS : GetLastError();
+            if (code != ERROR_SUCCESS && code != ERROR_IO_PENDING && code != ERROR_MORE_DATA) {
+                return pipe_broken(code) ? 0 : ipc_fail_with(code);
             }
 
             pipe->pending = true;
@@ -250,7 +254,7 @@ static int pipe_fill(WinPipe *pipe, bool empty) {
 
         pipe->pending = false;
         if (code != ERROR_SUCCESS && code != ERROR_MORE_DATA) {
-            return pipe_broken(code) ? 0 : IO_FAILED;
+            return pipe_broken(code) ? 0 : ipc_fail_with(code);
         }
 
         // None is a write of nothing by the child, not its end: again.
@@ -262,7 +266,7 @@ static int pipe_fill(WinPipe *pipe, bool empty) {
         }
     }
 
-    return IO_FAILED;
+    return socket_fail_as(NET_ERROR_CLOSED);
 }
 
 static int64_t pipe_read(PlatformPipe from, void *bytes, int64_t size) {
@@ -293,8 +297,8 @@ static void pipe_large_free(WinPipe *pipe) {
 // A message is written whole, whatever its size, which the caller bounds.
 static int64_t pipe_write(PlatformPipe to, const void *bytes, int64_t size) {
     WinPipe *pipe = (WinPipe *)to;
-    int64_t result = IO_FAILED;
     AcquireSRWLockExclusive(&pipe->lock);
+    int64_t result = pipe->handle == NULL ? socket_fail_as(NET_ERROR_CLOSED) : IO_FAILED;
     while (pipe->handle != NULL) {
         if (!pipe->pending) {
             pipe_operation(pipe);
@@ -311,6 +315,7 @@ static int64_t pipe_write(PlatformPipe to, const void *bytes, int64_t size) {
             char *from = pipe->large != NULL ? pipe->large : pipe->bytes;
             memcpy(from, bytes, pipe->length);
             if (!WriteFile(pipe->handle, from, pipe->length, NULL, &pipe->operation) && GetLastError() != ERROR_IO_PENDING) {
+                result = ipc_fail_with(GetLastError());
                 pipe_large_free(pipe);
                 break;
             }
@@ -323,6 +328,7 @@ static int64_t pipe_write(PlatformPipe to, const void *bytes, int64_t size) {
             if (GetLastError() == ERROR_IO_INCOMPLETE) {
                 result = IO_WOULD_BLOCK;
             } else {
+                result = ipc_fail_with(GetLastError());
                 pipe->pending = false;
                 pipe_large_free(pipe);
             }

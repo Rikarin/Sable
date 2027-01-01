@@ -39,7 +39,6 @@ const tasks = require("./tasks");
 
 /** The manifests whose directories hold a package or a workspace. */
 const ROOT_GLOB = "**/{package.sb,workspace.sb}";
-const EXCLUDE = "**/{target,vendor,node_modules,.git}/**";
 const MANIFEST_NAMES = ["package.sb", "workspace.sb"];
 
 /** @type {Node[]} */
@@ -119,7 +118,7 @@ function scheduleRefresh() {
  */
 function refresh() {
   const run = (refreshing ?? Promise.resolve()).then(async () => {
-    const manifests = await vscode.workspace.findFiles(ROOT_GLOB, EXCLUDE);
+    const manifests = await vscode.workspace.findFiles(ROOT_GLOB, sable.EXCLUDE_GLOB);
     const directories = [...new Set(manifests.map((m) => path.dirname(m.fsPath)))].sort(
       (a, b) => a.split(path.sep).length - b.split(path.sep).length || a.localeCompare(b),
     );

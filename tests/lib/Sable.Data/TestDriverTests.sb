@@ -1,0 +1,211 @@
+module TestDriverTests
+
+// What TestDriver (Sable.Data) scripts besides statements that answer the
+// same each time: every operation failed and held by its name, failures of
+// so many times, answers by the parameters, and what was connected with. Run
+// with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import DataSupport
+import Sable.Concurrency
+import Sable.Data
+import Sable.Testing
+import Sable.Transactions
+
+let refused = DataError(.Other, "refused")
+
+fn isRefused(_ work: async () throws -> Void) async -> Bool {
+    do {
+        try await work()
+        return false
+    } catch {
+        return (error as? DataError)?.message == "refused"
+    }
+}
+
+// Each savepoint's operation by its name, and all of a kind without one.
+@test(arguments: ["a", none])
+fn aSavepointsOperationsFail(name: String?) async throws {
+    let driver = TestDriver()
+    let suffix = name.map { " " + $0 } ?? ""
+    let connection = try await connect(driver)
+    let transaction = try await connection.begin()
+    try await transaction.savepoint("b")
+    driver.fail("SAVEPOINT" + suffix, refused, times: 1)
+    expect(await isRefused { try await transaction.savepoint("a") })
+    try await transaction.savepoint("a")
+    driver.fail("ROLLBACK TO" + suffix, refused, times: 1)
+    expect(await isRefused { try await transaction.rollback(toSavepoint: "a") })
+    try await transaction.rollback(toSavepoint: "a")
+    driver.fail("RELEASE" + suffix, refused, times: 1)
+    expect(await isRefused { try await transaction.release(savepoint: "a") })
+    try await transaction.release(savepoint: "a")
+    driver.fail("SAVEPOINT a", refused)
+    driver.fail("SAVEPOINT", DataError(.Other, "all"))
+    // Its own is before that of all.
+    expect(await isRefused { try await transaction.savepoint("a") })
+    expect(!(await isRefused { try await transaction.savepoint("c") }))
+    try await transaction.commit()
+    expect(driver.log == ["connect", "begin", "savepoint b", "savepoint a", "rollback to a", "release a", "commit"])
+}
+
+@test
+fn aPrepareFails() async throws {
+    let driver = TestDriver()
+    driver.fail("PREPARE SELEC 1", DataError(sqlState: .syntaxError, message: "refused"))
+    let connection = try await connect(driver)
+    expect(await isRefused { _ = try await connection.prepare("SELEC 1") })
+    let statement = try await connection.prepare("SELECT 1")
+    await statement.close()
+    expect(connection.isOpen && driver.log == ["connect", "prepare SELEC 1", "prepare SELECT 1", "unprepare SELECT 1"])
+}
+
+// Phase two is decided: a connection that fails it is broken.
+@test(arguments: ["COMMIT PREPARED", "ROLLBACK PREPARED"])
+fn phaseTwoOfACommitFails(step: String) async throws {
+    let one = TestDriver()
+    let two = TestDriver()
+    let first = try await connect(one)
+    let second = try await connect(two)
+    one.fail(step, refused)
+    if step == "ROLLBACK PREPARED" {
+        two.fail("PREPARE TRANSACTION", refused)
+    }
+
+    _ = try? await Transaction.scope {
+        try await first.execute("A")
+        try await second.execute("B")
+    }
+
+    expect(first.isBroken && !second.isBroken)
+    expect(one.log.last!.hasPrefix("prepare transaction"))
+}
+
+@test
+fn aPingFailsAndTheConnectionIsBroken() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    expect(await connection.ping())
+    driver.fail("PING", refused)
+    expect(!(await connection.ping()) && connection.isBroken)
+}
+
+// A connect waits, and goes on or is canceled.
+@test
+fn aConnectIsHeld() async throws {
+    let driver = TestDriver()
+    driver.hold("CONNECT")
+    let settings = try ConnectionString.parse("Host=db;Port=1")
+    let canceled = Task.spawn {
+        do {
+            _ = try await Connection.open(driver, settings)
+            return false
+        } catch {
+            return error is CancellationError
+        }
+    }
+
+    await driver.reached("CONNECT")
+    canceled.cancel()
+    expect(await canceled.value && driver.connectCount == 0 && driver.openCount == 0)
+    let opened = Task.spawn {
+        let connection = try! await Connection.open(driver, ConnectionString())
+        await connection.close()
+    }
+
+    await Task.settle()
+    expect(driver.connectCount == 0)
+    driver.release("CONNECT")
+    await opened.value
+    expect(driver.connectCount == 1 && driver.openCount == 0)
+    expect(driver.settings == [settings, ConnectionString()] && driver.log == ["connect", "connect", "close"])
+    driver.clearLog()
+    expect(driver.settings.isEmpty)
+}
+
+// A commit canceled half way is rolled back.
+@test
+fn aCommitIsHeldAndCanceled() async throws {
+    let driver = TestDriver()
+    driver.hold("COMMIT")
+    let work = Task.spawn {
+        let connection = try! await connect(driver)
+        let transaction = try! await connection.begin()
+        do {
+            try await transaction.commit()
+            return false
+        } catch {
+            return error is CancellationError && connection.isOpen && !transaction.isActive
+        }
+    }
+
+    await driver.reached("COMMIT")
+    work.cancel()
+    expect(await work.value)
+    expect(driver.log == ["connect", "begin", "cancel", "rollback"])
+}
+
+// What is asked of the database whatever its task does waits to its end.
+@test
+fn aCloseIsHeldThoughItsTaskIsCanceled() async throws {
+    let driver = TestDriver()
+    driver.hold("CLOSE")
+    let work = Task.spawn {
+        let connection = try! await connect(driver)
+        await connection.close()
+    }
+
+    await driver.reached("CLOSE")
+    work.cancel()
+    await Task.settle()
+    expect(driver.openCount == 1)
+    driver.release("CLOSE")
+    await work.value
+    expect(driver.openCount == 0 && driver.log == ["connect", "close"])
+}
+
+// The first call fails, and the one tried again works.
+@test
+fn aStatementFailsSoManyTimes() async throws {
+    let driver = TestDriver()
+    driver.on("Q", columns: ["n"], rows: [[.Int(1)]])
+    driver.fail("Q", refused, afterRows: 1, times: 2)
+    let connection = try await connect(driver)
+    for _ in 0..<2 {
+        expect(await isRefused { _ = try await connection.query(Int.self, "Q") })
+    }
+
+    expect(try await connection.query(Int.self, "Q") == [1])
+}
+
+@test
+fn aStatementAnswersByItsParametersEachTime() async throws {
+    let driver = TestDriver()
+    let calls = Atomic(0)
+    driver.on("Q", columns: ["n", "call"], affected: 3) { parameters in
+        let call = calls.add(1)
+        return parameters.map { [$0.value, .Int(call)] }
+    }
+
+    let connection = try await connect(driver)
+    let rows = try await connection.query("Q", [.Int(7), .Int(8)]).all()
+    expect(rows.map { $0.values } == [[.Int(7), .Int(0)], [.Int(8), .Int(0)]])
+    let prepared = try await connection.prepare("Q")
+    expect(try await prepared.query([.Int(9)]).all().map { $0.values } == [[.Int(9), .Int(1)]])
+    expect(try await prepared.execute([.Int(9)]) == 3)
+    // In place of it, the same rows each time.
+    driver.on("Q", columns: ["n"], rows: [[.Int(1)]])
+    expect(try await connection.query(Int.self, "Q") == [1] && calls.load() == 3)
+}
+
+@test(traps: "a row of 1 values for 2 columns")
+fn anAnswerOfOtherColumnsIsRefused() async throws {
+    let driver = TestDriver()
+    driver.on("Q", columns: ["a", "b"]) { _ in [[.Int(1)]] }
+    try await connect(driver).execute("Q")
+}
+
+@test(traps: "a failure of 0 times")
+fn aFailureOfNoTimesIsRefused() {
+    TestDriver().fail("Q", refused, times: 0)
+}

@@ -318,3 +318,55 @@ fn aStructsFieldsAreFoundWhereverTheirColumnsAre() throws {
         }
     }
 }
+
+@test
+fn anF32IsRoundedOnce() throws {
+    // Just past the middle of two F32s, which the nearest F64 is.
+    let past = 1152921573326323713
+    let digits = try Decimal.parse("1.00000017881393432617187499")
+    let row = Row([Column("i"), Column("d"), Column("f"), Column("wide")], [.Int(past), .Decimal(digits), .Float(0.1), .Float(1e39)])
+    let decoder = RowDecoder(row)
+    expect(try F32.decode(from: decoder.field("i")).bits == 1568669697 && F32(past).bits == 1568669697)
+    expect(try F32.decode(from: decoder.field("d")) == 1.0000001)
+    expect(try F32.decode(from: decoder.field("f")) == 0.1)
+    expectThrows(saying: "$.wide: 1e+39 is out of range") { _ = try F32.decode(from: decoder.field("wide")) }
+}
+
+// A column wider than Int comes as a decimal: read unsigned up to U64.max.
+@test
+fn aDecimalIsReadAsAnUnsignedIntegerUpToItsMost() throws {
+    let row = Row([Column("most"), Column("more"), Column("less"), Column("part")], [
+        .Decimal(try Decimal.parse("18446744073709551615")), .Decimal(try Decimal.parse("18446744073709551616")),
+        .Decimal(Decimal(-1)), .Decimal(Decimal(15, scale: 1))
+    ])
+    expect(try row.get(U64.self, "most") == U64.max)
+    for name in ["more", "less", "part"] {
+        let error = expectThrows(DataError.self) { _ = try row.get(U64.self, name) }
+        expect(error?.message == "$.\(name): expected an unsigned integer, found a decimal")
+    }
+}
+
+@derive(Serializable)
+struct Rest {
+    var createdAt: Int
+    var size: Int?
+
+    @serialize(flatten)
+    var extra: [String: Int]
+}
+
+// A flattened map has the columns that no field took, by whichever of its
+// names a field found its own.
+@test(arguments: ["created_at", "createdAt", "CREATEDAT", "Created_At"])
+fn aFlattenedMapHasNoColumnAFieldRead(name: String) throws {
+    let rest = try Row([Column(name), Column("SIZE"), Column("left_over")], [.Int(1), .Int(2), .Int(3)]).decode(Rest.self)
+    expect(rest.createdAt == 1 && rest.size == 2)
+    expect(rest.extra == ["left_over": 3])
+}
+
+// Of two columns of a name the last is read, and neither is left over.
+@test
+fn aFlattenedMapHasNeitherOfTwoColumnsOfAFieldsName() throws {
+    let rest = try Row([Column("created_at"), Column("created_at"), Column("n")], [.Text("x"), .Int(2), .Int(3)]).decode(Rest.self)
+    expect(rest.createdAt == 2 && rest.extra == ["n": 3])
+}

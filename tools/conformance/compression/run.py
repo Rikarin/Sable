@@ -7,7 +7,9 @@
 test data, unpacked (README.md says which). Every brotli stream of its tests is
 what its file has; zstd's golden frames are decompressed, or refused, as they
 should be, and its other golden files are compressed and compared; xz's test
-files, of xz, .lzma and lzip, are read as xz reads them, or refused; bzip2's
+files, of xz, .lzma and lzip, are read as xz and lzip read them, or refused
+(neither has the expected bytes beside it, so where the zstd, xz or lzip
+command is not there, a file that is read is a skip that says so); bzip2's
 samples are what their references are; snappy's raw stream is its text; and
 Python's zlib and Sable's deflate read each other, by every strategy, window and
 level. The corpus files, if any are given, are compressed at each level and read
@@ -357,6 +359,74 @@ def check_commands(question, scratch, tally, corpus):
             tally.check("7z archives", reply == "1" and extracted.read_bytes() == content, f"{path} by {' '.join(switches)}: {reply}")
 
 
+def check_read(tally, part, name, codec, packed, reply, made):
+    """A file that must be read, with no expected bytes beside it: the bytes
+    read are those its command reads. Where there is no such command, or it
+    refuses the file, nothing is compared, which is no pass but a skip."""
+    if not reply.isdigit():
+        tally.check(part, False, f"{name}: {reply}")
+        return
+    command = COMMANDS[codec]
+    if shutil.which(command) is None:
+        tally.skip(part, f"read, its bytes not compared: no {command} command")
+        return
+    theirs = subprocess.run([*READERS[codec], str(packed)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if theirs.returncode != 0:
+        tally.skip(part, f"read, its bytes not compared: {command} refuses it")
+        return
+    tally.check(part, theirs.stdout == made.read_bytes(), f"{name}: {reply}, not the bytes {command} reads")
+
+
+def check_zstd(question, scratch, tally, data):
+    """Zstd's golden frames, and its golden files and dictionaries."""
+    tests = next(iter(sorted(data.glob("zstd*/**/tests/golden-decompression"))), None)
+    if tests is None:
+        tally.absent("zstd golden")
+        return
+    tests = tests.parent
+    made = scratch / "made"
+    for packed in sorted((tests / "golden-decompression").glob("*.zst")):
+        check_read(tally, "zstd frames", packed.name, "zstd", packed, question("decompress", "zstd", packed, made), made)
+    for packed in sorted((tests / "golden-decompression-errors").glob("*.zst")):
+        reply = question("decompress", "zstd", packed, made)
+        tally.check("zstd errors", reply.startswith("error"), f"{packed.name}: {reply}")
+    for plain in sorted((tests / "golden-compression").iterdir()):
+        for level in LEVELS["zstd"]:
+            reply = question("compress", "zstd", plain, made, level)
+            if reply.isdigit() and shutil.which("zstd") is None:
+                tally.skip("zstd files", "written and read here, not by zstd: no zstd command")
+                continue
+            read = reply.isdigit() and subprocess.run([*READERS["zstd"], str(made)], stdout=subprocess.PIPE).stdout == plain.read_bytes()
+            tally.check("zstd files", read, f"{plain.name} at {level}: {reply}")
+        for dictionary in sorted((tests / "golden-dictionaries").iterdir()):
+            reply = question("dictionary", "zstd", dictionary, plain)
+            tally.check("zstd dictionaries", reply.isdigit(), f"{dictionary.name}: {reply}")
+
+
+def check_xz(question, scratch, tally, data):
+    """xz's test files: the good are read as xz, or lzip, reads them, the bad
+    refused; the unsupported are refused or read, and never otherwise."""
+    files = next(iter(sorted(data.glob("xz*/**/tests/files"))), None)
+    if files is None:
+        tally.absent("xz files")
+        return
+    made = scratch / "made"
+    for packed in sorted(files.iterdir()):
+        kind = packed.name.split("-")[0]
+        codec = XZ_FILES.get(packed.suffix)
+        if codec is None:
+            continue
+        reply = question("decompress", codec, packed, made)
+        if packed.name in LZIP_REFUSED:
+            tally.check(f"{codec} good files", reply.startswith("error"), f"{packed.name} (refused as lzip does): {reply}")
+        elif kind == "good":
+            check_read(tally, f"{codec} good files", packed.name, codec, packed, reply, made)
+        elif kind == "bad":
+            tally.check(f"{codec} bad files", reply.startswith("error"), f"{packed.name}: {reply}")
+        else:
+            tally.check(f"{codec} unsupported files", reply.startswith("error") or reply.isdigit(), f"{packed.name}: {reply}")
+
+
 def main():
     data = pathlib.Path(sys.argv[1])
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
@@ -377,56 +447,8 @@ def main():
             reply = question("decompress", "brotli", packed, made)
             tally.check("brotli streams", not reply.startswith(("error", "other")) and made.read_bytes() == expected.read_bytes(), f"{packed.name}: {reply}")
 
-        # Zstd's golden frames and files.
-        tests = next(iter(sorted(data.glob("zstd*/**/tests/golden-decompression"))), None)
-        if tests is None:
-            tally.absent("zstd golden")
-        else:
-            tests = tests.parent
-            for packed in sorted((tests / "golden-decompression").glob("*.zst")):
-                reply = question("decompress", "zstd", packed, made)
-                right = reply.isdigit()
-                if right and shutil.which("zstd"):
-                    right = subprocess.run(["zstd", "-dcq", str(packed)], stdout=subprocess.PIPE).stdout == made.read_bytes()
-                tally.check("zstd frames", right, f"{packed.name}: {reply}")
-            for packed in sorted((tests / "golden-decompression-errors").glob("*.zst")):
-                reply = question("decompress", "zstd", packed, made)
-                tally.check("zstd errors", reply.startswith("error"), f"{packed.name}: {reply}")
-            for plain in sorted((tests / "golden-compression").iterdir()):
-                for level in LEVELS["zstd"]:
-                    reply = question("compress", "zstd", plain, made, level)
-                    right = reply.isdigit()
-                    if right and shutil.which("zstd"):
-                        right = subprocess.run(["zstd", "-dcq", str(made)], stdout=subprocess.PIPE).stdout == plain.read_bytes()
-                    tally.check("zstd files", right, f"{plain.name} at {level}: {reply}")
-                for dictionary in sorted((tests / "golden-dictionaries").iterdir()):
-                    reply = question("dictionary", "zstd", dictionary, plain)
-                    tally.check("zstd dictionaries", reply.isdigit(), f"{dictionary.name}: {reply}")
-
-        # xz's test files: the good are read as xz reads them, the bad
-        # refused; the unsupported are refused or read, and never otherwise.
-        files = next(iter(sorted(data.glob("xz*/**/tests/files"))), None)
-        if files is None:
-            tally.absent("xz files")
-        else:
-            for packed in sorted(files.iterdir()):
-                kind = packed.name.split("-")[0]
-                codec = XZ_FILES.get(packed.suffix)
-                if codec is None:
-                    continue
-                reply = question("decompress", codec, packed, made)
-                if packed.name in LZIP_REFUSED:
-                    tally.check(f"{codec} good files", reply.startswith("error"), f"{packed.name} (refused as lzip does): {reply}")
-                elif kind == "good":
-                    right = reply.isdigit()
-                    if right and shutil.which("xz") and codec != "lzip":
-                        theirs = subprocess.run([*READERS[codec], str(packed)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                        right = theirs.returncode != 0 or theirs.stdout == made.read_bytes()
-                    tally.check(f"{codec} good files", right, f"{packed.name}: {reply}")
-                elif kind == "bad":
-                    tally.check(f"{codec} bad files", reply.startswith("error"), f"{packed.name}: {reply}")
-                else:
-                    tally.check(f"{codec} unsupported files", reply.startswith("error") or reply.isdigit(), f"{packed.name}: {reply}")
+        check_zstd(question, scratch, tally, data)
+        check_xz(question, scratch, tally, data)
 
         # bzip2's samples, read and written.
         packs = sorted(data.glob("bzip2*/**/sample*.bz2"))

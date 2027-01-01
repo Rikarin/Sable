@@ -2207,3 +2207,101 @@ fn main() {
         print("\(latest === session) \(owner === session) \(named?.name() ?? "none")")
     }
 }
+//=== a-selector-that-nothing-sends-is-not-in-the-program
+// A binding of Objective-C's has a global for each selector and each message's
+// C function (#6543). Asking for one cannot be told, so each waits to be
+// reached; what 'unsafe' code does besides, and a class looked up, is done as
+// the program starts.
+sable build --release | grep ^error
+$ target/release/app
+$ {python} -I names.py target/release/app
+copy edits/main.sb src/main.sb
+sable build --release | grep ^error
+$ target/release/app
+$ {python} -I names.py target/release/app
+//--- names.py
+import os, sys
+
+path = sys.argv[1] if os.path.exists(sys.argv[1]) else sys.argv[1] + ".exe"
+with open(path, "rb") as f:
+    program = f.read()
+for name in ["sentByTheProgram", "sentByNothing", "ClassLookedUp", "readThroughAPointer"]:
+    print(name, name.encode() in program)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("bound", "bound")],
+}
+//--- src/main.sb
+module App
+
+import Bound
+
+fn main() {
+    print(name())
+}
+//--- edits/main.sb
+module App
+
+import Bound
+
+fn main() {
+    print("\(name()) \(sends())")
+}
+//--- bound/package.sb
+import Sable.Build
+
+let manifest = Package { name: "bound", version: "1.0.0" }
+//--- bound/src/lib.sb
+module Bound
+
+import Sable.Interop
+
+public fn name() -> String => "bound"
+
+// As 'sable bind' writes them.
+@immortal
+static let objcLoaded: ObjCRuntime? = objcLoad()
+
+fn objcLoad() -> ObjCRuntime? {
+    unsafe {
+        return try? .load()
+    }
+}
+
+fn objcSelector(_ name: String) -> RawPtr<Opaque> {
+    return objcLoaded?.selector(name).raw ?? .null
+}
+
+fn objcMessageSender<F: CSignature>() -> F? {
+    unsafe {
+        return objcLoaded?.messageSender()
+    }
+}
+
+let objcSelector_sent: RawPtr<Opaque> = objcSelector("sentByTheProgram")
+let objcSelector_other: RawPtr<Opaque> = objcSelector("sentByNothing")
+
+@immortal
+unsafe static let objcSender0: ((RawPtr<Opaque>, RawPtr<Opaque>) -> Void)? = objcMessageSender()
+
+// Whether there is a runtime to send it with, and the selector is as the
+// runtime says.
+public fn sends() -> Bool {
+    unsafe {
+        return (objcSender0 == none) == objcSelector_sent.isNull
+    }
+}
+
+let looked: Bool = objcLoaded?.classNamed("ClassLookedUp") == none
+
+fn read() -> Int {
+    unsafe {
+        return "readThroughAPointer".withCString { text in text.string.count }
+    }
+}
+
+let count: Int = read()

@@ -1021,3 +1021,126 @@ fn aHandshakeUnderWayIsRefusedOnceTheListenerStopsAccepting() async throws {
     socket.close()
     expect(await isFreed(listener.localAddress.port))
 }
+
+/// How many objects both ends make for so many bytes sent and answered, one
+/// after another on one stream, while so many reads of others wait: a read
+/// that is woken for nothing makes another object to wait by.
+fn objectsOfAnswers(whileWaiting reads: Int) async throws -> Int {
+    let identity = QuicTestIdentity()
+    var serving = identity.serverOptions()
+    serving.connection.maxInboundBidirectionalStreams = reads + 1
+    let listener = listen(identity, serving)
+    let client = try await dial(identity, listener)
+    let server = try await listener.accept()
+    let asked = try await client.openStream(bidirectional: true)
+    var waiting: Task<Bool>[] = []
+    let begun = Channel<Int>()
+    for _ in 0..<reads {
+        let stream = try await client.openStream(bidirectional: true)
+        waiting.append(Task.spawn {
+            begun.trySend(1)
+            return (try? await stream.read(upTo: 1)) == none
+        })
+    }
+
+    for _ in 0..<reads {
+        _ = await begun.receive()
+    }
+
+    let answering = Task.spawn {
+        let stream = try! await server.acceptStream()
+        while let bytes = try? await stream.read(upTo: 1), !bytes.isEmpty {
+            try! await stream.write(bytes)
+        }
+    }
+
+    var before = 0
+    for round in 0..<120 {
+        if round == 20 {
+            before = Runtime.memoryStatistic(0)
+        }
+
+        try await asked.write([7])
+        expect(try await asked.read(upTo: 1) == [7])
+    }
+
+    let made = Runtime.memoryStatistic(0) - before
+    await client.close(errorCode: 0)
+    for read in waiting {
+        expect(await read.value)
+    }
+
+    await answering.value
+    await listener.close()
+    return made
+}
+
+/// Waking every read at each of the 100 answers would make as many objects
+/// more as there are reads, 100 times. What other tests make meanwhile is
+/// counted too, so the least of a few tries is held to it.
+@test(timeout: .seconds(60))
+fn aTurnWakesNoReadOfAStreamThatNothingCameOn() async throws {
+    let alone = try await objectsOfAnswers(whileWaiting: 1)
+    for reads in [100, 1000] {
+        var least = Int.max
+        for _ in 0..<5 where least - alone >= 50 * reads {
+            let made = try await objectsOfAnswers(whileWaiting: reads)
+            least = made < least ? made : least
+        }
+
+        expect(least - alone < 50 * reads, "\(least) objects made with \(reads) reads waiting, \(alone) with one")
+    }
+}
+
+@test(timeout: .seconds(20))
+fn callsThatWaitForOneStreamEachGoOn() async throws {
+    let identity = QuicTestIdentity()
+    var serving = identity.serverOptions()
+    serving.connection.maxDatagramFrameSize = 1200
+    let listener = listen(identity, serving)
+    var asking = identity.clientOptions()
+    asking.connection.maxDatagramFrameSize = 1200
+    let client = try await dial(identity, listener, asking)
+    let server = try await listener.accept()
+    let near = try await client.openStream(bidirectional: true)
+    try await near.write([1])
+    let far = try await server.acceptStream()
+    expect(try await far.read(upTo: 1) == [1])
+    // One that is canceled takes nothing from those that wait after it.
+    let canceled = Task.spawn { try? await near.read(upTo: 1) }
+    canceled.cancel()
+    expect(await canceled.value == none)
+    let first = Task.spawn { try! await near.read(upTo: 1) }
+    let second = Task.spawn { try! await near.read(upTo: 1) }
+    let flushed = Task.spawn { try! await near.flush() }
+    try await far.write([2, 2])
+    expect(await first.value == [2])
+    expect(await second.value == [2])
+    await flushed.value
+    // Both wait for the end, and both are given it.
+    let ends = (0..<2).map { _ in
+        Task.spawn { try! await near.read(upTo: 1).isEmpty }
+    }
+
+    far.finishWriting()
+    for end in ends {
+        expect(await end.value)
+    }
+
+    // Streams wait to be accepted by two, and datagrams.
+    let accepts = (0..<2).map { _ in
+        Task.spawn { try! await server.acceptStream().id }
+    }
+
+    let datagram = Task.spawn { try! await server.receiveDatagram() }
+    for _ in 0..<2 {
+        let stream = try await client.openStream(bidirectional: false)
+        try await stream.write([3])
+    }
+
+    expect(await accepts[0].value != await accepts[1].value)
+    try client.sendDatagram([4])
+    expect(await datagram.value == [4])
+    await client.close(errorCode: 0)
+    await listener.close()
+}

@@ -55,9 +55,15 @@ public struct OpenTelemetryOptions: Sendable {
     /// What new traces' and spans' ids come from: random ones unless set.
     public var idGenerator: (any IdGenerator)? = none
 
-    /// How a span's context and baggage cross to other services
-    /// (OTEL_PROPAGATORS): W3C's by default.
+    /// How a span's context crosses to other services (OTEL_PROPAGATORS):
+    /// W3C's by default, and not at all by `CompositePropagator([])` (its
+    /// "none").
     public var propagator: any TextMapPropagator = TraceContextPropagator()
+
+    /// Whether requests carry the current `Baggage` to other services, and
+    /// from them: by default, and where OTEL_PROPAGATORS is given, only if it
+    /// has "baggage".
+    public var carriesBaggage: Bool = true
 
     /// Whether spans, metrics and log records are exported
     /// (OTEL_TRACES_EXPORTER, OTEL_METRICS_EXPORTER, OTEL_LOGS_EXPORTER:
@@ -241,6 +247,7 @@ public struct OpenTelemetryOptions: Sendable {
 
         if let propagators = environment["OTEL_PROPAGATORS"] {
             options.propagator = OpenTelemetryOptions.propagator(propagators)
+            options.carriesBaggage = OpenTelemetryOptions.carriesBaggage(propagators)
             for part in propagators.split(separator: ',') {
                 let name = part.trimmed().lowercased()
                 if !name.isEmpty && !["none", "baggage"].contains(name) && OpenTelemetryOptions.propagator(named: name) == none {
@@ -355,8 +362,15 @@ public struct OpenTelemetryOptions: Sendable {
     }
 
     /// The propagators OTEL_PROPAGATORS names, "tracecontext,b3": W3C's,
-    /// "b3" (one header), "b3multi", "jaeger", "ottrace"; "baggage" is carried by
-    /// `Baggage` itself, and "none" or nothing known is W3C's.
+    /// "b3" (one header), "b3multi", "jaeger", "ottrace". With "none", or
+    /// "baggage" alone, which says that baggage is carried
+    /// (`carriesBaggage`), a span's context neither goes with a request nor
+    /// is taken of one. A list with no name that is known is W3C's.
+    ///
+    /// ```sable
+    /// assert(OpenTelemetryOptions.propagator("tracecontext,b3").fields == ["traceparent", "tracestate", "b3"])
+    /// assert(OpenTelemetryOptions.propagator("none").fields.isEmpty)
+    /// ```
     public static fn propagator(_ names: String) -> any TextMapPropagator {
         var all: (any TextMapPropagator)[] = []
         for part in names.split(separator: ',') {
@@ -365,11 +379,27 @@ public struct OpenTelemetryOptions: Sendable {
             }
         }
 
-        if all.isEmpty {
+        if all.isEmpty && !OpenTelemetryOptions.names("none", names) && !OpenTelemetryOptions.names("baggage", names) {
             return TraceContextPropagator()
         }
 
         return all.count == 1 ? all[0] : CompositePropagator(all)
+    }
+
+    // Whether the list of propagators has the name.
+    static fn names(_ name: String, _ list: String) -> Bool {
+        return list.split(separator: ',').contains(where: { $0.trimmed().lowercased() == name })
+    }
+
+    // Whether the list of propagators says that baggage is carried: it has
+    // "baggage", or no name that is known, as one that is not given.
+    static fn carriesBaggage(_ list: String) -> Bool {
+        if OpenTelemetryOptions.names("baggage", list) {
+            return true
+        }
+
+        return !OpenTelemetryOptions.names("none", list)
+            && !list.split(separator: ',').contains(where: { OpenTelemetryOptions.propagator(named: $0.trimmed().lowercased()) != none })
     }
 
     static fn propagator(named name: String) -> (any TextMapPropagator)? {

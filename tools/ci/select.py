@@ -73,19 +73,17 @@ FULL_LABEL = "ci:full"
 # Each OS's shards in a full run: what ci.yml's matrices had.
 COMPILER_SHARDS = {"ubuntu-24.04": 6, "macos-15": 6, "windows-2025": 6}
 LIBRARY_SHARDS = {"ubuntu-24.04": 4, "macos-15": 5, "windows-2025": 4}
-# The Linux shard that runs the case needing clang 20, in a full run.
-CLANG20_CASE = "tests/compiler/codegen/vectorization-tests.sb"
 
 # What CI is run by: a change here runs everything.
 CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools/library-tests.py",
-             "tools/affected-tests.py", "tools/sable_executable.py", "tools/git_environment.py",
+             "tools/affected-tests.py", "tools/sable_executable.py", "tools/git_environment.py", "tools/process_tree.py",
              "tools/bootstrap/", "action.yml", "tools/llvm/release.txt")
 
 # The jobs that run only some of the library's tests, by the modules they run.
 WASI_MODULES = {"Sable.Core", "Sable.Text", "Sable.IO.Hashing", "Sable.Math", "Sable.Concurrency",
                 "Sable.Net", "Sable.Math.Geometry"}
 MOBILE_MODULES = {"Sable.Core", "Sable.Math.Geometry"}
-TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency"}
+TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency", "Sable.Net.Grpc", "Sable.Net.Http"}
 VECTOR_MODULES = {"Sable.Core", "Sable.Collections", "Sable.IO.Hashing", "Sable.Math", "Sable.Text",
                   "Sable.Serialize.Csv", "Sable.Serialize.Json"}
 CROSS_EXAMPLES = ("examples/01-hello.sb", "examples/02-shapes.sb")
@@ -431,23 +429,9 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
     selected_files = every_file if whole else compiler_tests.test_files(sorted(plan.compiler_tests))
     counts = shard_counts(selected_files, every_file, weights(ROOT / "tools/ci/compiler-test-weights.txt"),
                           COMPILER_SHARDS)
-    # The case needing clang 20 runs on Linux's second shard in a full run;
-    # with fewer, in the shard that has its file.
-    clang20 = None
-    if CLANG20_CASE in selected_files and "ubuntu-24.04" in counts:
-        if whole:
-            clang20 = min(2, counts["ubuntu-24.04"])
-        else:
-            plan_of, _ = compiler_tests.shard_plan(selected_files, counts["ubuntu-24.04"])
-            clang20 = plan_of[CLANG20_CASE]
     counts = {o: n for o, n in counts.items() if o in LINUX or system_of(o) in plan.platforms}
-    include = []
-    for os_name, count in counts.items():
-        for shard in range(1, count + 1):
-            entry = {"os": os_name, "shard": shard, "shards": count}
-            if os_name == "ubuntu-24.04" and shard == clang20:
-                entry["clang20"] = True
-            include.append(entry)
+    include = [{"os": os_name, "shard": shard, "shards": count}
+               for os_name, count in counts.items() for shard in range(1, count + 1)]
     outputs = {
         "full": "true" if plan.full else "false",
         "compiler-paths": "" if whole else " ".join(sorted(plan.compiler_tests)),

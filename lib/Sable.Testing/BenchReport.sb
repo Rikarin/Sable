@@ -1,5 +1,6 @@
 module Sable.Testing
 
+import Sable.IO
 import Sable.Math
 import Sable.Text
 
@@ -104,6 +105,26 @@ fn formatCount(_ value: F64) -> String {
     return "\(value:.2f)"
 }
 
+// A cell of a Markdown table: a '|' would end it, in a code span too.
+fn markdownCell(_ text: String) -> String {
+    return text.replacing("|", with: "\\|")
+}
+
+// The text as a code span, in a cell: between more backticks than it has in a
+// row, and with a space to either side where it has any, which is no part of it.
+fn markdownCode(_ text: String) -> String {
+    var most = 0
+    var row = 0
+    for c in text {
+        row = c == '`' ? row + 1 : 0
+        most = max(most, row)
+    }
+
+    let fence = "`".repeated(most + 1)
+    let space = most > 0 ? " " : ""
+    return markdownCell("\(fence)\(space)\(text)\(space)\(fence)")
+}
+
 /// A table of the results: a row a benchmark (and job), its mean, its 99.9 %
 /// margin, deviation and median, throughput, what an operation allocates,
 /// and the comparison where there is one.
@@ -118,9 +139,9 @@ public fn benchMarkdown(_ results: BenchResult[]) -> String {
     for r in results {
         let s = r.statistics
         let memory = r.measurement.memoryPerOperation
-        var cells = ["`\(r.measurement.name)`"]
+        var cells = [markdownCode(r.measurement.name)]
         if hasJobs {
-            cells.append(r.job)
+            cells.append(markdownCell(r.job))
         }
 
         cells.append(formatNanoseconds(s.mean))
@@ -136,7 +157,7 @@ public fn benchMarkdown(_ results: BenchResult[]) -> String {
         cells.append(formatCount(memory.releases))
         if compares {
             if let c = r.comparison {
-                cells.append("\((c.ratio - 1.0) * 100.0:+.2f)%")
+                cells.append(c.change)
                 cells.append("\(c.probability:.4f)")
                 cells.append(c.verdict.text)
             } else {
@@ -153,7 +174,8 @@ public fn benchMarkdown(_ results: BenchResult[]) -> String {
 }
 
 /// The same as comma-separated values, with a row of names first: times in
-/// nanoseconds an operation, throughputs a second, all of them plain numbers.
+/// nanoseconds an operation, throughputs a second, all of them plain numbers;
+/// a change from 0 ns, which is none, is left empty.
 public fn benchCsv(_ results: BenchResult[]) -> String {
     let rows = TextBuilder()
     rows.appendLine(
@@ -187,7 +209,7 @@ public fn benchCsv(_ results: BenchResult[]) -> String {
         }
 
         if let c = r.comparison {
-            cells.append("\(c.ratio - 1.0:.4f)")
+            cells.append(c.ratio.isFinite ? "\(c.ratio - 1.0:.4f)" : "")
             cells.append("\(c.probability:.6f)")
             cells.append(c.verdict.text)
         } else {
@@ -263,7 +285,8 @@ fn benchJsonLines(_ r: BenchResult) -> String[] {
     }
 
     if let c = r.comparison {
-        lines.append("\"ratio\": \(c.ratio), \"p\": \(c.probability), \"verdict\": \(jsonText(c.verdict.text))")
+        // From 0 ns there is no ratio, and JSON has no infinity.
+        lines.append("\"ratio\": \(c.ratio.isFinite ? "\(c.ratio)" : "null"), \"p\": \(c.probability), \"verdict\": \(jsonText(c.verdict.text))")
     }
 
     return lines
@@ -300,12 +323,16 @@ fn jsonText(_ value: String) -> String {
     return text.build()
 }
 
+// What a baseline begins with: another number is another format.
+let baselineTitle: String = "# sable bench baseline "
+let baselineFormat: String = baselineTitle + "2:"
+
 /// A baseline: a line a benchmark, its name and its samples, as iterations,
 /// wall and processor nanoseconds of all of them, tabs between; the loop's
 /// overhead is out of them already, and each is of one operation.
 public fn formatBaseline(_ results: BenchResult[]) -> String {
     let lines = TextBuilder()
-    lines.appendLine("# sable bench baseline 2: name, then each sample's wall and processor nanoseconds an operation")
+    lines.appendLine("\(baselineFormat) name, then each sample's wall and processor nanoseconds an operation")
     for r in results {
         lines.append(r.measurement.name)
         let wall = r.measurement.nanoseconds(processor: false)
@@ -320,13 +347,52 @@ public fn formatBaseline(_ results: BenchResult[]) -> String {
     return lines.build()
 }
 
-/// What 'formatBaseline' wrote.
-public fn parseBaseline(_ text: String) -> BenchMeasurement[] {
+/// Where a baseline is kept, saved and read alike: one of a name in the
+/// directory, with '.txt' after it, a branch's 'feature/x' in a directory of
+/// its own there. What ends in '.txt', or is a path from a root, a drive, '.'
+/// or '..', is a file itself.
+///
+/// ```sable
+/// assert(baselinePath("feature/x", in: "target/bench") == "target/bench/feature/x.txt")
+/// assert(baselinePath("main.txt", in: "target/bench") == "main.txt")
+/// ```
+public fn baselinePath(_ name: String, in directory: String, style: PathStyle = .native) -> String {
+    let isFile = name.hasSuffix(".txt") || FilePath(name, style: style).components.contains(where: { $0.kind != .Normal })
+    return isFile ? name : pathInside(directory, name + ".txt")
+}
+
+/// What is wrong with a text that is no baseline.
+@derive(Equatable)
+public struct BenchBaselineError: Error {
+    public let message: String
+
+    public fn description() -> String {
+        return message
+    }
+}
+
+/// What 'formatBaseline' wrote: an error for a text it did not write, or
+/// wrote in another format, and for one with no benchmark in it, as nothing
+/// can be compared with these.
+///
+/// ```sable
+/// let m = BenchMeasurement(name: "M.f", samples: [BenchSample(iterations: 1, wall: 1210.0, processor: 1200.0)])
+/// let r = BenchResult { job: "", location: "m.sb:3", measurement: m, statistics: BenchStatistics([1210.0]), comparison: none }
+/// assert((try! parseBaseline(formatBaseline([r])))[0].name == "M.f")
+/// assert((try? parseBaseline("M.f\t1210.000 1200.000\n")) == none)
+/// ```
+public fn parseBaseline(_ text: String) throws(BenchBaselineError) -> BenchMeasurement[] {
+    if !text.hasPrefix(baselineFormat) {
+        throw BenchBaselineError(message: text.hasPrefix(baselineTitle) ? "it is of another format: save it again" : "it does not begin with '\(baselineFormat)'")
+    }
+
     var results: BenchMeasurement[] = []
+    var number = 0
     // Lines and fields are pieces of the text, the numbers read where they
     // lie: only a result's name is copied out.
     for line in text.asSubstring.lines() {
-        if line.hasPrefix("#") {
+        number += 1
+        if line.isEmpty || line.hasPrefix("#") {
             continue
         }
 
@@ -334,16 +400,22 @@ public fn parseBaseline(_ text: String) -> BenchMeasurement[] {
         var samples: BenchSample[] = []
         for field in fields[1...] {
             let pair = field.split(' ')
-            if pair.count == 2 {
-                if let wall = try? F64.parse(pair[0].toString()), let processor = try? F64.parse(pair[1].toString()) {
-                    samples.append(BenchSample(iterations: 1, wall: wall, processor: processor))
-                }
+            guard pair.count == 2, let wall = try? F64.parse(pair[0].toString()), let processor = try? F64.parse(pair[1].toString()) else {
+                throw BenchBaselineError(message: "line \(number) is no benchmark's samples")
             }
+
+            samples.append(BenchSample(iterations: 1, wall: wall, processor: processor))
         }
 
-        if !samples.isEmpty {
-            results.append(BenchMeasurement(name: fields[0].toString(), samples: samples))
+        if samples.isEmpty {
+            throw BenchBaselineError(message: "line \(number) is no benchmark's samples")
         }
+
+        results.append(BenchMeasurement(name: fields[0].toString(), samples: samples))
+    }
+
+    if results.isEmpty {
+        throw BenchBaselineError(message: "it has no benchmark in it")
     }
 
     return results

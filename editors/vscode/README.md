@@ -55,7 +55,9 @@ through `sable` too.
 - **Tasks** for `build`, `check`, `run`, `test`, `bench`, `fmt` and `clean` in every package
   (Terminal → Run Task → sable). What `build`, `check`, `test` and `bench` report is listed in
   Problems once: an error the language server lists already is not listed again, and a build's own
-  (code generation, linking) is. `run`'s diagnostics are matched by `$sable`.
+  (code generation, linking) is, as are the lints while `sable.lints.enable` is off. `run`'s diagnostics are matched by `$sable`.
+  A task of your own (`"type": "shell"`) can name the problem matchers: `$sable` for the compiler's
+  diagnostics, `$sable-test` for the tests `sable test` says failed.
 - **The Sable Packages view** (in the Explorer, where the workspace has a package): each package
   with its targets (the library, each binary, `tests/`, `benches/`), its library's modules and its
   dependencies, each with the version `sable.lock` chose, what the manifest requires, and whether it
@@ -91,6 +93,10 @@ through `sable` too.
   [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap)
   (preferred) or [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb).
 
+In a folder that is not trusted (VS Code's Restricted Mode) there are highlighting and snippets only:
+`sable` evaluates manifests and builds generators, so it is not run there. The rest comes as soon as
+the folder is trusted.
+
 ## Debugging
 
 Press F5 in a `.sb` file with no `launch.json`. The extension debugs the package the file is in, or
@@ -105,7 +111,7 @@ the file alone if it is in no package. To keep a configuration, add one of type 
   "cwd": "${workspaceFolder}"
   // "program": "${file}"          a .sb file on its own, instead of the package
   // "bin": "tool"                 a package's binary, when it has several
-  // "buildArgs": ["--features", "extra"]
+  // "buildArgs": ["--release"]    more arguments for `sable build`, of a package or a file
 }
 ```
 

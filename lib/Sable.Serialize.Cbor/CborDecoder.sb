@@ -347,6 +347,37 @@ public final class CborDecoder: Decoder {
         return cborFloat(document.head(node))
     }
 
+    /// The same, as an F32, rounded to one once.
+    public fn decodeF32() throws(SerializeError) -> F32 {
+        if holds(.Unsigned) {
+            return F32(document.head(node).argument)
+        }
+
+        if holds(.Negative) {
+            return negativeF32(document.head(node).argument)
+        }
+
+        var value: F32? = none
+        if isDecimalFraction {
+            value = finiteF32(fractionText())
+        } else if isBignum {
+            value = nearestF32(document.data(node), negative: tag == 3)
+        }
+
+        if let nearest = value {
+            return nearest
+        }
+
+        // A float, or a number past an F32's range, if not an F64's.
+        let wide = try decodeFloat()
+        let narrow = F32(wide)
+        if narrow.isInfinite && !wide.isInfinite {
+            throw invalid("\(wide) is out of range")
+        }
+
+        return narrow
+    }
+
     /// Text, or a number tagged as a moment (tag 1), as RFC 3339 writes it.
     public fn decodeString() throws(SerializeError) -> String {
         if tag == 1 && !holds(.Text) {
@@ -411,7 +442,7 @@ public final class CborDecoder: Decoder {
             while child < end {
                 let value = document.afters[child]
                 let name = document.name(child)
-                if name == none || !scope.excludes(name!) {
+                if name == none || !scope.excludes(name!, isInteger: document.kind(child) != .Text) {
                     rest.append(CborEntry { key: cborValue(document, child), value: cborValue(document, value) })
                 }
 
@@ -500,7 +531,7 @@ public final class CborDecoder: Decoder {
                 integers += 1
             }
 
-            if !excludes(name) {
+            if !excludes(name, isInteger: document.kind(child) != .Text) {
                 all.append(DecodedMember { key: name, value: CborDecoder(document, value, parent: self, key: name, index: -1, scope: scope?.member(name)) })
             }
 
@@ -532,7 +563,7 @@ public final class CborDecoder: Decoder {
     public fn field(_ key: String) -> CborDecoder {
         if holds(.Map) && !excludes(key) {
             var value = document.find(key, in: node)
-            if value < 0 {
+            if value < 0 && !excludes(key, isInteger: true) {
                 value = document.findInteger(named: key, in: node)
             }
 
@@ -551,7 +582,7 @@ public final class CborDecoder: Decoder {
             return field(key.name)
         }
 
-        let value = holds(.Map) && !excludes(key.name) ? document.find(number, in: node) : -1
+        let value = holds(.Map) && !excludes(key.name, isInteger: true) ? document.find(number, in: node) : -1
         return CborDecoder(document, value, parent: self, key: key.name, index: -1, scope: value < 0 ? none : scope?.member(key.name))
     }
 
@@ -559,11 +590,17 @@ public final class CborDecoder: Decoder {
         return !field(key).isMissing
     }
 
-    fn excludes(_ key: String) -> Bool {
-        return scope?.excludes(key) ?? false
+    fn excludes(_ key: String, isInteger: Bool = false) -> Bool {
+        return scope?.excludes(key, isInteger: isInteger) ?? false
     }
 
     public fn excluding(_ keys: String[]) -> CborDecoder {
+        return CborDecoder(document, tagged, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
+    }
+
+    /// The same by the fields' keys: a number is the integer key alone, and
+    /// the text of its digits is still there.
+    public fn excluding(_ keys: FieldKey[]) -> CborDecoder {
         return CborDecoder(document, tagged, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
     }
 
@@ -606,11 +643,40 @@ fn negativeFloat(_ n: U64) -> F64 {
     return n == .max ? -18446744073709551616.0 : -F64(n + 1)
 }
 
+fn negativeF32(_ n: U64) -> F32 {
+    return n == .max ? -18446744073709551616.0 : -F32(n + 1)
+}
+
 // The F64 nearest to the integer of those bytes, the greatest first, or for a
-// negative one to -1 less it; none past an F64's range. Rounded once: of more
-// than 64 bits, the first 57 at least say which it is, with whether any after
-// them is set.
+// negative one to -1 less it; none past an F64's range.
 fn nearestFloat(_ bytes: U8[], negative: Bool) -> F64? {
+    let (first, after) = leadingBits(bytes, negative: negative)
+    // Past 2^1024, as the first of them is 2^56 at least.
+    if after > 120 {
+        return none
+    }
+
+    let value = F64(first) * F64.fromBits(U64(1023 + after * 8) << 52)
+    return value.isInfinite ? none : negative ? -value : value
+}
+
+// The same of an F32.
+fn nearestF32(_ bytes: U8[], negative: Bool) -> F32? {
+    let (first, after) = leadingBits(bytes, negative: negative)
+    // Past 2^128 likewise.
+    if after > 9 {
+        return none
+    }
+
+    let value = F32(first) * F32.fromBits(U32(127 + after * 8) << 23)
+    return value.isInfinite ? none : negative ? -value : value
+}
+
+// The first 64 bits of the integer of those bytes, or for a negative one of 1
+// more than it, and how many bytes are after them. It is rounded once from
+// them: of more than 64 bits, the first 57 at least say which float it is,
+// with whether any after them is set, which the last bit has.
+fn leadingBits(_ bytes: U8[], negative: Bool) -> (U64, Int) {
     var magnitude = bytes
     if negative {
         var i = magnitude.count - 1
@@ -634,11 +700,5 @@ fn nearestFloat(_ bytes: U8[], negative: Bool) -> F64? {
         first |= 1
     }
 
-    // Past 2^1024, as the first of them is 2^56 at least.
-    if after.count > 120 {
-        return none
-    }
-
-    let value = F64(first) * F64.fromBits(U64(1023 + after.count * 8) << 52)
-    return value.isInfinite ? none : negative ? -value : value
+    return (first, after.count)
 }

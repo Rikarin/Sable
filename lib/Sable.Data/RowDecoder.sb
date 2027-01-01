@@ -25,14 +25,17 @@ public struct RowDecoder: Decoder {
     // The column, or -1 for the whole row, or -2 for one that is not there.
     let column: Int
     let key: String?
-    let excluded: String[]
+
+    // The places of the columns that a field read already, beside a
+    // flattened one.
+    let excluded: Int[]
 
     /// A decoder of the whole row.
     public init(_ row: Row) {
         self.init(row, column: -1, key: none)
     }
 
-    init(_ row: Row, column: Int, key: String?, excluded: String[] = []) {
+    init(_ row: Row, column: Int, key: String?, excluded: Int[] = []) {
         self.row = row
         self.column = column
         self.key = key
@@ -170,8 +173,17 @@ public struct RowDecoder: Decoder {
         throw mismatch("an integer")
     }
 
-    /// An integer not below zero.
+    /// An integer not below zero; a whole `.Decimal` up to `U64.max`, as the
+    /// column of an unsigned type wider than `Int` gives.
     public fn decodeUInt() throws(SerializeError) -> U64 {
+        if let value = value, case .Decimal(let d) = value {
+            if let whole = U64.exactly(d) {
+                return whole
+            }
+
+            throw mismatch("an unsigned integer")
+        }
+
         let whole = try decodeInt()
         if whole < 0 {
             throw mismatch("an unsigned integer")
@@ -198,6 +210,29 @@ public struct RowDecoder: Decoder {
         }
 
         throw mismatch("a number")
+    }
+
+    /// The same, as an F32, rounded to one once.
+    public fn decodeF32() throws(SerializeError) -> F32 {
+        if let value = value {
+            match value {
+                case .Int(let i) => {
+                    return F32(i)
+                }
+                case .Decimal(let d) => {
+                    return F32.converting(d)
+                }
+                case _ => { }
+            }
+        }
+
+        let wide = try decodeFloat()
+        let value = F32(wide)
+        if value.isInfinite && !wide.isInfinite {
+            throw invalid("\(wide) is out of range")
+        }
+
+        return value
     }
 
     /// A number's digits: a `.Decimal`'s, exactly.
@@ -316,7 +351,7 @@ public struct RowDecoder: Decoder {
         let columns = row.columns
         for i in 0..<columns.count {
             let name = columns[i].name
-            if !excluded.contains(name) {
+            if !excluded.contains(i) {
                 all.append(DecodedMember { key: name, value: RowDecoder(row, column: i, key: name) })
             }
         }
@@ -343,10 +378,8 @@ public struct RowDecoder: Decoder {
     }
 
     fn field(_ key: String, place: Int) -> RowDecoder {
-        if column == -1 && !excluded.contains(key) {
-            if let i = row.shape.index(of: key, place: place) {
-                return RowDecoder(row, column: i, key: key)
-            }
+        if column == -1, let i = row.shape.index(of: key, place: place), !excluded.contains(i) {
+            return RowDecoder(row, column: i, key: key)
         }
 
         return RowDecoder(row, column: -2, key: key)
@@ -356,10 +389,19 @@ public struct RowDecoder: Decoder {
         return !field(key).isMissing
     }
 
+    /// The row without the columns the keys name, as `field` finds them,
+    /// and without any other of the same name as one of these.
     public fn excluding(_ keys: String[]) -> RowDecoder {
         var all = excluded
-        for key in keys {
-            all.append(key)
+        let columns = row.columns
+        for (place, key) in keys.enumerated() {
+            guard let found = row.shape.index(of: key, place: place) else {
+                continue
+            }
+
+            for i in 0..<columns.count where columns[i].name == columns[found].name {
+                all.append(i)
+            }
         }
 
         return RowDecoder(row, column: column, key: key, excluded: all)

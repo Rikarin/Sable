@@ -433,7 +433,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `unformatted` | `fmt --check` | `file` |
 | `fix` | `fix --check`, `fix --dry-run` | `file`, `line`, `lint` (its name), `title`, `edits` (`[{line, column, endLine, endColumn, text}]`, as in a diagnostic's `fixes`): a fix to make |
 | `benchmarkRun` | `bench` | `count` (of benchmarks), `baseline` (its name, or null): the run starts |
-| `benchmarkFinished` | `bench` | `name`, `job` (empty where there is one), `file`, `line`, `outcome`: `measured`, with what `--json=<path>` writes for one (`mean`, `median`, `wall`, `allocations`, `retains`, `ratio` and `verdict` where it is compared…); or `failed`, or `notMeasured` where the benchmark measures nothing or a job has none of that name, with `message` |
+| `benchmarkFinished` | `bench` | `name`, `job` (empty where there is one), `file`, `line`, `outcome`: `measured`, with what `--json=<path>` writes for one (`mean`, `median`, `wall`, `allocations`, `retains`, `ratio`, null from 0 ns, and `verdict` where it is compared…); or `failed`, or `notMeasured` where the benchmark measures nothing or a job has none of that name, with `message` |
 | `benchmarkRunEnded` | `bench` | `measured`, `failed`, `regressed` (slower than what they are compared with), `tooFewSamples` (to tell) |
 | `benchmark` | `bench --list` | `name`, `file`, `line`, `tags` |
 | `benchmarkList` | `bench --list` | the last line: `benchmarks`, `filteredOut` |
@@ -784,7 +784,8 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
 - `skip: "why"`, or `skip(if: condition, "why")`, an expression of where the
   test is: it is not run, and said not to be. What is only found as a test
   runs, `skip("why")` and `skip(if:)` of Sable.Testing say, which throw.
-- `explicit`: run only when it is asked for, by `--exact` or with `--explicit`.
+- `explicit`: run only when it is asked for, by its name with `--exact` or
+  with `--explicit`.
 - `serialized`: not run at the same time as another so marked of its suite (its
   type, or its module). `collection: "database"`: not at the same time as
   another of the collection, whatever its suite.
@@ -960,8 +961,10 @@ then twenty times as long as the least step that time moves in, where that is
 more than `--sample`: Windows's own moves in ticks of 15.6 ms, and is
 worked out from the processor's cycles on x64, a few microseconds fine (#4179).
 
-`--save-baseline <name>` keeps the samples, and `--baseline` compares with
-them. `--compare <git ref>` builds the benchmarks as they were at a commit
+`--save-baseline <name>` keeps the samples, in `target/bench/<name>.txt`
+(`--baseline-dir` for another directory; `feature/x` is in one of its own
+there), and `--baseline` compares with them. What ends in `.txt`, or is a path
+from a root, a drive, `./` or `../`, is a file itself, to both (#5983). `--compare <git ref>` builds the benchmarks as they were at a commit
 (`git archive`, so nothing of the working tree is touched) with this compiler,
 and `--job <name>=<words>` builds or runs them another way: a level,
 `--exclusivity=...`, `--profile-use=<file>` (the guesses a profile makes,
@@ -977,11 +980,18 @@ hardly a rank. A benchmark *regressed* when p < 0.001 — exactly for up to 20
 samples each without ties, else by the normal approximation — and its median
 is slower by more than `--threshold` (5 %): where the linker puts code moves a
 time by a few percent, and samples of one process share that, so a small
-difference may be certain and mean nothing. Of fewer than seven samples each no
+difference may be certain and mean nothing. From a median of 0 ns, which a body
+no slower than an empty loop has, any certain rise is a regression, written
+`from 0 ns to 1.00 ms`; its `ratio` in JSON is null and its `change` in CSV
+empty. Of fewer than seven samples each no
 difference has so small a p, so what is said of them, `--quick`'s or
 `--samples 3`'s, is *too few samples*, never *within noise* (#4174). Only
-`--fail-on-regression` makes the command exit 1 for a regression, or where
-there were too few samples to tell of one. What a benchmark computed (`Bencher.check`) must be
+`--fail-on-regression` makes the command exit 1 for a regression, and where
+there were too few samples to tell of one or nothing was compared: no baseline
+is kept, or none of the benchmarks run is in it. A file that is no baseline of
+this format, or has no benchmark in it, is an error (exit 1) that names it, and
+a baseline beside several jobs, which are compared with the first of them, is
+refused (exit 2). What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
 `--apart` builds each benchmark chosen as a program that has no other
@@ -1302,7 +1312,7 @@ on x86-64 for a struct returned in memory), as Sable.Interop's `ObjCRuntime`
 finds it in libobjc opened as the program runs: nothing is linked with it, so
 a program that sends nothing builds and runs where there is none. The
 runtime is loaded, each selector registered and each message's typed
-`objc_msgSend` made once, as the program starts, so a message is a call
+`objc_msgSend` made once, as it is first reached, so a message is a call
 through it, as through a sender kept by hand. With
 `--objc`, `--bind <name,...>` binds only the classes and protocols named, of
 any header read (an umbrella's), or only some messages of a class:
@@ -2959,7 +2969,8 @@ end-to-end set, every file of `tests/compiler`, every module's tests and doc
 examples, and every platform's job; otherwise the files of `tests/compiler`
 `tools/affected-tests.py` maps the change to (among them each with a case
 that names a changed file, `{root}/<path>` or `//@ files:`, or a directory it
-is in: a change to `lib/` runs the cases that check and lint `lib/`), the modules the selection in
+is in: a change to `lib/` runs the cases that check and lint `lib/`; and for
+a Markdown file with a `sable` block the one that parses every such block), the modules the selection in
 `lib/` reaches, the compiler's unit tests when the selection in `compiler/`
 has one (or the change reaches a module the compiler imports), and each
 platform's job (WASI, iOS, Android, the cross-builds, ThreadSanitizer,
@@ -3218,7 +3229,11 @@ it is made, by literals, an `#embed`, functions and initializers of the
 program's, which are followed into their bodies, and loops in them, with
 nothing among it that the rest of the program or whoever runs it could tell:
 no input or output, no `unsafe`, no call of C or of a protocol's requirement,
-no wait, no global that may change, and no deinit that does any of these. When
+no wait, no global that may change, and no deinit that does any of these. What
+a binding of Objective-C's asks its runtime for is taken for such a value
+(`ValueMaking.objectiveCs`): the runtime itself, a selector and the C function
+that sends a message, of which `sable bind` makes a global for each message,
+but not a class, as a framework loaded later may bring one (#6543). When
 it is made cannot be told, but for a trap in it, which waits with it; and one
 the program never reaches is not in it, nor what its initializer alone reads,
 such as the text of an embedded file (#1429, #1764): the linker drops an
@@ -3707,7 +3722,9 @@ has its first global, or has lost its last (the entry point calls what sets
 them up); a body kept
 has no saved SIL; a part, kept or written, names a function the unit had
 and has in no part now (`KeptParts.lacking`: each part records the
-functions its IR names that others define); lowering reports an error. The
+functions its IR names that others define); lowering reports an error; a
+function has two bodies, one kept and one lowered now, say
+(`SilVerifier.definedTwice`). The
 bodies kept are bound then (`SemanticModel.bindReleased`), for the unit's
 lowering to find them as it finds the rest (#1424). The front record (above),
 made with the bodies kept as they were, may find a body kept reached
@@ -4401,9 +4418,13 @@ module's unit can say is in a last one, of no file, that sees them all
 (`BuildUnit.joins`) and is made for each set of modules: what one asks of the
 types of another it does not see, and the metadata of each type that another
 module than its own conforms to something (`extension Int: Serializable`),
-which is linked before theirs. That one is compiled again for a new set: some
-2 seconds with Sable.IO, 10 with Sable.Collections too, 60 with Sable.Web's 43
-modules, in a dev build. A program whose extensions conform a type of
+which is linked before theirs. That one is lowered again for a new set, but
+most of it is compiled once: it is split by module (`UnitParts.moduleGroups`),
+a function in the part of the last module it is of or names, and each part's
+object is an entry of the cache (`library part`) under what LLVM prints of the
+module it is compiled from and the options (`PartCache`). A program that reaches
+one module more has that one's part to compile, and the shared part, with the
+metadata. A program whose extensions conform a type of
 the library's has each module compiled with it, in entries of its own.
 `--timings` counts all of the library as one unit. A program with a shared library, a plugin, a hot program, a session
 and a library for C have the library as one unit, of the modules reached.
@@ -5719,6 +5740,15 @@ it. `--timings` says why, and counts the `bodies checked` and those `checked
 before`. A program of less than 200 KB keeps none, as a check of it costs no
 more than reading them; `SABLE_CHECK_BODIES=1` keeps them of any, and
 `SABLE_CHECK_BODIES=0` of none.
+
+A package's binary is a program without the tests, and is answered by the check
+of all its files where none of them names what only the tests declare
+(`Compilation.standAlone`): a word written in one that is the name of such a
+function, variable or member is bound, so a helper of the tests may be called as
+a function of the library, a type parameter or a local of the binary is. The
+name of a type that only the tests declare is not looked into so. Where the
+binary does not stand alone it is checked by itself as well, and `--timings`
+says which file names what, `checked by itself too`.
 
 **What an edited declaration reaches** (#4300). `target/check/<package>.names`
 has what each file declares, a checksum of each declaration with the names it is

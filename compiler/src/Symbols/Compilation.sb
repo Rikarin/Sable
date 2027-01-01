@@ -146,6 +146,9 @@ public final class Compilation {
     /// and those taken from a library's symbols, checked there without it.
     public internal(set) var checkedForExtensions = Set<NamedTypeSymbol>()
 
+    /// The aliases 'declaredType' is looking through.
+    var aliasesFollowed = Set<AliasSymbol>()
+
     /// The extensions reported for a conformance that is not theirs to
     /// declare: that it is a second one too is not said.
     var misplaced = Set<ExtensionSymbol>()
@@ -3371,14 +3374,36 @@ public final class Compilation {
     }
 
     /// Whether what the extension extends is a type in another, 'Outer.Inner',
-    /// that no extension attached so far has declared.
+    /// by that name or by an alias of it, that no extension attached so far
+    /// has declared.
     fn extendsUndeclared(_ pending: PendingExtension) -> Bool {
-        guard let qualified = QualifiedNameSyntax.cast(unparenthesized(pending.syntax.type).node) else {
+        let named = unparenthesized(pending.syntax.type)
+        currentScope = pending.scope
+        if let simple = SimpleNameTypeSyntax.cast(named.node) {
+            let found = typeBinder.lookup(simple.identifier.name, pending.container, pending.scope, simple.node.span, report: false)
+            guard let aliased = found as? AliasSymbol, let (target, scope) = targetWritten(aliased) else {
+                return false
+            }
+
+            return declaredType(target, aliased.container, scope) == none
+        }
+
+        guard let qualified = QualifiedNameSyntax.cast(named.node) else {
             return false
         }
 
-        currentScope = pending.scope
         return declaredType(TypeSyntax.cast(qualified.node)!, pending.container, pending.scope) == none
+    }
+
+    /// The name without arguments an alias is written as, if it is one, and
+    /// the scope of its file.
+    fn targetWritten(_ aliased: AliasSymbol) -> (TypeSyntax, FileScope?)? {
+        guard let node = aliased.declaringSyntax.first, let declaration = AliasDeclarationSyntax.cast(node) else {
+            return none
+        }
+
+        let target = unparenthesized(declaration.type)
+        return SimpleNameTypeSyntax.cast(target.node) != none || QualifiedNameSyntax.cast(target.node) != none ? (target, fileScopeOf(node)) : none
     }
 
     /// The type a name without arguments names, as far as it is declared,
@@ -3396,7 +3421,24 @@ public final class Compilation {
             }
         }
 
-        return ((found as? AliasSymbol)?.aliasedType ?? (found as? TypeSymbol)) as? NamedTypeSymbol
+        guard let aliased = found as? AliasSymbol else {
+            return found as? NamedTypeSymbol
+        }
+
+        // Asked for its type, an alias keeps it: not before what it is of,
+        // 'Outer.Inner', is declared. One in a ring is as far as this goes.
+        if !aliasesFollowed.contains(aliased), let (target, home) = targetWritten(aliased) {
+            aliasesFollowed.insert(aliased)
+            defer {
+                aliasesFollowed.remove(aliased)
+            }
+
+            if declaredType(target, aliased.container, home) == none {
+                return none
+            }
+        }
+
+        return aliased.aliasedType as? NamedTypeSymbol
     }
 
     /// Attaches one extension's members to the type it extends.

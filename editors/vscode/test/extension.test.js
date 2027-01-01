@@ -97,6 +97,7 @@ function document(file, text) {
     languageId: "sable",
     lineCount: lines.length,
     lineAt: (line) => ({ text: lines[line] }),
+    getText: () => text,
   };
 }
 
@@ -297,14 +298,20 @@ test("a new signature is asked for, with what a new name was or is given, and se
 });
 
 test("where a declaration is moved to is asked for: a file there is, or a new one", async () => {
-  const folder = tree({ "src/a.sb": "module A", "src/b.sb": "module A" });
+  const folder = tree({
+    "package.sb": PACKAGE, "workspace.sb": "", "src/a.sb": "module A", "src/b.sb": "module A",
+    "target/made.sb": "", "vendor/x/src/lib.sb": "", "node_modules/y/z.sb": "",
+  });
   /** @type {any} */
   const world = { folders: [folder] };
   const { modules, recorded } = load(world);
   await modules.extension.activate(context(os.tmpdir()));
   const a = path.join(folder, "src", "a.sb");
   const asked = { uri: require("url").pathToFileURL(a).toString(), range: {}, id: "move" };
-  world.pick = async (items) => items.find((i) => i.label.endsWith("b.sb"));
+  world.pick = async (items) => {
+    assert.deepEqual(items.map((i) => i.file), ["", path.join(folder, "src", "b.sb")], "no manifest, and nothing that is built or another's");
+    return items.find((i) => i.label.endsWith("b.sb"));
+  };
   await recorded.commands.get("sable.moveDeclaration")(asked);
   world.pick = async (items) => items.find((i) => i.file === "");
   world.input = async () => "c.sb";
@@ -623,7 +630,10 @@ test("Collect Logs traces the server while asked, then writes one file and opens
 
   assert.match(text, /VS Code: 1\.99\.0-mock/);
   assert.match(text, /\[Trace\] Sending request 'textDocument\/hover'/);
-  assert.match(text, /"sable\.lints\.enable": false/);
+  const settings = JSON.parse(/## Settings\n\n(\{[^]*?\n\})\n/.exec(text)[1]);
+  assert.equal(settings["sable.lints.enable"], false);
+  assert.deepEqual(Object.keys(settings), Object.keys(manifest.contributes.configuration.properties), "every setting of the manifest");
+  assert.ok(text.includes(`extension: ${manifest.version}`));
   const revealed = recorded.executed.find((e) => e.id === "revealFileInOS");
   assert.equal(revealed.args[0].fsPath, file);
 
@@ -1023,7 +1033,7 @@ test("a file's package is the nearest manifest inside its folder", () => {
   assert.equal(sable.packageRoot(Uri.file(path.join(root, "ws", "loose.sb"))), undefined);
   assert.equal(sable.packageName(root), "demo");
   assert.equal(sable.packageName(path.join(root, "nested")), "nested");
-  assert.equal(sable.isPackage(path.join(root, "ws", "workspace.sb")), false);
+  assert.equal(sable.manifestIn(path.join(root, "ws")), undefined);
 });
 
 test("tasks are offered for every package of every folder", async () => {
@@ -1100,6 +1110,19 @@ test("Run and Debug lenses sit over main, or over an @main function", async () =
   assert.deepEqual(marked.map((l) => l.range.start.line), [4, 4]);
 
   assert.deepEqual(lenses.provideCodeLenses(document("/x/lib.sb", "module Lib\n\nfn helper() {\n}\n")), []);
+
+  // The function a program starts in is the module's, wherever else the words are.
+  const line = (text) => lenses.provideCodeLenses(document("/x/a.sb", text)).map((l) => l.range.start.line);
+  assert.deepEqual(line("@main fn start() {\n    print(1)\n}"), [0, 0]);
+  assert.deepEqual(line("@main fn start() => print(1)\n\nfn helper() {\n}"), [0, 0]);
+  assert.deepEqual(line("/*\nfn main() {\n}\n*/"), []);
+  assert.deepEqual(line("class A {\n    fn main() {\n    }\n}"), []);
+  assert.deepEqual(line("fn main() { }\n\n@main\npublic async fn start() { }"), [3, 3], "an '@main' one wins");
+  assert.deepEqual(line("@main\nlet x = 1\nfn helper() { }\nfn `main`() { }"), [3, 3]);
+  assert.deepEqual(line("@mainly fn a() { }\nfn mainly() { }\n// fn main() { }"), []);
+  const strings = 'let a = """\n    { say """ twice \\(f("}", "{"))\n    fn main() { }\n    """\nlet b = #"{ "\\"#\nlet c = \'{\'\nlet d = "{ \\("\\("{")")"\nlet e = #"""#\nlet f = "\\\\"\n/* { /* { */ */ fn main() { }\n';
+  assert.deepEqual(line(strings), [9, 9], "past strings, characters and comments");
+  assert.deepEqual(line('let a = "{ never closed\nlet b = "\\(never(\nlet c = #"{ nor this\nfn main() { }\n'), [3, 3]);
 });
 
 test("the code lens follows its setting", async () => {
@@ -1321,7 +1344,7 @@ test("the Test Explorer debugs a test in a harness built with debug information"
   assert.equal(configuration.type, "sable");
   assert.deepEqual(configuration.args, ["--run-test", "Demo.fails"]);
   assert.equal(configuration.cwd, root);
-  assert.equal(fs.readFileSync(configuration.program, "utf8"), "harness\n");
+  assert.equal(path.basename(configuration.program), "harness");
   const run = controller.runs[0];
   assert.ok(run.ended);
   assert.deepEqual(run.events.map((e) => e.event), ["started", "skipped"]);
@@ -1695,13 +1718,27 @@ test("debugging the tests of several packages passes one without tests by", asyn
   const root = tree({ "a/package.sb": PACKAGE, "b/package.sb": PACKAGE });
   debuggable(path.join(root, "a"), []);
   debuggable(path.join(root, "b"), ["T.one", "T.two"]);
-  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  /** Whether the harness is there as each session begins. */
+  const there = [];
+  /** @type {any} */
+  const world = { folders: [root], settings: { "sable.path": process.execPath } };
+  const { modules, recorded, vscode } = load(world);
+  world.debugging = (session, start) => {
+    there.push(fs.existsSync(session.configuration.program));
+    start();
+    setImmediate(() => vscode.debug.stopDebugging(session));
+    return true;
+  };
   modules.testing.register(context(root));
   const [controller] = recorded.controllers;
   await controller.resolveHandler(undefined);
   await controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, cancellation().token);
   assert.deepEqual(recorded.started.map((s) => s.configuration.args[1]), ["T.one", "T.two"]);
   assert.ok(controller.runs[0].ended);
+
+  // It is gone with its directory once the last session has ended.
+  assert.deepEqual(there, [true, true]);
+  assert.equal(fs.existsSync(path.dirname(recorded.started[0].configuration.program)), false);
 });
 
 test("Stop ends the debug session of a test, and the run", async () => {
@@ -1844,4 +1881,449 @@ test("the Test Explorer lists a few packages at once, not all of them", async ()
   assert.equal(most, 2);
   assert.deepEqual([...testsOf(controller).keys()], names.map((name) => `T.${name}`));
   controller.items.forEach((item) => assert.equal(item.busy, false));
+});
+
+test("the language configuration is JSON, its patterns compile, and ';' ends a word", () => {
+  const configuration = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "language-configuration.json"), "utf8"));
+  const patterns = [
+    configuration.wordPattern,
+    configuration.folding.markers.start,
+    configuration.folding.markers.end,
+    ...Object.values(configuration.indentationRules),
+    ...configuration.onEnterRules.flatMap((rule) => [rule.beforeText, rule.afterText ?? ""]),
+  ];
+  patterns.forEach((pattern) => new RegExp(pattern));
+
+  const words = (text) => text.match(new RegExp(configuration.wordPattern, "g"));
+  assert.deepEqual(words("a;b"), ["a", "b"]);
+  assert.deepEqual(words("var total;"), ["var", "total"]);
+  assert.deepEqual(words("größe.x(1.5)"), ["größe", "x", "1.5"]);
+});
+
+/** What a problem matcher of the manifest finds in some output, as VS Code runs it: its patterns on lines that follow each other. */
+function matched(name, output) {
+  const { pattern } = manifest.contributes.problemMatchers.find((m) => m.name === name);
+  const lines = output.split("\n");
+  const found = [];
+  lines.forEach((_line, i) => {
+    const matches = pattern.map((p, n) => new RegExp(p.regexp).exec(lines[i + n] ?? ""));
+    if (matches.every(Boolean)) {
+      const problem = {};
+      pattern.forEach((p, n) => ["severity", "code", "message", "file", "line", "column"].filter((key) => key in p).forEach((key) => (problem[key] = matches[n][p[key]])));
+      found.push(problem);
+    }
+  });
+  return found;
+}
+
+test("the problem matchers find what 'sable' prints: a failed case whose argument has a space too", () => {
+  // As 'sable test' printed it.
+  const output = `test T.each("a b") ... FAILED (162.20 µs)
+test T.each("c") ... ok (7.90 µs)
+
+failures:
+
+---- T.each("a b") (tests/str.sb:4) ----
+    expectation failed: s == "c" (tests/str.sb:5)
+        the values differ
+           left: "a b"
+          right: "c"
+
+---- T.each("x (y.sb:1)") (tests/str.sb:4) ----
+    expectation failed: s == "c" (tests/str.sb:5)
+
+---- T.plain (tests/str.sb:9) ----
+    expectation failed: false (tests/str.sb:10)
+
+failed:
+    T.each("a b")`;
+  assert.deepEqual(matched("sable-test", output), [
+    { code: 'T.each("a b")', file: "tests/str.sb", line: "4", message: 'expectation failed: s == "c" (tests/str.sb:5)' },
+    { code: 'T.each("x (y.sb:1)")', file: "tests/str.sb", line: "4", message: 'expectation failed: s == "c" (tests/str.sb:5)' },
+    { code: "T.plain", file: "tests/str.sb", line: "9", message: "expectation failed: false (tests/str.sb:10)" },
+  ]);
+
+  assert.deepEqual(matched("sable", CHECKED).map((p) => [p.severity, p.code, p.file, p.line, p.column]), [
+    ["error", "S3004", "src/main.sb", "4", "21"],
+    ["error", "S7003", "src/main.sb", "9", "5"],
+    ["warning", "S3300", "../elsewhere/lib.sb", "2", "9"],
+  ]);
+});
+
+test("a task's run replaces what that task listed, and leaves what another listed in the same file", () => {
+  const { modules, recorded } = load({ folders: [] });
+  modules.build.register(context(os.tmpdir()));
+  const codes = () => [...(recorded.diagnostics.get("sable build").get(path.resolve("/w/lib.sb")) ?? [])].map((d) => d.code).sort();
+  const run = (key, ...found) => modules.build.publish(key, modules.build.parse(found.map((code) => `error[${code}]: wrong\n --> lib.sb:1:1\n`).join("\n"), "/w"));
+
+  run("build", "S7001", "S7002");
+  run("test", "S8001", "S7001");
+  assert.deepEqual(codes(), ["S7001", "S7002", "S8001"], "what both found is there once");
+  run("test");
+  assert.deepEqual(codes(), ["S7001", "S7002"]);
+  run("build", "S7003");
+  assert.deepEqual(codes(), ["S7003"]);
+  run("build");
+  assert.equal(recorded.diagnostics.get("sable build").size, 0);
+});
+
+test("a task's terminal shows the letters outside ASCII whole, wherever a read ends", async () => {
+  // An odd byte first, so that a read of an even length ends inside a letter.
+  const root = tree({ "check": 'process.stdout.write("a" + "é".repeat(200000)); process.stderr.write("b" + "ü".repeat(200000));' });
+  const { modules } = load({ folders: [] });
+  modules.build.register(context(os.tmpdir()));
+  const terminal = await modules.build.execution(process.execPath, ["check"], root).callback();
+  let shown = "";
+  terminal.onDidWrite((text) => (shown += text));
+  await new Promise((resolve) => {
+    terminal.onDidClose(resolve);
+    terminal.open();
+  });
+  assert.equal(shown.split("\uFFFD").length - 1, 0);
+  assert.equal(shown.split("é").length - 1, 200000);
+  assert.equal(shown.split("ü").length - 1, 200000);
+});
+
+test("with the server's lints off, a task lists those it reports", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
+  const calls = answering(root, {
+    check: 'console.log("warning[S3300]: constant \'x\' is never read\\n --> src/main.sb:2:9\\n\\nerror[S3004]: wrong\\n --> src/main.sb:3:1\\n\\nwarning[S3399]: no such lint\\n --> src/main.sb:1:1\\n");',
+    lint: 'console.log("unused_local         warn   S3300  a local binding that is never read\\nforce_unwrap         allow  S3331  a \'!\'");',
+  });
+  const listed = async (settings) => {
+    const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath, ...settings } });
+    // 'lint' is asked of the server's sable, wherever it runs; the script is in the folder.
+    const { run } = modules.sable;
+    modules.sable.run = (args, options) => run(args, { cwd: root, ...options });
+    await modules.extension.activate(context(root));
+    await until(() => modules.client.running());
+    await modules.build.learn(modules.client.running());
+    const terminal = await modules.build.execution(process.execPath, ["check"], root).callback();
+    await new Promise((resolve) => {
+      terminal.onDidClose(resolve);
+      terminal.open();
+    });
+    return (recorded.diagnostics.get("sable build").get(path.join(root, "src", "main.sb")) ?? []).map((d) => d.code);
+  };
+
+  assert.deepEqual(await listed({}), [], "the server lists them all");
+  assert.ok(!calls().some(([command]) => command === "lint"), "the lints are not asked for");
+  assert.deepEqual(await listed({ "sable.lints.enable": false }), ["S3300"], "S3399 is no lint of the list");
+  assert.deepEqual(calls().filter(([command]) => command === "lint"), [["lint", "--list"]]);
+
+  // Without the list, S3300-S3399 are lints.
+  fs.rmSync(path.join(root, "lint"));
+  assert.deepEqual(await listed({ "sable.lints.enable": false }), ["S3300", "S3399"]);
+});
+
+test("the target's status item says that no server runs, and shows only the active file's target", async () => {
+  const file = (name) => editor(path.join(os.tmpdir(), name), MAIN);
+  const answers = [];
+  const analyzed = (name) => ({ package: `file:///w/${name}`, name, os: name, arch: "arm64", symbols: [], features: [], conditions: { symbols: [], features: [] } });
+  const options = { folders: [tree({})], editor: file("a.sb"), answers: { "sable/target": ({ textDocument }) => new Promise((resolve) => answers.push({ uri: textDocument.uri, resolve })) } };
+
+  // Off: nothing is loading.
+  const off = load({ ...options, settings: { "sable.server.enable": false } });
+  await off.modules.extension.activate(context(os.tmpdir()));
+  const shown = (recorded) => recorded.statusItems.find((i) => i.id === "sable.target");
+  await until(() => shown(off.recorded).text === "no target");
+  assert.match(shown(off.recorded).detail, /not running/);
+
+  // The answer for the file left comes after the one for the file now active: it is dropped.
+  const { modules, recorded, vscode } = load(options);
+  await modules.extension.activate(context(os.tmpdir()));
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+  await until(() => answers.length > 0);
+  await settled();
+  const before = answers.length;
+  assert.match(shown(recorded).text, /sync~spin/);
+  vscode.window.activeTextEditor = file("b.sb");
+  const changed = recorded.editorListeners.fire(vscode.window.activeTextEditor);
+  await until(() => answers.length > before);
+  assert.match(answers[before].uri, /b\.sb$/);
+  answers[before].resolve(analyzed("linux"));
+  await changed;
+  assert.equal(shown(recorded).text, "linux arm64");
+  answers.slice(0, before).forEach(({ resolve }) => resolve(analyzed("macos")));
+  await settled();
+  assert.equal(shown(recorded).text, "linux arm64");
+
+  // A server that stopped leaves no target behind.
+  await recorded.clients[0].stop();
+  await until(() => shown(recorded).text === "no target");
+});
+
+test("Explain shows a code's page as a document that is only read, the same one each time", async () => {
+  const root = tree({});
+  const calls = answering(root, {
+    explain: 'if (args[0] === "S3004") { console.log("# S3004\\n\\nNo conversion."); } else { console.error("error: no page"); process.exitCode = 1; }',
+  });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  const { run } = modules.sable;
+  modules.sable.run = (args, options) => run(args, { cwd: root, ...options });
+  await modules.extension.activate(context(root));
+
+  const explain = recorded.commands.get("sable.explain");
+  await explain("S3004");
+  await explain(" 3004 ");
+  const opened = recorded.executed.filter((e) => e.id === "markdown.showPreview").map((e) => e.args[0]);
+  assert.deepEqual(opened.map((uri) => [uri.scheme, uri.path]), [["sable-explain", "S3004.md"], ["sable-explain", "S3004.md"]]);
+  assert.deepEqual(recorded.untitled, [], "nothing to save");
+  const provider = recorded.contentProviders.get("sable-explain");
+  assert.equal(await provider.provideTextDocumentContent(opened[0]), "# S3004\n\nNo conversion.\n");
+  assert.equal(calls().length, 2);
+
+  await explain("S9999");
+  assert.match(recorded.messages.pop().text, /no page/);
+  assert.equal(recorded.executed.filter((e) => e.id === "markdown.showPreview").length, 2);
+
+  // One VS Code opens again in its next session is read from sable then.
+  const next = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  const again = next.modules.sable.run;
+  next.modules.sable.run = (args, options) => again(args, { cwd: root, ...options });
+  await next.modules.extension.activate(context(root));
+  assert.match(await next.recorded.contentProviders.get("sable-explain").provideTextDocumentContent(opened[0]), /No conversion/);
+});
+
+test("a file is built for the debugger with the configuration's buildArgs", async () => {
+  const root = tree({ "a.sb": MAIN });
+  const calls = answering(root, { build: 'fs.writeFileSync(args[args.indexOf("-o") + 1], "");' });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath }, extensions: ["llvm-vs-code-extensions.lldb-dap"] });
+  modules.debug.register(context(root));
+  const file = path.join(root, "a.sb");
+  const resolved = await recorded.debugProviders[0].provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, {
+    type: "sable", request: "launch", name: "x", program: file, buildArgs: ["--exclusivity=unchecked"],
+  });
+  assert.deepEqual(calls(), [["build", file, "-g", "--exclusivity=unchecked", "-o", resolved.program]]);
+});
+
+test("what the Sable output showed is kept, its latest 4 MB", () => {
+  const { modules } = load();
+  const output = modules.sable.channel();
+  const lines = 200000;
+  // Some 40 MB. Were it cut at each line, this would take minutes.
+  for (let i = 0; i < lines; i++) {
+    output.appendLine(String(i).padStart(200, "."));
+  }
+
+  const kept = modules.sable.logged();
+  assert.equal(kept.length, 4 * 1024 * 1024);
+  const whole = kept.trimEnd().split("\n").slice(1).map((line) => Number(line.replace(/^\.+/, "")));
+  assert.deepEqual([whole[0], whole.at(-1), whole.length], [lines - whole.length, lines - 1, whole.length]);
+  output.clear();
+  assert.equal(modules.sable.logged(), "");
+});
+
+test("New Package takes the names 'sable new' takes, and opens the package's directory", async () => {
+  const parent = tree({});
+  const calls = answering(parent, { new: 'fs.mkdirSync(args[0].split("/").at(-1));' });
+  /** @type {any} */
+  const world = { settings: { "sable.path": process.execPath }, pick: (items) => items[1], openDialog: () => [Uri.file(parent)] };
+  const make = async (folders, name) => {
+    let refused;
+    world.folders = folders;
+    world.input = (options) => {
+      refused = ["9x", "Org/name", "org/", "/name", "a/b/c", ""].filter((bad) => !options.validateInput(bad));
+      assert.equal(options.validateInput(name), undefined);
+      return name;
+    };
+    const { modules, recorded } = load(world);
+    await modules.extension.activate(context(parent));
+    await recorded.commands.get("sable.newPackage")();
+    assert.deepEqual(refused, [], "refused as 'sable new' does");
+    assert.deepEqual(recorded.messages, []);
+    return recorded;
+  };
+
+  const outside = await make([], "org/name");
+  assert.deepEqual(calls(), [["new", "org/name", "--lib"]]);
+  const opened = outside.executed.find((e) => e.id === "vscode.openFolder");
+  assert.equal(opened.args[0].fsPath, path.join(parent, "name"));
+
+  const inside = await make([parent], "plain");
+  assert.deepEqual(inside.shown.map((uri) => uri.fsPath), [path.join(parent, "plain", "src", "lib.sb")]);
+});
+
+test("the Test Explorer follows the disk: a package or a file made, changed or gone, a folder opened or closed", async () => {
+  const LISTS = 'for (const name of fs.readdirSync("tests").filter((n) => n.endsWith(".sb"))) { console.log(JSON.stringify({ name: "T." + name.slice(0, -3) + fs.readFileSync("tests/" + name), suite: "T", file: "tests/" + name, line: 1 })); }';
+  const root = tree({
+    "one/package.sb": PACKAGE, "one/tests/a.sb": "", "one/tests/b.sb": "",
+    "gone/package.sb": PACKAGE, "gone/tests/a.sb": "",
+  });
+  const at = (...parts) => path.join(root, ...parts);
+  const add = (name) => {
+    fs.mkdirSync(at(name, "tests"), { recursive: true });
+    fs.writeFileSync(at(name, "package.sb"), PACKAGE);
+    fs.writeFileSync(at(name, "tests", "a.sb"), "");
+    fs.writeFileSync(at(name, "test"), `const fs = require("fs"); ${LISTS}`);
+  };
+  ["one", "gone"].forEach((name) => fs.writeFileSync(at(name, "test"), `const fs = require("fs"); fs.appendFileSync("listed", "."); ${LISTS}`));
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.testing.register(context(os.tmpdir()));
+  const [controller] = recorded.controllers;
+  const shown = () => {
+    const found = [];
+    controller.items.forEach((item) => item.children.forEach((suite) => suite.children.forEach((t) => found.push(`${path.basename(item.id)}:${t.label}`))));
+    return found.sort().join(" ");
+  };
+
+  // Before the Test Explorer is looked at, nothing is run.
+  recorded.onDisk("change", at("one", "tests", "a.sb"));
+  recorded.onDisk("create", at("one", "package.sb"));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.ok(!fs.existsSync(at("one", "listed")));
+  await controller.resolveHandler(undefined);
+  assert.equal(shown(), "gone:a one:a one:b");
+
+  // A test file is deleted, one changed, one made.
+  fs.rmSync(at("one", "tests", "b.sb"));
+  recorded.onDisk("delete", at("one", "tests", "b.sb"));
+  await until(() => shown() === "gone:a one:a");
+  fs.writeFileSync(at("one", "tests", "a.sb"), "2");
+  recorded.onDisk("change", at("one", "tests", "a.sb"));
+  await until(() => shown() === "gone:a one:a2");
+  fs.writeFileSync(at("one", "tests", "c.sb"), "");
+  recorded.onDisk("create", at("one", "tests", "c.sb"));
+  await until(() => shown() === "gone:a one:a2 one:c");
+
+  // Two packages made, one of which is said by its directory alone, and one gone, said so too.
+  add("two");
+  recorded.onDisk("create", at("two", "package.sb"));
+  await until(() => shown() === "gone:a one:a2 one:c two:a");
+  add("three");
+  recorded.onDisk("create", at("three"));
+  await until(() => shown() === "gone:a one:a2 one:c three:a two:a");
+  fs.rmSync(at("gone"), { recursive: true });
+  recorded.onDisk("delete", at("gone"));
+  await until(() => shown() === "one:a2 one:c three:a two:a");
+  fs.rmSync(at("two", "package.sb"));
+  recorded.onDisk("delete", at("two", "package.sb"));
+  await until(() => shown() === "one:a2 one:c three:a");
+
+  // What a build writes lists nothing.
+  let busy;
+  await until(() => {
+    busy = 0;
+    controller.items.forEach((item) => (busy += item.busy ? 1 : 0));
+    return busy === 0;
+  });
+  const before = fs.readFileSync(at("one", "listed"), "utf8");
+  recorded.onDisk("create", at("one", "target", "made.sb"));
+  recorded.onDisk("change", at("one", "target", "made.sb"));
+  recorded.onDisk("delete", at("one", "target"));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(fs.readFileSync(at("one", "listed"), "utf8"), before);
+
+  recorded.setFolders([at("three")]);
+  await until(() => shown() === "three:a");
+  recorded.setFolders([at("three"), at("one")]);
+  await until(() => shown() === "one:a2 one:c three:a");
+});
+
+test("nothing runs in a folder that is not trusted, and all of it once it is", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
+  const calls = answering(root, { tree: 'console.log("{}");', test: "" });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath }, untrusted: true });
+  await modules.extension.activate(context(root));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(calls(), []);
+  assert.deepEqual([recorded.clients.length, recorded.controllers.length, recorded.taskProviders.size, recorded.commands.size, recorded.watchers.length], [0, 0, 0, 0, 0]);
+  await modules.extension.deactivate();
+
+  await recorded.trust();
+  await until(() => modules.client.running() && calls().length > 0);
+  assert.equal(recorded.clients.length, 1);
+  assert.equal(recorded.controllers.length, 1);
+  assert.ok(recorded.commands.has("sable.run"));
+
+  // Without it declared, VS Code turns the whole extension off there, the grammar too.
+  const { untrustedWorkspaces } = manifest.capabilities;
+  assert.equal(untrustedWorkspaces.supported, "limited");
+  assert.deepEqual(untrustedWorkspaces.restrictedConfigurations, ["sable.path"]);
+});
+
+test("a server that does not start says so, with a way to the setting and to the output", async () => {
+  /** @type {any} */
+  const world = {
+    folders: [tree({})],
+    settings: { "sable.path": "/no/such/sable" },
+    start: () => {
+      throw new Error("spawn /no/such/sable ENOENT");
+    },
+  };
+  for (const button of ["Open Settings", "Show Output", undefined]) {
+    world.answer = (_text, choices) => {
+      assert.deepEqual(choices, ["Open Settings", "Show Output"]);
+      return button;
+    };
+    const { modules, recorded } = load(world);
+    let outputs = 0;
+    modules.sable.channel().show = () => outputs++;
+    await modules.extension.activate(context(os.tmpdir()));
+    await until(() => recorded.messages.length > 0);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(recorded.messages.map((m) => m.level), ["error"]);
+    assert.match(recorded.messages[0].text, /could not start '\/no\/such\/sable lsp'/);
+    assert.deepEqual(recorded.executed.filter((e) => e.id === "workbench.action.openSettings").map((e) => e.args), button === "Open Settings" ? [["sable.path"]] : []);
+    assert.equal(outputs, button === "Show Output" ? 1 : 0);
+
+    // The status bar has an item, which starts it again.
+    const { failed, item, state } = modules.status.shown();
+    assert.deepEqual([state, failed.visible, failed.command], ["failed", true, "sable.restartServer"]);
+    assert.match(item.detail, /did not start: spawn .* ENOENT/);
+    assert.equal(modules.client.running(), undefined);
+  }
+});
+
+test("the server is restarted by the command, and after 'Restart' for a new path", async () => {
+  /** @type {any} */
+  const world = { folders: [tree({})], settings: { "sable.path": "/one/sable" } };
+  const { modules, recorded } = load(world);
+  await modules.extension.activate(context(os.tmpdir()));
+  await until(() => modules.client.running());
+  const running = () => recorded.clients.filter((c) => c.isRunning());
+  const watchers = [...recorded.watchers];
+
+  // One that stops by itself is shown, and started by the item's command.
+  await recorded.clients[0].stop();
+  assert.deepEqual([modules.status.shown().state, modules.status.shown().failed.visible], ["stopped", true]);
+  await recorded.commands.get(modules.status.shown().failed.command)();
+  assert.deepEqual(running(), [recorded.clients[1]]);
+  assert.deepEqual([modules.status.shown().state, modules.status.shown().failed.visible], ["running", false]);
+
+  // One that runs is stopped, and one is started in its place.
+  await recorded.commands.get("sable.restartServer")();
+  assert.equal(recorded.clients.length, 3);
+  assert.deepEqual(running(), [recorded.clients[2]]);
+
+  // A new path asks: dismissed, nothing; else a server of that path.
+  const changed = { affectsConfiguration: (name) => name === "sable.path" };
+  await recorded.configurationListeners.fire(changed);
+  assert.equal(recorded.clients.length, 3);
+  world.answer = (_text, choices) => choices[0];
+  await recorded.configurationListeners.fire(changed);
+  assert.deepEqual(recorded.messages.map((m) => m.choices), [["Restart"], ["Restart"]]);
+  assert.deepEqual(running(), [recorded.clients[3]]);
+
+  // The servers have the same watchers, one after the other: none more, and none that is gone.
+  assert.deepEqual(recorded.watchers, watchers);
+  assert.ok(watchers.every((w) => !w.disposed));
+  assert.equal(recorded.clients[3].clientOptions.synchronize.fileEvents, recorded.clients[0].clientOptions.synchronize.fileEvents);
+  await modules.extension.deactivate();
+  assert.deepEqual(running(), []);
+});
+
+test("the packages are read again as a folder is opened or closed", async () => {
+  const w = packagesWorkspace();
+  const other = tree({});
+  const { modules, recorded } = load({ folders: [other], settings: w.settings });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  assert.deepEqual(view.getChildren(undefined), []);
+  await recorded.setFolders([other, w.root]);
+  await until(() => view.getChildren(undefined).length === 1);
+  await recorded.setFolders([other]);
+  await until(() => view.getChildren(undefined).length === 0);
 });

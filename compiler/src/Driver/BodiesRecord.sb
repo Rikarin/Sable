@@ -12,6 +12,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 import Sable.Text
 
@@ -88,9 +89,13 @@ struct BodiesRecord {
 
         var texts: Dictionary<String, String> = [:]
         var deriving = Set<String>()
-        for tree in program {
-            texts[tree.path] = IncrementalBuild.hash(tree.text + "\n" + EmbeddedFiles.fingerprint(tree.directory, tree.text, tree.options, within: tree.embedsWithin))
-            if BodiesRecord.derives(tree) {
+        let each = program.parallel.withDegree(GlobalOptions.current.jobs ?? 0).map { tree in
+            (text: IncrementalBuild.hash(tree.text + "\n" + tree.embeds), derives: BodiesRecord.derives(tree))
+        }
+
+        for (tree, (text, derives)) in zip(program, each) {
+            texts[tree.path] = text
+            if derives {
                 deriving.insert(tree.path)
             }
         }
@@ -102,7 +107,7 @@ struct BodiesRecord {
     }
 
     static fn derives(_ tree: SourceFile) -> Bool {
-        return tree.text.contains("class ") && tree.declaring.contains(where: { node in
+        return tree.text.contains("class ") && tree.extending.contains(where: { node in
             guard let written = ClassDeclarationSyntax.cast(node), written.baseTypes != none else {
                 return false
             }
@@ -208,12 +213,14 @@ struct BodiesRecord {
             return none
         }
 
-        return BodiesEdit(functions, changed: changed, held: held, warnings: warnings, alone: Set(lines[3..<files]), declaring: lines[1] == front ? none : reached.declaring)
+        return BodiesEdit(functions, changed: changed, held: held, warnings: warnings, alone: Set(lines[3..<files]), hasUnions: hasUnions, declaring: lines[1] == front ? none : reached.declaring)
     }
 
-    fn write(_ found: FoundBodies) {
+    /// Keeps what a check found, 'edit' being what was known before it.
+    fn write(_ found: FoundBodies, _ edit: BodiesEdit?) {
         let text = TextBuilder()
-        let hasUnions = program.contains(where: { UnionArguments.areWritten(in: $0) })
+        // Where no file wrote one, those edited were looked at ('read').
+        let hasUnions = edit?.hasUnions != false && program.contains(where: { UnionArguments.areWritten(in: $0) })
         text.append("\(key)\n\(front)\n\(texts.count) \(found.warnings.count) \(found.alone.count) \(hasUnions ? 1 : 0)\n")
         for name in found.alone.sorted() {
             text.append(name + "\n")
@@ -246,6 +253,10 @@ final class BodiesEdit {
     let warnings: PlacedWarning[]
     let alone: Set<String>
 
+    /// Whether a file of the program may write a union with a type parameter
+    /// in it (UnionArguments.areWritten): not one, where this says so.
+    let hasUnions: Bool
+
     /// The files that declare or extend a type of which something is declared
     /// otherwise than before; none where the edit is inside bodies.
     let declaring: Set<String>?
@@ -256,12 +267,13 @@ final class BodiesEdit {
     /// Why the program is to be checked whole instead.
     var refused: String? = none
 
-    init(_ functions: CheckedBodies, changed: Set<String>, held: Set<String>, warnings: PlacedWarning[], alone: Set<String>, declaring: Set<String>? = none) {
+    init(_ functions: CheckedBodies, changed: Set<String>, held: Set<String>, warnings: PlacedWarning[], alone: Set<String>, hasUnions: Bool, declaring: Set<String>? = none) {
         self.functions = functions
         self.changed = changed
         self.held = held
         self.warnings = warnings
         self.alone = alone
+        self.hasUnions = hasUnions
         self.declaring = declaring
     }
 

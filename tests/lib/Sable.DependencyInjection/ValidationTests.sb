@@ -251,3 +251,92 @@ fn aLazyServiceReadAsItIsMadeTraps() {
         _ = ring.next!.value
     }
 }
+
+protocol Named {
+    fn name() -> String
+}
+
+protocol Sorted<Item> {
+    fn first() -> Item?
+}
+
+class Animal {
+    init() { }
+}
+
+@injectable
+final class Cat: Animal {
+    override init() { super.init() }
+}
+
+@injectable
+final class Dog: Animal, Named, Sorted<Int> {
+    override init() { super.init() }
+    fn name() -> String { return "dog" }
+    fn first() -> Int? { return 1 }
+}
+
+@immutable
+final class Slow: AsyncInjectable, Sendable {
+    init() { }
+    static async fn make(_ services: ServiceScope) throws -> Slow { return Slow() }
+}
+
+@test
+async fn whatIsNoneOfItsServiceIsSaidAsItIsBuilt() {
+    var services = ServiceCollection()
+    services.addTransient(String.self, Dog.self)
+    services.addTransient(Dog.self)
+    services.addScoped(Dog.self, Cat.self, key: "k", tag: "t")
+    assertEqual(problems(services), "the services cannot be provided: ValidationTests.Dog, registered for String, is not one; ValidationTests.Cat, registered for ValidationTests.Dog (\"k\"), is not one")
+
+    // Decorated, one that waits, and one of a list of types.
+    var other = ServiceCollection()
+    other.decorate(Int.self) { inner, _scope in inner + 1 }
+    other.addTransient(Int.self, Dog.self)
+    other.addSingleton((any Error).self, Slow.self)
+    other.addAll(conformingTo: Bool.self, from: [InjectableType(Dog.self, as: [Bool.self])])
+    do {
+        _ = try await other.buildAsync()
+        expect(false, "built")
+    } catch {
+        guard case .Invalid(let all) = error else {
+            expect(false, "\(error)")
+            return
+        }
+
+        assertEqual(all.map { $0.description() }.joined(separator: "; "), "ValidationTests.Dog, registered for Int, is not one; ValidationTests.Slow, registered for any Error, is not one; ValidationTests.Dog, registered for Bool, is not one")
+    }
+}
+
+@test
+fn whatIsOneOfItsServiceIsBuilt() throws {
+    var services = ServiceCollection()
+    services.addTransient(Animal.self, Dog.self)
+    services.addTransient(Animal?.self, Dog.self)
+    services.addTransient((any Named).self, Dog.self)
+    services.addTransient((any Named)?.self, Dog.self)
+    services.addTransient((Int | Dog).self, Dog.self)
+    services.addTransient(AnyObject.self, Dog.self)
+    services.addTransient((any Any).self, Dog.self)
+    services.addTransient((any Sorted<Int>).self, Dog.self)
+    services.addTransient((any Sorted<Int>)?.self, Dog.self)
+    let provider = try services.build()
+    expect(try provider.resolve(Animal.self) is Dog)
+    expect(try provider.resolve(Animal?.self) != none)
+    expect(try provider.resolve((any Named)?.self)?.name() == "dog")
+    expect(try provider.resolve((any Sorted<Int>)?.self)?.first() == 1)
+    expect(try provider.resolve((Int | Dog).self) is Dog)
+}
+
+// Whether a type conforms to an instance of a generic protocol is known only
+// of a value of it.
+@test
+fn whatIsNoneOfAGenericProtocolIsSaidAsItIsMade() throws {
+    var services = ServiceCollection()
+    services.addTransient((any Sorted<String>).self, Dog.self)
+    let provider = try services.build()
+    expectThrows(saying: "ValidationTests.Dog, registered for any ValidationTests.Sorted<String>, is not one") {
+        _ = try provider.resolve((any Sorted<String>).self)
+    }
+}

@@ -795,3 +795,70 @@ fn main() {
 sable run -q --target wasm32-wasi app.sb
 //--- app.sb
 print("not run")
+//=== each-of-more-connections-than-a-look-reports-is-answered
+//@ run: run --target wasm32-wasip2
+//@ check: clean
+//@ requires: wasmtime
+// (#6322) A look at the reactor reports 64 sockets, and here 120 are kept busy.
+// Every connection is answered, not the first ones alone. No more than 60
+// connections: under wasmtime 46 a program had 125 sockets and no more, and
+// 'accept' waits until there is one.
+module Main
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+
+/// Gives back what comes, until the other end closes.
+fn echo(_ connection: TcpStream) async throws(IoError) {
+    while true {
+        let got = try await connection.read(upTo: 16)
+        if got.isEmpty {
+            return
+        }
+
+        try await connection.write(got)
+    }
+}
+
+/// Asks again as soon as it is answered, until each of the 60 has been
+/// answered 20 times, or all of them so often that some never will be.
+fn ask(_ port: Int, _ answers: Atomic<Int>, _ content: Atomic<Int>) async throws(IoError) {
+    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    var own = 0
+    while content.load() < 60 && answers.load() < 200_000 {
+        try await stream.write([1])
+        if try await stream.read(upTo: 1).isEmpty {
+            break
+        }
+
+        answers.add(1)
+        own += 1
+        if own == 20 {
+            content.add(1)
+        }
+    }
+
+    stream.close()
+}
+
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let serving = Task.spawn {
+        for _ in 0..<60 {
+            let connection = try! await listener.accept()
+            Task.spawn { try? await echo(connection) }
+        }
+    }
+
+    let answers = Atomic(0)
+    let content = Atomic(0)
+    let asking = (0..<60).map { _ in Task.spawn { try! await ask(listener.port, answers, content) } }
+    for task in asking {
+        await task.value
+    }
+
+    await serving.value
+    print(content.load())
+}

@@ -8,6 +8,7 @@
 
 const vscode = require("vscode");
 const path = require("path");
+const sable = require("./sable");
 
 /**
  * What the server's action says: the place, and which refactoring.
@@ -132,7 +133,8 @@ async function changeSignature(asked) {
 async function moveDeclaration(asked) {
   const title = "Move the declaration";
   const from = vscode.Uri.parse(asked.uri);
-  const files = (await vscode.workspace.findFiles("**/*.sb", "**/target/**")).filter((file) => file.fsPath !== from.fsPath);
+  const isManifest = (/** @type {vscode.Uri} */ file) => ["package.sb", "workspace.sb"].includes(path.basename(file.fsPath));
+  const files = (await vscode.workspace.findFiles("**/*.sb", sable.EXCLUDE_GLOB)).filter((file) => file.fsPath !== from.fsPath && !isManifest(file));
   const isNew = "A new file…";
   const choice = await vscode.window.showQuickPick(
     [{ label: isNew, file: "" }, ...files.map((file) => ({ label: vscode.workspace.asRelativePath(file), file: file.fsPath })).sort((a, b) => (a.label < b.label ? -1 : 1))],

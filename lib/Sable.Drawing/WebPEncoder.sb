@@ -5,7 +5,8 @@ module Sable.Drawing
 // 256 colors or fewer, the color indexing transform, with 2, 4 or 8
 // pixels in one where there are 16 colors or fewer; subtract-green; and the
 // predictor transform of blocks of 16 by 16 pixels, each the mode of the
-// smallest residuals. Then what they leave as backward references, found
+// smallest residuals, or, where the residuals of one mode for them all
+// repeat, that one if it is shorter. Then what they leave as backward references, found
 // through a hash chain, colors of a cache and literals, each of a prefix
 // code of their counts, limited to 15 bits. The references are found once,
 // and the cache is of the size that makes the fewest bits with them.
@@ -42,15 +43,35 @@ struct WebPBitWriter {
 /// are.
 fn vp8lEncode(_ argb: inout U32[], _ width: Int, _ height: Int) -> U8[] {
     var census = WebPCensus(argb, width)
-    if !census.unsure {
+    if !census.unsure && census.mode == none {
         return vp8lEncode(&argb, width, height, census)
     }
 
-    var copy = argb
-    let first = vp8lEncode(&copy, width, height, census)
-    census.subtractGreen = !census.subtractGreen
-    let second = vp8lEncode(&argb, width, height, census)
-    return second.count < first.count ? second : first
+    // Each of the ways it may be, of which the shortest is kept.
+    let mode = census.mode
+    census.mode = none
+    var choices = [census]
+    if census.unsure {
+        census.subtractGreen = !census.subtractGreen
+        choices.append(census)
+        census.subtractGreen = !census.subtractGreen
+    }
+
+    if mode != none {
+        census.mode = mode
+        choices.append(census)
+    }
+
+    var best: U8[] = []
+    for choice in choices {
+        var copy = argb
+        let bytes = vp8lEncode(&copy, width, height, choice)
+        if best.isEmpty || bytes.count < best.count {
+            best = bytes
+        }
+    }
+
+    return best
 }
 
 /// The same with the transforms that a census chose.
@@ -95,11 +116,18 @@ fn vp8lEncode(_ argb: inout U32[], _ width: Int, _ height: Int, _ census: WebPCe
 
     if census.predict {
         let blockBits = 4
-        let modes = choosePredictors(argb, width, height, blockBits)
+        let blocks = (width + (1 << blockBits) - 1) >> blockBits
+        var modes: U32[] = []
+        if let mode = census.mode {
+            modes = U32[](repeating: 0xFF00_0000 | U32(mode) << 8, count: blocks * ((height + (1 << blockBits) - 1) >> blockBits))
+        } else {
+            modes = choosePredictors(argb, width, height, blockBits)
+        }
+
         w.write(1, 1)
         w.write(0, 2)
         w.write(blockBits - 2, 3)
-        writeEntropyImage(&w, modes, (width + (1 << blockBits) - 1) >> blockBits, [0], main: false)
+        writeEntropyImage(&w, modes, blocks, [0], main: false)
         forwardPredict(&argb, width, height, blockBits, modes)
     }
 
@@ -150,9 +178,16 @@ struct WebPCensus {
     /// shorter: the entropies do not know what the backward references will
     /// find after the predictor, which in a small and smooth image is most of
     /// it. That takes twice the time, so only up to 1 << 17 pixels. A gradient
-    /// of 256 by 256 takes 10,958 bytes so, not 13,556, and one of 300 by 300
-    /// 15,936, not 19,202; past that, at 512 by 512, the entropies are right.
+    /// of 256 by 256, its modes chosen by block, takes 10,958 bytes so, not
+    /// 13,556, and one of 300 by 300 15,936, not 19,202; past that, at 512 by 512, the entropies are right.
     var unsure: Bool = false
+
+    /// The one mode of the predictor, left (1) or top (2), to try for every
+    /// block too: what it leaves repeats, which backward references take and
+    /// the entropies the blocks' modes are chosen by do not know, and a block
+    /// of another mode ends each. A gradient of 1024 by 1024 whose colors
+    /// wrap round takes 13,714 bytes so, not 306,308.
+    var mode: Int? = none
 
     init(_ argb: U32[:], _ width: Int) {
         // The colors, each at its hash or the first free place after it.
@@ -261,12 +296,64 @@ struct WebPCensus {
         unsure = predict && argb.count <= 1 << 17 && bits[7] + bits[9] > 0 && bits[10] + bits[11] > 0
         if count > 256 {
             palette = []
+            mode = predict ? repeatedMode(argb, width, &colors) : none
         } else {
             // A color is some 16 bits.
             indexed = entropyBits(uses) + count * 16 * 256 <= best || count <= 16
             palette.sort()
         }
     }
+}
+
+/// The mode, left (1) or top (2), of whose residuals half and more are the
+/// last of three that were there before, by up to 512 pixels of eight pairs of rows; none
+/// where neither is so. Pixels as predicted do not count, as they repeat with
+/// any mode. `seen`, of 1024, is written over.
+fn repeatedMode(_ pixels: U32[:], _ width: Int, _ seen: inout U32[]) -> Int? {
+    let height = pixels.count / width
+    let across = width.min(512)
+    if across < 32 || height < 32 {
+        return none
+    }
+
+    var mode: Int? = none
+    // Of the best mode, in 256ths.
+    var most = 128
+    for candidate in 1...2 {
+        var counted = 0
+        var repeated = 0
+        for place in 0..<8 {
+            let first = 1 + place * (height - 2) / 8
+            for y in first...first + 1 {
+                let row = y * width
+                // The two residuals before.
+                var before: U32 = 0
+                var middle: U32 = 0
+                for at in row + 1..<row + across {
+                    let d = subtractPixels(pixels[at], pixels[candidate == 1 ? at - 1 : at - width])
+                    let key = (before &* 0x9E37_79B1 &+ middle) &* 0x85EB_CA77 &+ d
+                    let slot = Int((key &* 0x1E35_A7BD) >> 22)
+                    if d != 0 {
+                        counted += 1
+                        if seen[slot] == key {
+                            repeated += 1
+                        }
+                    }
+
+                    seen[slot] = key
+                    before = middle
+                    middle = d
+                }
+            }
+        }
+
+        if counted > 0 && repeated * 256 / counted >= most {
+            most = repeated * 256 / counted + 1
+            mode = candidate
+        }
+    }
+
+    return mode
 }
 
 /// Each pixel made its color's place in the sorted palette, in green, with
@@ -598,8 +685,8 @@ struct WebPMatcher {
     /// pixels from far back are some 9 bits and the distance's extra ones,
     /// which in noise is less and in a gradient more: a photograph of 512 by
     /// 384 takes 179,904 bytes so, and 199,182 where none are taken from
-    /// 4096 pixels back; a gradient of 1024 by 1024 306,308, and 307,210
-    /// where all are.
+    /// 4096 pixels back; a gradient of 1024 by 1024, its predictor's modes
+    /// chosen by block, 306,308, and 307,210 where all are.
     @inline(always)
     mutating fn isWorth(_ pixels: U32[:], _ i: Int) -> Bool {
         if length != 3 || distance < 4096 {

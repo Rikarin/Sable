@@ -1,0 +1,188 @@
+module Sable.Net.Quic
+
+import Sable.Concurrency
+
+/// What a call on a connection waits for: it is woken only by a turn that
+/// may have given it.
+union QuicWait: Sendable {
+    /// Something to read of the stream of the number: bytes, its end, or
+    /// that none will come.
+    Read(Int)
+
+    /// Room to write to the stream, or what was written acknowledged, or
+    /// that neither will be.
+    Write(Int)
+    ReadOrWrite(Int)
+
+    /// A stream the peer lets this end open.
+    Open(bidirectional: Bool)
+    Accept
+    Datagram
+
+    /// The handshake's end, or, on a client that may send early data, as
+    /// much of it as that takes.
+    Handshake(orEarlyData: Bool)
+
+    /// That no call of `migrate` is under way.
+    Migration
+
+    /// How the path last challenged came out.
+    Path
+
+    /// That this end may update its keys.
+    KeyUpdate
+}
+
+/// A call that waits for something of the connection, or for a stream that
+/// another call waits for too.
+struct QuicWaiter: Sendable {
+    let wait: QuicWait
+    let call: Oneshot<Bool>
+}
+
+/// The calls that wait for a connection's engine to change. Those of the
+/// streams, of which there may be thousands, are found by what changed
+/// (`QuicEngine.changed`), so that a turn walks and wakes no others; the
+/// rest, seldom more than one or two, are asked about one by one.
+struct QuicWaiters {
+    /// The call that waits for each side of a stream, by `readKey` and
+    /// `writeKey`.
+    var streams: Dictionary<Int, Oneshot<Bool>> = Dictionary()
+
+    /// Those that wait for no stream, and any but the first for one side of
+    /// a stream.
+    var others: QuicWaiter[] = []
+
+    init() { }
+
+    static fn readKey(_ id: Int) -> Int => id << 1
+
+    static fn writeKey(_ id: Int) -> Int => id << 1 | 1
+
+    mutating fn add(_ wait: QuicWait, _ call: Oneshot<Bool>) {
+        match wait {
+            case .Read(let id)  => add(QuicWaiters.readKey(id), wait, call)
+            case .Write(let id) => add(QuicWaiters.writeKey(id), wait, call)
+            case .ReadOrWrite(let id) => {
+                add(QuicWaiters.readKey(id), .Read(id), call)
+                add(QuicWaiters.writeKey(id), .Write(id), call)
+            }
+            default => others.append(QuicWaiter { wait: wait, call: call })
+        }
+    }
+
+    mutating fn add(_ key: Int, _ wait: QuicWait, _ call: Oneshot<Bool>) {
+        if !streams.contains(key) {
+            streams[key] = call
+        } else {
+            others.append(QuicWaiter { wait: wait, call: call })
+        }
+    }
+
+    /// A call that waits no more, as it was canceled, or woken by one of the
+    /// two things it waited for.
+    mutating fn remove(_ wait: QuicWait, _ call: Oneshot<Bool>) {
+        match wait {
+            case .Read(let id)  => remove(QuicWaiters.readKey(id), call)
+            case .Write(let id) => remove(QuicWaiters.writeKey(id), call)
+            case .ReadOrWrite(let id) => {
+                remove(QuicWaiters.readKey(id), call)
+                remove(QuicWaiters.writeKey(id), call)
+            }
+            default => { }
+        }
+
+        others.removeAll { $0.call === call }
+    }
+
+    mutating fn remove(_ key: Int, _ call: Oneshot<Bool>) {
+        if let first = streams[key], first === call {
+            streams.remove(key)
+        }
+    }
+
+    /// Wakes the calls that what changed in the engine since the last time
+    /// may let go on: all of them once it is closing.
+    mutating fn wake(_ engine: inout QuicEngine) {
+        if engine.isClosing {
+            wakeAll()
+            return
+        }
+
+        // The engine is asked in place: a closure would copy it, and count
+        // each of the arrays it has.
+        var at = 0
+        while at < others.count {
+            if engine.mayHave(others[at].wait) {
+                others.remove(at: at).call.send(true)
+            } else {
+                at += 1
+            }
+        }
+
+        for i in 0..<engine.changed.count {
+            if let call = streams.remove(engine.changed[i]) {
+                call.send(true)
+            }
+        }
+
+        engine.changed.removeAll(keepingCapacity: true)
+    }
+
+    /// Wakes those that wait to open a stream.
+    mutating fn wakeOpening() {
+        wakeOthers { waiter in
+            if case .Open(_) = waiter.wait {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    mutating fn wakeAll() {
+        for (_, call) in streams {
+            call.send(true)
+        }
+
+        streams.removeAll()
+        wakeOthers { _ in true }
+    }
+
+    mutating fn wakeOthers(_ isWoken: (QuicWaiter) -> Bool) {
+        others.removeAll { waiter in
+            if !isWoken(waiter) {
+                return false
+            }
+
+            waiter.call.send(true)
+            return true
+        }
+    }
+}
+
+extension QuicEngine {
+    /// Notes that a call that waits for the side of a stream, by its key of
+    /// `QuicWaiters`, may go on.
+    mutating fn noteChange(_ key: Int) {
+        if notesChanges && changed.last != key {
+            changed.append(key)
+        }
+    }
+
+    /// Whether a call that waits for it is to look again.
+    fn mayHave(_ wait: QuicWait) -> Bool {
+        return match wait {
+            case .Read(let id)               => changed.contains(QuicWaiters.readKey(id))
+            case .Write(let id)              => changed.contains(QuicWaiters.writeKey(id))
+            case .ReadOrWrite(let id)        => mayHave(.Read(id)) || mayHave(.Write(id))
+            case .Open(let bidirectional)    => mayOpenStream(bidirectional: bidirectional)
+            case .Accept                     => hasIncomingStream
+            case .Datagram                   => !datagramsIn.isEmpty
+            case .Handshake(let orEarlyData) => isEstablished || orEarlyData && canSendEarlyData
+            case .Migration                  => !isMigrating
+            case .Path                       => isPathValidated != none
+            case .KeyUpdate                  => mayUpdateKeys
+        }
+    }
+}

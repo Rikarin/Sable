@@ -181,12 +181,12 @@ fn aCommitThatLeavesTheTransactionOpenIsRolledBack() async throws {
     driver.fail("commit", busy)
     let error = await expectThrows(DataError.self) {
         try await pool.transaction { transaction in
-            _ = try await transaction.connection.execute("INSERT 1")
+            try await transaction.connection.execute("INSERT 1")
         }
     }
 
     expect(error?.kind == .Conflict && pool.idleCount == 1)
-    _ = try await pool.execute("INSERT 2")
+    try await pool.execute("INSERT 2")
     try await pool.transaction { _ in }
     expect(driver.log == ["begin", "INSERT 1 in a transaction", "commit failed", "rollback", "INSERT 2", "begin", "commit"])
     expect(driver.connects == 1)
@@ -200,7 +200,7 @@ fn aCommitWhoseRollbackFailsTooBreaksTheConnection() async throws {
     driver.fail("ROLLBACK", DataError(.Other, "no"))
     let error = await expectThrows(DataError.self) { try await pool.transaction { _ in } }
     expect(error?.kind == .Conflict && pool.count == 0 && driver.openCount == 0)
-    _ = try await pool.execute("INSERT 2")
+    try await pool.execute("INSERT 2")
     expect(driver.log == ["connect", "begin", "connect", "INSERT 2"])
 }
 
@@ -223,7 +223,7 @@ fn aBeginThatFailsHalfwayIsRolledBack() async throws {
     let pool = pooled(driver)
     driver.fail("begin", busy)
     expect(await expectThrows(DataError.self) { try await pool.transaction { _ in } }?.kind == .Conflict)
-    _ = try await pool.execute("INSERT 1")
+    try await pool.execute("INSERT 1")
     expect(driver.log == ["begin failed", "rollback", "INSERT 1"] && driver.connects == 1)
 }
 
@@ -244,10 +244,10 @@ fn anErrorThatIsNoDataErrorBreaksTheConnection() async throws {
     let driver = LooseDriver()
     let pool = pooled(driver)
     driver.fail("execute", WireError())
-    _ = await expectThrows(WireError.self) { _ = try await pool.execute("INSERT 1") }
+    _ = await expectThrows(WireError.self) { try await pool.execute("INSERT 1") }
     expect(pool.count == 0)
     driver.fail("execute", busy)
-    _ = await expectThrows(DataError.self) { _ = try await pool.execute("INSERT 2") }
+    _ = await expectThrows(DataError.self) { try await pool.execute("INSERT 2") }
     expect(pool.idleCount == 1 && driver.connects == 2)
 }
 
@@ -258,9 +258,9 @@ fn aResultThatFailsToCloseIsClosedAgain(how: String) async throws {
     let run: async () throws -> Void = {
         try await pool.withConnection { connection in
             if how == "execute" {
-                _ = try await connection.execute("A")
+                try await connection.execute("A")
             } else if how == "prepared" {
-                _ = try await connection.prepare("A").execute()
+                try await connection.prepare("A").execute()
             } else {
                 try await connection.query("A").close()
             }
@@ -270,14 +270,14 @@ fn aResultThatFailsToCloseIsClosedAgain(how: String) async throws {
     // Once: the connection goes on, once it is closed.
     driver.fail("close", busy)
     expect(await expectThrows(DataError.self) { try await run() }?.kind == .Conflict)
-    _ = try await pool.execute("B")
+    try await pool.execute("B")
     expect(driver.log == ["A", "close failed", "B"] && driver.connects == 1)
 
     // Again before the next statement: the connection is dropped for
     // another.
     driver.fail("close", busy, times: 2)
     expect(await expectThrows(DataError.self) { try await run() }?.kind == .Conflict)
-    _ = try await pool.execute("C")
+    try await pool.execute("C")
     expect(driver.connects == 2 && driver.log.last == "C")
 }
 
@@ -290,7 +290,7 @@ fn aScopeCanceledBeforeItCommitsRollsItsConnectionBack() async throws {
     let running = Task.spawn {
         await expectThrows(TransactionError.self) {
             try await Transaction.scope {
-                _ = try await pool.execute("INSERT 1")
+                try await pool.execute("INSERT 1")
                 reached.succeed(true)
                 _ = await gate.value()
             }
@@ -302,6 +302,102 @@ fn aScopeCanceledBeforeItCommitsRollsItsConnectionBack() async throws {
     gate.succeed(true)
     expect(await running.value != none)
     expect(driver.log == ["connect", "begin read committed", "INSERT 1", "rollback"])
-    _ = try await pool.execute("INSERT 2")
+    try await pool.execute("INSERT 2")
     expect(driver.openCount == 1)
+}
+
+// A driver whose connections note whether the task closing them was canceled.
+@immutable
+final class ClosingDriver: DataDriver {
+    let closings: Mutex<Bool[]> = Mutex([])
+
+    init() { }
+
+    var name: String => "closing"
+
+    async fn connect(_ settings: ConnectionString) throws -> any DriverConnection {
+        return ClosingConnection(self)
+    }
+}
+
+@immutable
+final class ClosingConnection: DriverConnection {
+    let driver: ClosingDriver
+
+    init(_ driver: ClosingDriver) {
+        self.driver = driver
+    }
+
+    var serverVersion: String => "closing 1"
+    async fn execute(_ statement: Statement) throws -> any DriverResult { throw DataError(.Other, "no statements") }
+    async fn prepare(_ sql: String) throws -> any DriverStatement { throw DataError(.Other, "no statements") }
+    async fn begin(_ options: TransactionOptions) throws { }
+    async fn commit() throws { }
+    async fn rollback() throws { }
+    fn cancel() { }
+    async fn ping() -> Bool { return true }
+
+    async fn close() {
+        let isCanceled = Task.isCanceled
+        driver.closings.withLock { $0.append(isCanceled) }
+    }
+}
+
+@test
+fn aConnectionIsClosedToTheEndInACanceledTask() async throws {
+    let driver = ClosingDriver()
+    let opened = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let task = Task.spawn {
+        let connection = try! await Connection.open(driver, ConnectionString())
+        opened.succeed(true)
+        _ = await gate.value()
+        expect(Task.isCanceled)
+        await connection.close()
+    }
+
+    _ = await opened.value()
+    task.cancel()
+    gate.succeed(true)
+    await task.value
+    expect(driver.closings.withLock { $0 } == [false])
+}
+
+@test
+fn aTransactionIsNotActiveOnceItsConnectionIsClosedOrBroken() async throws {
+    let driver = TestDriver()
+    let closed = try await connect(driver)
+    let first = try await closed.begin()
+    expect(first.isActive)
+    await closed.close()
+    expect(!first.isActive && !closed.inTransaction)
+    expect(await expectThrows(DataError.self) { try await first.rollback() }?.kind == .Closed)
+
+    let broken = try await connect(driver)
+    let second = try await broken.begin()
+    driver.breakConnections()
+    expect(await expectThrows(DataError.self) { try await broken.execute("SELECT 1") }?.kind == .Connection)
+    expect(!second.isActive && !broken.inTransaction && broken.isBroken)
+    expect(await expectThrows(DataError.self) { try await second.rollback() }?.kind == .Connection)
+    expect(!second.isActive)
+}
+
+// What was lost with its connection was not committed, though the closure
+// went on without the error.
+@test(arguments: [true, false])
+fn aTransactionLostInItsClosureIsNotTakenForCommitted(closes: Bool) async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let error = await expectThrows(DataError.self) {
+        try await connection.transaction { _ in
+            if closes {
+                await connection.close()
+            } else {
+                driver.breakConnections()
+                try? await connection.execute("INSERT")
+            }
+        }
+    }
+
+    expect(error?.kind == (closes ? .Closed : .Connection))
 }

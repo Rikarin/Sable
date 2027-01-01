@@ -6,8 +6,8 @@
 // matcher would, and lists in Problems (as "sable build") only what the
 // server does not: the codes only a build reports (code generation's and
 // linking's, which the server names through `sable/buildOnlyDiagnosticCodes`),
-// diagnostics without a code, and every diagnostic of a file the server
-// does not diagnose.
+// diagnostics without a code, every diagnostic of a file the server
+// does not diagnose, and, with `sable.lints.enable` off, the lints.
 "use strict";
 
 const vscode = require("vscode");
@@ -21,13 +21,17 @@ const sable = require("./sable");
 /** @type {vscode.DiagnosticCollection | undefined} */
 let collection;
 
-/** What each task's run listed, by its directory and command, so that the next run replaces it. */
-/** @type {Map<string, vscode.Uri[]>} */
+/** What each task's last run listed, by its directory and command, then by file: the next run replaces it, and no other task's. */
+/** @type {Map<string, Map<string, vscode.Diagnostic[]>>} */
 const listed = new Map();
 
 /** The codes only a build reports, as the server last said, or undefined before it has. */
 /** @type {Set<string> | undefined} */
 let buildOnly;
+
+/** The lints' codes, as `sable lint --list` names them, or undefined before it was asked or where it did not say. */
+/** @type {Set<string> | undefined} */
+let lints;
 
 /** @param {vscode.ExtensionContext} context */
 function register(context) {
@@ -42,12 +46,48 @@ function register(context) {
  * @param {{ sendRequest(method: string, params?: unknown): Promise<any> }} client
  */
 async function learn(client) {
+  // Another sable may run now.
+  lints = undefined;
   try {
     const answer = await client.sendRequest("sable/buildOnlyDiagnosticCodes");
     buildOnly = Array.isArray(answer?.codes) ? new Set(answer.codes.map(String)) : undefined;
   } catch {
     buildOnly = undefined;
   }
+}
+
+/** Whether the server reports lints as one types (`sable.lints.enable`). */
+function serverLints() {
+  return vscode.workspace.getConfiguration("sable").get("lints.enable", true);
+}
+
+/**
+ * Asks the server's sable which codes are lints, once, and only where it
+ * matters: with the server's lints off.
+ */
+async function learnLints() {
+  if (lints || serverLints()) {
+    return;
+  }
+
+  try {
+    // Of each its name, its default level, its code and what it finds.
+    const { code, stdout } = await sable.run(["lint", "--list"]);
+    const codes = stdout.split(/\r?\n/).flatMap((line) => /^\S+\s+\S+\s+(S\d+)\s/.exec(line)?.[1] ?? []);
+    lints = code === 0 && codes.length > 0 ? new Set(codes) : undefined;
+  } catch {
+    lints = undefined;
+  }
+}
+
+/**
+ * Whether a code is a lint's. Without sable's list, the range the compiler
+ * gives them: S3300-S3399.
+ * @param {string} code
+ */
+function isLint(code) {
+  const n = Number(code.slice(1));
+  return lints ? lints.has(code) : n >= 3300 && n < 3400;
 }
 
 /** @param {string} code */
@@ -107,11 +147,16 @@ async function baseOf(args, cwd) {
 /**
  * Whether the language server lists a diagnostic already: it is running,
  * it diagnoses the file (an open one, or any with
- * `sable.diagnostics.workspace`), and the code is one it reports.
+ * `sable.diagnostics.workspace`), and the code is one it reports: not a
+ * build's own, nor a lint's while its lints are off.
  * @param {Found} found
  */
 function coveredByServer(found) {
   if (!require("./client").running() || !found.code || isBuildOnly(found.code)) {
+    return false;
+  }
+
+  if (!serverLints() && isLint(found.code)) {
     return false;
   }
 
@@ -127,15 +172,12 @@ function coveredByServer(found) {
 
 /**
  * Lists what a task's run found and the server does not, in place of what
- * the task's previous run listed.
+ * the task's previous run listed. A file that several tasks have something
+ * on shows what each has.
  * @param {string} key
  * @param {Found[]} found
  */
 function publish(key, found) {
-  for (const uri of listed.get(key) ?? []) {
-    collection?.delete(uri);
-  }
-
   /** @type {Map<string, vscode.Diagnostic[]>} */
   const byFile = new Map();
   for (const each of found) {
@@ -153,14 +195,34 @@ function publish(key, found) {
     byFile.set(each.file, [...(byFile.get(each.file) ?? []), diagnostic]);
   }
 
-  const uris = [];
-  for (const [file, diagnostics] of byFile) {
-    const uri = vscode.Uri.file(file);
-    collection?.set(uri, diagnostics);
-    uris.push(uri);
+  const files = new Set([...(listed.get(key)?.keys() ?? []), ...byFile.keys()]);
+  listed.set(key, byFile);
+  for (const file of files) {
+    const diagnostics = together(file);
+    if (diagnostics.length > 0) {
+      collection?.set(vscode.Uri.file(file), diagnostics);
+    } else {
+      collection?.delete(vscode.Uri.file(file));
+    }
+  }
+}
+
+/**
+ * What every task has on a file, each problem once: a build and a test run
+ * both compile the package.
+ * @param {string} file
+ */
+function together(file) {
+  /** @type {Map<string, vscode.Diagnostic>} */
+  const once = new Map();
+  for (const byFile of listed.values()) {
+    for (const diagnostic of byFile.get(file) ?? []) {
+      const { start } = diagnostic.range;
+      once.set(JSON.stringify([start.line, start.character, diagnostic.severity, diagnostic.code, diagnostic.message]), diagnostic);
+    }
   }
 
-  listed.set(key, uris);
+  return [...once.values()];
 }
 
 /** @param {string} severity */
@@ -210,20 +272,21 @@ function terminal(binary, args, cwd) {
     onDidClose: closed.event,
     open() {
       let output = "";
-      const show = (/** @type {Buffer} */ chunk) => {
-        const text = chunk.toString("utf8");
+      const show = (/** @type {string} */ text) => {
         output += text;
         written.fire(text.replace(/\r?\n/g, "\r\n"));
       };
       written.fire(`> ${[binary, ...args].join(" ")}\r\n`);
       child = cp.spawn(binary, args, { cwd, env: process.env });
-      child.stdout?.on("data", show);
-      child.stderr?.on("data", show);
+      // Each stream is decoded as a whole: a read may end inside a character.
+      child.stdout?.setEncoding("utf8").on("data", show);
+      child.stderr?.setEncoding("utf8").on("data", show);
       child.on("error", (error) => {
         written.fire(`${sable.notFound(error, cwd).message}\r\n`);
         closed.fire(1);
       });
       child.on("close", async (code) => {
+        await learnLints();
         publish(`${cwd}\n${args[0]}`, parse(output, await baseOf(args, cwd)));
         closed.fire(code ?? 1);
       });
@@ -234,4 +297,4 @@ function terminal(binary, args, cwd) {
   };
 }
 
-module.exports = { register, learn, parse, publish, execution, isBuildOnly };
+module.exports = { register, learn, parse, publish, execution, isBuildOnly, isLint };

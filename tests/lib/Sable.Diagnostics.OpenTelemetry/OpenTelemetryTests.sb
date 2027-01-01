@@ -231,3 +231,29 @@ fn theFirstViewOfAHistogramDecidesItsBucketsAndShutdownTakesThemAway() async {
     await otel.shutdown()
     expect(boundsOf("viewed.jobs.late").count == 15)
 }
+
+/// A request carries what OTEL_PROPAGATORS names and nothing else: with
+/// `none` neither the trace's ids nor the baggage reach another service.
+@test(arguments: [
+    ("none", false, false), ("tracecontext", true, false), ("baggage", false, true), ("tracecontext,baggage", true, true), ("xray", true, true),
+])
+fn aRequestCarriesWhatThePropagatorsName(_ names: String, _ context: Bool, _ baggage: Bool) async throws {
+    let collector = FakeHttpHandler()
+    collector.respond(.ok, always: true)
+    var set = OpenTelemetryOptions.fromEnvironment(["OTEL_PROPAGATORS": names])
+    set.exporter = OtlpExporter(resource: set.resource, pipeline: collector)
+    set.spanInterval = .seconds(3600)
+    set.metricInterval = .seconds(3600)
+    set.logInterval = .seconds(3600)
+    let otel = OpenTelemetry(set)
+    let service = FakeHttpHandler()
+    service.respond(.ok, text: "hi")
+    _ = try await Baggage().setting("tenant", "acme").withValue { () throws in
+        try await HttpClient(service).getText("http://elsewhere.test/")
+    }
+
+    await otel.shutdown()
+    let sent = service.requests[0].headers
+    expect(sent.contains("traceparent") == context && sent.contains("baggage") == baggage, "\(sent)")
+    expect(Instrumentation.carriesBaggage)
+}

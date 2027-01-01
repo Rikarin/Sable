@@ -1211,6 +1211,8 @@ fn aMessageWhoseDeflateStreamEndsIsFollowedByOthers() async throws {
         ([0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00], "Hello"),
         // Two streams in a message, and one without the empty block after it.
         (ended(final, ended(final, [0])), "HelloHello"), (final, "Hello"), (copied, "Hello"),
+        // One of no block at all, and one that has its flush's end.
+        ([], ""), (copied, "Hello"), (ended(copied, [0, 0, 0xFF, 0xFF]), "Hello"), (copied, "Hello"),
     ]
     let input = Pipe()
     for (payload, _) in frames {
@@ -2063,4 +2065,34 @@ fn theHandshakesAnswerIsTold() async throws {
     } catch HttpError.Status(let status, let headers) {
         expect(status == .unauthorized && headers["WWW-Authenticate"] == "Basic realm=x")
     }
+}
+
+/// A message whose deflate data ends within a block (RFC 7692 §7.2.2 has the
+/// flush's end put back after a block's): in a stored block, whose data the
+/// flush's end would be; after a stored block's header; within a block of
+/// codes; and within the header of one of codes of its own.
+@test(arguments: [
+    [0, 10, 0, 0xF5, 0xFF, 97, 98, 99], [0, 4, 0, 0xFB, 0xFF], [0xF2, 0x48, 0xCD], [0x04, 0xC0], [0, 1, 0],
+] as U8[][], [false, true])
+fn aMessageThatEndsWithinADeflateBlockIsRefused(_ payload: U8[], asItComes: Bool) async throws {
+    let input = Pipe()
+    // Two before it that are whole.
+    try await input.writer.write(compressedFrame([0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00]))
+    try await input.writer.write(compressedFrame([0]))
+    try await input.writer.write(compressedFrame(payload))
+    let output = Pipe()
+    let socket = WebSocket.over(input.reader, writer: output.writer, WebSocket.agree(offering(["permessage-deflate"]), compression: true))
+    expect(try await socket.receive() == .Text("Hello"))
+    expect(try await socket.receive() == .Text(""))
+    if asItComes {
+        let (_, reader) = try require(try await socket.receiveStream())
+        _ = await expectThrows(IoError.self) { _ = try await rest(reader) }
+    } else {
+        let failure = await expectThrows(HttpError.self) { _ = try await socket.receive() }
+        expect(failure?.description().contains("within a block") == true)
+    }
+
+    // The close frame, of 1007.
+    let close = try await output.reader.read(upTo: 4096)
+    expect(close[0] == 0x88 && close[2..<4] == [0x03, 0xEF])
 }

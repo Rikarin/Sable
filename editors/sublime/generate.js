@@ -47,9 +47,31 @@ function plist(value, indent) {
   throw new Error(`cannot write ${JSON.stringify(value)} as a property list`);
 }
 
+/**
+ * What Sublime Text's engine has of a grammar: no rule with a `while`, and
+ * no `\G`, the end of a `while`'s match, which such a rule needs.
+ * @param {any} value
+ * @returns {any}
+ */
+function forSublime(value) {
+  if (typeof value === "string") {
+    return value.replaceAll("(?:^|\\G)", "^");
+  }
+
+  if (Array.isArray(value)) {
+    return value.map(forSublime);
+  }
+
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+
+  return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, v?.while ? { comment: "A rule Sublime Text has no engine for.", patterns: [] } : forSublime(v)]));
+}
+
 /** The grammar as Sublime reads it: the JSON's, with the file types it is for and no schema. */
 function generate() {
-  const { $schema: _schema, ...grammar } = JSON.parse(fs.readFileSync(source, "utf8"));
+  const { $schema: _schema, ...grammar } = forSublime(JSON.parse(fs.readFileSync(source, "utf8")));
   const withTypes = { name: grammar.name, scopeName: grammar.scopeName, fileTypes: ["sb"], firstLineMatch: "^#!.*\\bsable\\b", ...grammar };
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',

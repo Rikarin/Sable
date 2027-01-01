@@ -439,12 +439,12 @@ final class Http3ClientConnection {
         }
 
         if kind == Http3Frame.controlStream {
-            await readControl(reader)
+            await readControl(stream, reader)
             return
         }
 
         if kind == Http3Frame.qpackEncoderStream || kind == Http3Frame.qpackDecoderStream {
-            await readQpack(reader, encoder: kind == Http3Frame.qpackEncoderStream)
+            await readQpack(stream, reader, encoder: kind == Http3Frame.qpackEncoderStream)
             return
         }
 
@@ -638,14 +638,18 @@ final class Http3ClientConnection {
     /// One of the server's QPACK streams, read as its bytes come: its
     /// encoder's instructions go to this end's decoder, whose own are sent
     /// back, and responses that waited for them are woken; its decoder's go
-    /// to this end's encoder. Its end is the connection's
+    /// to this end's encoder. Its end or its reset is the connection's end
     /// (H3_CLOSED_CRITICAL_STREAM).
-    fn readQpack(_ reader: Http3FrameReader, encoder: Bool) async {
+    fn readQpack(_ stream: QuicStream, _ reader: Http3FrameReader, encoder: Bool) async {
         while true {
             var bytes: U8[] = []
             do {
                 bytes = try await reader.readRaw()
             } catch {
+                if case .StreamAborted(_)? = stream.error {
+                    await fail(.closedCriticalStream, "the server's QPACK \(encoder ? "encoder" : "decoder") stream was reset")
+                }
+
                 return
             }
 
@@ -680,9 +684,9 @@ final class Http3ClientConnection {
     }
 
     /// The server's control stream: SETTINGS first, then GOAWAY and the
-    /// frames of extensions, until the connection ends. Its end is the
-    /// connection's (H3_CLOSED_CRITICAL_STREAM).
-    fn readControl(_ reader: Http3FrameReader) async {
+    /// frames of extensions, until the connection ends. Its end or its reset
+    /// is the connection's end (H3_CLOSED_CRITICAL_STREAM).
+    fn readControl(_ stream: QuicStream, _ reader: Http3FrameReader) async {
         // Its frames are numbers, and are held whole before they are read.
         reader.maxFrameSize = 16384
         var first = true
@@ -691,8 +695,11 @@ final class Http3ClientConnection {
             do {
                 frame = try await reader.next()
             } catch {
+                // Of a connection that has ended, that is known already.
                 if case .Http3(let code, let why) = error {
                     await fail(code, why)
+                } else if case .StreamAborted(_)? = stream.error {
+                    await fail(.closedCriticalStream, "the server's control stream was reset")
                 }
 
                 return

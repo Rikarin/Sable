@@ -13,6 +13,21 @@ const oniguruma = require("vscode-oniguruma");
 
 const root = path.join(__dirname, "..");
 
+/**
+ * As much of Markdown as holds a block of code: quotes, lists and text. Its
+ * rules are those of VS Code's own grammar, whose scopes these are.
+ */
+const MARKDOWN = {
+  scopeName: "text.html.markdown",
+  patterns: [{ include: "#block" }],
+  repository: {
+    block: { patterns: [{ include: "#quote" }, { include: "#list" }, { include: "#paragraph" }] },
+    quote: { name: "markup.quote.markdown", begin: "(^|\\G)[ ]{0,3}(>) ?", while: "(^|\\G)\\s*(>) ?", patterns: [{ include: "#block" }] },
+    list: { name: "markup.list.unnumbered.markdown", begin: "(^|\\G)([ ]{0,3})([*+-])([ \\t])", while: "((^|\\G)([ ]{2,4}|\\t))|(^[ \\t]*$)", patterns: [{ include: "#block" }] },
+    paragraph: { name: "meta.paragraph.markdown", match: "(?:^|\\G)[ ]{0,3}(?=[^ \\t\\n`~]).*$" },
+  },
+};
+
 async function load() {
   const wasm = fs.readFileSync(require.resolve("vscode-oniguruma/release/onig.wasm")).buffer;
   await oniguruma.loadWASM(wasm);
@@ -21,8 +36,13 @@ async function load() {
       createOnigScanner: (sources) => new oniguruma.OnigScanner(sources),
       createOnigString: (text) => new oniguruma.OnigString(text),
     }),
+    getInjections: (/** @type {string} */ scope) => (scope === MARKDOWN.scopeName ? ["markdown.sable.codeblock"] : undefined),
     loadGrammar: async (scope) => {
-      const file = { "source.sable": "sable.tmLanguage.json" }[scope];
+      if (scope === MARKDOWN.scopeName) {
+        return textmate.parseRawGrammar(JSON.stringify(MARKDOWN), "markdown.json");
+      }
+
+      const file = { "source.sable": "sable.tmLanguage.json", "markdown.sable.codeblock": "sable.markdown.tmLanguage.json" }[scope];
       if (!file) {
         return null;
       }
@@ -33,8 +53,9 @@ async function load() {
   });
 
   const grammar = await registry.loadGrammar("source.sable");
-  assert.ok(grammar, "the grammar loads");
-  return grammar;
+  const markdown = await registry.loadGrammar(MARKDOWN.scopeName);
+  assert.ok(grammar && markdown, "the grammars load");
+  return { grammar, markdown };
 }
 
 /**
@@ -145,19 +166,149 @@ const EXPECTATIONS = [
   ["    set(value) { x = value }", "set", "storage.type.accessor.sable"],
   ["    set { x = newValue }", "set", "storage.type.accessor.sable"],
   ["    let s = \"\\(x:08x)\"", "x", "meta.embedded.interpolation.sable"],
+  ["/// - parameter a: the first", " - parameter", "keyword.other.documentation.sable"],
+  ["/// - Returns: the sum", " - Returns", "keyword.other.documentation.sable"],
+  ["#warning(\"late\")", "#warning", "keyword.control.directive.diagnostic.sable"],
+  ["#warning(\"late\")", "late", "string.quoted.double.sable"],
+  ["let n = macro", "macro", undefined],
+  ["typealias Pair = (Int, Int)", "typealias", "invalid.illegal.reserved.sable"],
+  // A hexadecimal float has its exponent, and is one number.
+  ["let a = 0x1.8p3 + 0x1p-1075", "0x1.8p3", "constant.numeric.hex.sable"],
+  ["let a = 0x1.8p3 + 0x1p-1075", "0x1p-1075", "constant.numeric.hex.sable"],
+  ["let a = 0xFF.byteSwapped + 0XfeP0", "0xFF", "constant.numeric.hex.sable"],
+  ["let a = 0xFF.byteSwapped + 0XfeP0", "0XfeP0", "constant.numeric.hex.sable"],
+  ["let a = 0B10 + 0O17", "0B10", "constant.numeric.binary.sable"],
+  ["let a = 0B10 + 0O17", "0O17", "constant.numeric.octal.sable"],
+  ...["&+=", "&-=", "&*=", "??=", "+=", "<<=", ">>=", "&=", "^="].map((op) => /** @type {[string, string, string]} */ ([`a ${op} 2`, op, "keyword.operator.assignment.compound.sable"])),
+  ["let v = a ?? b &+ c", "??", "keyword.operator.optional.sable"],
+  ["let v = a ?? b &+ c", "&+", "keyword.operator.arithmetic.sable"],
+  // Directives and what begins with a '#' in an expression.
+  ["#if DEBUG && os(linux) // only here", "// only here", "comment.line.double-slash.sable"],
+  ["#if DEBUG && os(linux) // only here", "os", "support.function.directive.sable"],
+  ["#if DEBUG && os(linux) // only here", "linux", "entity.name.function.preprocessor.sable"],
+  ["#elseif DEBUG /* here */ || A", " here ", "comment.block.sable"],
+  ["#elseif DEBUG /* here */ || A", "A", "entity.name.function.preprocessor.sable"],
+  ["#if target(x)", "target", "entity.name.function.preprocessor.sable"],
+  ["#endif // DEBUG", "// DEBUG", "comment.line.double-slash.sable"],
+  ["#error(\"no\") // yet", "#error", "keyword.control.directive.diagnostic.sable"],
+  ["#error(\"no\") // yet", "// yet", "comment.line.double-slash.sable"],
+  ...["#file", "#line", "#column", "#function", "#module", "#expression"].map((name) => /** @type {[string, string, string]} */ ([`let f = g(${name})`, name, "keyword.other.builtin.sable"])),
+  ["if #available(macos: \"14\", *) { }", "#available", "keyword.other.builtin.sable"],
+  ["let t = #embed(\"a.txt\")", "#embed", "keyword.other.builtin.sable"],
+  // A name has the letters of any script, and combining marks.
+  ["let größe = 1", "größe", "variable.other.declaration.sable"],
+  ["fn größer(_ für: Int, von über: Int) -> Größe { }", "größer", "entity.name.function.sable"],
+  ["fn größer(_ für: Int, von über: Int) -> Größe { }", "Größe", "entity.name.type.sable"],
+  ["struct Größe { }", "Größe", "entity.name.type.sable"],
+  ["extension Demo.Größe { }", "Demo.Größe", "entity.name.type.sable"],
+  ["let x = übel(übrig: 1, größer: 2)", "übel", "entity.name.function.call.sable"],
+  ["let x = übel(übrig: 1, größer: 2)", "übrig", LABEL],
+  ["let x = Ärger.ändern()", "Ärger", "entity.name.type.sable"],
+  ["let x = Ärger.ändern()", "ändern", "entity.name.function.call.sable"],
+  ["import Demo.Übung", "Demo.Übung", "entity.name.namespace.sable"],
+  ["@prüfen", "prüfen", "entity.other.attribute-name.sable"],
+  ["let 名前 = 1", "名前", "variable.other.declaration.sable"],
+  ["let cafe\u0301 = 1", "cafe\u0301", "variable.other.declaration.sable"],
+  ["let x = ifü + üif", "ifü", undefined],
+];
+
+/**
+ * Lines of source, and what is looked for in them: the line it is on, its
+ * text and its scope as above, and one it must not have.
+ * @type {[lines: string, checks: [line: number, text: string, scope: string | undefined, not?: string][]][]}
+ */
+const TEXTS = [
+  // What is not finished on its line ends there: a hole, a parenthesis in one, a raw string.
+  ['print("a \\(foo(\nlet next = 1', [[1, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+  ['print("a \\(foo\nlet next = 1', [[1, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+  ['let s = #"abc\nlet next = 1', [[0, "abc", "string.quoted.double.raw.sable"], [1, "let", "storage.type.sable", "string.quoted.double.raw.sable"]]],
+  ['let t = """\n    a \\(foo(\n    let\n    """\nlet next = 1', [[2, "    let", "string.quoted.triple.sable", "meta.embedded.interpolation.sable"], [4, "let", "storage.type.sable"]]],
+  ['let s = "\\(a /* b\nlet next = 1', [[0, " b", "comment.block.sable"], [1, "let", "storage.type.sable", "comment.block.sable"]]],
+  // A '//' in a hole is no comment.
+  ['let s = "\\(d:dd//MM) x"\nlet next = 1', [[0, "//", "invalid.illegal.comment.sable"], [0, " x", "string.quoted.double.sable", "meta.embedded.interpolation.sable"], [1, "let", "storage.type.sable"]]],
+  // A multi-line string in a hole has more lines.
+  ['let s = "\\(f("""\n    let\n    """)) x"\nlet next = 1', [[1, "    let", "string.quoted.triple.sable"], [2, " x", "string.quoted.double.sable", "meta.embedded.interpolation.sable"], [3, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+  // A multi-line string ends at a delimiter that is the first text on its line.
+  ['let t = """\n    say """ twice\n    """\nlet next = 1', [[1, '    say """ twice', "string.quoted.triple.sable"], [2, '"""', "punctuation.definition.string.end.sable"], [3, "let", "storage.type.sable"]]],
+  ['let t = #"""\n    say """# twice\n    """#\nlet next = 1', [[1, '    say """# twice', "string.quoted.triple.raw.sable"], [2, '"""#', "punctuation.definition.string.end.sable"], [3, "let", "storage.type.sable"]]],
+  ['let t = """\n    \\(a) """\n"""\nlet next = 1', [[1, ' """', "string.quoted.triple.sable"], [3, "let", "storage.type.sable"]]],
+  ['let t = #"""text"""# + a\nlet next = 1', [[0, "+", "keyword.operator.arithmetic.sable"], [1, "let", "storage.type.sable"]]],
+  ['let t = "\\(f("""text"""))"\nlet next = 1', [[0, "text", "string.quoted.triple.sable"], [1, "let", "storage.type.sable"]]],
+  ['let q = #"""# + ##"a"#"##\nlet next = 1', [[0, "+", "keyword.operator.arithmetic.sable"], [0, 'a"#', "string.quoted.double.raw.sable"], [1, "let", "storage.type.sable"]]],
+  // A backslash joins two lines of a multi-line string, and is an error in one of a line.
+  ['let t = """\n    one \\\n    two \\q\n    """\nlet next = 1', [[1, "\\", "constant.character.escape.sable", "invalid.illegal.escape.sable"], [2, "\\q", "invalid.illegal.escape.sable"], [4, "let", "storage.type.sable"]]],
+  ['let t = "one \\\nlet next = 1', [[0, "\\", "invalid.illegal.escape.sable"], [1, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+  // Documentation has three forms, and a line of slashes is none.
+  ["/** Doc `x`.\n * - Returns: y /* in */ z\n */\nlet next = 1", [[0, "`x`", "markup.inline.raw.sable"], [0, "`x`", "comment.block.documentation.sable"], [1, " * - Returns", "keyword.other.documentation.sable"], [1, " z", "comment.block.documentation.sable"], [3, "let", "storage.type.sable", "comment.block.documentation.sable"]]],
+  ["/**/ let a = 1", [[0, "*/", "comment.block.sable", "comment.block.documentation.sable"], [0, "let", "storage.type.sable"]]],
+  ["//! About `x`.\n//////\nlet next = 1", [[0, "`x`", "comment.line.documentation.sable"], [1, "//////", "comment.line.double-slash.sable", "comment.line.documentation.sable"], [2, "let", "storage.type.sable"]]],
+  // The example in it is code, and what follows is not in it.
+  [
+    '/// Adds.\n///\n/// ```sable\n/// #if DEBUG // so\n/// let t = """\n///     a """ b\n///     """\n/// print(t)\n/// #endif\n/// ```\n/// Then `x`.\nlet next = 1',
+    [
+      [2, " ```sable", "comment.line.documentation.sable"],
+      [3, "///", "comment.line.documentation.sable"],
+      [3, "#if", "keyword.control.directive.conditional.sable", "comment.line.documentation.sable"],
+      [4, "let", "storage.type.sable", "comment.line.documentation.sable"],
+      [5, "///", "comment.line.documentation.sable", "string.quoted.triple.sable"],
+      [6, '"""', "punctuation.definition.string.end.sable"],
+      [7, "print", "entity.name.function.call.sable", "comment.line.documentation.sable"],
+      [9, " ```", "comment.line.documentation.sable", "meta.embedded.block.sable"],
+      [10, "`x`", "markup.inline.raw.sable", "meta.embedded.block.sable"],
+      [11, "let", "storage.type.sable", "meta.embedded.block.sable"],
+    ],
+  ],
+  ["    /// ```sable skip(if: a, \"b\")\n    /// f() /* never closed\n    fn next() { }", [[1, "f", "entity.name.function.call.sable"], [2, "fn", "storage.type.function.sable", "comment.block.sable"]]],
+  ['/// ```sable\n/// let t = """\n/// ```\nlet next = 1', [[2, " ```", "comment.line.documentation.sable", "string.quoted.triple.sable"], [3, "let", "storage.type.sable", "string.quoted.triple.sable"]]],
+  ["/// ```text\n/// let a\n/// ```\nlet next = 1", [[1, " let a", "comment.line.documentation.sable"], [3, "let", "storage.type.sable"]]],
+];
+
+const TEXT = "meta.paragraph.markdown";
+const FENCED = "meta.embedded.block.sable";
+
+/** Sable in Markdown, as TEXTS has it: a block is code to its closing fence, and no further. @type {typeof TEXTS} */
+const MARKDOWN_TEXTS = [
+  ["A let.\n\n```sable\nlet a = 1\n```\n\nThe let.", [[0, "A let.", TEXT], [2, "sable", "fenced_code.block.language.markdown"], [3, "let", "storage.type.sable"], [3, "let", FENCED], [4, "```", "punctuation.definition.markdown", FENCED], [6, "The let.", TEXT, FENCED]]],
+  ["- one\n\n  ```sable\n  let a = 1\n  ```\n\n  The let.", [[3, "let", "storage.type.sable"], [6, "The let.", TEXT, FENCED]]],
+  ['> ```sable\n> #if DEBUG\n> let a = """\n>     text\n>     """\n> let b = 1\n> ```\n> The let.', [[1, "#if", "keyword.control.directive.conditional.sable"], [2, "let", "storage.type.sable"], [3, "    text", "string.quoted.triple.sable"], [5, "let", "storage.type.sable"], [7, "The let.", TEXT, FENCED]]],
+  ["~~~~sb\nlet a = 1\n~~~~\nThe let.", [[1, "let", "storage.type.sable"], [3, "The let.", TEXT, FENCED]]],
+  ["```sable ignore\nlet a = 1\n```\nThe let.", [[0, " ignore", "fenced_code.block.language.attributes.markdown"], [1, "let", "storage.type.sable"], [3, "The let.", TEXT, FENCED]]],
+  ["```sable\n/* let\n```\nThe let.", [[1, " let", "comment.block.sable"], [3, "The let.", TEXT, "comment.block.sable"]]],
+  ['```sable\nlet a = """\n    let\n```\nThe let.', [[2, "    let", "string.quoted.triple.sable"], [4, "The let.", TEXT, "string.quoted.triple.sable"]]],
+  ["```swift\nlet a = 1\n```", [[1, "let a = 1", TEXT]]],
 ];
 
 async function main() {
-  const grammar = await load();
+  const { grammar, markdown } = await load();
   let failures = 0;
+  const fail = (/** @type {string[]} */ ...lines) => {
+    failures++;
+    console.error(lines.join("\n"));
+  };
+
   for (const [line, text, scope] of EXPECTATIONS) {
     const { tokens } = tokenize(grammar, line);
     // A name without a scope of its own is one token with the space beside it.
     const token = tokens.find((t) => (scope ? t.text : t.text.trim()) === text);
     if (!token || !(scope ? token.scopes.includes(scope) : token.scopes.length === 1)) {
-      failures++;
-      console.error(`FAIL  ${JSON.stringify(line)}\n      ${JSON.stringify(text)} should be ${scope ?? "without a scope"}; it is ${token ? token.scopes.join(" ") : "not a token"}`);
-      console.error(`      tokens: ${tokens.map((t) => JSON.stringify(t.text)).join(" ")}`);
+      fail(
+        `FAIL  ${JSON.stringify(line)}\n      ${JSON.stringify(text)} should be ${scope ?? "without a scope"}; it is ${token ? token.scopes.join(" ") : "not a token"}`,
+        `      tokens: ${tokens.map((t) => JSON.stringify(t.text)).join(" ")}`,
+      );
+    }
+  }
+
+  const texts = [...TEXTS.map((text) => ({ of: grammar, text })), ...MARKDOWN_TEXTS.map((text) => ({ of: markdown, text }))];
+  for (const { of, text: [lines, checks] } of texts) {
+    const { tokens } = tokenize(of, lines);
+    for (const [line, text, scope, not] of checks) {
+      const token = tokens.find((t) => t.line === line && (scope ? t.text : t.text.trim()) === text);
+      if (!token || !(scope ? token.scopes.includes(scope) : token.scopes.length === 1) || (not && token.scopes.includes(not))) {
+        fail(
+          `FAIL  ${JSON.stringify(lines)}\n      ${JSON.stringify(text)} on line ${line + 1} should be ${scope ?? "without a scope"}${not ? `, not ${not}` : ""}; it is ${token ? token.scopes.join(" ") : "not a token"}`,
+          `      tokens: ${tokens.filter((t) => t.line === line).map((t) => JSON.stringify(t.text)).join(" ")}`,
+        );
+      }
     }
   }
 
@@ -166,8 +317,7 @@ async function main() {
     const { tokens } = tokenize(grammar, 'let page = """\n    <p>\\(title)</p>\n    """\nlet after = 1');
     const after = tokens.find((t) => t.text === "after");
     if (!after?.scopes.includes("variable.other.declaration.sable")) {
-      failures++;
-      console.error("FAIL  a multi-line string swallows what follows it");
+      fail("FAIL  a multi-line string swallows what follows it");
     }
   }
 
@@ -179,12 +329,11 @@ async function main() {
     const { stack } = tokenize(grammar, fs.readFileSync(file, "utf8"));
     files++;
     if (stack.depth > 1 && !/negative|corpus|fuzz|tests[\\/]compiler[\\/]/.test(file)) {
-      failures++;
-      console.error(`FAIL  ${path.relative(repository, file)} ends inside a construct (depth ${stack.depth})`);
+      fail(`FAIL  ${path.relative(repository, file)} ends inside a construct (depth ${stack.depth})`);
     }
   }
 
-  console.log(`${EXPECTATIONS.length + 1} expectations, ${files} files tokenized, ${failures} failures`);
+  console.log(`${EXPECTATIONS.length + TEXTS.length + MARKDOWN_TEXTS.length + 1} expectations, ${files} files tokenized, ${failures} failures`);
   process.exitCode = failures === 0 ? 0 : 1;
 }
 

@@ -36,6 +36,19 @@ public struct ProtoJsonOut {
         return writer.toString()
     }
 
+    /// An error of the value written next: where that is is found from what
+    /// has been written.
+    ///
+    /// ```sable
+    /// var json = ProtoJsonOut()
+    /// json.beginObject()
+    /// json.key("sentAt", "sent_at")
+    /// assert(json.fault("not a time").description() == "$.sentAt: not a time")
+    /// ```
+    public fn fault(_ reason: String) -> ProtoError {
+        return protoJsonFault(writer, reason)
+    }
+
     /// Whether a field at its default is written too.
     public var emitDefaults: Bool => options.emitDefaults
 
@@ -151,9 +164,6 @@ public struct ProtoJsonIn {
     var reader: JsonReader
     public let options: ProtoJsonOptions
 
-    /// The keys of the fields being read, for where an error is.
-    var keys: String[] = []
-
     /// A token read and not taken yet.
     var peeked: JsonToken? = none
     var types: ProtoJsonTypes
@@ -166,21 +176,26 @@ public struct ProtoJsonIn {
         self.options = options
     }
 
-    /// Where the reader is, as an error says it: "$.orders[].items".
-    public var path: String {
-        get {
-            var built = "$"
-            for key in keys {
-                built += key.hasPrefix("[") ? key : "." + key
-            }
-
-            return built
-        }
-    }
+    /// Where the value last read from is, as an error says it:
+    /// "$.orders[3].items". It is found once asked for, by reading what is
+    /// read again.
+    public var path: String => reader.path
 
     /// An error at where the reader is.
     public fn fault(_ reason: String) -> ProtoError {
         return .Json(path: path, reason: reason)
+    }
+
+    // The error of a value read, which says where in the value, as one of
+    // where the reader is.
+    fn placed(_ error: ProtoError) -> ProtoError {
+        return protoJsonUnder(error, path)
+    }
+
+    // An error of the JSON's text, whose line and column it has: it is of no
+    // value, as in ProtoJson.
+    fn broken(_ error: JsonError) -> ProtoError {
+        return .Json(path: "$", reason: error.description())
     }
 
     mutating fn take() throws(ProtoError) -> JsonToken {
@@ -194,25 +209,16 @@ public struct ProtoJsonIn {
                 return token
             }
         } catch {
-            throw fault(error.description())
+            throw broken(error)
         }
 
-        throw fault("the JSON ends before the value does")
+        throw .Json(path: "$", reason: "the JSON ends before the value does")
     }
 
     mutating fn peek() throws(ProtoError) -> JsonToken {
         let token = try take()
         peeked = token
         return token
-    }
-
-    /// The field's key the values read now are of, until `leave`.
-    public mutating fn enter(_ key: String) {
-        keys.append(key)
-    }
-
-    public mutating fn leave() {
-        keys.removeLast()
     }
 
     /// The `{` a message's object begins with.
@@ -232,7 +238,7 @@ public struct ProtoJsonIn {
         do {
             return try reader.string()
         } catch {
-            throw fault(error.description())
+            throw broken(error)
         }
     }
 
@@ -311,7 +317,7 @@ public struct ProtoJsonIn {
         do {
             more = try reader.next() != none
         } catch {
-            throw fault(error.description())
+            throw broken(error)
         }
 
         if more {
@@ -332,7 +338,11 @@ public struct ProtoJsonIn {
     /// Bytes from base64, of either alphabet.
     public mutating fn bytes() throws(ProtoError) -> U8[] {
         let encoded = try string()
-        return try protoJsonBytes(encoded, path)
+        do {
+            return try protoJsonBytes(encoded)
+        } catch {
+            throw placed(error)
+        }
     }
 
     public mutating fn bool() throws(ProtoError) -> Bool {
@@ -346,15 +356,15 @@ public struct ProtoJsonIn {
 
     mutating fn integer(_ type: ProtoFieldType) throws(ProtoError) -> ProtoValue {
         let token = try take()
-        if token == .Number {
-            return try protoJsonInteger(type, .fromUtf8Lossy(reader.rawValue), path)
+        if token != .Number && token != .String {
+            throw fault("expected an integer")
         }
 
-        if token == .String {
-            return try protoJsonInteger(type, try! reader.string(), path)
+        do {
+            return try protoJsonInteger(type, token == .Number ? .fromUtf8Lossy(reader.rawValue) : try! reader.string())
+        } catch {
+            throw placed(error)
         }
-
-        throw fault("expected an integer")
     }
 
     /// An integer of the field's type, as a number or a string.
@@ -376,7 +386,11 @@ public struct ProtoJsonIn {
                 }
             }
 
-            return try protoJsonInteger(type, .fromUtf8Lossy(reader.rawValue), path).int
+            do {
+                return try protoJsonInteger(type, .fromUtf8Lossy(reader.rawValue)).int
+            } catch {
+                throw placed(error)
+            }
         }
 
         return try integer(type).int
@@ -404,12 +418,23 @@ public struct ProtoJsonIn {
             if let value = try? reader.float() {
                 return value
             }
-
-            return try protoJsonFloating(.Number(text: .fromUtf8Lossy(reader.rawValue)), false, path)
         }
 
-        if token == .String {
-            return try protoJsonFloating(.Text(value: try! reader.string()), false, path)
+        return try floating(token, single: false)
+    }
+
+    // The number of the token taken, or the text of one.
+    fn floating(_ token: JsonToken, single: Bool) throws(ProtoError) -> F64 {
+        do {
+            if token == .Number {
+                return try protoJsonFloating(.Number(text: .fromUtf8Lossy(reader.rawValue)), single)
+            }
+
+            if token == .String {
+                return try protoJsonFloating(.Text(value: try! reader.string()), single)
+            }
+        } catch {
+            throw placed(error)
         }
 
         throw fault("expected a number")
@@ -417,15 +442,7 @@ public struct ProtoJsonIn {
 
     public mutating fn float() throws(ProtoError) -> F32 {
         let token = try take()
-        if token == .Number {
-            return F32(try protoJsonFloating(.Number(text: .fromUtf8Lossy(reader.rawValue)), true, path))
-        }
-
-        if token == .String {
-            return F32(try protoJsonFloating(.Text(value: try! reader.string()), true, path))
-        }
-
-        throw fault("expected a number")
+        return F32(try floating(token, single: true))
     }
 
     /// An enum's value, by its name in the descriptor or its number; none
@@ -446,7 +463,8 @@ public struct ProtoJsonIn {
         }
 
         if token == .Number {
-            return .truncating(try protoJsonInteger(.Int32, .fromUtf8Lossy(reader.rawValue), path).int)
+            peeked = token
+            return .truncating(try small(.Int32))
         }
 
         if token == .Null && descriptor.fullName == "google.protobuf.NullValue" {
@@ -458,7 +476,11 @@ public struct ProtoJsonIn {
 
     /// A map's key, of the type its text is.
     public fn key(_ text: String, as type: ProtoFieldType) throws(ProtoError) -> ProtoValue {
-        return try protoJsonMapKey(type, text, path)
+        do {
+            return try protoJsonMapKey(type, text)
+        } catch {
+            throw placed(error)
+        }
     }
 
     /// The message, as its type reads its JSON.
@@ -473,7 +495,7 @@ public struct ProtoJsonIn {
         do {
             return try protoJsonNode(&reader, token)
         } catch {
-            throw fault(error.description())
+            throw broken(error)
         }
     }
 }
@@ -487,7 +509,7 @@ extension ProtoCodable {
         printer.writer = json.writer
         // The printer's writer the only one, so that it is not copied.
         json.writer = JsonWriter()
-        try printer.message(message, "$")
+        try printer.message(message)
         json.writer = printer.writer
         json.types = printer.types
     }
@@ -498,7 +520,12 @@ extension ProtoCodable {
         let node = try input.node()
         let message = ProtoMessage(Self.protoDescriptor, registry: Self.protoRegistry)
         let reading = ProtoJsonParser(options: input.options, registry: message.registry, types: input.types)
-        try reading.merge(message, node, input.path)
+        do {
+            try reading.merge(message, node)
+        } catch {
+            throw input.placed(error)
+        }
+
         input.types = reading.types
         var reader = ProtoReader(message.serialize())
         try merge(from: &reader)

@@ -1540,6 +1540,18 @@ void sable_array_lend_range(SableArray **slot, const SableMetadata *type, int64_
     __atomic_fetch_add(&array->header.flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
 }
 
+// The same, where nothing can let the view's reference go before the call is
+// over (HeldStorage.keepRanges): no mark, and nothing to give back.
+void sable_array_view_range(SableArray **slot, const SableMetadata *type, int64_t from, int64_t to) {
+    if (from < 0 || to > sable_array_count(*slot) || from > to) {
+        trap_here("array slice out of range");
+    }
+
+    if (*slot != NULL) {
+        unique(slot, type, 0);
+    }
+}
+
 // What the last release of a lent buffer does instead of destroying it:
 // hands the mark back, for the lender to take the buffer up again.
 static bool array_kept_for_lender(SableObject *object) {
@@ -1626,6 +1638,17 @@ void sable_slice_lend_range(SableSlice *slice, const SableMetadata *type, int64_
     }
 }
 
+// The same, as sable_array_view_range is of an array.
+void sable_slice_view_range(SableSlice *slice, const SableMetadata *type, int64_t from, int64_t to) {
+    if (from < 0 || to > slice->count || from > to) {
+        trap_here("array slice out of range");
+    }
+
+    if (slice->buffer != NULL) {
+        sable_slice_make_unique(slice, type);
+    }
+}
+
 // After the call: the slice that came back given back to the slice at
 // '*slice' whose range [from, to) was lent, as sable_array_return_range
 // gives one back to an array.
@@ -1649,6 +1672,29 @@ void sable_slice_return_range(SableSlice *slice, const SableMetadata *type, int6
 
     sable_slice_store_slice(slice, type, from, to, buffer, start, count);
     sable_release(buffer);
+}
+
+// The buffer lent by the array or slice at the place, given back as the call
+// that has the view of it at '*view' was left by a panic: the view's
+// reference is the lender's again, or, where the call let that go, another is
+// taken, or the buffer that was kept is taken up. What the view holds instead
+// is leaked, as what the call held is. 'lenders' is as sable_slice_lend_range
+// gives it, and 0 of an array's range.
+static void lent_range_back(const void *place, bool of_slice, int64_t lenders, const SableSlice *view) {
+    SableArray *lender = of_slice ? ((const SableSlice *)place)->buffer : *(SableArray *const *)place;
+    if (lender == NULL) {
+        return;
+    }
+
+    if (view->buffer == lender) {
+        if (lenders >= 0) {
+            __atomic_fetch_sub(&lender->header.flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
+        }
+    } else if (lenders >= 0) {
+        take_back_lent(lender, (uint32_t)lenders);
+    } else {
+        lender->header.strong = strong_count(&lender->header) + 1;
+    }
 }
 
 // A range lent for a call that will not return: an async frame dropped

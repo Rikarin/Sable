@@ -79,12 +79,9 @@ function task(command, args, cwd, scope, definition, folder = typeof scope === "
 /** @type {vscode.TaskProvider} */
 const provider = {
   async provideTasks() {
-    const manifests = await vscode.workspace.findFiles(sable.MANIFEST_GLOB, "**/{target,vendor,node_modules,.git}/**");
+    const manifests = await vscode.workspace.findFiles(sable.MANIFEST_GLOB, sable.EXCLUDE_GLOB);
     const tasks = [];
     for (const manifest of manifests) {
-      if (!sable.isPackage(manifest.fsPath)) {
-        continue;
-      }
 
       const folder = vscode.workspace.getWorkspaceFolder(manifest);
       if (!folder) {

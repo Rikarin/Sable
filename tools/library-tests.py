@@ -17,7 +17,8 @@ Each unit is one `sable test` run (its tests side by side on the processors),
 one unit after another; one that takes over LIMIT seconds is stopped, with
 all it started, and has failed. `sable test` runs every test with the shared check
 on (SABLE_CHECK_SHARED=1, docs/02 §2.7), so no mode sets it. A unit that cannot run is skipped and named with its
-reason (SKIPS below), never passed in silence.
+reason (SKIPS below), never passed in silence: a unit whose run had no test
+at all, none passed and none skipped, has failed.
 
 Options:
     --sable <binary>  the `sable` that runs them (default: $SABLE, else
@@ -42,8 +43,6 @@ skipped, 1 when one failed, 2 on bad usage.
 import importlib.util
 import os
 import re
-import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -83,6 +82,8 @@ SKIPS = []
 _spec = importlib.util.spec_from_file_location("compiler_tests", os.path.join(ROOT, "tools", "compiler-tests.py"))
 compiler_tests = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(compiler_tests)
+import process_tree  # noqa: E402
+import sable_executable  # noqa: E402
 
 
 def modules():
@@ -130,18 +131,12 @@ def passed(status, out):
     return status == 0 and re.search(r"^test result: ok\.", out, re.M) is not None
 
 
-def stop(process):
-    """Ends a process run_unit started, and what it started."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        try:
-            os.killpg(process.pid, 9)
-        except OSError:
-            pass
-    if process.poll() is None:
-        process.kill()
-    process.wait()
+def has_run(unit, out):
+    """Whether the unit's run had a test: one that passed, or that skipped
+    itself (skip(if:)), saying why. A unit whose tests SKIPS leaves out may
+    have none left. `sable test` calls a run of no test ok."""
+    said = "".join(re.findall(r"^test result: .*$", out, re.M))
+    return bool(skips(unit)) or any(int(count) for count in re.findall(r"(\d+) (?:passed|skipped)\b", said))
 
 
 def run_unit(arguments, env, limit):
@@ -149,16 +144,16 @@ def run_unit(arguments, env, limit):
     (None when it was stopped) and its output. The output goes to a file, not
     a pipe, whose end would come only once all that holds it had ended."""
     with tempfile.TemporaryFile() as out:
-        process = subprocess.Popen(arguments, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                                   stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        process = process_tree.Program(arguments, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         note = ""
         try:
             status = process.wait(timeout=limit)
+            process.leave()
         except subprocess.TimeoutExpired:
-            stop(process)
+            process.end()
             status, note = None, f"\n(stopped after {limit} seconds)\n"
         except BaseException:  # Ctrl-C, which a session of its own does not get
-            stop(process)
+            process.end()
             raise
         out.seek(0)
         return status, out.read().decode("utf-8", errors="replace") + note
@@ -166,7 +161,7 @@ def run_unit(arguments, env, limit):
 
 def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sable = os.environ.get("SABLE") or compiler_tests.default_sable()
+    sable = compiler_tests.default_sable()
     shard, record, listing, planning, timeout = None, None, False, False, 120
     modes, names = list(MODES), []
     i = 0
@@ -230,8 +225,8 @@ def main(argv):
                                  for reason, tests in skips(unit)))
         return 0
 
-    runner = [os.path.abspath(sable)] if os.path.exists(sable) else shlex.split(sable)
-    if not os.path.exists(runner[0]) and not shutil.which(runner[0]):
+    runner = sable_executable.command(sable)
+    if runner is None:
         print(f"library-tests: no such sable binary: {sable}", file=sys.stderr)
         return 2
 
@@ -251,6 +246,9 @@ def main(argv):
         status, out = run_unit(command(runner, unit, timeout), env, LIMIT)
         spent = seconds[unit] = time.monotonic() - started
         ok = passed(status, out)
+        if ok and not has_run(unit, out):
+            ok = False
+            out = out.rstrip("\n") + f"\nlibrary-tests: {unit} has no tests: none passed and none was skipped (what is not run is named in SKIPS)\n"
         if not ok:
             failures.append(unit)
         # A failure's output in full; a pass's in a fold on CI, and what its

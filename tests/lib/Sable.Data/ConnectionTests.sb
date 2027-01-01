@@ -68,7 +68,7 @@ fn aStatementWaitsForTheRowsBeforeIt() async throws {
     let connection = try await connect(driver)
     let rows = try await connection.query("SELECT id, name FROM parts")
     expect(connection.isReading)
-    let error = await expectThrows(DataError.self) { _ = try await connection.execute("DELETE FROM parts") }
+    let error = await expectThrows(DataError.self) { try await connection.execute("DELETE FROM parts") }
     expect(error?.kind == .Usage)
     expect(await connection.ping())
     try await rows.close()
@@ -94,7 +94,7 @@ fn aFailureIsThrownAsTheDatabaseSaidIt() async throws {
     let driver = parts()
     driver.fail("INSERT INTO parts VALUES (1)", DataError(sqlState: .uniqueViolation, message: "duplicate key"))
     let connection = try await connect(driver)
-    let error = await expectThrows(DataError.self) { _ = try await connection.execute("INSERT INTO parts VALUES (1)") }
+    let error = await expectThrows(DataError.self) { try await connection.execute("INSERT INTO parts VALUES (1)") }
     expect(error?.kind == .Constraint && error?.sqlState == .uniqueViolation)
     expect(connection.isOpen)
     driver.succeed("INSERT INTO parts VALUES (1)")
@@ -124,7 +124,7 @@ fn aLostConnectionIsBroken() async throws {
     let lost = await expectThrows(DataError.self) { _ = try await rows.next() }
     expect(lost?.kind == .Connection && lost!.isTransient)
     expect(connection.isBroken && !connection.isOpen)
-    let error = await expectThrows(DataError.self) { _ = try await connection.execute("SELECT 1") }
+    let error = await expectThrows(DataError.self) { try await connection.execute("SELECT 1") }
     expect(error?.message == "the connection is broken")
     expect(!(await connection.ping()))
     await connection.close()
@@ -168,10 +168,10 @@ fn aConnectionLetGoOfIsClosedByItsDriver() async throws {
 @test
 fn connectingCanFail() async throws {
     let driver = TestDriver()
-    driver.failConnecting(DataError(sqlState: .invalidAuthorization, message: "password authentication failed"))
+    driver.fail("CONNECT", DataError(sqlState: .invalidAuthorization, message: "password authentication failed"))
     let error = await expectThrows(DataError.self) { _ = try await connect(driver) }
     expect(error?.kind == .Connection && driver.connectCount == 0)
-    driver.failConnecting(none)
+    driver.succeed("CONNECT")
     expect(try await connect(driver).isOpen)
 }
 
@@ -192,7 +192,7 @@ fn aPreparedStatementRunsAgainWithOtherValues() async throws {
     await update.close()
     await update.close()
     expect(!update.isOpen)
-    expect(await expectThrows(DataError.self) { _ = try await update.execute() }?.kind == .Closed)
+    expect(await expectThrows(DataError.self) { try await update.execute() }?.kind == .Closed)
     expect(driver.statements[1].parameters == [Parameter("name", .Text("b"))])
     expect(driver.log.last == "unprepare UPDATE parts SET name = $1 WHERE id = $2")
     await connection.close()
@@ -222,7 +222,7 @@ fn theErrorOfABatchHasThePlaceOfItsStatement(place: Int) async throws {
     let refused = DataError(sqlState: .foreignKeyViolation, message: "still named")
     driver.fail(sql[place], refused)
     let connection = try await connect(driver)
-    var error = await expectThrows(DataError.self) { _ = try await connection.executeBatch(sql.map { Statement($0) }) }
+    var error = await expectThrows(DataError.self) { try await connection.executeBatch(sql.map { Statement($0) }) }
     expect(error?.statementIndex == place)
     expect(driver.log.count == place + 2)
 
@@ -232,7 +232,7 @@ fn theErrorOfABatchHasThePlaceOfItsStatement(place: Int) async throws {
     expect(!connection.isBroken)
 
     // The same statement run by itself is of no batch.
-    let alone = await expectThrows(DataError.self) { _ = try await connection.execute(sql[place]) }
+    let alone = await expectThrows(DataError.self) { try await connection.execute(sql[place]) }
     expect(alone == refused && alone?.statementIndex == none)
 }
 
@@ -246,21 +246,21 @@ fn thePlaceInABatchComesThroughAPoolAndATransaction() async throws {
         let error = await expectThrows(DataError.self) {
             try await source.withConnection { connection in
                 try await connection.transaction { _ in
-                    _ = try await connection.executeBatch([Statement("ONE"), Statement("FAIL"), Statement("TWO")])
+                    try await connection.executeBatch([Statement("ONE"), Statement("FAIL"), Statement("TWO")])
                 }
             }
         }
 
         expect(error?.statementIndex == 1, "\(driver.name)")
         let alone = await expectThrows(DataError.self) {
-            try await source.withConnection { connection in _ = try await connection.execute("FAIL") }
+            try await source.withConnection { connection in try await connection.execute("FAIL") }
         }
         expect(alone != none && alone?.statementIndex == none, "\(driver.name)")
         source.close()
     }
 
     let connection = try await Connection.open(PipelineDriver(), ConnectionString())
-    let end = await expectThrows(DataError.self) { _ = try await connection.executeBatch([Statement("ONE"), Statement("DEFER")]) }
+    let end = await expectThrows(DataError.self) { try await connection.executeBatch([Statement("ONE"), Statement("DEFER")]) }
     expect(end?.kind == .Constraint && end?.statementIndex == none)
 }
 
@@ -268,7 +268,7 @@ fn thePlaceInABatchComesThroughAPoolAndATransaction() async throws {
 @test
 fn aStatementOfABatchThatFailsAtItsRowsEndHasItsPlace() async throws {
     let connection = try await Connection.open(PlainDriver(), ConnectionString())
-    let error = await expectThrows(DataError.self) { _ = try await connection.executeBatch([Statement("ONE"), Statement("FAIL AT END")]) }
+    let error = await expectThrows(DataError.self) { try await connection.executeBatch([Statement("ONE"), Statement("FAIL AT END")]) }
     expect(error?.kind == .Data && error?.statementIndex == 1)
 }
 
@@ -286,7 +286,7 @@ fn aDriverOfStandardSqlGetsSavepointsAndBatchesFromTheDefaults() async throws {
 
     expect(driver.written == ["BEGIN", "SAVEPOINT a", "ROLLBACK TO SAVEPOINT a", "RELEASE SAVEPOINT a", "ONE", "TWO", "COMMIT"])
     expect(await expectThrows(DataError.self) { _ = try await connection.prepare("SELECT 1") }?.kind == .Other)
-    expect(await expectThrows(DataError.self) { _ = try await connection.execute("FAIL") }?.kind == .Syntax)
+    expect(await expectThrows(DataError.self) { try await connection.execute("FAIL") }?.kind == .Syntax)
     expect(await connection.ping())
 
     let link = try await driver.connect(ConnectionString())
@@ -313,8 +313,8 @@ fn aPreparedStatementClosedWhileItsRowsAreReadIsFreed(closes: Bool) async throws
     expect(driver.log == ["connect", "prepare select", "run select"])
     expect((try await rows.next())?[0] == .Int(2))
     try await rows.close()
-    _ = try await connection.execute("next")
-    _ = try await connection.execute("last")
+    try await connection.execute("next")
+    try await connection.execute("last")
     expect(driver.log == ["connect", "prepare select", "run select", "unprepare select", "next", "last"])
 }
 
@@ -349,7 +349,7 @@ fn aPooledConnectionFreesAStatementBeforeItIsLentAgain() async throws {
         _ = try await connection.prepare("select").execute()
     }
 
-    _ = try await pool.execute("next")
+    try await pool.execute("next")
     expect(driver.log == ["connect", "prepare select", "run select", "unprepare select", "reset", "next"])
 }
 
@@ -390,4 +390,41 @@ fn rowsReadAreNoneOnceTheConnectionIsClosed() async throws {
     await connection.close()
     let error = await expectThrows(DataError.self) { _ = try await rows.next() }
     expect(error?.kind == .Closed && rows.isClosed)
+}
+
+// A failure after so many rows comes however the rows are gone through, as a
+// database's error behind them does, and once.
+@test(arguments: [1, 2, 9])
+fn aFailureAfterRowsIsThrownWhereTheyAreSkippedToo(afterRows: Int) async throws {
+    let driver = TestDriver()
+    driver.on("Q", columns: ["n"], rows: [[.Int(1)], [.Int(2)]], affected: 2)
+    driver.fail("Q", DataError(sqlState: .divisionByZero, message: "boom"), afterRows: afterRows)
+    let connection = try await connect(driver)
+    expect(await expectThrows(DataError.self) { try await connection.execute("Q") }?.message == "boom")
+    expect(await expectThrows(DataError.self) { _ = try await connection.query(Int.self, "Q") }?.message == "boom")
+    expect(await expectThrows(DataError.self) { _ = try await connection.queryFirst(Int.self, "Q") }?.message == "boom")
+    let batch = await expectThrows(DataError.self) { try await connection.executeBatch([Statement("A"), Statement("Q")]) }
+    expect(batch?.message == "boom" && batch?.statementIndex == 1)
+
+    let rows = try await connection.query("Q")
+    expect(try await rows.next() != none)
+    expect(await expectThrows(DataError.self) { try await rows.close() }?.message == "boom")
+
+    // The rows before it are read.
+    let read = try await connection.query("Q")
+    var count = 0
+    let error = await expectThrows(DataError.self) {
+        while try await read.next() != none {
+            count += 1
+        }
+    }
+
+    expect(error?.message == "boom" && count == afterRows.min(2))
+    // Said once, it leaves the connection to go on.
+    expect(try await connection.execute("OTHER") == 0 && connection.isOpen)
+}
+
+@test(traps: "a failure after -1 rows")
+fn aFailureAfterNegativeRowsIsRefused() {
+    TestDriver().fail("Q", DataError(.Other, "boom"), afterRows: -1)
 }

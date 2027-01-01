@@ -269,7 +269,12 @@ public final class BorrowLets: SilFunctionPass {
                 edits.commit()
             } else if let slot = BorrowLets.bindInSlot(read, edits, switches, edits.uses) {
                 edits.commit()
-                _ = BorrowLets.lendBeforeChange(slot, edits, switches)
+                if !BorrowLets.lendBeforeChange(slot, edits, switches), let stored = edits.uses.of(slot).first(where: { user in user is StoreInst }) as? StoreInst,
+                    stored.value === read, BorrowLets.storedAsRead(read, stored, edits, switches), BorrowLets.bitsAlone(slot, stored, edits.uses) {
+                    BorrowLets.unmanage(slot, edits.uses, edits)
+                    BorrowLets.readBorrowed(read, stored, edits)
+                }
+
                 edits.commit()
             }
         }
@@ -475,7 +480,7 @@ public final class BorrowLets: SilFunctionPass {
     static fn bitsOf(_ borrowed: SilInstruction, _ uses: Uses) -> Bool {
         let known = BorrowLets.lentOf(borrowed.block?.function.owningModule)
         return uses.of(borrowed).allSatisfy({ user in
-            if user is EndBorrowInst && borrowed is LoadBorrowInst {
+            if user is EndBorrowInst && borrowed is LoadBorrowInst || user is DestroyValueInst && borrowed is BuiltinInst {
                 return true
             }
 
@@ -483,11 +488,15 @@ public final class BorrowLets: SilFunctionPass {
                 return known?.readsParts(of: borrowed, call) ?? false
             }
 
-            guard user is StructExtractInst || user is TupleExtractInst, !SilType.isInMemory(user.type) else {
+            guard user is StructExtractInst || user is TupleExtractInst else {
                 return false
             }
 
-            if user.type.isTrivial || SilType.isBitwise(user.type) && uses.of(user).allSatisfy({ u in BorrowLets.lends(u, user) }) {
+            // An inline array of bits, 'style.margins', is read an entry at
+            // a time, or lent as a value of bits is (#6562).
+            if user.type.isTrivial && !SilType.isInMemory(user.type) || SilType.isBitwise(user.type) && uses.of(user).allSatisfy({ u in
+                BorrowLets.lends(u, user) || ((user.type as? FixedArrayType).map({ array in BorrowLets.elementOfBits(u, user, array) }) ?? false)
+            }) {
                 return true
             }
 
@@ -1705,10 +1714,18 @@ public final class BorrowLets: SilFunctionPass {
     /// before it is let go, in a slot of its own, as 'let style =
     /// tree.styles[i]' is, for lendBeforeChange to read a part at a time: an
     /// argument that is an element, with a call among the arguments after
-    /// it, is a value and no binding (#1260). None where a part of it is
-    /// read some other way than lendBeforeChange can read early.
+    /// it, is a value and no binding (#1260). So is one only bits are read
+    /// of, by a call it is lent to as well, held in memory or not: the slot
+    /// holds those bits (bitsOf, #6562). None where a part of it is read some
+    /// other way.
     static fn bindInSlot(_ read: BuiltinInst, _ edits: FunctionEdits, _ switches: BlockSwitches, _ uses: Uses) -> AllocStackInst? {
-        guard SilType.isInMemory(read.type), BorrowLets.lendable(read, edits, switches), BorrowLets.partsApart(read, uses) else {
+        let isHeld = SilType.isInMemory(read.type)
+        guard isHeld || read.type is StructType && !BorrowLets.onePointer(read.type), BorrowLets.lendable(read, edits, switches) else {
+            return none
+        }
+
+        let ofBits = BorrowLets.bitsOf(read, uses)
+        if !ofBits && !(isHeld && BorrowLets.partsApart(read, uses)) {
             return none
         }
 
@@ -1739,7 +1756,7 @@ public final class BorrowLets: SilFunctionPass {
             })
         }
 
-        if !indicesKnown(read) {
+        if !ofBits && !indicesKnown(read) {
             return none
         }
 

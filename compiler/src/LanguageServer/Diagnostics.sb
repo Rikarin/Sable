@@ -107,10 +107,16 @@ extension LanguageServer {
             hinted[key] = none
         }
 
+        let usesStale = usesChanged(snapshot)
         if hintsStale {
-            hintsStale = false
             askForHintsAgain()
         }
+
+        if hintsStale || usesStale {
+            askForLensesAgain()
+        }
+
+        hintsStale = false
 
         if pull && refresh && changedAny {
             _ = sendRequest("workspace/diagnostic/refresh", .Null)
@@ -171,8 +177,8 @@ extension LanguageServer {
         _ = libraryReady()
     }
 
-    /// Whether a document's inlay hints are of an analysis that is no more,
-    /// its own text the same (#4450).
+    /// Whether a document's inlay hints, and its code lenses, are of an
+    /// analysis that is no more, its own text the same (#4450).
     fn noteHints(_ document: LspDocument, _ analysis: Analysis) {
         if !document.isOpen || document.isInput {
             return
@@ -185,6 +191,49 @@ extension LanguageServer {
         }
 
         hinted[key] = (file: document.file, generation: generation)
+    }
+
+    /// Whether a file changed, came or went, since this was last asked, in
+    /// another package that compiles an open document (#6773): the document's
+    /// analysis is the same, and its lenses count the uses there too.
+    fn usesChanged(_ snapshot: LspSnapshot) -> Bool {
+        if !refreshLenses || !clientReady || lensed.generation == snapshot.generation {
+            return false
+        }
+
+        let last = lensed
+        lensed = snapshot
+        // The first round is of what the client is about to ask for.
+        if last.generation == 0 {
+            return false
+        }
+
+        var changed = Set<String>()
+        for (key, document) in snapshot.documents {
+            if let before = last.documents[key], before.file === document.file || before.text == document.text {
+                continue
+            }
+
+            changed.insert(snapshot.keyOf(document))
+        }
+
+        for (key, document) in last.documents where snapshot.documents[key] == none {
+            changed.insert(last.keyOf(document))
+        }
+
+        var open: (path: String, package: String)[] = []
+        for (_, document) in snapshot.documents where document.isOpen {
+            if let path = LspWorkspace.pathOf(document.uri) {
+                open.append((path: LspWorkspace.fullPath(path), package: snapshot.keyOf(document)))
+            }
+        }
+
+        return changed.contains(where: { key in
+            let compiled = snapshot.layout.project(key)?.dependencies ?? []
+            return !compiled.isEmpty && open.contains(where: { document in
+                document.package != key && compiled.contains(where: { LspWorkspace.fullPath($0.path) == document.path })
+            })
+        })
     }
 
     /// The end of a round: the scripts that are not open, each a compilation

@@ -1530,6 +1530,15 @@ static intptr_t diagnostics_accept(intptr_t listener) {
     }
 
     fcntl(connection, F_SETFD, FD_CLOEXEC);
+    // The connection itself does not wait: 'send' may wait for room whatever
+    // MSG_DONTWAIT asks, and one client that reads nothing would hold the
+    // endpoint for good (diagnostics_write). What waits is 'poll', for a time.
+    int flags = fcntl(connection, F_GETFL, 0);
+    if (flags < 0 || fcntl(connection, F_SETFL, flags | O_NONBLOCK) != 0) {
+        close(connection);
+        return -1;
+    }
+
 #ifdef SO_NOSIGPIPE
     int on = 1;
     setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
@@ -1564,7 +1573,7 @@ static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size, i
 }
 
 static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size, int milliseconds) {
-    int flags = MSG_DONTWAIT;
+    int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif

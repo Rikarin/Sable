@@ -8,6 +8,13 @@ const path = require("path");
 const sable = require("./sable");
 const client = require("./client");
 const tasks = require("./tasks");
+const { entryPoint } = require("./entryPoint");
+
+/** The scheme of the pages Explain opens: `sable-explain:S3004.md`. */
+const PAGES = "sable-explain";
+
+/** The pages read from sable, by code. @type {Map<string, string>} */
+const pages = new Map();
 
 /** @param {vscode.ExtensionContext} context */
 function register(context) {
@@ -28,6 +35,13 @@ function register(context) {
     showReferences(uri, position, locations));
 
   context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(PAGES, {
+      // A preview that VS Code opens again in a new session is read again.
+      provideTextDocumentContent: async (uri) => {
+        const code = path.basename(uri.path, ".md");
+        return pages.get(code) ?? (await page(code)).text;
+      },
+    }),
     vscode.languages.registerCodeLensProvider({ language: "sable" }, new MainLens()),
     vscode.languages.registerCodeActionsProvider({ language: "sable" }, new ExplainAction(), {
       providedCodeActionKinds: [vscode.CodeActionKind.QuickFix],
@@ -129,7 +143,22 @@ async function debug(uri) {
 }
 
 /**
- * Shows `sable explain <code>`'s page as rendered Markdown.
+ * What `sable explain <code>` prints: the code's page, or why there is none.
+ * @param {string} code
+ */
+async function page(code) {
+  const { code: exit, stdout, stderr } = await sable.run(["explain", code]);
+  if (exit !== 0) {
+    return { found: false, text: (stderr || stdout).trim() || `no page for ${code}` };
+  }
+
+  pages.set(code, stdout);
+  return { found: true, text: stdout };
+}
+
+/**
+ * Shows `sable explain <code>`'s page as rendered Markdown, a document that
+ * is only read: there is nothing to save, and one page for each code.
  * @param {string | undefined} code
  */
 async function explain(code) {
@@ -143,14 +172,14 @@ async function explain(code) {
   }
 
   try {
-    const { code: exit, stdout, stderr } = await sable.run(["explain", code.trim()]);
-    if (exit !== 0) {
-      vscode.window.showWarningMessage(`Sable: ${(stderr || stdout).trim() || `no page for ${code}`}`);
+    const known = `S${code.trim().replace(/^[sS]/, "")}`;
+    const { found, text } = await page(known);
+    if (!found) {
+      vscode.window.showWarningMessage(`Sable: ${text}`);
       return;
     }
 
-    const document = await vscode.workspace.openTextDocument({ language: "markdown", content: stdout });
-    await vscode.commands.executeCommand("markdown.showPreview", document.uri);
+    await vscode.commands.executeCommand("markdown.showPreview", vscode.Uri.parse(`${PAGES}:${known}.md`));
   } catch (error) {
     vscode.window.showErrorMessage(`Sable: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -170,8 +199,8 @@ async function newPackage() {
 
   const name = await vscode.window.showInputBox({
     title: "New Sable package",
-    prompt: "The package's name",
-    validateInput: (value) => (/^[a-z][a-z0-9_-]*$/.test(value) ? undefined : "lower-case letters, digits, '-' and '_', starting with a letter"),
+    prompt: "The package's name, or 'org/name'",
+    validateInput: (value) => (/^([a-z][a-z0-9_-]*\/)?[a-z][a-z0-9_-]*$/.test(value) ? undefined : "lower-case letters, digits, '-' and '_', starting with a letter, optionally 'org/name'"),
   });
   if (!name) {
     return;
@@ -194,7 +223,8 @@ async function newPackage() {
       return;
     }
 
-    const created = vscode.Uri.joinPath(parent[0], name);
+    // The directory of 'org/name' is 'name'.
+    const created = vscode.Uri.joinPath(parent[0], name.split("/").at(-1) ?? name);
     const inWorkspace = vscode.workspace.getWorkspaceFolder(created);
     if (inWorkspace) {
       const main = vscode.Uri.joinPath(created, "src", kind.flag === "--lib" ? "lib.sb" : "main.sb");
@@ -207,7 +237,7 @@ async function newPackage() {
   }
 }
 
-/** "Run | Debug" over a program's entry point: `fn main` or an `@main` function. */
+/** "Run | Debug" over the function a file's program starts in (entryPoint.js). */
 /** @implements {vscode.CodeLensProvider} */
 class MainLens {
   /** @param {vscode.TextDocument} document */
@@ -216,30 +246,16 @@ class MainLens {
       return [];
     }
 
-    const lenses = [];
-    let marked = false;
-    for (let line = 0; line < document.lineCount; line++) {
-      const text = document.lineAt(line).text;
-      if (/^\s*@main\b/.test(text)) {
-        marked = true;
-        continue;
-      }
-
-      if (/^\s*(?:public\s+)?(?:async\s+)?fn\s+main\s*\(/.test(text) || (marked && /^\s*(?:public\s+)?(?:async\s+)?fn\s+\w+\s*\(/.test(text))) {
-        const range = new vscode.Range(line, 0, line, 0);
-        lenses.push(
-          new vscode.CodeLens(range, { title: "▶ Run", command: "sable.run", arguments: [document.uri] }),
-          new vscode.CodeLens(range, { title: "Debug", command: "sable.debug", arguments: [document.uri] }),
-        );
-        break;
-      }
-
-      if (text.trim() && !text.trim().startsWith("//") && !text.trim().startsWith("@")) {
-        marked = false;
-      }
+    const line = entryPoint(document.getText());
+    if (line === undefined) {
+      return [];
     }
 
-    return lenses;
+    const range = new vscode.Range(line, 0, line, 0);
+    return [
+      new vscode.CodeLens(range, { title: "▶ Run", command: "sable.run", arguments: [document.uri] }),
+      new vscode.CodeLens(range, { title: "Debug", command: "sable.debug", arguments: [document.uri] }),
+    ];
   }
 }
 

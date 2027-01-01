@@ -76,7 +76,7 @@ def main():
         asked += [(name, case / f"{name}.yaml", case) for name in ("out", "emit") if (case / f"{name}.yaml").exists()]
         if (case / "in.json").exists():
             asked += [(kind, case / "in.yaml", case) for kind in ("json", "encoded")]
-    requests = [f"{'events' if kind in ('out', 'emit') else kind} {path}" for kind, path, _ in asked]
+    requests = [f"{'events' if kind in ('out', 'emit') else kind}\t{path}" for kind, path, _ in asked]
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), requests)
     tally = Tally()
     for (kind, _, case), answer in zip(asked, answers):

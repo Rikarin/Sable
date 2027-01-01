@@ -1528,7 +1528,11 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   in an alias (`public alias Shown = any Formattable`), since tables for all
   of them would make every program larger. A cast of the plugin's to another
   of them may miss the program's value, and is a warning as the plugin is
-  built (S3692).
+  built (S3692). Where a cast in a plugin finds a table that is the plugin's
+  own for a value of the program's, as of an `Int[]` that the program casts to
+  nothing, the existential has a copy of the value's box, which counts among
+  the plugin's objects: an unload throws `InUse`, naming the value's type,
+  until the existential has gone.
 - *While other threads run.* The registries (runtime/objects.c) are read
   with no lock: a block of records is only added to past its count, and
   replaced whole where it grows or loses an image's, the old one freed once
@@ -1704,8 +1708,8 @@ Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
                     8251), OggOpusFile (RFC 7845), VorbisDecoder and
                     OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
                     Mp3FrameHeader (MPEG audio Layer III), SampleBuffer
-                    AudioBuffer, resampling, AudioMixer, AudioOutput and
-                    AudioInput (WASAPI, Audio Queue Services, ALSA)
+                    AudioBuffer, AudioResampler, AudioMixer, AudioOutput
+                    and AudioInput (WASAPI, Audio Queue Services, ALSA)
 Sable.Drawing       2D drawing: Canvas (paths filled and stroked,
                     anti-aliased; Paint's gradients and patterns, clips,
                     layers, BlendMode), Path2D, Stroke, Color, Point, Size
@@ -3307,15 +3311,22 @@ bound.
 - **Buffers.** `SampleBuffer` is integer PCM as a lossless file holds it,
   `AudioBuffer` floats from -1 to 1, both interleaved; `toFloats()` and
   `toSamples(bitsPerSample:)` convert, rounding to even and holding to the
-  range. `AudioBuffer.tone` makes a sine.
+  range. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
+  joins, and `converted(toChannels:)` goes from a file's channels to
+  another number of them by the speaker each is for.
 - **Resampling.** `resampled(to:quality:)` filters by a Blackman-windowed
   sinc cut off at the lower rate's Nyquist frequency, `quality` zero
-  crossings each side (16 by default), from a table interpolated linearly.
+  crossings each side (16 by default), from a table interpolated linearly,
+  the weights of each output sample brought to a sum of one.
+  `AudioResampler` does it piece by piece, to the same samples.
 - **Mixing.** `AudioMixer` adds voices — a sound at a gain, panned by equal
-  power from mono into stereo, looped or not — into a block of frames. Its
+  power from mono into stereo, looped or not, paused, resumed and asked
+  where it is — into a block of frames. Its
   voices are made up front and `render` allocates nothing, so an audio
-  callback may call it; a voice's id is its slot and generation, so a
-  stopped voice's id never names the next. Same-channel voices are added
+  callback may call it, nor does it free: `play` and `stopAll` let go of
+  the sounds that ended. A voice's id is its slot and a number counted over
+  all mixers, so a stopped voice's id never names the next, nor one of
+  another mixer. Same-channel voices are added
   eight samples a step, `benchmarks/library/audio-mix` in under half .NET's
   time for the same loop.
 - **Output.** `AudioOutput` opens the default device for float frames and
@@ -4858,8 +4869,10 @@ records to an OpenTelemetry collector, with no code of anyone else's:
 - **The library instruments itself** (`Instrumentation`), recording only
   where a listener or a reader is, and never inside
   `Instrumentation.suppressed`, which the exporter's own requests are: an
-  `HttpClient` request is a client span whose context (and the current
-  baggage) goes in the request's headers by the configured propagator, and
+  `HttpClient` request is a client span whose context goes in the request's
+  headers by the configured propagator, and the current baggage beside it
+  (`Instrumentation.carriesBaggage`; with `OTEL_PROPAGATORS` set, only where
+  it names `baggage`, and with `none` neither goes, nor is taken), and
   `http.client.request.duration` and `.active_requests`; an `HttpServer`
   request is a server span, the child of the context it carries, named for
   its route once a router has set `request.route` ("GET /orders/{id}"), and
@@ -5546,9 +5559,12 @@ the query layer, `sable-db`, which no driver is part of.
   each that may be a connection string or URL with a secret in it, by the
   rule here (`ConnectionString.mayHoldSecret`).
 - **A test driver is in the module.** `TestDriver` is scripted, in memory:
-  rows and counts for SQL, failures (at once or after so many rows, of
-  connecting, of a prepare, of a reset), statements held until released or canceled,
-  connections lost; it logs what its connections did. Code written against
+  rows and counts for SQL, the same each time or made of the parameters,
+  failures (at once or after so many rows, each time or so many times),
+  statements held until released or canceled, connections lost. Each other
+  thing asked of a driver (`"CONNECT"`, `"COMMIT"`, `"SAVEPOINT a"`,
+  `"RESET"`…) fails and is held by its name as a statement is by its SQL. It
+  logs what its connections did, and what they were opened with. Code written against
   `Sable.Data` is tested with it, with no database.
 - **The tier is core.** Every driver, first-party or not, implements one
   interface, from whichever tier it is. Of the library, only
@@ -5672,10 +5688,13 @@ provider.withScope { scope in
   module; an error at what needs it elsewhere names the module.
 - **`ServiceCollection`** is a value. `add` takes a container, a fragment or
   any `ServiceModule`; `addSingleton`, `addScoped` and `addTransient` a type,
-  a closure or a value, `open:` a generic; `tryAdd`, `replace…` and `remove`
-  change what was added, as a test does. `build` runs the same checks on what
-  the registrations say they are made from, and `ServiceError.Invalid` has
-  all that is wrong; `buildAsync` also makes what is waited for. A closure's
+  a closure or a value, `open:` a generic; `tryAdd`, `replace` and `remove`
+  change what was added, as a test does: `remove`, then an `add…`, puts
+  anything in place of what was there. `build` runs the same checks on what
+  the registrations say they are made from, checks that the type registered
+  for a service is one (of an instance of a generic protocol that is known
+  only of a value, so as it is made), and `ServiceError.Invalid` has all that
+  is wrong; `buildAsync` also makes what is waited for. A closure's
   own dependencies are known only `from:` what it says, else as it runs, so
   `resolve` throws a `ServiceError` here.
 - **Keys.** A service is known by its `Type` and, for a keyed one, a key:
@@ -5730,8 +5749,9 @@ provider.withScope { scope in
   made for it. The owner disposes it (`Disposable`, `AsyncDisposable`) as it
   ends, the last made first, and then lets go of what it held. A scope ends as
   its closure does; a provider, and an `Owned`, whatever its service holds, as
-  it is disposed or let go. A singleton's `Lazy` and factories do not keep
-  their provider. What follows from it:
+  it is disposed or let go. A singleton's `Lazy` and factories, a `Factory`
+  and a `KeyedServices` among them, do not keep their provider. What follows
+  from it:
   - An object is disposed once, in its first place, however many
     registrations or decorators gave it, where .NET disposes it for each. A
     struct has no identity, so two copies are two.
@@ -5930,7 +5950,8 @@ known only as `any Request`.
     distributed cache lost is not known to be that of the entries, so these
     are gone, and a tag is given a new stamp as an entry of it is next made
     or set. An entry with tags asks for their stamps before it is made or
-    set, and as it is read from there, one read a tag. In memory each entry
+    set, and as it is read from there, one read a tag, all under way at a
+    time. In memory each entry
     holds its tags, and compares stamps without a lock; a tag that no entry
     holds is forgotten.
   - What is read from the distributed cache stays in memory no longer than
@@ -6403,7 +6424,8 @@ other libraries, differ:
   (`wasmtime run -S inherit-network=y,allow-ip-name-lookup=y`, as `sable run`
   and `sable test` do); its reactor is poll() over wasi:io's pollables, made
   edge-triggered by reporting a direction once until a call finds it would
-  block. An IPv6 socket there takes IPv6 alone, and every listener takes its
+  block. A look reports 64 sockets at most, and the next begins after the last
+  of them, so that each has its turn however busy the others are. An IPv6 socket there takes IPv6 alone, and every listener takes its
   port again past TIME_WAIT. wasi-libc has no `recvmsg`, so a datagram is
   received whole into the runtime's own 64 KiB and cut to what was asked,
   which says whether it was. Unix sockets, multicast, broadcast, linger,
@@ -8372,7 +8394,8 @@ Where a key is a name, an integer key of CBOR or MessagePack goes by its digits:
 though what it writes is the text. The integer 5 and the text `"5"` are still two
 keys, which a map may both have: the field is the text then, and a dictionary, or
 whatever else reads the map whole, throws `InvalidValue` rather than keep one of the
-two values. A `CborValue` or a `MessagePackValue` keeps them apart.
+two values. A flattened map beside a field with a number has the text of its digits,
+which is not that field's: `excluding(_:)` takes the fields' `FieldKey`s. A `CborValue` or a `MessagePackValue` keeps them apart.
 
 MessagePack has a second form of a struct, an array of its fields' values with no
 keys, which rmp-serde and MessagePack-CSharp write unless told otherwise:
@@ -8589,6 +8612,18 @@ is lost, and what it had changed is changed.
   readiness for files; IOCP needs a handle opened overlapped, and io_uring
   is yet to be measured against the pool). On WASI, with no thread to give it to, the job is done at once.
   (See docs/04, "Async, as implemented".)
+- Timers on Windows are as fine as the system's tick: a wait of 1 ms takes
+  15.8 ms (the median), as in .NET. They are kept so. A high-resolution
+  waitable timer waits 1.6 ms for it, and costs an idle program nothing, as
+  it is set only while a deadline is waited for. But a completion port takes
+  one only through calls of `ntdll` that are not documented
+  (`NtAssociateWaitCompletionPacket`), or from a thread more that two
+  switches lead through; it is set and taken back by two system calls more at
+  each wait with a deadline, of which a server has one for each read with a
+  limit; and a program that looks for something every millisecond would wake
+  640 times a second in place of 64 (2.5% of a processor in place of 0.5%).
+  Nothing in the library needs it: what paces QUIC's packets sends all that
+  came due while its timer was late (`QuicCongestion.pace`).
 - Tasks are heap-allocated with a growable stack segment chain; `async`
   functions are compiled to state machines so a suspended task costs only its
   live state, not a full stack. (As built: frames on a bump-allocated slab of

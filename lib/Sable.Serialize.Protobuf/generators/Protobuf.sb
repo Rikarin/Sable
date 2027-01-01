@@ -88,6 +88,7 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
         }
     }
 
+    checkOthersExtensions(declaration, pkg, files, &problems)
     for problem in problems {
         output.error(problem, at: declaration.location)
     }
@@ -109,6 +110,65 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
     if hasServices && server {
         output.add(file: "\(name).grpc-server.sb", serverFile(own, types, access), inModule: declaration.moduleName)
     }
+}
+
+/// Says which extensions have the name in the generated code that one of an
+/// enum before this one has, of the same message: two enums of one module
+/// that use a third, and neither the other, each name theirs alone.
+fn checkOthersExtensions(_ declaration: Declaration, _ pkg: Package, _ files: ProtoFileSyntax[], _ problems: inout String[]) {
+    if declaration.trigger.argument(named: "using") == none || extensionNames(files).isEmpty {
+        return
+    }
+
+    let own = key(declaration)
+    for other in pkg.declarations {
+        if key(other) == own {
+            return
+        }
+
+        if other.packageName != declaration.packageName || other.moduleName != declaration.moduleName || other.trigger.argument(named: "using") == none {
+            continue
+        }
+
+        // What cannot be read its own run says.
+        var said = Output()
+        var wrong: String[] = []
+        if uses(declaration, other, pkg, []) || uses(other, declaration, pkg, []) {
+            continue
+        }
+
+        guard let loaded = load(other, pkg, [], &said) else {
+            continue
+        }
+
+        var theirs = loaded.files
+        var types = loaded.types
+        for i in 0..<theirs.count {
+            if theirs[i].owner.isEmpty {
+                types.resolve(&theirs[i], &wrong)
+                types.nameExtensions(&theirs[i])
+            }
+        }
+
+        let taken = extensionNames(theirs)
+        for file in files where file.owner.isEmpty {
+            for ext in file.extensions where taken.contains("\(ext.extendeeSable).\(ext.property)") {
+                problems.append("\(file.path):\(ext.field.line): '\(ext.field.name)' extends '\(ext.extendeeFull)' by the name '\(ext.property)', as an extension of '\(other.name)' does: use '\(other.name)' too, or name it otherwise")
+            }
+        }
+    }
+}
+
+/// The properties, `Common.Party.discount`, that the enum's own extensions are.
+fn extensionNames(_ files: ProtoFileSyntax[]) -> [String: Bool] {
+    var names: [String: Bool] = [:]
+    for file in files where file.owner.isEmpty {
+        for ext in file.extensions where !ext.extendeeSable.isEmpty {
+            names["\(ext.extendeeSable).\(ext.property)"] = true
+        }
+    }
+
+    return names
 }
 
 // ---- Files ---------------------------------------------------------------------
@@ -1276,9 +1336,10 @@ struct ProtoTypes {
             }
         }
 
-        for (first, last) in message.extensionRanges {
+        for i in 0..<message.extensionRanges.count {
+            let (first, last) = message.extensionRanges[i]
             if first < 1 || last > 536870911 {
-                problems.append("\(file.path):\(message.line): \(first) to \(last) are not the numbers of extensions")
+                problems.append("\(file.path):\(message.extensionLines[i]): \(first) to \(last) are not the numbers of extensions")
             }
         }
 
@@ -2220,7 +2281,7 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
             if wire != "LengthDelimited" {
                 // Packed or not, as protobuf reads either.
                 t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .LengthDelimited {")
-                t.appendLine("\(j)    var packed = try reader.readMessage()")
+                t.appendLine("\(j)    var packed = try reader.readPacked()")
                 t.appendLine("\(j)    while !packed.isAtEnd {")
                 t.appendLine("\(j)        \(name).append(\(readValue(field, field.type, "packed")))")
                 t.appendLine("\(j)    }")
@@ -2426,16 +2487,21 @@ fn writeJsonReading(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, 
     }
 
     t.appendLine("\(i)    while let key = try input.nextKey() {")
-    t.appendLine("\(i)        input.enter(key)")
     let j = i + "        "
     var keyword = "if"
     var index = 0
+    var jsonNames: [String: Bool] = [:]
+    for field in message.fields {
+        jsonNames[field.json] = true
+    }
+
     for field in message.fields {
         let bit = index
         index += 1
         let name = "self." + field.property
         var test = "key == \(jsonLiteral(field))"
-        if field.json != field.name {
+        // Another field's JSON name is that field's.
+        if field.json != field.name && !jsonNames.contains(field.name) {
             test += " || key == \(quoted(field.name))"
         }
 
@@ -2479,20 +2545,41 @@ fn writeJsonReading(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, 
         }
 
         if field.isMap {
-            t.appendLine("\(m)var map = \(name)")
+            t.appendLine("\(m)var map: \(propertyType(field)) = [:]")
+            if field.kind == "enum" {
+                t.appendLine("\(m)var ignored: [\(scalar(field.keyType)!.sable): Bool] = [:]")
+            }
+
             t.appendLine("\(m)try input.beginObject()")
             t.appendLine("\(m)while let k = try input.nextKey() {")
-            t.appendLine("\(m)    input.enter(k)")
             t.appendLine("\(m)    let entryKey = \(jsonMapKey(field))")
             if !takesNull(field) {
                 t.appendLine("\(m)    try input.mapValue()")
             }
 
-            jsonReadInto(t, field, m + "    ", "\(field.sableType)()", "map[entryKey] = value")
-            t.appendLine("\(m)    input.leave()")
+            let twice = "throw input.fault(\"the key is given twice\")"
+            if field.kind == "enum" {
+                // One whose value's name is ignored is given too.
+                t.appendLine("\(m)    if let number = \(jsonRead(field)) {")
+                t.appendLine("\(m)        if ignored.contains(entryKey) || !map.insert(\(field.sableType)(rawValue: number), forKey: entryKey) {")
+                t.appendLine("\(m)            \(twice)")
+                t.appendLine("\(m)        }")
+                t.appendLine("\(m)    } else if map.contains(entryKey) || !ignored.insert(true, forKey: entryKey) {")
+                t.appendLine("\(m)        \(twice)")
+                t.appendLine("\(m)    }")
+            } else {
+                jsonReadInto(t, field, m + "    ", "\(field.sableType)()", "if !map.insert(value, forKey: entryKey) {")
+                t.appendLine("\(m)        \(twice)")
+                t.appendLine("\(m)    }")
+            }
+
             t.appendLine("\(m)}")
             t.appendLine()
-            t.appendLine("\(m)\(name) = map")
+            t.appendLine("\(m)if \(name).isEmpty {")
+            t.appendLine("\(m)    \(name) = map")
+            t.appendLine("\(m)} else {")
+            t.appendLine("\(m)    \(name).merge(map, uniquingKeysWith: { (_, read) in read })")
+            t.appendLine("\(m)}")
         } else if field.label == "repeated" {
             t.appendLine("\(m)var items: \(valueType(field))[] = []")
             t.appendLine("\(m)try input.beginArray()")
@@ -2533,8 +2620,6 @@ fn writeJsonReading(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, 
         t.appendLine("\(j)}")
     }
 
-    t.appendLine()
-    t.appendLine("\(j)input.leave()")
     t.appendLine("\(i)    }")
     t.appendLine("\(i)}")
 }
@@ -2624,7 +2709,7 @@ fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String)
         }
     } else if repeated && wire != "LengthDelimited" {
         t.appendLine("                    if tag.field == \(n) && tag.wire == .LengthDelimited {")
-        t.appendLine("                        var packed = try reader.readMessage()")
+        t.appendLine("                        var packed = try reader.readPacked()")
         t.appendLine("                        while !packed.isAtEnd {")
         t.appendLine("                            found.append(\(readValue(field, field.type, "packed")))")
         t.appendLine("                        }")

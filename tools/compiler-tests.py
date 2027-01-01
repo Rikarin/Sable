@@ -12,10 +12,11 @@ says the format. A test runs a binary rather than a library: the compiler
 written in Sable, as built or released.
 
 Options:
-    --sable <binary>  the `sable` that runs the tests (default: $SABLE, else
+    --sable <binary>  the `sable` that runs the tests: a path, a command on
+                      PATH, or a command with arguments (default: $SABLE, else
                       compiler/target/dev/sable, else the release one's:
                       tools/sable_executable.py)
-    --jobs <n>        cases run at once (default: the processor count)
+    --jobs <n>        cases run at once, 1 or more (default: the processor count)
     --filter <text>   only the cases whose name ('<file>::<case>') contains
                       the text; repeatable, any of them. One that selects no
                       case is an error, but with --shard or --nightly
@@ -39,7 +40,8 @@ Options:
                       records of runs (--record): each file's most seconds
 
 The paths are test files or directories (every .sb file under one); the
-default is tests/compiler. Run from the repository root. Exits 0 when every
+default is tests/compiler. Run from the repository root. The last lines say
+why cases were skipped, how many for each reason, and the counts. Exits 0 when every
 case passed, 1 when one failed, 2 on bad usage: a path or a --filter that
 gives no case is one (with --shard or --nightly, which may leave none, it is
 not).
@@ -58,10 +60,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(ROOT, "tools"))
 import git_environment  # noqa: E402
+import process_tree  # noqa: E402
 import sable_executable  # noqa: E402
 
 git_environment.leave_repository()
@@ -80,15 +84,14 @@ RECORDED = re.compile(r"^\s*(\d+(?:\.\d*)?)s?\s+(\S+)\s*$")
 # Reading a test file
 
 class Case:
-    def __init__(self, test, name, directives, files, text=None, repository_file=None):
+    def __init__(self, test, name, directives, files, read=None, repository_file=None):
         self.test = test              # the test file, relative to the root
         self.name = name              # the case's name; the file's for a lone case
         self.directives = directives  # key -> value (list for check, env)
         self.files = files            # [(relative path, text)], the main file first
-        self.text = text              # for 'files:', the text it runs on
+        self.read = read              # for 'files:', gives the text it runs on, as it is run
         self.repository_file = repository_file  # ...and the repository file that is, if one
         self.file_name = name         # for 'files:', the name without its case's
-        self.unreadable = None        # for 'files:', why the file could not be read
 
     @property
     def id(self):
@@ -203,6 +206,10 @@ def read_test(test):
             case.files = [(f"{case.name}.sb", other.files[0][1])] + other.files[1:]
     for case in cases:
         d = case.directives
+        for need in d.get("requires", []):
+            problem = bad_need(need)
+            if problem:
+                raise BadTest(f"{case.name}: 'requires: {need}': {problem}")
         if "steps" in d:
             if "run" in d or "agree" in d or "check" in d or "batch" in d or "stdin" in d or "files" in d:
                 raise BadTest(f"{case.name}: a case of 'steps' has no 'run:', 'agree:', 'check:', 'batch:', 'stdin' or 'files:'")
@@ -241,34 +248,65 @@ def files_cases(test, case, prefix=""):
     cases = []
     for path in sorted(matched):
         try:
-            text = read_text(os.path.join(ROOT, path))
-        except (UnicodeDecodeError, OSError) as e:
-            # A file that is not UTF-8 fails its own case, not the whole run.
-            bad = Case(test, path, d, [], text="", repository_file=path)
-            bad.unreadable = f"{path} is not a UTF-8 text file: {e}"
-            cases.append(bad)
-            continue
-        if path.endswith(".md") and "blocks" in d:
-            for name, block in marked_blocks(text, d["blocks"]):
-                cases.append(Case(test, f"{path}#{name}", d, [], text=block))
-        elif path.endswith(".md"):
-            for n, block in enumerate(markdown_blocks(text)):
-                cases.append(Case(test, f"{path}#{n}", d, [], text=block))
+            blocks = file_blocks(path, d.get("blocks")) if path.endswith(".md") else None
+        except (UnicodeDecodeError, OSError):
+            blocks = None  # its own case fails, as it is run
+        if blocks is None:
+            cases.append(Case(test, path, d, [], read=functools.partial(file_text, path), repository_file=path))
         else:
-            cases.append(Case(test, path, d, [], text=text, repository_file=path))
+            cases.extend(Case(test, f"{path}#{name}", d, [], read=functools.partial(block_text, path, d.get("blocks"), name)) for name in blocks)
     if not cases:
         raise BadTest(f"{case.name}: 'files: {d['files']}' gives no case")
     cuts = int(d.get("cuts") or 0)
-    for each in [c for c in cases if c.unreadable is None]:
+    for each in list(cases):
         # As an editor sees the file being typed: its text cut short.
-        for k in range(1, cuts):
-            at = len(each.text) * k // cuts
-            if 0 < at < len(each.text):
-                cases.append(Case(test, f"{each.name}@{k}/{cuts}", d, [], text=each.text[:at]))
+        cases.extend(Case(test, f"{each.name}@{k}/{cuts}", d, [], read=functools.partial(cut_text, each.read, k, cuts)) for k in cut_places(each, cuts))
     for each in cases:
         each.file_name = each.name
         each.name = prefix + each.name
     return cases
+
+
+# What gives the text of a 'files:' case. Only its name is needed to select
+# it, so the repository's files are read as their cases are run, a few kept for
+# the cases that follow on the same one; but for a Markdown file, whose blocks
+# are cases each.
+
+@functools.lru_cache(maxsize=32)
+def file_text(path):
+    return read_text(os.path.join(ROOT, path))
+
+
+@functools.lru_cache(maxsize=32)
+def file_blocks(path, mark):
+    """The ```sable blocks of a Markdown file by the names of their cases:
+    their numbers, or with 'blocks: <mark>' their headings'."""
+    text = file_text(path)
+    return dict(marked_blocks(text, mark)) if mark is not None else {str(n): block for n, block in enumerate(markdown_blocks(text))}
+
+
+def block_text(path, mark, name):
+    return file_blocks(path, mark)[name]
+
+
+def cut_text(read, k, cuts):
+    text = read()
+    return text[:len(text) * k // cuts]
+
+
+def cut_places(case, cuts):
+    """Which of a case's cuts at k/cuts, k from 1, leave out some of its text
+    and not all: every one, but of a text shorter than the cuts are many. A
+    file of 4 bytes for each cut has a character for each."""
+    if cuts < 2:
+        return []
+    try:
+        if case.repository_file and os.path.getsize(os.path.join(ROOT, case.repository_file)) >= 4 * cuts:
+            return range(1, cuts)
+        length = len(case.read())
+    except (UnicodeDecodeError, OSError):
+        return []
+    return [k for k in range(1, cuts) if 0 < length * k // cuts < length]
 
 
 PACKAGE_MANIFESTS = ("package.sb", "workspace.sb")
@@ -341,7 +379,7 @@ def units(cases):
     for case in cases:
         d = case.directives
         size = int(d.get("batch") or 0)
-        if size and case.unreadable is None and (case.text is not None or len(case.files) == 1) and "stdin" not in d and takes_files(case):
+        if size and (case.read is not None or len(case.files) == 1) and "stdin" not in d and takes_files(case):
             alike = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
             group = batches.setdefault((case.test, alike), [[]])
             length = len(case_path(case)) + 3  # with its quotes and a space
@@ -376,13 +414,21 @@ def remove_tree(directory):
 def run_unit(unit, sable, keep):
     first = unit[0]
     d = first.directives
-    if first.unreadable is not None:
-        return [Result(first, failure=first.unreadable)]
     if "skip" in d:
         return [Result(c, skipped=d["skip"] or "skipped") for c in unit]
-    lacking = missing(d.get("requires", []))
+    lacking = missing(d.get("requires", []), sable[0])
     if lacking:
         return [Result(c, skipped=f"this machine lacks {lacking}") for c in unit]
+    texts, unreadable = {}, []
+    for case in unit:
+        try:
+            texts[case.id] = case.read() if case.read is not None else case.files[0][1]
+        except (UnicodeDecodeError, OSError) as e:
+            # A file that is not UTF-8 fails its own case, not the others run with it.
+            unreadable.append(Result(case, failure=f"{case.file_name} is not a UTF-8 text file: {e}"))
+    if unreadable:
+        rest = [c for c in unit if c.id in texts]
+        return unreadable + (run_unit(rest, sable, keep) if rest else [])
     if "agree" in d:
         # The same output from a second command (the interpreter, for a
         # program 'run' builds natively): each run on its own copy of the case.
@@ -392,7 +438,7 @@ def run_unit(unit, sable, keep):
                 own["run"] = run
                 # 'agree-env:' after 'env:', so that it wins.
                 own["env"] = own.get("env", []) + case.directives.get("agree-env", [])
-            return Case(case.test, case.name, own, case.files, case.text, case.repository_file)
+            return Case(case.test, case.name, own, case.files, case.read, case.repository_file)
         results = run_unit([alike(c, None) for c in unit], sable, keep)
         others = run_unit([alike(c, d["agree"]) for c in unit], sable, keep)
         for result, other in zip(results, others):
@@ -403,6 +449,8 @@ def run_unit(unit, sable, keep):
                 # Nothing is kept to compare with: the two say the same, whole.
                 problems.append(f"'{d['agree']}' says other things:\n" + diff(result.stdout or "", other.stdout or ""))
             result.failure = "\n".join(problems) or None
+            # Each command's own, by its command line.
+            result.hidden = [(line, status, said) for line, each in ((d["run"], result), (d["agree"], other)) for _, status, said in each.hidden]
         return results
 
     directory = tempfile.mkdtemp(prefix="sable-test-")
@@ -411,23 +459,23 @@ def run_unit(unit, sable, keep):
         inputs = []  # (case, the path given, its text)
         if "steps" in d:
             return [run_steps(first, sable, directory)]
-        if len(unit) > 1 or (first.text is not None and not first.repository_file):
+        if len(unit) > 1 or (first.read is not None and not first.repository_file):
             # A batch, a file cut short or a Markdown block: each file written
             # out under its case's name, relative to the directory, so that
             # thousands fit on a command line, and a case's output is the
             # same whatever else is run with it.
             cwd = directory
             for case in unit:
-                text = case.text if case.text is not None else case.files[0][1]
+                text = texts[case.id]
                 path = case_path(case)
                 full = os.path.join(directory, *path.split("/"))
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "w", encoding="utf-8", newline="") as f:
                     f.write(text)
                 inputs.append((case, path, text))
-        elif first.text is not None:
+        elif first.read is not None:
             cwd = ROOT
-            inputs.append((first, first.repository_file, first.text))
+            inputs.append((first, first.repository_file, texts[first.id]))
         else:
             cwd = directory
             # An editor's session ('stdin: lsp') is no file of the case's.
@@ -487,10 +535,7 @@ def run_unit(unit, sable, keep):
         try:
             # A case given no input reads none: not the runner's own, which
             # may be a pipe left open that a read would wait on (#763).
-            completed = subprocess.run(
-                sable + arguments, cwd=cwd, env=env, input=stdin,
-                stdin=subprocess.DEVNULL if stdin is None else None,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+            completed = process_tree.run(sable + arguments, timeout, input=stdin, cwd=cwd, env=env)
             stdout, stderr, status = completed.stdout, completed.stderr, completed.returncode
         except subprocess.TimeoutExpired:
             return [Result(c, failure=f"timed out after {timeout:g}s") for c in unit]
@@ -555,7 +600,7 @@ def case_path(case):
     """The path a case's main file is written at in its directory: `<name>.sb`;
     a repository file's path; a Markdown block's or a cut file's name, with
     `@k-n` for `@k/n`, and `.sb`."""
-    if case.text is None:
+    if case.read is None:
         return case.files[0][0]
     if case.repository_file:
         return case.repository_file
@@ -581,13 +626,13 @@ def outside_quotes(text, needle):
     return found
 
 
-def note_hidden(case, step, status, said):
+def note_hidden(hidden, step, status, said):
     """Keeps what a command that failed said where its case leaves it out
-    (`| -`, `stderr: none`): shown with the case's failure, never compared,
-    so that a run that ends otherwise than expected (a signal, a link's
-    error) says why."""
+    (`| -`, `stderr: none`), in the list that is its Result's `hidden`: shown
+    with the case's failure, never compared, so that a run that ends
+    otherwise than expected (a signal, a link's error) says why."""
     if status != 0 and said.strip():
-        case.hidden = getattr(case, "hidden", []) + [(step, status, said)]
+        hidden.append((step, status, said))
 
 
 def stderr_kept(case, err):
@@ -606,6 +651,13 @@ def stderr_kept(case, err):
 def run_steps(case, sable, directory):
     """A case of `steps`: its script's commands run in turn in the case's
     directory, each command's output headed by its line."""
+    hidden = []
+    result = run_script(case, sable, directory, hidden)
+    result.hidden = hidden
+    return result
+
+
+def run_script(case, sable, directory, hidden):
     d = case.directives
     source = d["steps"].strip()
     files = case.files if source else case.files[1:]
@@ -759,8 +811,7 @@ def run_steps(case, sable, directory):
                 while True:
                     left = deadline - time.monotonic()
                     try:
-                        completed = subprocess.run(program, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                                   timeout=max(left, 1))
+                        completed = process_tree.run(program, max(left, 1), cwd=cwd, env=env)
                     except subprocess.TimeoutExpired:
                         return Result(case, failure=f"timed out after {timeout:g}s in '{text}'")
                     except OSError as e:
@@ -780,12 +831,12 @@ def run_steps(case, sable, directory):
                 status = 134 if completed.returncode == -6 else completed.returncode
                 if view == "-":
                     if status != 0:
-                        note_hidden(case, text, status, stdout + stderr)
+                        note_hidden(hidden, text, status, stdout + stderr)
                         out.append(f"//--- exit {status}\n")
                 else:
                     kept = stderr_kept(case, stderr)
                     if kept != stderr:
-                        note_hidden(case, text, status, stderr)
+                        note_hidden(hidden, text, status, stderr)
                     out.append(shown(case, view, stdout, kept, status, (here, directory)))
             elif word == "start":
                 # A program in the background, named for the steps that drive it.
@@ -940,7 +991,8 @@ def send_console_event(pid, event, sender=WINDOWS_SENDER):
 class Background:
     """A program a case's steps started in the background: its standard
     input open for 'send', each line of its standard output and error kept
-    as it comes, for 'wait' to take and 'end' to show what is left. On POSIX
+    as it comes, for 'wait' to take and 'end' to show what is left. It is
+    ended with what it started (process_tree.py). On POSIX
     it is a session of its own, so that a signal goes to it alone; on
     Windows it has a console of its own (hidden), so that a console's event
     goes to it and what it starts, not to the runner."""
@@ -959,9 +1011,7 @@ class Background:
             # the program is to be told.
             import ctypes
             ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(None, False)
-        else:
-            options = {"start_new_session": True}
-        self.process = subprocess.Popen(program, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        self.process = process_tree.Program(program, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.lines = {"stdout": [], "stderr": []}  # [text, taken]
         self.open = {"stdout": True, "stderr": True}
         self.changed = threading.Condition()
@@ -1058,26 +1108,19 @@ class Background:
             return self.left("stdout"), self.left("stderr"), None
         for reader in self.readers:
             reader.join(max(deadline - time.monotonic(), 1))
+        self.process.leave()
         with self.changed:
             return self.left("stdout"), self.left("stderr"), status
 
     def kill(self):
-        if self.process.poll() is None:
-            if os.name == "nt":
-                # What it started too: its console's programs.
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
-                try:
-                    os.killpg(self.process.pid, 9)
-                except OSError:
-                    pass
-            if self.process.poll() is None:
-                self.process.kill()
-        try:
-            self.process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            pass
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+        """Ends it, if it still runs, and what it started."""
+        self.process.end()
+        for reader in self.readers:
+            reader.join(process_tree.ENDING)
+        reading = [reader.is_alive() for reader in self.readers]
+        for stream, held in zip((self.process.stdin, self.process.stdout, self.process.stderr), (False, *reading)):
+            if held:
+                continue  # by one that left the tree: closing it would wait for the reader
             try:
                 stream.close()
             except OSError:
@@ -1200,7 +1243,28 @@ def shown(case, view, out, err, status, place=None):
     return terminated(actual)
 
 
-def missing(requirements):
+SYSTEMS = ("linux", "macos", "windows")
+ARCHITECTURES = ("x64", "arm64")
+# The needs that are written '<kind>:<value>'; 'lldb' is one alone too.
+NEEDS = ("os", "arch", "env", "target", "links", "llvm", "lldb")
+
+
+def bad_need(need):
+    """What is wrong with a `requires:` that no machine meets, whatever it
+    has, or None. A word with no ':' that is none of `missing`'s own is a
+    program's name, which may be any."""
+    kind, colon, value = need.partition(":")
+    if not colon:
+        return f"'{kind}:' needs a value" if kind in NEEDS and kind != "lldb" else None
+    if kind not in NEEDS:
+        return f"no such kind of need: it is one of {', '.join(f'{name}:' for name in NEEDS)}"
+    known = {"os": SYSTEMS, "arch": ARCHITECTURES, "lldb": ("python",)}.get(kind)
+    if known and any(each not in known for each in value.split("|")):
+        return f"'{kind}:' takes {', '.join(known)}"
+    return None if value else f"'{kind}:' needs a value"
+
+
+def missing(requirements, sable):
     """The first of a case's `requires:` this machine lacks, or None: a
     program on PATH (`gdb`), `os:<linux|macos|windows>`, `arch:<x64|arm64>`,
     `env:<NAME>` (a variable set, as CI sets one for what it installs), or
@@ -1252,7 +1316,7 @@ def missing(requirements):
                 return f"{need} ({problem})"
             continue
         elif kind == "llvm" and value:
-            problem = llvm_problem(value)
+            problem = llvm_problem(value, sable)
             if problem:
                 return f"{need} ({problem})"
             continue
@@ -1400,20 +1464,18 @@ def sanitizers_problem():
 
 
 @functools.cache
-def llvm_problem(symbol):
-    """Why the sable-llvm the compiler loads does not export the symbol, or
-    None: the library is looked for where the compiler looks
-    (compiler/src/CodeGen/LlvmLibrary.sb): $SABLE_LLVM_LIBRARY, beside
-    $SABLE, then $SABLE_HOME/llvm/<the pinned version>/, and its bytes are
+def llvm_problem(symbol, sable):
+    """Why the sable-llvm the compiler under test, `sable`, loads does not
+    export the symbol, or None: the library is looked for where that compiler
+    looks (compiler/src/CodeGen/LlvmLibrary.sb): $SABLE_LLVM_LIBRARY, beside
+    the compiler, then $SABLE_HOME/llvm/<the pinned version>/, and its bytes are
     searched for the symbol's name, which its export table holds."""
     names = {"win32": "sable-llvm.dll", "darwin": "sable-llvm.dylib"}
     name = names.get(sys.platform, "sable-llvm.so")
     candidates = []
     if os.environ.get("SABLE_LLVM_LIBRARY"):
         candidates.append(os.environ["SABLE_LLVM_LIBRARY"])
-    sable = os.environ.get("SABLE") or default_sable()
-    if sable:
-        candidates.append(os.path.join(os.path.dirname(os.path.realpath(sable)), name))
+    candidates.append(os.path.join(os.path.dirname(os.path.realpath(shutil.which(sable) or sable)), name))
     version = None
     pin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llvm", "release.txt")
     if os.path.isfile(pin):
@@ -1490,7 +1552,7 @@ class Context:
 
 def evaluate(case, out, err, status, main, main_text, context):
     d = case.directives
-    failures = []
+    failures, hidden = [], []
     context.path = main
     for check in d.get("check", []):
         problem = CHECKS.get(check)
@@ -1512,10 +1574,10 @@ def evaluate(case, out, err, status, main, main_text, context):
     else:
         kept = stderr_kept(case, err)
         if kept != err:
-            note_hidden(case, "the run", status, err)
+            note_hidden(hidden, "the run", status, err)
         actual = shown(case, d.get("view", "stdout"), out, kept, status, context.place())
     # What the command said, whole: with 'view: none', what 'agree:' compares.
-    return Result(case, failure="\n".join(failures) or None, actual=actual, stdout=out + err + f"//--- exit {status}\n")
+    return Result(case, failure="\n".join(failures) or None, actual=actual, stdout=out + err + f"//--- exit {status}\n", hidden=hidden)
 
 
 def terminated(text):
@@ -1528,8 +1590,10 @@ def read_text(path):
 
 
 class Result:
-    def __init__(self, case, failure=None, actual=None, skipped=None, stdout=None):
+    def __init__(self, case, failure=None, actual=None, skipped=None, stdout=None, hidden=None):
         self.case, self.failure, self.actual, self.skipped, self.stdout = case, failure, actual, skipped, stdout
+        # What commands that failed said and the case leaves out: [(the step, its exit status, the text)].
+        self.hidden = hidden or []
 
 
 # ---------------------------------------------------------------------------
@@ -1928,8 +1992,8 @@ class LspSession:
         self.sable, self.env = command[0], env
         # A copy of the case's directory with the last workspace edit made.
         self.edited = None
-        self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.process = process_tree.Program(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.received, self.taken, self.log, self.logged = [], set(), [], set()
         # The server's requests the session answers itself, by their methods.
         self.held = set()
@@ -2101,8 +2165,7 @@ class LspSession:
         return out
 
     def command(self, directory, *arguments):
-        return subprocess.run([self.sable, *arguments], cwd=directory, env=self.env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+        return process_tree.run([self.sable, *arguments], 300, cwd=directory, env=self.env)
 
     def checked(self, directory, *options):
         """The errors of the program in a directory, or that it has none."""
@@ -2309,8 +2372,9 @@ class LspSession:
             status = None
         finally:
             if self.process.poll() is None:
-                self.process.kill()
-                status = self.process.wait()
+                self.process.end()
+                status = self.process.returncode
+            self.process.leave()
             if self.edited is not None:
                 shutil.rmtree(self.edited, ignore_errors=True)
         if (problems or status) and self.log:
@@ -2397,8 +2461,7 @@ def check_tiles(out, err, status, *_):
 
 
 def again(sable, arguments, cwd, env, data):
-    run = subprocess.run(sable + arguments, cwd=cwd, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+    run = process_tree.run(sable + arguments, 300, input=data, cwd=cwd, env=env)
     return run.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
@@ -2467,7 +2530,7 @@ CHECKS = {"clean": check_clean, "roundtrip": check_roundtrip, "tiles": check_til
 
 def collect_claims(case, main, main_text):
     """[(file, line, code, fragment)], or None when the case makes no claim."""
-    files = [(main, main_text)] if case.text is not None else case.files
+    files = [(main, main_text)] if case.read is not None else case.files
     claims = []
     for path, text in files:
         for number, line in enumerate(text.split("\n"), 1):
@@ -2565,15 +2628,31 @@ def write_expected(test, several, sections, order):
         f.write(text)
 
 
+def visible(line):
+    """A line with what does not show in it written as an escape: a carriage
+    return as `\\r`, a byte order mark as `\\ufeff`."""
+    return "".join(c.encode("unicode_escape").decode("ascii") if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in line)
+
+
+def lines_of(text):
+    """The lines of a text, which end at a line feed alone; a last one
+    without it is followed by a line that says so."""
+    lines = text.split("\n")
+    if lines[-1]:
+        return lines + ["//--- no newline at end"]
+    return lines[:-1]
+
+
 def diff(expected, actual):
+    """How the texts differ, a line each; all that differs shows."""
     import difflib
-    lines = list(difflib.unified_diff(expected.splitlines(), actual.splitlines(), "expected", "actual", lineterm="", n=2))[2:]
+    lines = list(difflib.unified_diff(lines_of(expected), lines_of(actual), "expected", "actual", lineterm="", n=2))[2:]
     if len(lines) > 58:
         # Its end too: a hunk's '+' lines follow all its '-' lines, so a
         # run cut short ('fatal error: out of memory' where a dump was)
         # would show only the dump it did not make.
         lines = lines[:40] + [f"... {len(lines) - 58} lines left out ..."] + lines[-18:]
-    return "\n".join("    " + line for line in lines)
+    return "\n".join("    " + visible(line) for line in lines)
 
 
 # ---------------------------------------------------------------------------
@@ -2644,7 +2723,14 @@ WEIGHTS_HEADER = (
 
 def weigh(records, out=WEIGHTS, header=WEIGHTS_HEADER):
     """The weights (tools/ci/compiler-test-weights.txt) from the records of
-    runs: each name's most seconds."""
+    runs: each name's most seconds. With a record that cannot be read nothing
+    is written: the weights would be those of some machines alone."""
+    for record in records:
+        try:
+            read_text(record)
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"compiler-tests: the record {record} cannot be read: {e}", file=sys.stderr)
+            return 2
     weights = read_weights(records)
     if not weights:
         print("compiler-tests: the records name no test file", file=sys.stderr)
@@ -2690,6 +2776,8 @@ def main(argv):
                 sable, i = argv[i + 1], i + 1
             elif a == "--jobs":
                 jobs, i = int(argv[i + 1]), i + 1
+                if jobs < 1:
+                    raise ValueError
             elif a == "--filter":
                 filters.append(argv[i + 1])
                 i += 1
@@ -2731,8 +2819,8 @@ def main(argv):
     if weighing is not None:
         return weigh(weighing)
 
-    command = [os.path.abspath(sable)] if os.path.exists(sable) else shlex.split(sable)
-    if not listing and not os.path.exists(command[0]) and not shutil.which(command[0]):
+    command = sable_executable.command(sable)
+    if not listing and command is None:
         print(f"compiler-tests: no such sable binary: {sable}", file=sys.stderr)
         return 2
 
@@ -2741,14 +2829,18 @@ def main(argv):
         if shard is not None:
             plan, _ = shard_plan(tests, shard[1])
             tests = [test for test in tests if plan[test] == shard[0]]
-        cases = {}
-        for test in tests:
-            try:
-                cases[test] = read_test(test)
-            except BadTest as e:
-                raise BadTest(f"{test}: {e}") from e
     except BadTest as e:
         print(f"compiler-tests: {e}", file=sys.stderr)
+        return 2
+    cases, bad = {}, []
+    for test in tests:
+        try:
+            cases[test] = read_test(test)
+        except (BadTest, OSError, UnicodeDecodeError) as e:
+            bad.append(f"compiler-tests: {test}: {e}")
+    if bad:
+        # All of them at once, and none is run.
+        print("\n".join(bad), file=sys.stderr)
         return 2
 
     selected = [c for test in tests for c in cases[test] if not filters or any(f in c.id for f in filters)]
@@ -2779,17 +2871,24 @@ def main(argv):
 
         seconds = {}
         futures = {pool.submit(timed, u): u for u in units(selected)}
-        for future in concurrent.futures.as_completed(futures):
-            unit = futures[future]
-            try:
-                for result in future.result():
-                    results[result.case.id] = result
-            except BadTest as e:
-                results.update((c.id, Result(c, failure=f"bad test: {e}")) for c in unit)
-            except Exception as e:  # a crash reading output is the cases' failure, not the run's
-                results.update((c.id, Result(c, failure=f"{type(e).__name__}: {e}")) for c in unit)
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                unit = futures[future]
+                try:
+                    for result in future.result():
+                        results[result.case.id] = result
+                except BadTest as e:
+                    results.update((c.id, Result(c, failure=f"bad test: {e}")) for c in unit)
+                except Exception as e:  # a crash reading output is the cases' failure, not the run's
+                    results.update((c.id, Result(c, failure=f"{type(e).__name__}: {e}")) for c in unit)
+        except KeyboardInterrupt:
+            # Those not begun are dropped, and what the others run is ended.
+            pool.shutdown(wait=False, cancel_futures=True)
+            process_tree.stop()
+            raise
 
     passed = failed = skipped = blessed = 0
+    reasons = {}  # why cases were skipped, and how many for each
     for test in tests:
         several = len(cases[test]) > 1 or any(c.name != os.path.splitext(os.path.basename(test))[0] for c in cases[test])
         expected = read_expected(test, several) or {}
@@ -2801,6 +2900,7 @@ def main(argv):
             key = case.name if several else None
             if result.skipped:
                 skipped += 1
+                reasons[result.skipped] = reasons.get(result.skipped, 0) + 1
                 if verbose:
                     print(f"skip {case.id}: {result.skipped}")
                 continue
@@ -2825,7 +2925,7 @@ def main(argv):
                 print(f"FAIL {case.id}")
                 for problem in problems:
                     print("  " + problem.replace("\n", "\n  "))
-                for step, status, said in getattr(case, "hidden", []):
+                for step, status, said in result.hidden:
                     print(f"  '{step}' (exit {status}) said, which the case does not compare:\n    " + said.rstrip().replace("\n", "\n    "))
             else:
                 passed += 1
@@ -2843,6 +2943,8 @@ def main(argv):
         with open(record, "w", encoding="utf-8", newline="\n") as f:
             f.writelines(f"{spent:.1f} {test}\n" for test, spent in sorted(seconds.items(), key=lambda t: -t[1]))
 
+    for reason, count in sorted(reasons.items(), key=lambda r: (-r[1], r[0])):
+        print(f"{count} skipped: {reason}")
     summary = f"{passed} passed, {failed} failed, {skipped} skipped"
     if bless:
         summary += f", {blessed} expected outputs written"

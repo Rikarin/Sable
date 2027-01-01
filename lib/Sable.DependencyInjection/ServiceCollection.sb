@@ -19,7 +19,8 @@ module Sable.DependencyInjection
 /// assert(try! provider.resolve((any Clock).self).now() == 12)
 ///
 /// // A test's own, in place of it.
-/// services.replaceSingleton((any Clock).self) { _services in FixedClock { time: 3 } }
+/// services.remove((any Clock).self)
+/// services.addSingleton((any Clock).self) { _services in FixedClock { time: 3 } }
 /// assert(try! (try! services.build()).resolve((any Clock).self).now() == 3)
 /// ```
 ///
@@ -28,7 +29,8 @@ module Sable.DependencyInjection
 /// added, replaced or removed after is checked with it.
 public struct ServiceCollection {
     /// The registrations, in order. Of two of one service, the later is the
-    /// one given where one is asked for.
+    /// one given where one is asked for. Those of an open generic are apart:
+    /// `contains(open:)` says whether there is one.
     public var descriptors: ServiceDescriptor[] = []
 
     var openServices: OpenService[] = []
@@ -71,7 +73,7 @@ public struct ServiceCollection {
     /// One for the program, the service `S` being a `T`, made as the provider
     /// is built by waiting for it.
     public mutating fn addSingleton<S: Sendable, T: AsyncInjectable>(_ service: S.Type, _ type: T.Type, key: (any Hashable & Sendable)? = none) {
-        add(ServiceDescriptor(ServiceKey(service, key: key), waiting: T.dependencies(), T.make))
+        add(ServiceDescriptor(ServiceKey(service, key: key), waiting: T.dependencies(), being: type, T.make))
     }
 
     /// One for the program, already made. Whose it is, disposes it; what
@@ -111,10 +113,23 @@ public struct ServiceCollection {
 
     /// A `Factory<A, S>`, which makes an `S` of an `A` by the closure, of the
     /// scope it is asked of: Autofac's `Func<X, T>`. `ServiceScope.factory`
-    /// gives it, and so does a parameter of that type.
+    /// gives it, and so does a parameter of that type. One that a singleton
+    /// has does not keep the provider: called after that has gone, it is
+    /// ServiceError.Disposed.
     public mutating fn addFactory<A, S>(_ service: S.Type, taking arguments: A.Type, key: (any Hashable & Sendable)? = none, _ make: @escaping @Sendable (ServiceScope, A) throws -> S) {
         add(.of(Factory<A, S>.self, .Transient, key) { scope in
-            Factory({ given in try make(scope, given) })
+            if !scope.isRoot {
+                return Factory({ given in try make(scope, given) })
+            }
+
+            let held = HeldScope(scope)
+            return Factory({ given in
+                guard let scope = held.current else {
+                    throw ServiceError.Disposed(service: ServiceKey(Factory<A, S>.self, key: key))
+                }
+
+                return try make(scope, given)
+            })
         })
     }
 
@@ -198,33 +213,26 @@ public struct ServiceCollection {
         return true
     }
 
-    /// Adds a registration in place of those its service has.
+    /// Adds a registration in place of those its service has. What an `add…`
+    /// adds is put in place of them by `remove` before it.
+    ///
+    /// ```sable
+    /// var services = ServiceCollection()
+    /// services.addScoped(String.self, tag: "request") { _scope in "the program's" }
+    /// services.replace(ServiceDescriptor.of(String.self, .Scoped) { _scope in "a test's" }.tagged("request"))
+    /// assert(services.descriptors.count == 1 && services.descriptors[0].tag == "request")
+    ///
+    /// services.remove(String.self)
+    /// services.addScoped(String.self, tag: "request") { _scope in "another's" }
+    /// assert(services.descriptors.count == 1)
+    /// ```
     public mutating fn replace(_ descriptor: ServiceDescriptor) {
         remove(descriptor.key)
         add(descriptor)
     }
 
-    /// One for the program, made by the closure, in place of the service's own.
-    public mutating fn replaceSingleton<S: Sendable>(_ service: S.Type, key: (any Hashable & Sendable)? = none, _ make: @escaping @Sendable (ServiceScope) throws -> S) {
-        replace(.of(service, .Singleton, key, make))
-    }
-
-    /// One for the program, already made, in place of the service's own.
-    public mutating fn replaceSingleton<S: Sendable>(_ service: S.Type, key: (any Hashable & Sendable)? = none, value: S) {
-        replace(.of(service, key, value))
-    }
-
-    /// One for each scope, made by the closure, in place of the service's own.
-    public mutating fn replaceScoped<S>(_ service: S.Type, key: (any Hashable & Sendable)? = none, _ make: @escaping @Sendable (ServiceScope) throws -> S) {
-        replace(.of(service, .Scoped, key, make))
-    }
-
-    /// A new one each time, made by the closure, in place of the service's own.
-    public mutating fn replaceTransient<S>(_ service: S.Type, key: (any Hashable & Sendable)? = none, _ make: @escaping @Sendable (ServiceScope) throws -> S) {
-        replace(.of(service, .Transient, key, make))
-    }
-
-    /// Removes a service's registrations.
+    /// Removes a service's registrations; not an open generic's, which
+    /// `remove(open:)` does.
     public mutating fn remove(_ type: Type, key: (any Hashable & Sendable)? = none) {
         remove(ServiceKey(type, key: key))
     }
@@ -234,7 +242,9 @@ public struct ServiceCollection {
         descriptors = descriptors.filter { $0.key != key }.toArray()
     }
 
-    /// Whether the service is registered.
+    /// Whether the service is registered itself. An open generic that gives it
+    /// is not looked at: `contains(open:)` asks for one, and
+    /// `ServiceProvider.contains` whether the service is given at all.
     public fn contains(_ type: Type, key: (any Hashable & Sendable)? = none) -> Bool {
         return contains(ServiceKey(type, key: key))
     }

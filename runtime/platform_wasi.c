@@ -532,6 +532,11 @@ typedef struct WatchedSocket {
 
 static WatchedSocket *watched;
 static int watched_count, watched_capacity;
+
+// Where in the table the next look begins: after the last socket reported. A
+// look reports only so many, and one that began at the first each time would
+// never come to those behind as many that are ready again and again.
+static int watched_first;
 static bool reactor_woken;
 
 static bool reactor_open(void) {
@@ -595,15 +600,20 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
         timeout = left <= 0 ? 0 : left / 1000000 >= INT32_MAX ? INT32_MAX : (int)((left + 999999) / 1000000);
     }
 
-    struct pollfd *polled = watched_count == 0 ? NULL : malloc((size_t)watched_count * sizeof *polled);
+    // Each socket asked about, from 'watched_first' round, and after them where
+    // in the table each is.
+    struct pollfd *polled = watched_count == 0 ? NULL : malloc((size_t)watched_count * (sizeof *polled + sizeof(int)));
     if (watched_count > 0 && polled == NULL) {
         sable_trap("out of memory");
     }
 
+    int *places = polled == NULL ? NULL : (int *)(void *)(polled + watched_count);
     int count = 0;
-    for (int i = 0; i < watched_count; i++) {
+    for (int step = 0; step < watched_count; step++) {
+        int i = (int)(((int64_t)watched_first + step) % watched_count);
         int armed = watched[i].armed;
         if (armed != 0) {
+            places[count] = i;
             polled[count++] = (struct pollfd){
                 .fd = watched[i].fd,
                 .events = (short)((armed & REACTOR_READABLE ? POLLIN : 0) | (armed & REACTOR_WRITABLE ? POLLOUT : 0)),
@@ -626,11 +636,7 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
     int n = 0;
     for (int i = 0; i < count && ready > 0 && n < capacity; i++) {
         short what = polled[i].revents;
-        WatchedSocket *socket = what == 0 ? NULL : watched_find(polled[i].fd);
-        if (socket == NULL) {
-            continue;
-        }
-
+        WatchedSocket *socket = &watched[places[i]];
         // A hang-up or an error is readiness too: the call made next says what it is.
         int now = (what & (POLLIN | POLLHUP | POLLERR) ? REACTOR_READABLE : 0) | (what & (POLLOUT | POLLHUP | POLLERR) ? REACTOR_WRITABLE : 0);
         now &= socket->armed;
@@ -639,6 +645,7 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
             events[n].key = socket->key;
             events[n].events = now;
             n++;
+            watched_first = places[i] + 1;
         }
     }
 
@@ -1596,14 +1603,14 @@ static int64_t pipe_read(PlatformPipe pipe, void *bytes, int64_t size) {
     (void)pipe;
     (void)bytes;
     (void)size;
-    return IO_FAILED;
+    return socket_unsupported();
 }
 
 static int64_t pipe_write(PlatformPipe pipe, const void *bytes, int64_t size) {
     (void)pipe;
     (void)bytes;
     (void)size;
-    return IO_FAILED;
+    return socket_unsupported();
 }
 
 static void pipe_close(PlatformPipe pipe) {

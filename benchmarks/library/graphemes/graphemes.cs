@@ -1,9 +1,11 @@
 // Port of graphemes.sb, with StringInfo.
-[Benchmark("library/graphemes")]
+[Benchmark("library/graphemes", "mixed")]
+[Benchmark("library/graphemes", "ascii")]
 static class LibraryGraphemes {
-    public static Func<string> Setup() {
+    public static Func<string> Setup(string what) {
         checked {
-            var text = string.Concat(Enumerable.Repeat("Plain words, e\u0301te\u0301, мир, 世界 and \U0001F600\r\n", 20000));
+            var line = what == "ascii" ? "The quick brown fox jumps over the lazy dog.\r\n" : "Plain words, e\u0301te\u0301, мир, 世界 and \U0001F600\r\n";
+            var text = string.Concat(Enumerable.Repeat(line, 20000));
             return () => Run(text);
         }
     }

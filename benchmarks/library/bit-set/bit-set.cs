@@ -30,6 +30,11 @@ static class LibraryBitSet {
                 counted += Count(new BitArray(thirds).And(fifths)) + Count(new BitArray(thirds).Or(fifths));
             }
 
+            var toggled = new BitArray(thirds);
+            for (var round = 0; round < 100; round++) {
+                counted += Count(toggled.Xor(fifths));
+            }
+
             return $"{primes} {counted}";
 
             long Count(BitArray bits) {

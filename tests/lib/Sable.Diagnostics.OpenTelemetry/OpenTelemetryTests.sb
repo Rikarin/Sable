@@ -75,7 +75,7 @@ fn aSignalSetApartIsSentByAnExporterOfItsOwn() async {
     let traces = collector.requests.filter { $0.path == "/v1/traces" }
     let metrics = collector.requests.filter { $0.path == "/v1/metrics" }
     let logs = collector.requests.filter { $0.path == "/v1/logs" }
-    require(traces.count == 1 && metrics.count >= 1 && logs.count == 1, "\(collector.requests.map { $0.path })")
+    require(traces.count == 1 && metrics.count == 1 && logs.count == 1, "\(collector.requests.map { $0.path })")
     expect(traces[0].headers["X-Traces"] == "1" && traces[0].headers["X-All"] == none)
     expect(traces[0].headers["Content-Type"] == "application/x-protobuf")
     expect(metrics[0].headers["X-All"] == "1" && metrics[0].headers["Content-Type"] == "application/x-protobuf")
@@ -256,4 +256,38 @@ fn aRequestCarriesWhatThePropagatorsName(_ names: String, _ context: Bool, _ bag
     let sent = service.requests[0].headers
     expect(sent.contains("traceparent") == context && sent.contains("baggage") == baggage, "\(sent)")
     expect(Instrumentation.carriesBaggage)
+}
+
+// Shut down, the metrics are sent once, with what was recorded last, whether
+// they were flushed or sent by their interval before (#5699).
+@test(arguments: [true, false])
+fn theMetricsAreSentOnceAtShutdown(_ flushed: Bool) async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var set = options(fake)
+    set.runtimeMetrics = false
+    let clock = TestClock()
+    let otel = OpenTelemetry(set, clock: clock)
+    let meter = Meter("otel-shutdown")
+    let counter = meter.counter("otel.shutdown.done")
+    counter.add(1)
+    if flushed {
+        await otel.flush()
+    } else {
+        try await clock.waitForSleepers(3)
+        await clock.advance(by: .seconds(3600))
+        try await clock.waitForSleepers(3)
+    }
+
+    counter.add(1)
+    Tracer("otel-shutdown").withSpan("last") { _ in }
+    await otel.shutdown()
+    var metrics: U64[] = []
+    for request in fake.requests where request.url.path == "/v1/metrics" {
+        metrics.append(Message(try await request.body!.bytes()).one(1).all(2).filter { $0.one(1).text(1) == "otel-shutdown" }[0].one(2).one(7).one(1).number(6))
+    }
+
+    expect(metrics == [1, 2], "\(metrics)")
+    expect(fake.requests.filter { $0.url.path == "/v1/traces" }.count == 1)
+    meter.close()
 }

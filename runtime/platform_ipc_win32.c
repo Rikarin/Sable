@@ -989,8 +989,157 @@ static void serial_events_close(void *state) {
 }
 
 // The ports' names, as the system's registry has them: COM1, COM3.
+// What is called to ask which device a port is, of libraries no program
+// links, and what they take.
+typedef struct SerialDevice {
+    DWORD size;
+    GUID class;
+    DWORD instance;
+    ULONG_PTR reserved;
+} SerialDevice;
+
+typedef struct SerialKey {
+    GUID format;
+    ULONG id;
+} SerialKey;
+
+typedef struct SerialCalls {
+    HANDLE(WINAPI *devices)(const GUID *, const wchar_t *, HWND, DWORD);
+    BOOL(WINAPI *device)(HANDLE, DWORD, SerialDevice *);
+    HKEY(WINAPI *key)(HANDLE, SerialDevice *, DWORD, DWORD, DWORD, REGSAM);
+    BOOL(WINAPI *property)(HANDLE, SerialDevice *, DWORD, DWORD *, BYTE *, DWORD, DWORD *);
+    BOOL(WINAPI *close)(HANDLE);
+    DWORD(WINAPI *parent)(DWORD *, DWORD, ULONG);
+    DWORD(WINAPI *id)(DWORD, wchar_t *, ULONG, ULONG);
+    DWORD(WINAPI *node_property)(DWORD, const SerialKey *, ULONG *, BYTE *, ULONG *, ULONG);
+} SerialCalls;
+
+// The libraries are kept once found, as the system's others are.
+static bool serial_calls(SerialCalls *calls) {
+    HMODULE setup = LoadLibraryExW(L"setupapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE nodes = LoadLibraryExW(L"cfgmgr32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (setup == NULL || nodes == NULL) {
+        return false;
+    }
+
+    *(FARPROC *)&calls->devices = GetProcAddress(setup, "SetupDiGetClassDevsW");
+    *(FARPROC *)&calls->device = GetProcAddress(setup, "SetupDiEnumDeviceInfo");
+    *(FARPROC *)&calls->key = GetProcAddress(setup, "SetupDiOpenDevRegKey");
+    *(FARPROC *)&calls->property = GetProcAddress(setup, "SetupDiGetDeviceRegistryPropertyW");
+    *(FARPROC *)&calls->close = GetProcAddress(setup, "SetupDiDestroyDeviceInfoList");
+    *(FARPROC *)&calls->parent = GetProcAddress(nodes, "CM_Get_Parent");
+    *(FARPROC *)&calls->id = GetProcAddress(nodes, "CM_Get_Device_IDW");
+    *(FARPROC *)&calls->node_property = GetProcAddress(nodes, "CM_Get_DevNode_PropertyW");
+    return calls->devices != NULL && calls->device != NULL && calls->key != NULL && calls->property != NULL && calls->close != NULL
+           && calls->parent != NULL && calls->id != NULL && calls->node_property != NULL;
+}
+
+// A field of a port's line, with the '\t' before it; what would end it a space.
+static void serial_field(Buffer *line, const wchar_t *wide) {
+    char *text = from_wide(wide);
+    for (char *at = text; *at != '\0'; at++) {
+        if (*at == '\t' || *at == '\n') {
+            *at = ' ';
+        }
+    }
+
+    buffer_add(line, "\t", 1);
+    buffer_add(line, text, strlen(text));
+    free(text);
+}
+
+// The USB device a port is, as its line has it: it itself, "USB\VID_2341&PID_
+// 0043\7583", or for one of several interfaces ("&MI_00") or of a driver's own
+// bus (FTDIBUS) the first above it that is. Not a Bluetooth port, whose radio
+// that would be.
+static void serial_usb(const SerialCalls *calls, HANDLE devices, SerialDevice *device, Buffer *line) {
+    wchar_t id[256];
+    DWORD node = device->instance;
+    for (int up = 0;; up++) {
+        if (up == 8 || calls->id(node, id, sizeof id / sizeof *id, 0) != 0 || wcsncmp(id, L"BTH", 3) == 0) {
+            return;
+        }
+
+        if (wcsncmp(id, L"USB\\VID_", 8) == 0 && wcsstr(id, L"&MI_") == NULL) {
+            break;
+        }
+
+        if (calls->parent(&node, node, 0) != 0) {
+            return;
+        }
+    }
+
+    const wchar_t *product = wcsstr(id, L"&PID_"), *serial = wcsrchr(id, L'\\');
+    if (product == NULL || serial < product) {
+        return;
+    }
+
+    wchar_t number[5] = { 0 };
+    wcsncpy(number, id + 8, 4);
+    serial_field(line, number);
+    wcsncpy(number, product + 5, 4);
+    serial_field(line, number);
+    // A device with no serial number has one Windows makes, with an '&' in it.
+    serial_field(line, wcschr(serial, L'&') == NULL ? serial + 1 : L"");
+
+    // The maker as the driver says it, where it says one: "(Standard port types)"
+    // is none.
+    wchar_t text[256] = { 0 };
+    enum { SERIAL_MANUFACTURER = 0xB };
+    if (!calls->property(devices, device, SERIAL_MANUFACTURER, NULL, (BYTE *)text, sizeof text - sizeof *text, NULL) || text[0] == L'(') {
+        text[0] = L'\0';
+    }
+
+    serial_field(line, text);
+    // What the device says it is (DEVPKEY_Device_BusReportedDeviceDesc).
+    static const SerialKey reported = { { 0x540b947e, 0x8b40, 0x45bc, { 0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2 } }, 4 };
+    memset(text, 0, sizeof text);
+    ULONG size = sizeof text - sizeof *text, type = 0;
+    enum { SERIAL_TEXT = 0x12 };
+    if (calls->node_property(node, &reported, &type, (BYTE *)text, &size, 0) != 0 || type != SERIAL_TEXT) {
+        text[0] = L'\0';
+    }
+
+    serial_field(line, text);
+}
+
+// The rest of the line of the port of that name, where it is a USB device's.
+static void serial_device(const SerialCalls *calls, const wchar_t *port, Buffer *line) {
+    // Ports, and modems.
+    static const GUID classes[] = { { 0x4D36E978, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } },
+                                    { 0x4D36E96D, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } } };
+    enum { SERIAL_PRESENT = 2, SERIAL_GLOBAL = 1, SERIAL_HARDWARE = 1 };
+    bool found = false;
+    for (int i = 0; i < 2 && !found; i++) {
+        HANDLE devices = calls->devices(&classes[i], NULL, NULL, SERIAL_PRESENT);
+        if (devices == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+
+        SerialDevice device = { .size = sizeof device };
+        for (DWORD at = 0; !found && calls->device(devices, at, &device); at++) {
+            HKEY key = calls->key(devices, &device, SERIAL_GLOBAL, 0, SERIAL_HARDWARE, KEY_QUERY_VALUE);
+            if (key == INVALID_HANDLE_VALUE) {
+                continue;
+            }
+
+            wchar_t name[64] = { 0 };
+            DWORD size = sizeof name - sizeof *name, type = 0;
+            found = RegQueryValueExW(key, L"PortName", NULL, &type, (BYTE *)name, &size) == ERROR_SUCCESS && type == REG_SZ && _wcsicmp(name, port) == 0;
+            RegCloseKey(key);
+            if (found) {
+                serial_usb(calls, devices, &device, line);
+            }
+        }
+
+        calls->close(devices);
+    }
+}
+
 static char *serial_names(void) {
     Buffer names = { 0 };
+    SerialCalls calls;
+    bool devices = serial_calls(&calls);
     HKEY key;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &key) == ERROR_SUCCESS) {
         for (DWORD index = 0;; index++) {
@@ -1011,6 +1160,10 @@ static char *serial_names(void) {
             data[data_size / sizeof *data] = L'\0';
             char *name = from_wide(data);
             buffer_add(&names, name, strlen(name));
+            if (devices) {
+                serial_device(&calls, data, &names);
+            }
+
             buffer_add(&names, "\n", 1);
             free(name);
         }

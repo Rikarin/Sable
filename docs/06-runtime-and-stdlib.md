@@ -1913,7 +1913,8 @@ Sable.IO.Ipc        LocalListener LocalStream (a Unix domain socket, or a
                     auto reset: below)
 Sable.IO.Ports      SerialPort (termios, a COM port's DCB: rate, frames,
                     flow control, control lines, break, queues, the ports
-                    there are), SerialOptions Parity StopBits FlowControl
+                    there are, each a SerialPortInfo with its SerialUsbDevice),
+                    SerialOptions Parity StopBits FlowControl
                     SerialLines
 Sable.IO.Compression Deflate Zlib Gzip Zstd Brotli Lz4 Snappy Bzip2 Lzma
                     (lzip's too) Xz (below), all at once, as they come
@@ -5466,8 +5467,13 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   Windows opens `\\.\COMn` overlapped, sets its DCB, and has a read return as
   soon as a byte has come (ReadIntervalTimeout and the multiplier MAXDWORD);
   like a pipe, a source reads and another writes. A read's limit is
-  `withTimeout`. The ports are /dev's tty and cu devices on macOS, the ttys
-  of Linux that have a device, and the registry's SERIALCOMM on Windows.
+  `withTimeout`. The ports (`available()`) are /dev's tty and cu devices on
+  macOS, the ttys of Linux that have a device, and the registry's SERIALCOMM on
+  Windows, each with the USB device it is: on Linux from the files of the first
+  directory above the port's that has an `idVendor`, on macOS from IOKit's
+  properties and on Windows from SetupAPI and the device's identifier
+  (`USB\VID_2341&PID_0043\…`), both libraries found as they are first asked.
+  `SABLE_SYSFS` names a tree that is read in place of /sys, for tests.
   Tests use a pseudo-terminal, which has no control lines.
 
 ### Transactions

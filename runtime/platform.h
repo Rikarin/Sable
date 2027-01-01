@@ -1416,8 +1416,12 @@ static bool serial_drain(PlatformHandle port);
 // port's events are then told of (Windows' ClearCommError says both at once;
 // elsewhere nothing is cleared).
 static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared);
-// The ports there are, '\n' after each, in memory the caller frees (Windows;
-// elsewhere the library lists /dev).
+// The ports the system tells of, in memory the caller frees: a line of each,
+// '\n' after it, of its name and, a '\t' before each, the vendor's and the
+// product's number of the USB device it is, in hexadecimal, and that one's
+// serial number, manufacturer and product; those empty that are not known. All
+// there are on Windows; on macOS, those of USB, beside /dev, which the library
+// lists; NULL elsewhere, where the library reads them itself.
 static char *serial_names(void);
 
 // What happens on a serial port, as Sable.IO.Ports' SerialPinChange and

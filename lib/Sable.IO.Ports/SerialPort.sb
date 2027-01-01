@@ -55,11 +55,46 @@ public final class SerialPort: AsyncDuplex {
         return SerialPort(name: name, reader: ends[0], writer: ends[1])
     }
 
-    /// The serial ports this machine has: /dev's tty and cu devices of
-    /// macOS, the ttys of Linux that are a device's, the registry's COM
-    /// ports of Windows. Sorted; a pseudo-terminal is none of them.
-    public static fn available() -> String[] {
+    /// The serial ports this machine has, each with the USB device it is:
+    /// /dev's tty and cu devices of macOS, the ttys of Linux that are a
+    /// device's, the registry's COM ports of Windows. Sorted by name; a
+    /// pseudo-terminal is none of them.
+    public static fn available() -> SerialPortInfo[] {
         #if os(windows)
+        return toldOf().sorted { $0.name < $1.name }
+        #elseif os(macos)
+        var usb: [String: SerialPortInfo] = [:]
+        for port in toldOf() {
+            usb[port.name] = port
+        }
+
+        var ports: SerialPortInfo[] = []
+        for entry in ((try? Directory.list("/dev")) ?? []).sorted() {
+            if entry.hasPrefix("cu.") || entry.hasPrefix("tty.") {
+                ports.append(usb["/dev/\(entry)"] ?? SerialPortInfo(name: "/dev/\(entry)"))
+            }
+        }
+
+        return ports
+        #else
+        // SABLE_SYSFS names a tree to read in place of /sys, for tests.
+        let root = FilePath(Environment.variable("SABLE_SYSFS") ?? "/sys")
+        var ports: SerialPortInfo[] = []
+        let system = (try? root.canonical()) ?? root
+        for entry in ((try? Directory.list(system.appending("class/tty"))) ?? []).sorted() {
+            // A link to the directory of the device the port is of.
+            if let device = try? system.appending("class/tty/\(entry)/device").canonical() {
+                ports.append(SerialPortInfo(name: "/dev/\(entry)", usb: SerialUsbDevice.above(device, root: system)))
+            }
+        }
+
+        return ports
+        #endif
+    }
+
+    #if os(windows) || os(macos)
+    // The ports the runtime tells of.
+    static fn toldOf() -> SerialPortInfo[] {
         var room = U8[](repeating: 0, count: 65536)
         let length = room.withMutablePointer { at in
             unsafe {
@@ -71,31 +106,9 @@ public final class SerialPort: AsyncDuplex {
             return []
         }
 
-        var names = String.fromUtf8Lossy(room[0..<length]).split(separator: '\n').map { $0.toString() }
-        names.sort()
-        return names
-        #elseif os(macos)
-        var names: String[] = []
-        for entry in (try? Directory.list("/dev")) ?? [] {
-            if entry.hasPrefix("cu.") || entry.hasPrefix("tty.") {
-                names.append("/dev/\(entry)")
-            }
-        }
-
-        names.sort()
-        return names
-        #else
-        var names: String[] = []
-        for entry in (try? Directory.list("/sys/class/tty")) ?? [] {
-            if Directory.exists("/sys/class/tty/\(entry)/device") {
-                names.append("/dev/\(entry)")
-            }
-        }
-
-        names.sort()
-        return names
-        #endif
+        return String.fromUtf8Lossy(room[0..<length]).lines().map { SerialPortInfo(line: $0) }
     }
+    #endif
 
     /// Up to 'count' bytes, as soon as any have come. A task canceled while
     /// it waits throws Canceled, and no byte is lost.

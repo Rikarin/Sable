@@ -5719,8 +5719,10 @@ provider.withScope { scope in
   Provides<Service>`, so asking for anything else does not compile. A public
   container is no `Provides` of a service its module keeps to itself: such a
   one is resolved in the module alone. Keyed
-  services are got by `find(_:key:)`, and those with several registrations by
-  `resolveAll`.
+  services are got by `find(_:key:)`, the last of two with one key, and those
+  with several registrations by `resolveAll`: the provider's does not compile
+  where a scope alone gives one of them, and its `find` of what a scope alone
+  gives is a trap that says so.
 - **Checked at compile time**, each error with the way to it and where it
   starts (`OrderService → OrderRepository → Database: nothing provides
   Database`): what is missing, a scoped service in a singleton, a service that

@@ -112,17 +112,6 @@ struct ContainerWriter {
         return "[" + given.joined(separator: ", ") + "]"
     }
 
-    fn reachable(_ all: Int[], _ inScope: Bool) -> Int[] {
-        var found: Int[] = []
-        for each in all {
-            if inScope || !isScoped(each) {
-                found.append(each)
-            }
-        }
-
-        return found
-    }
-
     // One that is '@Sendable', as a Lazy's is, holds no scope, which is used
     // by one task at a time: it gives what the provider does.
     fn closure(_ at: Int, _ place: Place, shared: Bool) -> String {
@@ -458,8 +447,10 @@ struct ContainerWriter {
             let registration = graph.registrations[at]
             let service = registration.service.identity
             let shown = registration.service.isPublic ? access : ""
-            let all = reachable(graph.byService[Graph.slot(registration.service, "")] ?? [], inScope)
-            if registration.key.isEmpty && all.count > 1 && !several.contains(service) {
+            let all = graph.byService[Graph.slot(registration.service, "")] ?? []
+            // Where one of them is a scope's, only a scope gives them all: to
+            // ask the provider does not compile, as 'resolve' does not.
+            if registration.key.isEmpty && all.count > 1 && (inScope || !all.contains(where: { isScoped($0) })) && !several.contains(service) {
                 several.append(service)
                 text.appendLine()
                 text.appendLine("    /// Every registration of it, in order.")
@@ -471,15 +462,29 @@ struct ContainerWriter {
             if !registration.key.isEmpty && !keyed.contains(service) {
                 keyed.append(service)
                 text.appendLine()
-                text.appendLine("    /// The one registered with this key; none, if there is none.")
+                text.appendLine("    /// The one registered with this key, the last of several; none, if there is none.\(inScope ? "" : " One that")")
+                if !inScope {
+                    text.appendLine("    /// only a scope gives is a trap.")
+                }
+
                 text.appendLine("    \(shown)fn find(_ _type: \(types.name(registration.service)).Type, key: any Hashable & Sendable) -> \(types.name(registration.service))? {")
-                for i in 0..<graph.registrations.count {
+                var keys: String[] = []
+                for i in (0..<graph.registrations.count).reversed() {
                     let each = graph.registrations[i]
-                    if !each.key.isEmpty && each.service.identity == service && (inScope || !isScoped(i)) {
-                        text.appendLine("        if ServiceKey(_type, key: key) == ServiceKey(_type, key: \(each.key)) {")
-                        text.appendLine("            return \(giving(i, place))")
-                        text.appendLine("        }")
+                    if each.key.isEmpty || each.service.identity != service || keys.contains(each.key) {
+                        continue
                     }
+
+                    keys.append(each.key)
+                    text.appendLine("        if ServiceKey(_type, key: key) == ServiceKey(_type, key: \(each.key)) {")
+                    if inScope || !isScoped(i) {
+                        text.appendLine("            return \(giving(i, place))")
+                    } else {
+                        let why = each.isScoped ? "is scoped" : "is made of what is scoped"
+                        text.appendLine("            fatalError(\(quoted(each.title + " " + why + ": ask a scope for it, not the provider")))")
+                    }
+
+                    text.appendLine("        }")
                 }
 
                 text.appendLine("        return none")

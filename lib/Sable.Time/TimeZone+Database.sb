@@ -85,7 +85,9 @@ extension TimeZone {
 
     /// The zone the system is set to: the `TZ` variable's (an id, a path
     /// to a TZif file, or a POSIX rule), else on Unix the zone
-    /// `/etc/localtime` is, or `/etc/timezone` names, and on Windows the
+    /// `/etc/localtime` is a link to, by the id of that link even where the
+    /// database has the zone as a link to another ("Europe/Bratislava"), or
+    /// the one `/etc/timezone` names, and on Windows the
     /// IANA zone of the Windows id it is set to, in the user's region
     /// (Windows's "Country or region"; CLDR's table), or where there is
     /// none of that, or its clocks keep standard time all year, the rule
@@ -146,8 +148,7 @@ extension TimeZone {
             return (try? TimeZone.posix(Runtime.systemText(6))) ?? TimeZone.utc
         }
 
-        let linked = Runtime.fileCanonical("/etc/localtime")
-        if let id = zoneIdOfPath(linked) {
+        if let id = zoneIdOfFile("/etc/localtime") {
             if let zone = try? TimeZone.find(id) {
                 return zone
             }
@@ -266,6 +267,39 @@ fn zoneIdOfPath(_ path: String) -> String? {
     return none
 }
 
+/// The id of the zone the file is: of the first path in the chain of links it
+/// leads through that is in a zoneinfo directory, which is the zone it was set
+/// to, though the database may have that as a link to another; else of the
+/// path with every link in it resolved.
+fn zoneIdOfFile(_ path: String) -> String? {
+    var at = path
+    // No system follows more links than this.
+    for _ in 0..<40 {
+        if let id = zoneIdOfPath(at), isPlausibleZoneId(id) {
+            return id
+        }
+
+        guard let target = Runtime.decodeUtf8(bytes: Runtime.readLink(at)), !target.isEmpty else {
+            break
+        }
+
+        at = isAbsoluteZonePath(target) ? target : pathInside(directoryOf(at), target)
+    }
+
+    return zoneIdOfPath(Runtime.fileCanonical(path))
+}
+
+/// The path up to its last separator, and with it.
+fn directoryOf(_ path: String) -> String {
+    let bytes = path.utf8
+    var end = bytes.count
+    while end > 0 && bytes[end - 1] != 0x2F && !(Platform.operatingSystem == .Windows && bytes[end - 1] == 0x5C) {
+        end -= 1
+    }
+
+    return path[..<String.Index(utf8Offset: end)].toString()
+}
+
 /// Whether the path is absolute: it starts with '/', and on Windows also
 /// with a drive ("C:\\", "C:/") or "\\\\" (a share).
 fn isAbsoluteZonePath(_ path: String) -> Bool {
@@ -286,14 +320,14 @@ fn isAbsoluteZonePath(_ path: String) -> Bool {
 }
 
 /// The zone of the TZif file at an absolute path, as `TZ` may name one,
-/// by the id its path into a zoneinfo directory gives.
+/// by the id its path into a zoneinfo directory, or a link it is, gives.
 fn zoneOfFile(_ path: String) -> TimeZone? {
     if !isAbsoluteZonePath(path) {
         return none
     }
 
     if let bytes = readWholeFile(path) {
-        let id = zoneIdOfPath(path) ?? path
+        let id = zoneIdOfFile(path) ?? path
         return try? .fromTZif(id: id, bytes: bytes)
     }
 

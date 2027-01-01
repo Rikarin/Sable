@@ -4511,7 +4511,10 @@ moment, which is all it ever was. No alias is kept.
 (RFC 8536, versions 1 to 4, the footer's POSIX rule for the time after
 the last change): `TZDIR`, then `/usr/share/zoneinfo` and the other places
 Unix systems keep them; `TimeZone.system()` is `TZ`'s zone, then
-`/etc/localtime`'s (by the id its link names), then `/etc/timezone`'s.
+`/etc/localtime`'s, then `/etc/timezone`'s. The id of the former is that of
+the first path in its chain of links that is in a zoneinfo directory: where
+the database has Europe/Bratislava as a link to Europe/Prague, a system set to
+Bratislava is in Bratislava.
 Windows has no TZif database. Its own zones, in the registry, have
 Windows' names and at most one rule a year, not the IANA history; the IANA
 data it does carry is ICU's, which Windows (10 1703 on) keeps as a file of

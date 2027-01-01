@@ -826,3 +826,25 @@ fn aHandlerOfNoConnectionsIsNotMade() {
 fn aHandlerOfFewerConnectionsThanNoneIsNotMade() {
     _ = directHandler { $0.maxConnectionsPerServer = -1 }
 }
+
+// RFC 9112 §9.6: a client that sent `Connection: close` sends no more on the
+// connection, though the server's response does not say it closes.
+@test(arguments: [("close", false), ("x-trace, Close", false), ("x-trace", true)])
+fn aConnectionThisEndSaidToCloseIsNotKept(_ connection: String, _ isKept: Bool) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: isKept ? 1 : 2, log: log) { request in Reply(.ok, text: request.head.target) }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let first = try await client.get(base(listener) + "/first", headers: HttpHeaders([HttpField("Connection", connection)]))
+    expect(try await first.body.text() == "/first")
+    expect(connections.idleConnectionCount == (isKept ? 1 : 0))
+    expect(try await client.getText(base(listener) + "/second") == "/second")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.connection } == (isKept ? [0, 0] : [0, 1]))
+}

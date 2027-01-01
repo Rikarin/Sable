@@ -3978,7 +3978,10 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   of the dictionary's transforms.
 - **LZ4** has its frames (`Lz4`), what the `lz4` command writes, their blocks'
   and their content's checksums checked, and its blocks alone (`Lz4Block`),
-  which say nothing of their length; levels 1 to 12, and dictionaries. Its
+  which say nothing of their length; levels 1 to 12, and dictionaries. Each
+  level searches as `lz4`'s does (one look; chains, and up to three matches
+  that overlap weighed, from 3; the cheapest way through the bytes, from 10)
+  and its output is as small, within a few thousandths. Its
   tables are as large as the bytes need, and a `Lz4BlockEncoder` keeps them
   from one block to the next, uncleared, for many small ones.
 - **Snappy** has its raw format, a length and then the elements, which

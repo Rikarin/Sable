@@ -5,10 +5,35 @@ module Sable.IO.Compression
 // alone, which are at least the last five bytes, and start no later than
 // twelve before the end. Its frames and the block API share what is here.
 
+/// How many bytes from an address on, the first four of which are, are the
+/// same, up to 'most'.
+@inline(always)
+unsafe fn runLength(_ address: Int, _ most: Int) -> Int => 4 &+ matchLength(address &+ 4, address, from: 0, most: most &- 4)
+
+/// So many bytes at an address that are also as far back as its distance.
+struct Lz4Match {
+    var at: Int
+    var distance: Int
+    var length: Int
+
+    var end: Int => at &+ length
+
+    /// It without what is past an address, if anything is.
+    @inline(always)
+    fn cut(to address: Int) -> Lz4Match {
+        return Lz4Match(at: at, distance: distance, length: end > address ? address &- at : length)
+    }
+
+    /// It without what is before an address.
+    @inline(always)
+    fn moved(to address: Int) -> Lz4Match => Lz4Match(at: address, distance: distance, length: end &- address)
+}
+
 /// Bytes at addresses compressed to LZ4 blocks: by hashing four bytes at a
-/// time (levels 1 and 2, faster with a higher acceleration), or by searching
-/// chains of what hashed the same for the longest match, and trying the next
-/// place before taking it (levels 3 to 12, more of the chains the higher).
+/// time (levels 1 and 2, faster with a higher acceleration); by searching
+/// chains of what hashed the same, and weighing up to three matches that
+/// overlap (levels 3 to 9, more of the chains the higher); or by the cheapest
+/// way through the bytes (levels 10 to 12).
 final class Lz4Matcher {
     let level: Int
     let acceleration: Int
@@ -27,8 +52,15 @@ final class Lz4Matcher {
     var mask: Int
     var inserted: Int
 
-    /// How many of a chain's places are tried.
+    /// How many of a chain's places are tried: as many as LZ4's own levels
+    /// do, up to 9.
     let attempts: Int
+
+    /// Where the cheapest way through the bytes is looked for (levels 10 to
+    /// 12): see `compressCheapest`. A match of 'enough' bytes is taken with
+    /// no more looking.
+    let steps: Block?
+    let enough: Int
 
     /// What the table, the chains after it, and `inserted` were when `keep`
     /// was called.
@@ -38,6 +70,9 @@ final class Lz4Matcher {
     static let fastLog = 12
     static let chainLog = 15
     static let maxDistance = 65535
+
+    /// How many bytes the cheapest way is looked for over at a time.
+    static let span = 4096
 
     /// For so many bytes at most, a dictionary's among them, where that is
     /// known: its tables are no larger than they need.
@@ -51,7 +86,9 @@ final class Lz4Matcher {
         mask = places - 1
         table = Block(count: 4 << log)
         chain = level < 3 ? none : Block(count: 2 * places, zeroed: true)
-        attempts = level < 3 ? 0 : (level >= 10 ? 1 << (level - 1) : 1 << (level - 2))
+        attempts = level < 3 ? 0 : (level < 10 ? 1 << (level - 1) : [256, 1024, 4096][level - 10])
+        enough = level < 10 ? 0 : [64, 128, Lz4Matcher.span][level - 10]
+        steps = level < 10 ? none : Block(count: 16 * (2 * Lz4Matcher.span + 1))
         inserted = .min
         kept = none
         keptInserted = .min
@@ -134,7 +171,9 @@ final class Lz4Matcher {
     /// is its address less 'base', which stays the same for every call with
     /// the same table.
     unsafe fn compress(from start: Int, to end: Int, low: Int, base: Int, into output: Int) -> Int {
-        let op = level < 3 ? self.compressFast(start, end, low, base, output) : self.compressChains(start, end, low, base, output)
+        let op = level < 3
+            ? self.compressFast(start, end, low, base, output)
+            : (level < 10 ? self.compressChains(start, end, low, base, output) : self.compressCheapest(start, end, low, base, output))
         return op &- output
     }
 
@@ -270,41 +309,102 @@ final class Lz4Matcher {
         inserted = target
     }
 
-    /// The longest match for 'ip' no further back than 'low' nor 65535, and
-    /// ending by 'limit': its distance and, above 16 bits, its length (0
-    /// where there is none of four).
-    unsafe fn longest(_ ip: Int, _ low: Int, _ limit: Int, _ base: Int) -> Int {
+    /// Where to match from in a run of the one byte that the four at a place
+    /// are, for what is such a run of 'run' bytes too, up to 'most': from
+    /// where as much of it is left, as any other place matches less, or from
+    /// its beginning if it is no longer; and its beginning, from 'lowest' on,
+    /// before which the chain goes on.
+    unsafe fn inRun(_ candidate: Int, _ ip: Int, _ run: Int, _ lowest: Int, _ most: Int) -> (Int, Int) {
+        let byte = load8(candidate)
+        let first = load32(candidate) unchecked as U64
+        let pattern = first | first << 32
+        var begin = candidate
+        while begin &- 8 >= lowest && load64(begin &- 8) == pattern {
+            begin = begin &- 8
+        }
+
+        while begin > lowest && load8(begin &- 1) == byte {
+            begin = begin &- 1
+        }
+
+        let at = candidate &+ runLength(candidate, most) &- run
+        return (at < begin ? begin : (at >= ip ? candidate : at), begin)
+    }
+
+    /// The best match that holds the byte at 'ip' and begins no earlier than
+    /// 'start': a longer one than 'least', no further back than 'low' nor
+    /// 65535, and ending by 'limit'. Its place is an address; no length where
+    /// there is none. Of a run of one byte, one place is looked at (see
+    /// `inRun`).
+    @inline(always)
+    unsafe fn widest(_ ip: Int, from start: Int, than least: Int, _ low: Int, _ limit: Int, _ base: Int) -> Lz4Match {
         self.insert(to: ip, base: base)
         let chain = self.chain!.address
-        let most = limit &- ip
-        var best = 3
-        var bestDistance = 0
+        let mask = self.mask
+        let first = load32(ip)
+        let isRun = first == (first & 0xFF) &* 0x0101_0101
+        let lowest = low > ip &- Lz4Matcher.maxDistance ? low : ip &- Lz4Matcher.maxDistance
+        var run = 0
+        let lead = ip &- start
+        var found = Lz4Match(at: ip, distance: 0, length: 0)
+        var best = least
         var candidate = Lz4Matcher.place(in: table.address &+ 4 &* Lz4Matcher.hash4(ip, log), ip, (ip &- base) unchecked as U32)
         var tries = attempts
-        while tries > 0 && candidate >= low && ip &- candidate <= Lz4Matcher.maxDistance && candidate < ip {
-            if load8(candidate &+ best) == load8(ip &+ best) && load32(candidate) == load32(ip) {
-                let length = 4 &+ matchLength(ip &+ 4, candidate &+ 4, from: 0, most: most &- 4)
-                if length > best {
-                    best = length
-                    bestDistance = ip &- candidate
-                    if length == most {
+        while tries > 0 && candidate >= lowest && candidate < ip {
+            var next = candidate
+            if isRun && load32(candidate) == first {
+                if run == 0 {
+                    run = runLength(ip, limit &- ip)
+                }
+
+                let (place, begin) = self.inRun(candidate, ip, run, lowest, limit &- ip)
+                candidate = place
+                next = begin
+            }
+
+            // One that is longer has the same bytes where the best ends, if it
+            // begins as early as it may.
+            let probe = best &- lead &- 1
+            if (probe < 0 || load16(candidate &+ probe) == load16(ip &+ probe)) && load32(candidate) == first {
+                let after = 4 &+ matchLength(ip &+ 4, candidate &+ 4, from: 0, most: limit &- ip &- 4)
+                var before = 0
+                while before < lead && candidate &- before > low && load8(ip &- before &- 1) == load8(candidate &- before &- 1) {
+                    before = before &+ 1
+                }
+
+                if after &+ before > best {
+                    best = after &+ before
+                    found = Lz4Match(at: ip &- before, distance: ip &- candidate, length: best)
+                    if ip &+ after == limit {
                         break
                     }
                 }
             }
 
-            let back = load16(chain &+ 2 &* ((candidate &- base) & mask))
+            let back = load16(chain &+ 2 &* ((next &- base) & mask))
             if back == 0 {
                 break
             }
 
-            candidate = candidate &- back
+            candidate = next &- back
             tries = tries &- 1
         }
 
-        return best < 4 ? 0 : best << 16 | bestDistance
+        return found
     }
 
+    /// A match written, and the literals before it: where the next begins.
+    @inline(always)
+    static unsafe fn emit(_ found: Lz4Match, _ anchor: inout Int, _ op: inout Int) {
+        op = Lz4Matcher.sequence(op, anchor, found.at &- anchor, found.distance, found.length)
+        anchor = found.at &+ found.length
+    }
+
+    /// Levels 3 to 9, as LZ4's HC mode: what may be better than a match is one
+    /// that begins within it and ends past it, for which it is cut short, or
+    /// left out where nothing of it would be left. Which of the two it is
+    /// depends on the one after that, so three are held, and the first is
+    /// written once the third does not touch it.
     unsafe fn compressChains(_ start: Int, _ end: Int, _ low: Int, _ base: Int, _ output: Int) -> Int {
         var op = output
         var anchor = start
@@ -312,39 +412,309 @@ final class Lz4Matcher {
             return Lz4Matcher.lastLiterals(op, anchor, end)
         }
 
-        let mflimit = end &- 12
-        let matchLimit = end &- 5
-        var ip = start
-        if inserted < low &- base || inserted < start &- base &- 65536 || inserted > start &- base {
-            inserted = (low > start &- 65536 ? low : start &- 65536) &- base
-        }
-
-        while ip <= mflimit {
-            var found = self.longest(ip, low, matchLimit, base)
-            if found == 0 {
-                ip = ip &+ 1
-                continue
-            }
-
-            // A longer match a byte on is taken instead, with that byte a
-            // literal.
-            while ip &+ 1 <= mflimit {
-                let later = self.longest(ip &+ 1, low, matchLimit, base)
-                if later >> 16 <= found >> 16 {
+        let last = end &- 12
+        let limit = end &- 5
+        self.begin(start, low, base)
+        while true {
+            var ip = anchor
+            var one = Lz4Match(at: ip, distance: 0, length: 0)
+            while ip <= last {
+                one = self.widest(ip, from: ip, than: 3, low, limit, base)
+                if one.length > 0 {
                     break
                 }
 
                 ip = ip &+ 1
-                found = later
             }
 
-            let length = found >> 16
-            op = Lz4Matcher.sequence(op, anchor, ip &- anchor, found & 0xFFFF, length)
-            ip = ip &+ length
-            anchor = ip
+            if one.length == 0 {
+                return Lz4Matcher.lastLiterals(op, anchor, end)
+            }
+
+            // What 'one' was before it gave way to a better one that it does
+            // not reach past: taken again where a third does not touch it.
+            var earlier = one
+            while true {
+                var two = one.end <= last ? self.widest(one.end &- 2, from: one.at, than: one.length, low, limit, base) : Lz4Match(at: 0, distance: 0, length: 0)
+                if two.length == 0 {
+                    Lz4Matcher.emit(one, &anchor, &op)
+                    break
+                }
+
+                if earlier.at < one.at && two.at < one.at &+ earlier.length {
+                    one = earlier
+                }
+
+                if two.at &- one.at < 3 {
+                    // Nothing would be left of the first.
+                    one = two
+                    continue
+                }
+
+                // Three, until the second need not be looked after again.
+                var isSettled = false
+                while true {
+                    // The first is worth no more than what its token holds, if
+                    // the second can have the rest.
+                    Lz4Matcher.share(one, &two)
+                    let three = two.end <= last ? self.widest(two.end &- 3, from: two.at, than: two.length, low, limit, base) : Lz4Match(at: 0, distance: 0, length: 0)
+                    if three.length == 0 {
+                        Lz4Matcher.emit(one.cut(to: two.at), &anchor, &op)
+                        Lz4Matcher.emit(two, &anchor, &op)
+                        isSettled = true
+                        break
+                    }
+
+                    if three.at < one.end &+ 3 {
+                        // No room for the second between the two.
+                        if three.at < one.end {
+                            two = three
+                            continue
+                        }
+
+                        if two.at < one.end {
+                            two = two.moved(to: one.end)
+                            if two.length < 4 {
+                                two = three
+                            }
+                        }
+
+                        Lz4Matcher.emit(one, &anchor, &op)
+                        earlier = two
+                        one = three
+                        break
+                    }
+
+                    if two.at < one.end {
+                        if two.at &- one.at < 18 {
+                            one.length = Lz4Matcher.share(one, &two)
+                        } else {
+                            one = one.cut(to: two.at)
+                        }
+                    }
+
+                    Lz4Matcher.emit(one, &anchor, &op)
+                    one = two
+                    two = three
+                }
+
+                if isSettled {
+                    break
+                }
+            }
+        }
+    }
+
+    /// The second of two matches that overlap moved on, so that the first has
+    /// the 18 bytes that a token says with no byte more, where both have so
+    /// many: how long the first is then.
+    @inline(always)
+    @discardable
+    static fn share(_ one: Lz4Match, _ two: inout Lz4Match) -> Int {
+        if two.at &- one.at >= 18 {
+            return one.length
+        }
+
+        var length = one.length < 18 ? one.length : 18
+        if one.at &+ length > two.end &- 4 {
+            length = two.end &- 4 &- one.at
+        }
+
+        if one.at &+ length > two.at {
+            two = two.moved(to: one.at &+ length)
+        }
+
+        return length
+    }
+
+    /// The chains begun where a block's bytes do, unless they have what came
+    /// before them.
+    unsafe fn begin(_ start: Int, _ low: Int, _ base: Int) {
+        if inserted < low &- base || inserted < start &- base &- 65536 || inserted > start &- base {
+            inserted = (low > start &- 65536 ? low : start &- 65536) &- base
+        }
+    }
+
+    /// The longest match for 'ip' of more than 'least' bytes, which is 3 at
+    /// the least, no further back than 'low' nor 65535, and ending by
+    /// 'limit'. Of a run of one byte, one place is looked at (see `inRun`).
+    unsafe fn longest(_ ip: Int, than least: Int, _ low: Int, _ limit: Int, _ base: Int) -> Lz4Match {
+        self.insert(to: ip, base: base)
+        let most = limit &- ip
+        var found = Lz4Match(at: ip, distance: 0, length: 0)
+        if least >= most {
+            return found
+        }
+
+        let chain = self.chain!.address
+        let mask = self.mask
+        let first = load32(ip)
+        let isRun = first == (first & 0xFF) &* 0x0101_0101
+        let lowest = low > ip &- Lz4Matcher.maxDistance ? low : ip &- Lz4Matcher.maxDistance
+        var best = least
+        var run = 0
+        var candidate = Lz4Matcher.place(in: table.address &+ 4 &* Lz4Matcher.hash4(ip, log), ip, (ip &- base) unchecked as U32)
+        var tries = attempts
+        while tries > 0 && candidate >= lowest && candidate < ip {
+            let isSame = load32(candidate) == first
+            var at = candidate
+            var next = candidate
+            if isRun && isSame {
+                if run == 0 {
+                    run = runLength(ip, most)
+                }
+
+                let (place, begin) = self.inRun(candidate, ip, run, lowest, most)
+                at = place
+                next = begin
+            }
+
+            if isSame && load8(at &+ best) == load8(ip &+ best) {
+                let length = 4 &+ matchLength(ip &+ 4, at &+ 4, from: 0, most: most &- 4)
+                if length > best {
+                    best = length
+                    found = Lz4Match(at: ip, distance: ip &- at, length: length)
+                    if length == most {
+                        break
+                    }
+                }
+            }
+
+            let back = load16(chain &+ 2 &* ((next &- base) & mask))
+            if back == 0 {
+                break
+            }
+
+            candidate = next &- back
+            tries = tries &- 1
+        }
+
+        return found
+    }
+
+    /// Levels 10 to 12: the cheapest way, in bytes, over up to 4096 at a time,
+    /// from a match on to where no other reaches past. To each byte, the least
+    /// that it takes to get there is known once every one before it was looked
+    /// at, as a literal leads to the next and a match to any byte within it,
+    /// whatever its distance: so only the longest at each is looked for, and
+    /// only one that reaches past the others. A step is four numbers: the
+    /// bytes it takes up to there, the literals at the end of that, and the
+    /// length (1 for a literal) and the distance of what leads there.
+    unsafe fn compressCheapest(_ start: Int, _ end: Int, _ low: Int, _ base: Int, _ output: Int) -> Int {
+        var op = output
+        var anchor = start
+        if end &- start < 13 {
+            return Lz4Matcher.lastLiterals(op, anchor, end)
+        }
+
+        let last = end &- 12
+        let limit = end &- 5
+        let steps = self.steps!.address
+        self.begin(start, low, base)
+        var ip = start
+        while ip <= last {
+            var found = self.longest(ip, than: 3, low, limit, base)
+            if found.length == 0 {
+                ip = ip &+ 1
+                continue
+            }
+
+            if found.length >= enough {
+                Lz4Matcher.emit(found, &anchor, &op)
+                ip = anchor
+                continue
+            }
+
+            store32(0, steps)
+            store32((ip &- anchor) unchecked as U32, steps &+ 4)
+            var reach = 0
+            var at = 0
+            while true {
+                let step = steps &+ 16 &* at
+                let price = load32(step)
+                let literals = load32(step &+ 4)
+                if found.length > 0 {
+                    // No way is known to what is past the farthest yet.
+                    while reach < at &+ found.length {
+                        reach = reach &+ 1
+                        store32(.max, steps &+ 16 &* reach)
+                    }
+
+                    let pair = (found.distance unchecked as U64) << 32
+                    var length = 4
+                    while length <= found.length {
+                        let cost = price &+ 3 &+ Lz4Matcher.extra(length &- 4)
+                        let to = step &+ 16 &* length
+                        if cost < load32(to) {
+                            store64(cost unchecked as U64, to)
+                            store64(pair | (length unchecked as U64), to &+ 8)
+                        }
+
+                        length = length &+ 1
+                    }
+                }
+
+                if at == reach {
+                    break
+                }
+
+                // The byte as a literal.
+                let cost = price &+ 1 &+ (literals &+ 1 >= 15 && (literals &- 14) % 255 == 0 ? 1 : 0)
+                let next = step &+ 16
+                if cost < load32(next) {
+                    store64((cost unchecked as U64) | ((literals &+ 1) unchecked as U64) << 32, next)
+                    store64(1, next &+ 8)
+                }
+
+                at = at &+ 1
+                found.length = 0
+                // A match from where the byte after costs no more is no better
+                // than one from there.
+                if at < reach && ip &+ at <= last && load32(next) < load32(next &+ 16) {
+                    found = self.longest(ip &+ at, than: reach &- at < 3 ? 3 : reach &- at, low, limit, base)
+                    if found.length >= enough || at &+ found.length > Lz4Matcher.span {
+                        break
+                    }
+                }
+            }
+
+            // The way back from where it got to, turned round, and written.
+            var to = at
+            var following = 0
+            while to > 0 {
+                let step = steps &+ 16 &* to
+                let length = load32(step &+ 8) unchecked as Int
+                store32(following unchecked as U32, step)
+                following = to
+                to = to &- length
+            }
+
+            var from = 0
+            while from < at {
+                let step = steps &+ 16 &* following
+                let length = load32(step &+ 8) unchecked as Int
+                if length > 1 {
+                    Lz4Matcher.emit(Lz4Match(at: ip &+ from, distance: load32(step &+ 12) unchecked as Int, length: length), &anchor, &op)
+                }
+
+                from = following
+                following = load32(step) unchecked as Int
+            }
+
+            ip = ip &+ at
+            if found.length > 0 {
+                Lz4Matcher.emit(found, &anchor, &op)
+                ip = anchor
+            }
         }
 
         return Lz4Matcher.lastLiterals(op, anchor, end)
+    }
+
+    /// How many bytes more a length past a token's four bits takes.
+    @inline(always)
+    static fn extra(_ value: Int) -> U32 {
+        return value < 15 ? 0 : (1 &+ (value &- 15) / 255) unchecked as U32
     }
 
     /// A length past 15 in a token, as bytes of 255 and the rest: where they

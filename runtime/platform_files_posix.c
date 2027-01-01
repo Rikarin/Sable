@@ -348,6 +348,10 @@ static bool stream_restore(int which, int64_t saved, FileError *error) {
 #endif
 }
 
+static void stream_forget(int64_t saved) {
+    close((int)saved - 1);
+}
+
 static char *file_canonical(const char *name, FileError *error) {
 #if defined(__wasi__)
     // WASI has no links to resolve past what the host hands it: the path

@@ -953,6 +953,8 @@ static bool stream_unheard(int code);
 static int64_t stream_redirect(int which, PlatformFile file, FileError *error);
 // The stream made what it was again; 'saved' let go.
 static bool stream_restore(int which, int64_t saved, FileError *error);
+// What a stream was let go, and not put back.
+static void stream_forget(int64_t saved);
 // The whole file copied, its permissions with it, at the system's fastest;
 // a file at 'to' written over, or an error. One copied to itself is an error.
 static bool file_copy(const char *from, const char *to, bool replace, FileError *error);

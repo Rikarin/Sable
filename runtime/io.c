@@ -887,6 +887,11 @@ bool sable_io_restore(int64_t which, int64_t saved) {
     return stream_restore((int)which, saved, file_error_cleared());
 }
 
+// What sable_io_redirect gave let go, the stream left as it is now.
+void sable_io_redirect_forget(int64_t saved) {
+    stream_forget(saved);
+}
+
 bool sable_file_copy(const SableString *from, const SableString *to, bool replace) {
     char *source = c_string(from);
     char *target = c_string(to);

@@ -916,8 +916,10 @@ typedef struct WatchState {
     HANDLE directory;
     TP_IO *io;
     OVERLAPPED overlapped;
-    wchar_t *path;  // the directory's
-    wchar_t *only;  // the one name in it watched, or NULL
+    wchar_t *path;  // the directory's, verbatim, as one in it may be too long
+    // The one file in it watched, by its long name and its short one (8.3):
+    // a change is told by the name it was made through. NULL for all.
+    wchar_t *only[2];
     bool recursive;
     char *renamed; // the old name of a rename, until its new one is read
     volatile LONG closing;
@@ -951,11 +953,17 @@ static void watch_renamed_out(WatchState *state) {
 
 static void watch_change(WatchState *state, const FILE_NOTIFY_INFORMATION *change) {
     size_t units = change->FileNameLength / sizeof(wchar_t);
-    if (state->only != NULL && (wcslen(state->only) != units || _wcsnicmp(state->only, change->FileName, units) != 0)) {
+    bool all = state->only[0] == NULL;
+    bool wanted = all;
+    for (int i = 0; !wanted && i < 2; i++) {
+        wanted = wcslen(state->only[i]) == units && _wcsnicmp(state->only[i], change->FileName, units) == 0;
+    }
+
+    if (!wanted) {
         return;
     }
 
-    if (state->only == NULL && (change->Action == FILE_ACTION_RENAMED_OLD_NAME || change->Action == FILE_ACTION_RENAMED_NEW_NAME)) {
+    if (all && (change->Action == FILE_ACTION_RENAMED_OLD_NAME || change->Action == FILE_ACTION_RENAMED_NEW_NAME)) {
         wchar_t *wide = malloc((units + 1) * sizeof(wchar_t));
         if (wide == NULL) {
             sable_trap("out of memory");
@@ -994,7 +1002,7 @@ static void watch_change(WatchState *state, const FILE_NOTIFY_INFORMATION *chang
         }
     }
 
-    if (state->only != NULL) {
+    if (!all) {
         watch_report(state->watch, kind, "", 0);
         return;
     }
@@ -1063,21 +1071,46 @@ static void watch_state_free(WatchState *state) {
 
     CloseHandle(state->directory);
     free(state->path);
-    free(state->only);
+    free(state->only[0]);
+    free(state->only[1]);
     free(state->renamed);
     free(state);
 }
 
+static DWORD long_path_text(const void *path, wchar_t *text, DWORD size) {
+    return GetLongPathNameW(path, text, size);
+}
+
+static DWORD short_path_text(const void *path, wchar_t *text, DWORD size) {
+    return GetShortPathNameW(path, text, size);
+}
+
+// The last name of the path, in memory the caller frees, as the system has it
+// by 'text'; as it is where the system does not say.
+static wchar_t *watch_name(const wchar_t *path, DWORD (*text)(const void *, wchar_t *, DWORD)) {
+    wchar_t *whole = text_of(text, path, 0);
+    const wchar_t *last = wcsrchr(whole != NULL ? whole : path, L'\\');
+    wchar_t *name = last == NULL ? NULL : _wcsdup(last + 1);
+    free(whole);
+    if (name == NULL) {
+        sable_trap("out of memory");
+    }
+
+    return name;
+}
+
 static void *watch_open(void *watch, const char *name, bool recursive, FileError *error) {
     wchar_t *wide = to_wide_path(name);
-    wchar_t *path = text_of(full_path_text, wide, 0);
-    if (path == NULL) {
+    wchar_t *whole = text_of(full_path_text, wide, 0);
+    if (whole == NULL) {
         file_failed(error);
         free(wide);
         return NULL;
     }
 
     free(wide);
+    wchar_t *path = verbatim_path(whole);
+    free(whole);
     DWORD attributes = GetFileAttributesW(path);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         file_failed(error);
@@ -1096,11 +1129,8 @@ static void *watch_open(void *watch, const char *name, bool recursive, FileError
     if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
         wchar_t *last = wcsrchr(path, L'\\');
         if (last != NULL) {
-            state->only = _wcsdup(last + 1);
-            if (state->only == NULL) {
-                sable_trap("out of memory");
-            }
-
+            state->only[0] = watch_name(path, long_path_text);
+            state->only[1] = watch_name(path, short_path_text);
             // A drive's root keeps its separator: path_inside adds no second.
             last[1] = L'\0';
         }
@@ -1111,7 +1141,8 @@ static void *watch_open(void *watch, const char *name, bool recursive, FileError
     if (state->directory == INVALID_HANDLE_VALUE) {
         file_failed(error);
         free(state->path);
-        free(state->only);
+        free(state->only[0]);
+        free(state->only[1]);
         free(state);
         return NULL;
     }

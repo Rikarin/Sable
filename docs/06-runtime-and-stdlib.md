@@ -2082,8 +2082,8 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     bytes), Range and ClosedRange; Set, OrderedSet,
                     SortedSet, FrozenSet, Deque and SmallVec; Dictionary,
                     OrderedDictionary, SortedDictionary and FrozenDictionary
-                    of any key that is a SerializableKey; Decimal, Fixed64
-                    and Fixed32; Sable.Time's types; Url and the addresses
+                    of any key that is a SerializableKey; Decimal, BigInt,
+                    Fixed64, Fixed32 and Complex; Sable.Time's types; Url and the addresses
                     of Sable.Net; and Sable.Math.Geometry's, Viewport too.
                     Not, on purpose: a slice, which borrows its elements
                     (write its array); a BitSet, whose members and whose

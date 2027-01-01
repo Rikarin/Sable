@@ -4,13 +4,15 @@ module Sable.Collections
 // A B-tree (BTree.sb) of its elements, each with a value of no use, so
 // that it shares SortedDictionary's tree. Union, intersection and the rest
 // walk both sets in order at once, in linear time, and make the result's
-// tree from its elements in order, in linear time too.
+// tree from its elements in order, in linear time too; or, where one set is
+// much smaller, find each of its elements in the other.
 
 /// A set whose elements are in order: .NET's `SortedSet`, Rust's
 /// `BTreeSet`. Adding, removing and finding an element take O(log n); so do
 /// `first`, `last`, `floor` and `ceiling`, and reaching an element by its
-/// position. Set algebra takes time linear in both sets. The order is that
-/// of `sort()`: a NaN is one element, after every number.
+/// position. Set algebra takes time linear in both sets, or, where one of
+/// them is much smaller, O(log n) for each of its elements. The order is
+/// that of `sort()`: a NaN is one element, after every number.
 ///
 /// ```sable
 /// var primes = SortedSet([7, 2, 5, 3])
@@ -86,6 +88,19 @@ public struct SortedSet<Element: Comparable>: Sequence {
     /// Whether the element is in the set.
     public fn contains(_ element: Element) -> Bool {
         return tree.contains(element)
+    }
+
+    /// The set's element that has the value's place in the order, as it was put
+    /// in, or none. (Such elements can differ in what the order does not look
+    /// at.)
+    ///
+    /// ```sable
+    /// assert(SortedSet([1, 3]).member(equalTo: 3) == 3)
+    /// assert(SortedSet([1, 3]).member(equalTo: 2) == none)
+    /// ```
+    public fn member(equalTo value: Element) -> Element? {
+        let way = tree.find(value)
+        return way.found ? tree.keys[tree.place(way.node, way.path & 15)] : none
     }
 
     /// Adds the element: true if it was not there already.
@@ -263,36 +278,6 @@ public struct SortedSet<Element: Comparable>: Sequence {
         return other
     }
 
-    /// Adds each element. Elements in order that all come after the
-    /// greatest here are added in linear time.
-    public mutating fn append<S: Sequence>(contentsOf elements: S) throws(S.Failure) where S.Element == Element {
-        var added: Element[] = []
-        added.reserveCapacity(elements.underestimatedCount)
-        var ordered = true
-        for try element in elements {
-            if !added.isEmpty && !added[added.count - 1].sortsBefore(element) {
-                ordered = false
-            }
-
-            added.append(element)
-        }
-
-        if added.isEmpty {
-            return
-        }
-
-        if ordered && (tree.count == 0 || last!.sortsBefore(added[0])) && added.count >= tree.count {
-            var all = self.toArray()
-            all.append(contentsOf: added)
-            tree = SortedSet.treeOf(all)
-            return
-        }
-
-        for element in added {
-            tree.insert(element, SortedSetMember { })
-        }
-    }
-
     /// The elements in order, as an array.
     public fn toArray() -> Element[] {
         var all: Element[] = []
@@ -306,95 +291,221 @@ public struct SortedSet<Element: Comparable>: Sequence {
 
     // ---- Set algebra ----------------------------------------------------
 
+    /// Whether so few elements are to be found one by one in a set of so many,
+    /// not both walked: a step of the walk takes about a tenth of a search.
+    static fn isFew(_ count: Int, among others: Int) -> Bool => count * 8 < others
+
     /// The elements of both walked in order together: those of each that
     /// 'keep' says to keep, by whether they are in this set, the other, or
-    /// both.
+    /// both. Where both have an element, this set's is the one kept.
     fn merged(_ other: SortedSet<Element>, onlyHere: Bool, both: Bool, onlyThere: Bool) -> SortedSet<Element> {
         var result: Element[] = []
         var mine = self.makeIterator()
         var theirs = other.makeIterator()
         var a = mine.next()
         var b = theirs.next()
-        while true {
-            if let x = a {
-                if let y = b {
-                    if x.sortsBefore(y) {
-                        if onlyHere {
-                            result.append(x)
-                        }
-
-                        a = mine.next()
-                    } else if y.sortsBefore(x) {
-                        if onlyThere {
-                            result.append(y)
-                        }
-
-                        b = theirs.next()
-                    } else {
-                        if both {
-                            result.append(x)
-                        }
-
-                        a = mine.next()
-                        b = theirs.next()
-                    }
-                } else {
-                    if onlyHere {
-                        result.append(x)
-                    }
-
-                    a = mine.next()
+        while let x = a, let y = b {
+            if x.sortsBefore(y) {
+                if onlyHere {
+                    result.append(x)
                 }
-            } else if let y = b {
+
+                a = mine.next()
+            } else if y.sortsBefore(x) {
                 if onlyThere {
                     result.append(y)
                 }
 
                 b = theirs.next()
             } else {
-                break
+                if both {
+                    result.append(x)
+                }
+
+                a = mine.next()
+                b = theirs.next()
             }
         }
 
-        var made = SortedSet<Element>()
-        made.tree = SortedSet.treeOf(result)
-        return made
+        while onlyHere, let x = a {
+            result.append(x)
+            a = mine.next()
+        }
+
+        while onlyThere, let y = b {
+            result.append(y)
+            b = theirs.next()
+        }
+
+        return SortedSet(ascending: result)
+    }
+
+    /// The set of elements in order, each once.
+    init(ascending elements: Element[:]) {
+        tree = SortedSet.treeOf(elements)
     }
 
     /// The elements of either.
     public fn union(_ other: SortedSet<Element>) -> SortedSet<Element> {
-        return merged(other, onlyHere: true, both: true, onlyThere: true)
+        var result = self
+        result.formUnion(other)
+        return result
     }
 
-    /// The elements of both.
+    /// This set with the sequence's elements added. What going through them
+    /// throws, it throws.
+    ///
+    /// ```sable
+    /// assert(SortedSet([2, 9]).union([5, 2, 1]).toArray() == [1, 2, 5, 9])
+    /// ```
+    public fn union<S: Sequence>(_ other: S) throws(S.Failure) -> SortedSet<Element> where S.Element == Element {
+        var result = self
+        try result.formUnion(other)
+        return result
+    }
+
+    /// The elements of both: this set's.
     public fn intersection(_ other: SortedSet<Element>) -> SortedSet<Element> {
+        if SortedSet.isFew(count, among: other.count) {
+            return picked(from: other, present: true)
+        }
+
+        if SortedSet.isFew(other.count, among: count) {
+            var shared: Element[] = []
+            for element in other {
+                if let held = member(equalTo: element) {
+                    shared.append(held)
+                }
+            }
+
+            return SortedSet(ascending: shared)
+        }
+
         return merged(other, onlyHere: false, both: true, onlyThere: false)
+    }
+
+    /// The elements of this set, of which there are few, that the other has,
+    /// or with `present: false` those it does not have.
+    fn picked(from other: SortedSet<Element>, present: Bool) -> SortedSet<Element> {
+        var kept: Element[] = []
+        for element in self {
+            if other.contains(element) == present {
+                kept.append(element)
+            }
+        }
+
+        return SortedSet(ascending: kept)
     }
 
     /// The elements of this set not in the other.
     public fn subtracting(_ other: SortedSet<Element>) -> SortedSet<Element> {
-        return merged(other, onlyHere: true, both: false, onlyThere: false)
+        var result = self
+        result.subtract(other)
+        return result
     }
 
     /// The elements of one of the two, not both.
     public fn symmetricDifference(_ other: SortedSet<Element>) -> SortedSet<Element> {
-        return merged(other, onlyHere: true, both: false, onlyThere: true)
+        var result = self
+        result.formSymmetricDifference(other)
+        return result
     }
 
+    /// Adds the other's elements. Where both have one, this set's stays.
     public mutating fn formUnion(_ other: SortedSet<Element>) {
-        self = self.union(other)
+        if SortedSet.isFew(other.count, among: count) {
+            for element in other {
+                insert(element)
+            }
+        } else if SortedSet.isFew(count, among: other.count) {
+            var all = other
+            for element in self {
+                all.update(with: element)
+            }
+
+            self = all
+        } else {
+            self = merged(other, onlyHere: true, both: true, onlyThere: true)
+        }
     }
 
+    /// Adds each element of the sequence. Where going through them throws,
+    /// nothing is added.
+    ///
+    /// ```sable
+    /// var s = SortedSet([5, 1])
+    /// s.formUnion([7, 3, 5])
+    /// assert(s.toArray() == [1, 3, 5, 7])
+    /// ```
+    public mutating fn formUnion<S: Sequence>(_ other: S) throws(S.Failure) where S.Element == Element {
+        let added = try other.toArray()
+        if added.count < count {
+            for element in added {
+                insert(element)
+            }
+        } else {
+            formUnion(SortedSet(added))
+        }
+    }
+
+    /// Keeps only the elements that are also in the other set.
     public mutating fn formIntersection(_ other: SortedSet<Element>) {
         self = self.intersection(other)
     }
 
+    /// Takes out every element that is in the other set.
     public mutating fn subtract(_ other: SortedSet<Element>) {
-        self = self.subtracting(other)
+        if SortedSet.isFew(other.count, among: count) {
+            for element in other {
+                remove(element)
+            }
+        } else if SortedSet.isFew(count, among: other.count) {
+            self = picked(from: other, present: false)
+        } else {
+            self = merged(other, onlyHere: true, both: false, onlyThere: false)
+        }
     }
 
+    /// Takes out every element that the sequence has. Where going through them
+    /// throws, nothing is taken out.
+    ///
+    /// ```sable
+    /// var s = SortedSet([1, 3, 5, 7])
+    /// s.subtract([7, 1, 2])
+    /// assert(s.toArray() == [3, 5])
+    /// ```
+    public mutating fn subtract<S: Sequence>(_ other: S) throws(S.Failure) where S.Element == Element {
+        let gone = try other.toArray()
+        if gone.count < count {
+            for element in gone {
+                remove(element)
+            }
+        } else {
+            subtract(SortedSet(gone))
+        }
+    }
+
+    /// Keeps the elements in one set but not both.
     public mutating fn formSymmetricDifference(_ other: SortedSet<Element>) {
-        self = self.symmetricDifference(other)
+        if SortedSet.isFew(other.count, among: count) {
+            toggle(other)
+        } else if SortedSet.isFew(count, among: other.count) {
+            var either = other
+            either.toggle(self)
+            self = either
+        } else {
+            self = merged(other, onlyHere: true, both: false, onlyThere: true)
+        }
+    }
+
+    /// Each of the elements, of which there are few, taken out if it is here
+    /// and added if it is not.
+    mutating fn toggle(_ elements: SortedSet<Element>) {
+        for element in elements {
+            if !remove(element) {
+                insert(element)
+            }
+        }
     }
 
     /// Whether every element is in the other.
@@ -403,8 +514,18 @@ public struct SortedSet<Element: Comparable>: Sequence {
             return false
         }
 
+        if SortedSet.isFew(count, among: other.count) {
+            return allSatisfy { other.contains($0) }
+        }
+
+        var theirs = other.makeIterator()
         for element in self {
-            if !other.contains(element) {
+            var held = theirs.next()
+            while let y = held, y.sortsBefore(element) {
+                held = theirs.next()
+            }
+
+            if held == none || element.sortsBefore(held!) {
                 return false
             }
         }
@@ -429,7 +550,26 @@ public struct SortedSet<Element: Comparable>: Sequence {
 
     /// Whether no element is in both.
     public fn isDisjoint(with other: SortedSet<Element>) -> Bool {
-        return intersection(other).isEmpty
+        let (smaller, larger) = if count <= other.count { (self, other) } else { (other, self) }
+        if SortedSet.isFew(smaller.count, among: larger.count) {
+            return !smaller.contains(where: { larger.contains($0) })
+        }
+
+        var mine = self.makeIterator()
+        var theirs = other.makeIterator()
+        var a = mine.next()
+        var b = theirs.next()
+        while let x = a, let y = b {
+            if x.sortsBefore(y) {
+                a = mine.next()
+            } else if y.sortsBefore(x) {
+                b = theirs.next()
+            } else {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// The elements in order.

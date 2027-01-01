@@ -35,6 +35,8 @@ public struct QRFactorization<T: BinaryFloatingPoint> {
         let k = m < n ? m : n
         var scales = T[](repeating: T.zero, count: k)
         let least = T.one.scaled(byPowerOfTwo: -(T.exponentBias / 2))
+        var v = T[](repeating: T.one, count: m)
+        var held = T[](repeating: T.zero, count: n)
         for j in 0..<k {
             // The reflection that takes the column from the diagonal down to
             // a multiple of the first unit vector: LAPACK's larfg.
@@ -70,18 +72,8 @@ public struct QRFactorization<T: BinaryFloatingPoint> {
             a[j * n + j] = lift == 0 ? beta : beta.scaled(byPowerOfTwo: -lift)
             scales[j] = tau
             // H = I - τ v vᵀ to the columns to the right.
-            for c in (j + 1)..<n {
-                var dot = a[j * n + c]
-                for i in (j + 1)..<m {
-                    dot = dot + a[i * n + j] * a[i * n + c]
-                }
-
-                let w = tau * dot
-                a[j * n + c] = a[j * n + c] - w
-                for i in (j + 1)..<m {
-                    a[i * n + c] = a[i * n + c] - w * a[i * n + j]
-                }
-            }
+            copyReflection(a, n, j, into: &v)
+            reflect(&a, n, from: j + 1, row: j, v[j..<m], tau, &held)
         }
 
         // R as it was; the reflections have no scale.
@@ -116,22 +108,14 @@ public struct QRFactorization<T: BinaryFloatingPoint> {
                 q[i * k + i] = T.one
             }
 
+            var v = T[](repeating: T.one, count: m)
+            var held = T[](repeating: T.zero, count: k)
             var j = k - 1
             while j >= 0 {
                 let tau = scales[j]
                 if tau != T.zero {
-                    for c in j..<k {
-                        var dot = q[j * k + c]
-                        for i in (j + 1)..<m {
-                            dot = dot + factors[i * n + j] * q[i * k + c]
-                        }
-
-                        let w = tau * dot
-                        q[j * k + c] = q[j * k + c] - w
-                        for i in (j + 1)..<m {
-                            q[i * k + c] = q[i * k + c] - w * factors[i * n + j]
-                        }
-                    }
+                    copyReflection(factors, n, j, into: &v)
+                    reflect(&q, k, from: j, row: j, v[j..<m], tau, &held)
                 }
 
                 j -= 1
@@ -161,6 +145,8 @@ public struct QRFactorization<T: BinaryFloatingPoint> {
 
         let (_, width, right) = rightHandSide(b, m, "solve")
         var y = right
+        var v = T[](repeating: T.one, count: m)
+        var held = T[](repeating: T.zero, count: width == 1 ? 0 : width)
         // Qᵀ b, a reflection at a time.
         for j in 0..<n {
             let tau = scales[j]
@@ -168,22 +154,11 @@ public struct QRFactorization<T: BinaryFloatingPoint> {
                 continue
             }
 
-            for c in 0..<width {
-                var dot = y[j * width + c]
-                for i in (j + 1)..<m {
-                    dot = dot + factors[i * n + j] * y[i * width + c]
-                }
-
-                let w = tau * dot
-                y[j * width + c] = y[j * width + c] - w
-                for i in (j + 1)..<m {
-                    y[i * width + c] = y[i * width + c] - w * factors[i * n + j]
-                }
-            }
+            copyReflection(factors, n, j, into: &v)
+            reflect(&y, width, from: 0, row: j, v[j..<m], tau, &held)
         }
 
-        // R x = the first n of Qᵀ b.
-        var x = T[](repeating: T.zero, count: n * width)
+        // R x = the first n of Qᵀ b, where those were.
         var i = n - 1
         while i >= 0 {
             let diagonal = factors[i * n + i]
@@ -191,19 +166,21 @@ public struct QRFactorization<T: BinaryFloatingPoint> {
                 return none
             }
 
-            for c in 0..<width {
-                var sum = y[i * width + c]
-                for k in (i + 1)..<n {
-                    sum = sum - factors[i * n + k] * x[k * width + c]
-                }
-
-                x[i * width + c] = sum / diagonal
-            }
-
+            substituteRow(&y, width, row: i, others: (i + 1)..<n, factors, at: i * n, apart: 1, skipsZeros: false, by: diagonal, &held)
             i -= 1
         }
 
+        let x = y[0..<(n * width)].toArray()
         return b.rank == 1 ? Tensor(shape: [n], elements: x) : Tensor(shape: [n, width], elements: x)
+    }
+}
+
+/// Column j of the reflections' vectors, below the first element, which is 1,
+/// into the places of v from j on.
+fn copyReflection<T: BinaryFloatingPoint>(_ factors: T[:], _ n: Int, _ j: Int, into v: inout T[:]) {
+    v[j] = T.one
+    for i in (j + 1)..<v.count {
+        v[i] = factors[i * n + j]
     }
 }
 

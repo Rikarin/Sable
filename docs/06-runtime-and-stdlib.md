@@ -4462,8 +4462,9 @@ A `Tensor` owns its elements and is a value, copied on write.
   `tools/conformance/tensors/numpy_linalg_cases.py` writes
   `tests/lib/Sable.Math.Tensors/NumpyLinearAlgebraTests.sb` from NumPy's
   results to ten digits, which F64 results must be within 1e-9 of and F32
-  within 1e-4, scaled by the greatest. They are loops over the elements, not
-  blocked: for the sizes a program solves on the side, not LAPACK's.
+  within 1e-4, scaled by the greatest. They go a row at a time
+  (`RowOperations.sb`), not blocked: for the sizes a program solves on the
+  side, not LAPACK's.
 - **Elementwise work** goes a run at a time (`Runs`): the dimensions every
   operand lets it merged, so that two contiguous tensors, or one and a
   number, are one run, and a broadcast operand repeats within a run by a step

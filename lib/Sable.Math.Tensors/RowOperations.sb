@@ -1,0 +1,125 @@
+module Sable.Math.Tensors
+
+// The steps of the factorizations that go over whole rows of a row-major
+// matrix. Each takes its rows as slices, or a copy of one of them: a loop over
+// two slices is made vector instructions of, and one that reads and writes an
+// array at two places is not. The numbers are the ones a loop over the
+// elements gives, to the bit.
+
+/// Where a row is, of a matrix of so many columns.
+@inline(always)
+fn rowRange(_ row: Int, _ columns: Int) -> Range<Int> => (row * columns)..<((row + 1) * columns)
+
+/// y = y - s x.
+fn subtractScaled<T: BinaryFloatingPoint>(_ y: inout T[:], _ s: T, _ x: T[:]) {
+    for i in 0..<y.count {
+        y[i] = y[i] - s * x[i]
+    }
+}
+
+/// y = y + s x.
+fn addScaled<T: BinaryFloatingPoint>(_ y: inout T[:], _ s: T, _ x: T[:]) {
+    for i in 0..<y.count {
+        y[i] = y[i] + s * x[i]
+    }
+}
+
+/// y = a x + b z.
+fn combine<T: BinaryFloatingPoint>(_ y: inout T[:], _ a: T, _ x: T[:], _ b: T, _ z: T[:]) {
+    for i in 0..<y.count {
+        y[i] = a * x[i] + b * z[i]
+    }
+}
+
+/// y = x.
+fn copy<T: BinaryFloatingPoint>(_ x: T[:], into y: inout T[:]) {
+    for i in 0..<y.count {
+        y[i] = x[i]
+    }
+}
+
+/// A row of x less each of the others times its factor, which are in order and
+/// so many elements apart, and then divided by the last: a step of a
+/// substitution. `held` has room for a row, unless a row is one number.
+fn substituteRow<T: BinaryFloatingPoint>(_ x: inout T[], _ columns: Int, row: Int, others: Range<Int>, _ factors: T[:], at: Int, apart: Int, skipsZeros: Bool, by divisor: T, _ held: inout T[]) {
+    if columns == 1 {
+        var sum = x[row]
+        for k in others {
+            let factor = factors[at + k * apart]
+            if !skipsZeros || factor != T.zero {
+                sum = sum - factor * x[k]
+            }
+        }
+
+        x[row] = sum / divisor
+        return
+    }
+
+    copy(x[rowRange(row, columns)], into: &held)
+    for k in others {
+        let factor = factors[at + k * apart]
+        if !skipsZeros || factor != T.zero {
+            subtractScaled(&held, factor, x[rowRange(k, columns)])
+        }
+    }
+
+    for c in 0..<columns {
+        x[row * columns + c] = held[c] / divisor
+    }
+}
+
+/// I - τ v vᵀ times columns of x, from one to the last: of the rows that v,
+/// whose first element is 1, has a number for, the first of which is `row`.
+/// `held` has room for a row, unless there is one column.
+fn reflect<T: BinaryFloatingPoint>(_ x: inout T[], _ columns: Int, from first: Int, row: Int, _ v: T[:], _ tau: T, _ held: inout T[]) {
+    if first == columns {
+        return
+    }
+
+    if columns == 1 {
+        var dot = x[row]
+        for i in 1..<v.count {
+            dot = dot + v[i] * x[row + i]
+        }
+
+        let w = tau * dot
+        x[row] = x[row] - w
+        subtractScaled(&x[(row + 1)..<(row + v.count)], w, v[1..<v.count])
+        return
+    }
+
+    // A few columns are not worth taking rows apart for.
+    if columns - first < 4 {
+        for c in first..<columns {
+            var dot = x[row * columns + c]
+            for i in 1..<v.count {
+                dot = dot + v[i] * x[(row + i) * columns + c]
+            }
+
+            let w = tau * dot
+            x[row * columns + c] = x[row * columns + c] - w
+            for i in 1..<v.count {
+                x[(row + i) * columns + c] = x[(row + i) * columns + c] - w * v[i]
+            }
+        }
+
+        return
+    }
+
+    let width = columns - first
+    copy(x[(row * columns + first)..<((row + 1) * columns)], into: &held[0..<width])
+    for i in 1..<v.count {
+        let at = (row + i) * columns + first
+        addScaled(&held[0..<width], v[i], x[at..<(at + width)])
+    }
+
+    for c in 0..<width {
+        held[c] = tau * held[c]
+        x[row * columns + first + c] = x[row * columns + first + c] - held[c]
+    }
+
+    for i in 1..<v.count {
+        let at = (row + i) * columns + first
+        subtractScaled(&x[at..<(at + width)], v[i], held[0..<width])
+    }
+}

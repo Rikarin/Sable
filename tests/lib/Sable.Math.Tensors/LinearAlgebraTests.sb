@@ -383,3 +383,64 @@ fn aHugeColumnHasItsReflectionAndATinyOneBesideIt() {
     let a = Tensor(shape: [3, 2], elements: [1.5e308, 1e-310, 1e308, 3e-310, -1e308, 2e-310])
     expect(errors(a) { $0 }.0 < 2e-15)
 }
+
+fn randomMatrix(_ rows: Int, _ columns: Int, seed: U64) -> Tensor<F64> {
+    var random = SeededRandomNumberGenerator(seed: seed)
+    return Tensor(shape: [rows, columns], elements: (0..<(rows * columns)).map { _ in F64(random.next() >> 11) / 9007199254740992.0 - 0.5 })
+}
+
+// The first columns of a matrix.
+fn firstColumns(_ a: Tensor<F64>, _ count: Int) -> Tensor<F64> => Tensor(shape: [a.shape[0], count], layout: .RowMajor) { at in a[at[0], at[1]] }
+
+fn sameBits(_ a: Tensor<F64>, _ b: Tensor<F64>) -> Bool => a.shape == b.shape && a.toArray().map { $0.bits } == b.toArray().map { $0.bits }
+
+// #5852, #5860: many columns go a row at a time, and one by its numbers.
+@test(arguments: [1, 2, 5, 17, 40])
+fn manyRightHandSidesHaveTheBitsOfEachAlone(_ n: Int) {
+    let square = randomMatrix(n, n, seed: 5)
+    let definite = Tensor(shape: [n, n], layout: .RowMajor) { at in at[0] == at[1] ? F64(n) : square[at[0].max(at[1]), at[0].min(other: at[1])] }
+    let cholesky = CholeskyFactorization.factor(definite)!
+    let lu = LUFactorization.factor(square)
+    let qr = QRFactorization.factor(randomMatrix(n + 3, n, seed: 6))
+    for columns in [2, 3, 4, 9] {
+        let b = randomMatrix(n + 3, columns, seed: 7)
+        let short = Tensor(shape: [n, columns], layout: .RowMajor) { at in b[at[0], at[1]] }
+        let together = [cholesky.solve(short), lu.solve(short)!, qr.solve(b)!]
+        for column in 0..<columns {
+            let one = Tensor<F64>(shape: [n], elements: (0..<n).map { short[$0, column] })
+            let long = Tensor<F64>(shape: [n + 3], elements: (0..<(n + 3)).map { b[$0, column] })
+            let alone = [cholesky.solve(one), lu.solve(one)!, qr.solve(long)!]
+            for k in 0..<3 {
+                expect((0..<n).allSatisfy { together[k][$0, column].bits == alone[k][$0].bits }, "\(n) rows, \(columns) columns, \(k)")
+            }
+        }
+    }
+}
+
+@test
+fn theFactorsOfTheFirstColumnsAreTheFirstOfTheFactors() {
+    // What is right of a column changes nothing in it, whether the reflections
+    // take the columns apart or the rows.
+    let a = randomMatrix(30, 20, seed: 8)
+    let whole = QRFactorization.factor(a)
+    for columns in [1, 2, 3, 4, 5, 12] {
+        let first = QRFactorization.factor(firstColumns(a, columns))
+        expect(sameBits(first.r, Tensor(shape: [columns, columns], layout: .RowMajor) { at in whole.r[at[0], at[1]] }), "\(columns)")
+        expect(close(Tensor.matmul(first.q, first.r).toArray(), firstColumns(a, columns).toArray()))
+    }
+}
+
+@test
+fn aBlockHasItsEigenvectorsInsideAMatrixOfZeros() {
+    let block = randomMatrix(9, 9, seed: 9)
+    let small = SymmetricEigendecomposition.factor(block)
+    // Each rotation is of the block's, and of rows of twenty numbers, not nine.
+    let large = SymmetricEigendecomposition.factor(Tensor(shape: [20, 20], layout: .RowMajor) { at in at[0] < 9 && at[1] < 9 ? block[at[0], at[1]] : 0.0 })
+    for (k, value) in small.values.enumerated() {
+        let at = large.values.firstIndex(of: value)
+        require(at != none, "the eigenvalue \(value)")
+        expect((0..<9).allSatisfy { large.vectors[$0, at!].bits == small.vectors[$0, k].bits })
+    }
+
+    expect(large.values.count { $0 == 0 } == 11)
+}

@@ -2441,7 +2441,7 @@ Sable.CommandLine   ArgumentParser (options, flags, arguments by position,
                     fish and PowerShell), ParsedArguments, ArgumentToken;
                     ParsableCommand, which @commandLine derives from a
                     struct's fields;
-                    ProgressBar, ProgressGroup, ProgressTarget (bars redrawn
+                    ProgressBar, ProgressGroup, ProgressUnit, ProgressTarget (bars redrawn
                     in place on a terminal, nothing elsewhere)
 Sable.Configuration ConfigurationBuilder and Configuration (providers layered,
                     case-insensitive keys, reload, changes, watch, debugView),
@@ -7679,7 +7679,10 @@ the usage of the command it was made in and a pointer to that one's
   test), its label, a bar of block characters where the locale is UTF-8
   (else ASCII), the steps, a message cut to the terminal's width (never the
   counts), the time and, once enough is done, how long is left; a spinner
-  for a total not known. `ProgressGroup` draws several, one a line;
+  for a total not known. With `unit: .Bytes` the steps are bytes (`700 MiB/1
+  GiB, 12 MiB/s`, `ProgressUnit`). `tick()` draws the time again though
+  nothing moved, and `withTicks { … }` does so by the clock until its body
+  ends. `ProgressGroup` draws several, one a line;
   `println` and `suspend` write above them, and what `suspend` runs may
   move, read and print above them itself. They draw on a
   `ProgressTarget`: `standardError()` is the terminal's (a Windows

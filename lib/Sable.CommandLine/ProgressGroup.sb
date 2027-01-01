@@ -81,11 +81,65 @@ public final class ProgressGroup {
     /// A bar added below the others: 'total' steps (none for not known,
     /// which shows a spinner), its label before it, right-aligned in
     /// twelve columns as Cargo's status lines are, and a message after
-    /// the counts.
-    public fn add(total: Int?, label: String = "", message: String = "") -> ProgressBar {
-        let cell = ProgressCell(ProgressState(label: label, message: message, total: total, started: clock.elapsed))
+    /// the counts, which are written as the unit says.
+    public fn add(total: Int?, label: String = "", message: String = "", unit: ProgressUnit = .Steps) -> ProgressBar {
+        let cell = ProgressCell(ProgressState(label: label, message: message, total: total, unit: unit, started: clock.elapsed))
         state.withLock { $0.bars.append(cell) }
         return ProgressBar(group: self, cell: cell, alone: false)
+    }
+
+    /// The bars drawn again as their time is now, if an interval has passed
+    /// since they were: their times and spinners go on though no bar moved.
+    ///
+    /// ```sable
+    /// let written = Mutex("")
+    /// let clock = TestClock()
+    /// let group = ProgressGroup(target: ProgressTarget(unicode: false, columns: { 60 }, write: { text in written.withLock { $0 = text } }), clock: clock)
+    /// let link = group.add(total: none, label: "Linking")
+    /// await clock.advance(by: .seconds(2))
+    /// group.tick()
+    /// assert(written.withLock { $0.contains("| 0  0:02") } && link.position == 0)
+    /// ```
+    public fn tick() {
+        state.withLock { draw(&$0, force: false) }
+    }
+
+    /// The body run, the bars drawn again once an interval by the clock
+    /// until it ends, in a task of its own: what keeps the times and the
+    /// spinners going while one long step moves no bar. indicatif's
+    /// `enable_steady_tick`. What the body throws, this does.
+    ///
+    /// ```sable
+    /// let group = ProgressGroup()
+    /// let fetch = group.add(total: none, label: "Fetching")
+    /// let size = await group.withTicks { 42 }
+    /// fetch.finish()
+    /// assert(size == 42)
+    /// ```
+    public fn withTicks<R, E: Error>(_ body: async () throws(E) -> R) async throws(E) -> R {
+        if !isDrawn {
+            return try await body()
+        }
+
+        let outcome = await withTaskGroup(of: Void.self) { tasks in
+            tasks.spawn {
+                while (try? await self.clock.sleep(for: self.interval)) != none {
+                    self.tick()
+                }
+            }
+
+            var outcome: Outcome<R, E>? = none
+            do {
+                outcome = .Ok(try await body())
+            } catch {
+                outcome = .Err(error)
+            }
+
+            tasks.cancelAll()
+            return outcome!
+        }
+
+        return try outcome.get()
     }
 
     /// A line printed above the bars, which are drawn again below it;
@@ -104,7 +158,7 @@ public final class ProgressGroup {
     /// either way. The bars may be moved, read and printed above meanwhile,
     /// by the body and by other tasks, and are drawn once the last of the
     /// bodies that run at once ends; bodies of several tasks do not wait for
-    /// each other.
+    /// each other. What the body throws, this does, the bars drawn again.
     ///
     /// ```sable
     /// let written = Mutex("")
@@ -117,14 +171,22 @@ public final class ProgressGroup {
     /// }
     /// assert(done == 1 && written.withLock { $0.hasPrefix("one file done\n") && $0.contains("1/2") })
     /// ```
-    public fn suspend<R>(_ body: () -> R) -> R {
+    public fn suspend<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R {
         state.withLock { lines in
             erase(&lines)
             lines.suspended += 1
         }
 
         // Without the lock, which every use of a bar takes.
-        let result = body()
+        defer {
+            resume()
+        }
+
+        return try body()
+    }
+
+    // A body given to `suspend` ended: after the last, the bars drawn again.
+    fn resume() {
         state.withLock { lines in
             lines.suspended -= 1
             if lines.suspended > 0 {
@@ -137,8 +199,6 @@ public final class ProgressGroup {
                 draw(&lines, force: true)
             }
         }
-
-        return result
     }
 
     /// The bars drawn as they stand and left there, the cursor on the line
@@ -338,6 +398,7 @@ struct ProgressState {
     var message: String
     var position: Int = 0
     var total: Int?
+    let unit: ProgressUnit
     var started: Duration
 
     // How long it took, once finished: its time stops there.
@@ -345,10 +406,11 @@ struct ProgressState {
     var cleared: Bool = false
     var isFinished: Bool => took != none || cleared
 
-    init(label: String, message: String, total: Int?, started: Duration) {
+    init(label: String, message: String, total: Int?, unit: ProgressUnit, started: Duration) {
         self.label = label
         self.message = message
         self.total = total
+        self.unit = unit
         self.started = started
     }
 
@@ -360,14 +422,15 @@ struct ProgressState {
     // for a total not known), the counts, the message and the time. Where
     // they do not fit, the bar narrows to leave the message ten columns,
     // and goes under five cells; the message is cut, and goes under four
-    // columns; then the time goes, then the label. The counts stay.
+    // columns; then how fast it goes, then the time, then the label. The
+    // counts stay.
     fn render(width: Int, now: Duration, unicode: Bool) -> String {
         let time = took ?? (now - started)
         let label = self.label.isEmpty ? "" : ProgressState.printable(self.label).paddedStart(toColumns: 12) + " "
-        var counts = "\(position)"
+        var counts = unit.text(position)
         var mark = ""
         if let total = total {
-            counts += "/\(total)"
+            counts += "/" + unit.text(total)
         } else {
             let frames = unicode ? ProgressState.spinner : ProgressState.asciiSpinner
             mark = frames[(time.totalMilliseconds / 100) % frames.count] + " "
@@ -380,6 +443,11 @@ struct ProgressState {
 
         // Columns, not scalars: a label in Japanese takes twice its count.
         let labelColumns = label.columnWidth()
+        let speed = self.speed(time)
+        if labelColumns + mark.columnWidth() + counts.count + speed.count + clock.count <= width {
+            counts += speed
+        }
+
         var fixed = labelColumns + mark.columnWidth() + counts.count + clock.count
         if fixed > width {
             clock = ""
@@ -409,6 +477,16 @@ struct ProgressState {
         }
 
         return line + clock
+    }
+
+    // How many bytes were done a second, once one has passed.
+    fn speed(_ time: Duration) -> String {
+        guard unit == .Bytes, position > 0, time.totalMilliseconds >= 1000 else {
+            return ""
+        }
+
+        let rate = (position as F64) / ((time.totalNanoseconds as F64) / 1e9)
+        return ", " + unit.text(rate < 9e18 ? rate as Int : .max) + "/s"
     }
 
     // How long is left, once enough is done to say: five steps, or a

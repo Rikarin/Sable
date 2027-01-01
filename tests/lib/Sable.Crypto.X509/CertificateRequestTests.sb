@@ -251,3 +251,53 @@ fn aSignatureOfNoWholeBytesIsRefused() throws {
     refused("a certificate") { _ = try Certificate.parse(der: certificate) }
     refused("a list") { _ = try CertificateRevocationList.parse(der: list) }
 }
+
+// An authority's answer to a request: what it asks for, but for what would
+// make an authority of it.
+@test
+fn aCertificateIsIssuedFromARequest() throws {
+    let rootKey = Ed25519PrivateKey.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let subject = DistinguishedName(commonName: "x")
+    let constraints = root.extension(ObjectIdentifier([2, 5, 29, 19]))!
+    let asked = try CertificateRequest.make(subject: subject, names: [.Dns("a.example")], key: key, keyUsage: [.DigitalSignature, .KeyEncipherment, .KeyCertSign, .CrlSign], purposes: [.serverAuth, .clientAuth], extensions: [constraints])
+    expect(asked.isSigned && asked.extensions.count == 4 && asked.purposes! == [.serverAuth, .clientAuth])
+    expect(asked.keyUsage == [.DigitalSignature, .KeyEncipherment, .KeyCertSign, .CrlSign])
+
+    let made = try CertificateBuilder(request: asked).issued(for: asked, by: root, signingKey: rootKey)
+    expect(made.subject == subject && made.alternativeNames == [.Dns("a.example")] && made.issuer == root.subject)
+    expect(made.keyUsage == [.DigitalSignature, .KeyEncipherment] && made.purposes! == [.serverAuth, .clientAuth])
+    expect(made.basicConstraints == BasicConstraints(isAuthority: false))
+    expect(try made.publicKey() == key.publicKey)
+    _ = try CertificateVerifier(roots: TrustStore([root])).verify(made, host: "a.example")
+
+    // Of nothing but an authority's usages, or of none, it is the usual one.
+    for usage in [KeyUsage.KeyCertSign, .None] {
+        let request = try CertificateRequest.make(subject: subject, names: [], key: key, keyUsage: usage)
+        expect(request.keyUsage == (usage == .None ? none : usage) && request.purposes == none)
+        expect(CertificateBuilder(request: request).keyUsage == .DigitalSignature)
+    }
+
+    // Twice the same.
+    let usage = made.extension(ObjectIdentifier([2, 5, 29, 15]))!
+    expectThrows { _ = try CertificateRequest.make(subject: subject, names: [], key: key, keyUsage: .DigitalSignature, extensions: [usage]) }
+    // A key for nothing, and a purpose that is none.
+    for (number, value) in [(15, [0x03, 0x01, 0x00]), (37, [0x30, 0x00])] as (U128, U8[])[] {
+        let broken = CertificateExtension(ObjectIdentifier([2, 5, 29, number]), isCritical: false, value: value)
+        expectThrows { _ = try CertificateRequest.make(subject: subject, names: [], key: key, extensions: [broken]) }
+    }
+}
+
+@test
+fn aRequestNotSignedWithItsKeyGetsNoCertificate() throws {
+    let rootKey = Ed25519PrivateKey.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+    let request = try CertificateRequest.make(subject: DistinguishedName(commonName: "x"), names: [], key: Ed25519PrivateKey.generate().anyKey)
+    var der = request.der
+    der[der.count - 64] = der[der.count - 64] ^ 1
+    let forged = try CertificateRequest.parse(der: der)
+    expectThrows(CertificateError.Invalid(reason: "the request of CN=x is not signed with its key")) { _ = try CertificateBuilder(request: forged).issued(for: forged, by: root, signingKey: rootKey) }
+    // Nor does one that an issuer which is none answers.
+    expectThrows { _ = try CertificateBuilder(request: request).issued(for: request, by: root, signingKey: Ed25519PrivateKey.generate().anyKey) }
+}

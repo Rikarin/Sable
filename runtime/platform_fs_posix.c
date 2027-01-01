@@ -319,6 +319,20 @@ static void tree_pop(Tree *tree) {
     free(tree->levels[--tree->depth].name);
 }
 
+// One that may not be read or searched cannot be emptied, but is removed all
+// the same where there is nothing in it: that is its parent's to allow
+// (#6328). It is removed as it is found, as rmdir does it, which follows no
+// link and removes none that holds anything. Otherwise errno stays as it is.
+static bool tree_remove_closed(int parent, const char *name) {
+    int code = errno;
+    if (code == EACCES && unlinkat(parent, name, AT_REMOVEDIR) == 0) {
+        return true;
+    }
+
+    errno = code;
+    return false;
+}
+
 // Unlinks what the directory holds, up to the first directory in it, whose
 // name is given in 'into' (the caller frees it); NULL when there is none.
 static bool tree_scan(int fd, char **into, FileError *error) {
@@ -402,7 +416,7 @@ static bool tree_empty(Tree *tree, int fd, FileError *error) {
             int child = openat(fd, into, TREE_DIRECTORY);
             if (child < 0) {
                 // Gone, or no longer a directory: looked at again.
-                bool changed = (errno == ENOENT || errno == ENOTDIR || errno == ELOOP) && tree->retries-- > 0;
+                bool changed = tree_remove_closed(fd, into) || ((errno == ENOENT || errno == ENOTDIR || errno == ELOOP) && tree->retries-- > 0);
                 if (!changed) {
                     file_failed(error);
                 }
@@ -413,10 +427,18 @@ static bool tree_empty(Tree *tree, int fd, FileError *error) {
                 break;
             }
 
-            if (fstat(child, &info) != 0) {
-                file_failed(error);
+            // By a name in it, as all it holds is: one that may be read and
+            // not searched is found here, where its parent is still open.
+            if (fstatat(child, ".", &info, 0) != 0) {
+                bool gone = tree_remove_closed(fd, into);
+                if (!gone) {
+                    file_failed(error);
+                }
                 free(into);
                 close(child);
+                if (gone) {
+                    continue;
+                }
                 break;
             }
 
@@ -512,9 +534,10 @@ static bool fs_remove_tree(const char *name, FileError *error) {
     bool removed = false;
     struct stat info, root, now;
     int fd = openat(above, base, TREE_DIRECTORY);
-    if (fd < 0 || fstat(fd, &info) != 0) {
+    if (fd < 0 || fstatat(fd, ".", &info, 0) != 0) {
+        removed = tree_remove_closed(above, base);
         file_failed(error);
-        if (fd < 0 && fstatat(above, base, &now, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(now.st_mode)) {
+        if (!removed && fd < 0 && fstatat(above, base, &now, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(now.st_mode)) {
             error->kind = FILE_ERROR_NOT_DIRECTORY;
         }
         if (fd >= 0) {

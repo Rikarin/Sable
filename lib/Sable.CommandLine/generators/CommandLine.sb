@@ -23,8 +23,8 @@ fn commandLine(_ declaration: Declaration, into output: inout Output) {
 
     let trigger = declaration.attribute(named: "commandLine") ?? declaration.trigger
     for argument in trigger.arguments {
-        if argument.label != "name" && argument.label != "about" && argument.label != "version" && argument.label != "subcommands" {
-            output.error("'@commandLine' takes 'name:', 'about:', 'version:' and 'subcommands:'; not '\(argument.label)'", at: declaration.location)
+        if !["name", "about", "version", "subcommands", "defaultSubcommand", "subcommandOptional"].contains(argument.label) {
+            output.error("'@commandLine' takes 'name:', 'about:', 'version:', 'subcommands:', 'defaultSubcommand:' and 'subcommandOptional:'; not '\(argument.label)'", at: declaration.location)
             return
         }
     }
@@ -44,6 +44,8 @@ fn commandLine(_ declaration: Declaration, into output: inout Output) {
     // The argument that takes every value, which one after it takes its own
     // from: ArgumentParser.argument's rule, said of the field.
     var greedy: String? = none
+    // The argument that may be left out, after which none is required.
+    var loose: String? = none
     for field in declaration.fields {
         let made = member(field)
         var problem = made.problem
@@ -55,8 +57,14 @@ fn commandLine(_ declaration: Declaration, into output: inout Output) {
             }
         }
 
+        if let before = loose, made.isArgument && problem == none && !made.mayBeMissing {
+            problem = "it is required, and the argument '\(before)' before it may be left out; declare it before '\(before)', or make that one required"
+        }
+
         if made.takesAll && greedy == none {
             greedy = field.name
+        } else if made.isArgument && made.mayBeMissing && loose == none {
+            loose = field.name
         }
 
         if let why = problem {
@@ -75,6 +83,22 @@ fn commandLine(_ declaration: Declaration, into output: inout Output) {
         for type in listed(written) {
             parser += "\n            .subcommand(\(type).parser())"
         }
+
+        if let type = trigger.argument(named: "defaultSubcommand").map({ listed($0).first ?? "" }) {
+            if !listed(written).contains(type) {
+                output.error("'@commandLine' takes one of its 'subcommands:' as its 'defaultSubcommand:', and '\(type)' is none", at: declaration.location)
+                return
+            }
+
+            parser += "\n            .defaultSubcommand(\(type).parser().name)"
+        }
+
+        if let isOptional = trigger.argument(named: "subcommandOptional") {
+            parser += "\n            .subcommandOptional(\(isOptional))"
+        }
+    } else if trigger.argument(named: "defaultSubcommand") != none || trigger.argument(named: "subcommandOptional") != none {
+        output.error("'@commandLine' takes 'defaultSubcommand:' and 'subcommandOptional:' with 'subcommands:'", at: declaration.location)
+        return
     }
 
     if wrong {
@@ -199,25 +223,26 @@ fn member(_ field: Field) -> Made {
         read = "if let given = try parsed.value(\(key), as: \(elementName).self) {\n            \(target) = given\n        } else {\n            throw \(missing)\n        }"
     }
 
+    // An array's type does not say whether one value is needed.
+    let isNeededSaid = isArray && !field.hasDefault && passed["isRequired"] != none
+    if passed["repeats"] != none || passed["isRequired"] != none && !isNeededSaid {
+        return Made { problem: "whether \(argument != none ? "an argument" : "an option") is required, or repeats, is said by its type: optional, an array, or with a value; only an array with no value takes 'isRequired:', to need at least one" }
+    }
+
     if argument != none {
-        if passed["isRequired"] != none || passed["repeats"] != none {
-            return Made { problem: "whether an argument is required, or repeats, is said by its type: optional, an array, or with a value" }
+        if !isNeededSaid {
+            passed["isRequired"] = isRequired ? "true" : "false"
         }
 
-        passed["isRequired"] = isRequired ? "true" : "false"
         if isArray {
             passed["repeats"] = "true"
         }
 
         guard let call = call("argument", key, passed, ["help", "defaultValue", "isRequired", "repeats", "trailing"]) else {
-            return Made { problem: "'@argument' takes 'name:' and ArgumentParser.argument's 'help:', 'defaultValue:' and 'trailing:', in that order" }
+            return Made { problem: "'@argument' takes 'name:' and ArgumentParser.argument's 'help:', 'defaultValue:', 'trailing:' and, on an array, 'isRequired:', in that order" }
         }
 
-        return Made { call: call, read: read, isArgument: true, takesAll: isArray || passed["trailing"] == "true", mayBeMissing: !isRequired || passed["defaultValue"] != none }
-    }
-
-    if passed["isRequired"] != none || passed["repeats"] != none {
-        return Made { problem: "whether an option is required, or repeats, is said by its type: optional, an array, or with a value" }
+        return Made { call: call, read: read, isArgument: true, takesAll: isArray || passed["trailing"] == "true", mayBeMissing: !(isRequired || isNeededSaid && passed["isRequired"] == "true") || passed["defaultValue"] != none }
     }
 
     if isRequired {

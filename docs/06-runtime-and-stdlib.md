@@ -7648,7 +7648,25 @@ the usage of the command it was made in and a pointer to that one's
   "bin"])` two of a set (or, `with:` another, one of each), and `requiring("lcov", oneOf: ["coverage"])` an
   option without what it speaks of: clap's `exclusive`, `conflicts_with` and
   `requires`. The error names both, as they were given on the command line;
-  defaults and the environment do not count.
+  defaults and the environment do not count. `excluding(["file", "url"],
+  isRequired: true)` needs one of them, for which the environment or a
+  default is enough; the usage writes `(--file <file> | --url <url>)`. An
+  option's help says the others: `[not with: --bin]`, `[with: --coverage]`,
+  `[alone]`. A parent's rules hold when a subcommand is given.
+- **Mistakes in the declarations** are the program's own and stop it, with
+  both named (`ArgumentParser 't': '-x' is both '--a' and '--b'`): a name,
+  alias or letter used twice in a command, arguments by position beside
+  subcommands, an argument required after one that may be missing, a default
+  that is none of the choices.
+- **Subcommands.** A command with subcommands needs one
+  (`MissingCommand`), unless `subcommandOptional()` lets it do its own action,
+  or `defaultSubcommand("build")` says which is meant: what the command does
+  not take itself, an option or, where that subcommand takes them, an argument
+  by position, is then that one's.
+- **Help in columns.** `help(for:width:)` wraps texts between words, the
+  later lines under the first, or under the names where fewer than twenty
+  columns are left beside them; `run` and `parseOrExit` give the terminal's
+  width (`Console.size`).
 - **Errors.** An unknown option or command suggests the nearest by edits,
   aliases too, within a third of its length. A value that cannot be read is
   said to be of `--port`, `<file>` or, from the environment,
@@ -7698,10 +7716,12 @@ the usage of the command it was made in and a pointer to that one's
   optional one that may be missing, an array one that repeats, one with a
   value where it is declared keeps it (a `Bool` with one is turned off by
   `--no-name`, `flag`'s `isInvertible:`), any other is required, as an
-  argument after an array must be; `@option`,
+  argument after an array must be; an array needs a value where its
+  attribute says `isRequired: true`; `@option`,
   `@flag` (on an `Int`, counted) and `@argument` take `ArgumentParser`'s
   own arguments and `name:`. `subcommands: [Check.self]` adds each one's
-  parser; what was parsed is read into the subcommand's type with its own
+  parser, `defaultSubcommand: Check.self` or `subcommandOptional: true` what
+  none means; what was parsed is read into the subcommand's type with its own
   `init(parsed:)`. swift-argument-parser's `@derive`-like spelling,
   `@derive(CommandLine)`, is not used: `@derive` is the compiler's
   (§6.5), and a generator is how the library derives code of its own.

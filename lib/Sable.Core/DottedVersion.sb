@@ -56,12 +56,14 @@ public struct DottedVersion {
     }
 
     // The version of the first 'count' of 'parts', at least 2 of them.
-    static fn of(_ parts: Int[], _ count: Int) -> DottedVersion {
-        if count >= 4 {
-            return DottedVersion(parts[0], parts[1], parts[2], parts[3])
-        }
+    static fn of(_ parts: Int[4], _ count: Int) -> DottedVersion {
+        return DottedVersion(parts[0], parts[1], count >= 3 ? parts[2] : none, count >= 4 ? parts[3] : none)
+    }
 
-        return count == 3 ? DottedVersion(parts[0], parts[1], parts[2]) : DottedVersion(parts[0], parts[1])
+    // The number with a digit's byte after it, or none past the largest Int.
+    static fn appending(_ byte: U8, to number: Int) -> Int? {
+        let digit = Int(byte &- 48)
+        return number > (Int.max - digit) / 10 ? none : number * 10 + digit
     }
 
     /// The version a text begins with, as a system writes its own: up to
@@ -75,32 +77,26 @@ public struct DottedVersion {
     /// assert(DottedVersion.leading(in: "1.2.3.4.5").toString() == "1.2.3.4")
     /// assert(DottedVersion.leading(in: "Darwin").toString() == "0.0")
     /// ```
-    public static fn leading(in text: String) -> DottedVersion {
-        let scalars = text.toArray()
-        var parts = [0, 0, 0, 0]
+    public static fn leading<S: StringProtocol>(in text: S) -> DottedVersion {
+        let piece = text.asSubstring
+        let bytes = piece.base
+        var parts: Int[4] = [0, 0, 0, 0]
         var count = 0
-        var i = 0
-        while count < 4 && i < scalars.count && scalars[i].isAsciiDigit {
+        var i = piece.start
+        while count < 4 && i < piece.end && isDigitByte(bytes.utf8Byte(i)) {
             var n = 0
-            var fits = true
-            while i < scalars.count && scalars[i].isAsciiDigit {
-                let digit = scalars[i].codePoint - 0x30
-                if n > (Int.max - digit) / 10 {
-                    fits = false
-                    break
+            while i < piece.end && isDigitByte(bytes.utf8Byte(i)) {
+                guard let longer = DottedVersion.appending(bytes.utf8Byte(i), to: n) else {
+                    return .of(parts, count)
                 }
 
-                n = n * 10 + digit
+                n = longer
                 i += 1
-            }
-
-            if !fits {
-                break
             }
 
             parts[count] = n
             count += 1
-            if i + 1 >= scalars.count || scalars[i] != '.' {
+            if i >= piece.end || bytes.utf8Byte(i) != 46 {
                 break
             }
 
@@ -110,44 +106,44 @@ public struct DottedVersion {
         return .of(parts, count)
     }
 
-    // The version the scalars write, strictly.
-    static fn parse(_ scalars: Char[]) throws(ParseError) -> DottedVersion {
-        if scalars.isEmpty {
+    // The version the text writes, strictly. All before what is wrong is
+    // digits and dots, so a byte's place is its character's.
+    static fn read(_ text: Substring) throws(ParseError) -> DottedVersion {
+        if text.isEmpty {
             throw .Empty
         }
 
-        var parts = [0, 0, 0, 0]
+        let bytes = text.base
+        var parts: Int[4] = [0, 0, 0, 0]
         var count = 0
-        var start = 0
+        var start = text.start
         while true {
             if count == 4 {
-                throw .Malformed(at: start - 1, reason: "a dotted version has at most four parts")
+                throw .Malformed(at: start - 1 - text.start, reason: "a dotted version has at most four parts")
             }
 
             var i = start
             var n = 0
-            while i < scalars.count && scalars[i] != '.' {
-                let c = scalars[i]
-                if !c.isAsciiDigit {
-                    throw .Malformed(at: i, reason: "'\(c)' is not a digit of a dotted version")
+            while i < text.end && bytes.utf8Byte(i) != 46 {
+                if !isDigitByte(bytes.utf8Byte(i)) {
+                    throw .Malformed(at: i - text.start, reason: "'\(bytes.scalar(at: i))' is not a digit of a dotted version")
                 }
 
-                let digit = c.codePoint - 0x30
-                if n > (Int.max - digit) / 10 {
-                    throw .Malformed(at: start, reason: "a dotted version's part is too large")
+                guard let longer = DottedVersion.appending(bytes.utf8Byte(i), to: n) else {
+                    throw .Malformed(at: start - text.start, reason: "a dotted version's part is too large")
                 }
 
-                n = n * 10 + digit
+                n = longer
                 i += 1
             }
 
             if i == start {
-                throw .Malformed(at: start, reason: "a dotted version's part is missing")
+                throw .Malformed(at: start - text.start, reason: "a dotted version's part is missing")
             }
 
             parts[count] = n
             count += 1
-            if i == scalars.count {
+            if i == text.end {
                 break
             }
 
@@ -155,7 +151,7 @@ public struct DottedVersion {
         }
 
         if count < 2 {
-            throw .Malformed(at: scalars.count, reason: "a dotted version has at least major.minor")
+            throw .Malformed(at: text.end - text.start, reason: "a dotted version has at least major.minor")
         }
 
         return .of(parts, count)
@@ -204,7 +200,7 @@ extension DottedVersion: Parsable {
     /// assert((try? DottedVersion.parse("6.8.0-45-generic")) == none)
     /// ```
     public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> DottedVersion {
-        return try DottedVersion.parse(text.toString().toArray())
+        return try .read(text.asSubstring)
     }
 }
 

@@ -4,7 +4,9 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
-#if !defined(__ANDROID__)
+#if defined(__ANDROID__)
+#include <android/api-level.h>
+#else
 #include <execinfo.h>
 #endif
 #include <unwind.h>
@@ -68,6 +70,28 @@ extern char **environ;
 
 // A destructor: run as the program exits, after main returns or exit is called.
 #define SABLE_AT_EXIT(name) __attribute__((destructor)) static void name(void)
+
+#if defined(__ANDROID__)
+// Whether the device is of this API level or later. An app is ended (SIGSYS),
+// and not told ENOSYS, for a system call the filter of its Android does not
+// let through, so one that came later is asked for only where this says it is
+// there. The filter lets through what that Android's own C library calls, less
+// what changes who a process is, and a list beside it
+// (SECCOMP_WHITELIST_COMMON.TXT of bionic). Of the calls the runtime makes by
+// number, those of every level it is built for are futex, gettid, tgkill,
+// perf_event_open, memfd_create and renameat2. A device that does not say
+// its level has none of the others.
+static bool android_has_level(int level) {
+    static int known;
+    int device = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (device == 0) {
+        device = android_get_device_api_level();
+        __atomic_store_n(&known, device, __ATOMIC_RELAXED);
+    }
+
+    return device >= level;
+}
+#endif
 
 // ---- Traps -------------------------------------------------------------------
 
@@ -2287,6 +2311,11 @@ static void word_wake(int32_t *word) {
 // Linux 4.14's, for a process that has said it will use it: said the first
 // time it is refused.
 static bool process_barrier(void) {
+#if defined(__ANDROID__)
+    if (!android_has_level(29)) {
+        return false;
+    }
+#endif
     int saved = errno;
     bool done = syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0
         || (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0

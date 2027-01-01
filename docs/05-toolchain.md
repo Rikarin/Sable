@@ -2476,7 +2476,11 @@ hand, until the compiler does it: the file exports `sable_app_main`, which
 `tools/android/native_activity.c` runs (`tools/android/hello.sb` is one),
 built for the ABI the device says it runs and against its API level's
 platform (an app built against a preview platform installs on that preview
-alone); its status is the app's. A JNI entry (`JNI_OnLoad`,
+alone); its status is the app's. An app's system ends it for a system call
+its filter does not let through, which it does not do to a program started
+from a shell, as `sable run` and `sable test` start theirs: what the runtime
+may call on an old Android only an app shows, and that app makes a folder and
+a file and reads what they are. A JNI entry (`JNI_OnLoad`,
 `Java_<class>_<method>`) is for an app that has Java of its own and calls
 into Sable, the same library with more exports.
 

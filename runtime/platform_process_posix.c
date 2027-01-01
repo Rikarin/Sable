@@ -327,6 +327,11 @@ static void close_rest_on_exec(void) {
 #ifndef SYS_close_range
 #define SYS_close_range 436
 #endif
+#if defined(__ANDROID__)
+    if (!android_has_level(34)) {
+        return;
+    }
+#endif
     syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */);
 #elif defined(__APPLE__)
     // macOS has no close_range: each that may be open marked, one by one,
@@ -351,7 +356,22 @@ typedef struct StartFailure {
 // A user's and a group's ids, and a process's groups, set by the system
 // call itself on Linux: glibc's functions have every thread of the program
 // set them too, and a vfork child is no program of its own until its exec.
-#if defined(__linux__)
+#if defined(__ANDROID__)
+// An app is ended for these calls, which its system would refuse it anyway:
+// none is made by a program that is not user 0 but to stay what it is.
+static long child_identity(long call, long first, long second, bool same) {
+    if (geteuid() == 0) {
+        return syscall(call, first, second);
+    }
+
+    errno = EPERM;
+    return same ? 0 : -1;
+}
+
+#define child_setgid(id) child_identity(SYS_setgid, (long)(id), 0, (id) == getgid() && (id) == getegid())
+#define child_setuid(id) child_identity(SYS_setuid, (long)(id), 0, (id) == getuid() && (id) == geteuid())
+#define child_only_group(group) ((void)(group), child_identity(SYS_setgroups, 0, 0, false))
+#elif defined(__linux__)
 #define child_setgid(id) syscall(SYS_setgid, (long)(id))
 #define child_setuid(id) syscall(SYS_setuid, (long)(id))
 #define child_only_group(group) ((void)(group), syscall(SYS_setgroups, 0L, (long)0))

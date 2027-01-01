@@ -60,16 +60,22 @@ struct FlacDecoder {
         return crc
     }
 
-    // The frame at a byte, decoded and its samples added, interleaved, if
-    // there are then no more frames of them than the limit: where the next
-    // frame begins.
-    mutating fn frame(_ bytes: U8[:], at start: Int, into target: inout I32[], limit: Int) throws(AudioError) -> Int {
-        var bits = FlacBits(bytes, at: start)
+    // What a frame's header says: how many samples of each channel, how the
+    // channels are coded, and the number of its first sample, which a stream
+    // of blocks of one size gives by their number.
+    struct Header {
+        let blockSize: Int
+        let assignment: Int
+        let position: Int
+    }
+
+    // The header of the frame at a byte, checked against the stream's own.
+    fn header(_ bits: inout FlacBits, _ bytes: U8[:], at start: Int) throws(AudioError) -> Header {
         if try bits.read(15) != 0x7FFC {
             throw .Corrupt("no frame sync at byte \(start)")
         }
 
-        _ = try bits.read(1)
+        let variable = try bits.read(1) == 1
         let sizeCode = Int(try bits.read(4))
         let rateCode = Int(try bits.read(4))
         let assignment = Int(try bits.read(4))
@@ -79,17 +85,22 @@ struct FlacDecoder {
         }
 
         // The frame's or first sample's number, coded as UTF-8 codes
-        // characters, up to 36 bits; only checked to be well formed.
+        // characters, up to 36 bits.
         let lead = try bits.read(8)
         let more = lead < 0x80 ? 0 : (lead < 0xC0 ? -1 : (lead < 0xE0 ? 1 : (lead < 0xF0 ? 2 : (lead < 0xF8 ? 3 : (lead < 0xFC ? 4 : (lead < 0xFE ? 5 : (lead == 0xFE ? 6 : -1)))))))
         if more < 0 {
             throw .Corrupt("a frame number that is not coded right at byte \(start)")
         }
 
+        // The lead byte's own bits are those below its first zero.
+        var number = more == 0 ? Int(lead) : Int(lead) & (0x3F >> more)
         for _ in 0..<more {
-            if (try bits.read(8) & 0xC0) != 0x80 {
+            let byte = Int(try bits.read(8))
+            if (byte & 0xC0) != 0x80 {
                 throw .Corrupt("a frame number that is not coded right at byte \(start)")
             }
+
+            number = number << 6 | byte & 0x3F
         }
 
         var blockSize = 0
@@ -138,6 +149,25 @@ struct FlacDecoder {
             throw .Corrupt("a block of \(blockSize) samples in a stream of at most \(info.maximumBlockSize)")
         }
 
+        return Header(blockSize: blockSize, assignment: assignment, position: variable ? number : number * info.maximumBlockSize)
+    }
+
+    // The number of the first sample of the frame whose header is at a byte.
+    fn position(_ bytes: U8[:], at start: Int) throws(AudioError) -> Int {
+        var bits = FlacBits(bytes, at: start)
+        return try header(&bits, bytes, at: start).position
+    }
+
+    // The frame at a byte, decoded and its samples added, interleaved, if
+    // there are then no more frames of them than the limit: where the next
+    // frame begins.
+    mutating fn frame(_ bytes: U8[:], at start: Int, into target: inout I32[], limit: Int) throws(AudioError) -> Int {
+        var bits = FlacBits(bytes, at: start)
+        let head = try header(&bits, bytes, at: start)
+        let blockSize = head.blockSize
+        let assignment = head.assignment
+        let channels = info.channels
+        let depth = info.bitsPerSample
         if blockSize > limit - target.count / channels {
             throw .LimitExceeded(limit)
         }

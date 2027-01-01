@@ -77,17 +77,10 @@ public struct OggOpusFile {
         // may say fewer than it has, and there the stream starts at 0.
         var start = -1
         var frames = 0
-        var size = 120
+        var size = OggOpusFile.leastFrame
         while let packet = try reader.next() {
             if start < 0 {
-                if packet.isEmpty {
-                    // A packet lost, concealed by as much as the last frame.
-                    frames += size
-                } else if let count = try? OpusDecoder.frameCount(of: packet) {
-                    frames += count
-                    size = OpusDecoder.samplesPerFrame(Int(packet[0]), 48000)
-                }
-
+                frames += OggOpusFile.frames(of: packet, &size)
                 if reader.endsPage && reader.pageGranule >= 0 {
                     start = (reader.pageGranule - frames).max(other: 0)
                 }
@@ -98,6 +91,25 @@ public struct OggOpusFile {
 
         packets = all
         end = start >= 0 && reader.granule >= 0 ? reader.granule - start : .max
+    }
+
+    // A decoder's frame before it has had a packet: 2.5 ms.
+    static let leastFrame: Int = 120
+
+    // How many frames a packet decodes to, `size` the last one's frame's and
+    // then its own; none of one that will be refused.
+    static fn frames(of packet: U8[], _ size: inout Int) -> Int {
+        if packet.isEmpty {
+            // A packet lost, concealed by as much as the last frame.
+            return size
+        }
+
+        guard let count = try? OpusDecoder.frameCount(of: packet) else {
+            return 0
+        }
+
+        size = OpusDecoder.samplesPerFrame(Int(packet[0]), 48000)
+        return count
     }
 
     static fn starts(_ packet: U8[], _ magic: String) -> Bool {
@@ -115,35 +127,25 @@ public struct OggOpusFile {
         return true
     }
 
+    /// The file's audio a block at a time, from its start.
+    public fn reader() throws(AudioError) -> OggOpusReader {
+        return try OggOpusReader(self)
+    }
+
     /// The stream decoded, at 48 kHz, as far as its last granule position.
     /// A packet of two bytes may be 120 ms, 5,760 frames, so a small file
     /// may be long audio (10 KB, five minutes): with more frames than the
     /// limit it throws AudioError.LimitExceeded, as soon as they are
     /// decoded.
     public fn decode(limit: Int = Int.max) throws(AudioError) -> AudioBuffer {
-        var decoder = try OpusDecoder(sampleRate: 48000, channels: channels)
+        var reader = try reader()
         var samples: F32[] = []
-        var decoded = 0
-        for packet in packets {
-            if decoded >= end {
-                break
-            }
-
-            decoded += try decoder.decode(packet, into: &samples)
-            if decoded.min(other: end) - preSkip > limit {
+        while try reader.next(into: &samples) {
+            if samples.count / channels > limit {
                 throw .LimitExceeded(limit)
             }
         }
 
-        // The output is made where the samples are: they may be all the
-        // memory there is.
-        let frames = (decoded.min(other: end) - preSkip).max(other: 0)
-        let gain = outputGain == 0 ? 1 : F32(F64.pow(10, F64(outputGain) / (20 * 256)))
-        for i in 0..<frames * channels {
-            samples[i] = samples[preSkip * channels + i] * gain
-        }
-
-        samples.removeLast(samples.count - frames * channels)
         return AudioBuffer(samples: samples, channels: channels, sampleRate: 48000)
     }
 }
@@ -156,6 +158,10 @@ struct OggReader {
     var at: Int
     var serial: Int
     let chained: Bool
+
+    // Whether each page's CRC is worked out: a file's are as it is parsed,
+    // and not as it is read again.
+    let checked: Bool
 
     // Whether the stream has ended, and a page has begun another, whose
     // first packet is yet to be read.
@@ -188,9 +194,10 @@ struct OggReader {
     // The last granule position a page of the stream gave; -1 before.
     var granule: Int
 
-    init(_ bytes: U8[:], chained: Bool = false) {
+    init(_ bytes: U8[:], chained: Bool = false, checked: Bool = true) {
         self.bytes = bytes
         self.chained = chained
+        self.checked = checked
         at = 0
         serial = -1
         ended = false
@@ -294,8 +301,7 @@ struct OggReader {
                 throw .Truncated
             }
 
-            let expected = OggReader.little(bytes, at + 22, 4)
-            if OggReader.crc(bytes, at, length) != expected {
+            if checked && OggReader.crc(bytes, at, length) != OggReader.little(bytes, at + 22, 4) {
                 throw .Corrupt("an Ogg page whose CRC is not its own")
             }
 

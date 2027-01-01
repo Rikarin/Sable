@@ -1,0 +1,94 @@
+module Sable.Audio
+
+/// An MP3 file's audio a block at a time (`Mp3File.reader`): an
+/// `AudioReader`. A seek decodes the few frames before the one it goes to,
+/// for the data and the overlap that one takes from them, so that what is
+/// read is exactly what `decode()` gives there.
+///
+/// ```sable
+/// // Ten seconds from the middle.
+/// fn excerpt(_ file: Mp3File) throws(AudioError) -> AudioBuffer {
+///     var reader = file.reader()
+///     try reader.seek(toFrame: file.totalFrames / 2)
+///     var samples = F32[](repeating: 0, count: 10 * file.sampleRate * file.channels)
+///     let frames = try reader.read(into: &samples[0..<samples.count])
+///     samples.removeLast(samples.count - frames * file.channels)
+///     return AudioBuffer(samples: samples, channels: file.channels, sampleRate: file.sampleRate)
+/// }
+/// ```
+public struct Mp3Reader: AudioReader, BlockReader {
+    let file: Mp3File
+    var decoder: Mp3Decoder
+
+    // The next MPEG frame to decode.
+    var index: Int
+    var held: HeldBlock<F32>
+
+    init(_ file: Mp3File) {
+        self.file = file
+        decoder = Mp3Decoder()
+        index = 0
+        held = HeldBlock()
+    }
+
+    public var sampleRate: Int => file.sampleRate
+    public var channels: Int => file.channels
+    public var position: Int => held.position
+
+    public mutating fn read(into samples: inout F32[:]) throws(AudioError) -> Int {
+        return try readBlocks(room: samples.count) { block, at in
+            for i in 0..<block.count {
+                samples[samples.startIndex + at + i] = block[block.startIndex + i]
+            }
+        }
+    }
+
+    public mutating fn seek(toFrame frame: Int) throws(AudioError) {
+        precondition(frame >= 0, "Mp3Reader.seek: frame \(frame)")
+        let wanted = frame.min(other: file.totalFrames)
+        let target = file.starts.isEmpty ? 0 : wanted / file.samplesPerFrame
+        // Two before it, for the overlap of the last's only granule in
+        // MPEG-2, and before those as many as hold all they can reach back
+        // for.
+        var from = (target - 2).max(other: 0)
+        var bytes = 0
+        while from > 0 && bytes < 511 {
+            from -= 1
+            // The header, a CRC and the side information are not main data.
+            bytes += (file.ends[from] - file.starts[from] - 38).max(other: 1)
+        }
+
+        decoder.reset()
+        var unused: F32[] = []
+        index = from
+        while index < target {
+            unused.removeAll(keepingCapacity: true)
+            // One that is refused is passed over, as what it holds is not
+            // asked for.
+            _ = try? decodeFrame(into: &unused)
+            index += 1
+        }
+
+        restart(at: target * file.samplesPerFrame)
+        try passOver(to: wanted)
+    }
+
+    mutating fn decodeFrame(into samples: inout F32[]) throws(AudioError) -> Int {
+        if index > 0 && file.starts[index] != file.ends[index - 1] {
+            // What was between them may have been a frame.
+            decoder.forgetMainData()
+        }
+
+        return try decoder.decode(file.bytes[file.starts[index]..<file.ends[index]], into: &samples)
+    }
+
+    mutating fn next(into samples: inout F32[]) throws(AudioError) -> Bool {
+        if index == file.starts.count {
+            return false
+        }
+
+        _ = try decodeFrame(into: &samples)
+        index += 1
+        return true
+    }
+}

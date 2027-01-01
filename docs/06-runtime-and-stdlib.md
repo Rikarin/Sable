@@ -1724,7 +1724,8 @@ Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
                     by its CRCs and MD5), OpusDecoder (RFC 6716 and
                     8251), OggOpusFile (RFC 7845), VorbisDecoder and
                     OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
-                    Mp3FrameHeader (MPEG audio Layer III), SampleBuffer
+                    Mp3FrameHeader (MPEG audio Layer III), AudioReader
+                    (each file a block at a time), SampleBuffer
                     AudioBuffer, AudioResampler, AudioMixer, AudioOutput
                     and AudioInput (WASAPI, Audio Queue Services, ALSA)
 Sable.Drawing       2D drawing: Canvas (paths filled and stroked,
@@ -3297,6 +3298,17 @@ bound.
   of FLAC, Opus, Vorbis or MP3 may be gigabytes decoded. `decode(limit:)` of
   each file takes the most frames there may be, and throws
   `AudioError.LimitExceeded` before it has made more.
+- **A block at a time.** `reader()` of each compressed file gives an
+  `AudioReader` (`FlacReader`, `OggOpusReader`, `OggVorbisReader`,
+  `Mp3Reader`): `read(into:)` fills a slice of floats with the next frames,
+  `position` is where it is and `seek(toFrame:)` goes anywhere, in memory of
+  a packet or two whatever the file's length; `FlacReader` reads the integers
+  too. Blocks of any size are what `decode()` gives at once, which is a loop
+  over the reader. A seek decodes what the frame it goes to takes from those
+  before: of MP3 the bit reservoir's and two frames, of Vorbis a packet, and
+  both, as FLAC, are then exact; of Opus half a second, and what is read is
+  within what can be heard. FLAC's is found by halving the file by its
+  blocks' numbers, and its MD5 is checked by `decode()` alone.
 - **Opus.** `OpusDecoder` decodes packets (RFC 6716 with RFC 8251's
   corrections) into floats at 8, 12, 16, 24 or 48 kHz, in one channel or
   two whatever the packets were coded in: every framing code, SILK (in the

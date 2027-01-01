@@ -1,0 +1,155 @@
+module Sable.Audio
+
+/// A compressed file's audio a block at a time, in memory that does not grow
+/// with its length: what `FlacFile`, `OggOpusFile`, `OggVorbisFile` and
+/// `Mp3File` give as their `reader()`. In blocks of any size the samples are
+/// those the file's `decode()` gives at once.
+///
+/// ```sable
+/// // The loudest sample of a file, four thousand frames at a time.
+/// fn peak<R: AudioReader>(_ reader: inout R) throws(AudioError) -> F32 {
+///     var block = F32[](repeating: 0, count: 4000 * reader.channels)
+///     var most: F32 = 0
+///     while true {
+///         let frames = try reader.read(into: &block[0..<block.count])
+///         if frames == 0 {
+///             return most
+///         }
+///
+///         for s in block[0..<frames * reader.channels] {
+///             most = most.max(other: s.abs())
+///         }
+///     }
+/// }
+/// ```
+public protocol AudioReader {
+    /// Frames a second.
+    var sampleRate: Int { get }
+
+    /// How many channels each frame has.
+    var channels: Int { get }
+
+    /// How many frames of the file are before the next one read.
+    var position: Int { get }
+
+    /// The next frames, interleaved as `AudioBuffer`'s, as many as `samples`
+    /// has room for: how many, fewer only at the file's end, and 0 there. The
+    /// slice's count is a multiple of the channels'. Where the file is
+    /// damaged, the frames before the damage are given first, and every read
+    /// after them throws, until a seek.
+    mutating fn read(into samples: inout F32[:]) throws(AudioError) -> Int
+
+    /// Goes to a frame of the file, to read from it on: to the end where
+    /// there are fewer. What is read is what the same frames of `decode()`
+    /// are; of Opus, whose decoder learns from all it has decoded, nearly so
+    /// (`OggOpusReader`).
+    mutating fn seek(toFrame frame: Int) throws(AudioError)
+}
+
+// What has been decoded and not yet read: a packet's or a frame's samples,
+// from `at` on.
+struct HeldBlock<Sample> {
+    var samples: Sample[] = []
+    var at: Int = 0
+
+    // The frame of the file at `at`, and why there are none after the block.
+    var position: Int = 0
+    var failure: AudioError? = none
+}
+
+// A reader's part that is the same for every format: its `next` decodes one
+// packet or frame.
+protocol BlockReader {
+    associatedtype Sample
+
+    var channels: Int { get }
+    var held: HeldBlock<Sample> { get set }
+
+    // Adds the next packet's or frame's samples, which may be none: false at
+    // the file's end.
+    mutating fn next(into samples: inout Sample[]) throws(AudioError) -> Bool
+}
+
+extension BlockReader {
+    // Gives up to `room` samples, piece by piece, each with how many came
+    // before it: how many frames.
+    mutating fn readBlocks(room: Int, _ give: (Sample[:], Int) -> Void) throws(AudioError) -> Int {
+        precondition(room % channels == 0, "read: \(room) samples are not frames of \(channels)")
+        var given = 0
+        while given < room {
+            let there = held.samples.count - held.at
+            if there == 0 {
+                if let failure = held.failure {
+                    if given > 0 {
+                        break
+                    }
+
+                    throw failure
+                }
+
+                if !fill() {
+                    break
+                }
+
+                continue
+            }
+
+            let take = there.min(other: room - given)
+            give(held.samples[held.at..<held.at + take], given)
+            held.at += take
+            given += take
+        }
+
+        held.position += given / channels
+        return given / channels
+    }
+
+    // The next block in the place of the one read, or why there is none:
+    // false at the end.
+    mutating fn fill() -> Bool {
+        var block = held.samples
+        held.samples = []
+        held.at = 0
+        block.removeAll(keepingCapacity: true)
+        var more = true
+        do {
+            more = try next(into: &block)
+        } catch {
+            held.failure = error
+            block.removeAll(keepingCapacity: true)
+        }
+
+        held.samples = block
+        return more
+    }
+
+    // To read from where the file's decoder has been set, at a frame of it.
+    mutating fn restart(at position: Int) {
+        held.samples.removeAll(keepingCapacity: true)
+        held.at = 0
+        held.position = position
+        held.failure = none
+    }
+
+    // Passes over the frames before one, or to the end.
+    mutating fn passOver(to frame: Int) throws(AudioError) {
+        while held.position < frame {
+            let there = held.samples.count - held.at
+            if there == 0 {
+                if let failure = held.failure {
+                    throw failure
+                }
+
+                if !fill() {
+                    return
+                }
+
+                continue
+            }
+
+            let frames = (there / channels).min(other: frame - held.position)
+            held.at += frames * channels
+            held.position += frames
+        }
+    }
+}

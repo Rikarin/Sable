@@ -1083,3 +1083,98 @@ fn aSteadyStreamOfFramesAllocatesNothing() throws(AudioError) {
         }
     }
 }
+
+// ---- A block at a time ----------------------------------------------------------
+
+// What is left of a file, read in blocks of so many frames; `most` at most.
+fn readAll<R: AudioReader>(_ reader: inout R, by frames: Int, most: Int = Int.max) throws(AudioError) -> F32[] {
+    var all: F32[] = []
+    var block = F32[](repeating: 9, count: frames * reader.channels)
+    while all.count < most {
+        let before = reader.position
+        let got = try reader.read(into: &block[0..<block.count])
+        assertEqual(reader.position, before + got)
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: block[0..<got * reader.channels])
+    }
+
+    return all
+}
+
+// A file of frames that take their data from several before them: each has its
+// own data at the end of the one before, 190 bytes of it.
+fn reservoirFile(version: Int, count: Int) -> Mp3File {
+    var frames: U8[][] = []
+    var held: U8[] = []
+    for k in 0..<count {
+        var main = Bits()
+        for g in alike(Granule(lines: line(20 + 7 * k), gain: 205), version: version) {
+            main.append(mainData(g))
+        }
+
+        let granules = alike(Granule(lines: line(20 + 7 * (k - 1)), gain: 205), version: version)
+        let bitrate = version == 1 ? 9 : 8
+        var bytes = frame(version: version, bitrate: bitrate, granules: held.isEmpty ? alike(Granule(), version: version) : granules, reachBack: held.isEmpty ? 0 : 190, own: false)
+        for i in 0..<main.bytes.count {
+            bytes[bytes.count - 190 + i] = main.bytes[i]
+        }
+
+        require(main.bytes.count <= 190 && !main.bytes.isEmpty)
+        held = main.bytes
+        frames.append(bytes)
+    }
+
+    return try! Mp3File(parsing: joined(frames))
+}
+
+@test(arguments: [1, 2])
+fn aFileReadInBlocksIsTheFileDecoded(_ version: Int) throws(AudioError) {
+    let file = reservoirFile(version: version, count: 12)
+    let whole = try file.decode().samples
+    expect(whole[whole.count / 2..<whole.count].contains { $0.abs() > 0.01 })
+    for size in [1, 500, 576, 1152, 5000, 100_000] {
+        var reader = file.reader()
+        expect(reader.sampleRate == file.sampleRate && reader.channels == 1 && reader.position == 0)
+        expect(try readAll(&reader, by: size) == whole)
+        assertEqual(reader.position, file.totalFrames)
+    }
+
+    // Anywhere, and back.
+    var reader = file.reader()
+    let frames = file.totalFrames
+    for at in [frames - 1, 0, 1, 575, 577, 1152, frames / 2 + 3, frames / 3, frames - 1153, 5 * 1152] {
+        try reader.seek(toFrame: at)
+        assertEqual(reader.position, at)
+        expect(try readAll(&reader, by: 700, most: 1400) == whole[at..<(at + 1400).min(other: frames)])
+    }
+
+    for past in [frames, frames + 1, Int.max] {
+        try reader.seek(toFrame: past)
+        assertEqual(reader.position, frames)
+        expect(try readAll(&reader, by: 10).isEmpty)
+    }
+}
+
+// The frames before a damaged one are given, and then why there are no more;
+// a seek past it reads on.
+@test
+fn aReaderGivesWhatIsBeforeTheDamage() throws(AudioError) {
+    let tone = frame(granules: alike(Granule(lines: line(70))))
+    var bad = Granule()
+    bad.table = 4
+    let file = try Mp3File(parsing: joined([tone, tone, frame(granules: alike(bad)), tone, tone, tone, tone]))
+    var reader = file.reader()
+    var block = F32[](repeating: 0, count: 5000)
+    assertEqual(try reader.read(into: &block[0..<block.count]), 2 * 1152)
+    for _ in 0..<2 {
+        expectThrows(AudioError.Corrupt("an MPEG audio granule coded with Huffman table 4, which is not one")) { _ = try reader.read(into: &block[0..<block.count]) }
+    }
+
+    assertEqual(reader.position, 2 * 1152)
+    try reader.seek(toFrame: 6 * 1152)
+    assertEqual(try reader.read(into: &block[0..<block.count]), 1152)
+    expect(block[0..<1152] == (try decodeAll([tone, tone, tone, tone]))[3 * 1152..<4 * 1152])
+}

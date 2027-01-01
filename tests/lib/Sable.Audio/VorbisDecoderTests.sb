@@ -1421,3 +1421,58 @@ fn aFilesChannelsAreInAWavsOrder(_ channels: Int, _ order: Int[]) throws(AudioEr
 
     expect(buffer.samples == want)
 }
+
+// What is left of a file, read in blocks of so many frames; `most` at most.
+fn readAll<R: AudioReader>(_ reader: inout R, by frames: Int, most: Int = Int.max) throws(AudioError) -> F32[] {
+    var all: F32[] = []
+    var block = F32[](repeating: 9, count: frames * reader.channels)
+    while all.count < most {
+        let before = reader.position
+        let got = try reader.read(into: &block[0..<block.count])
+        assertEqual(reader.position, before + got)
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: block[0..<got * reader.channels])
+    }
+
+    return all
+}
+
+@test
+fn aFileReadInBlocksIsTheFileDecoded() throws(AudioError) {
+    // Short and long blocks, a packet that is not audio among them, a first
+    // page whose beginning is cut and a last whose end is; then a second
+    // stream.
+    let setup = shortSetup()
+    let shapes = [(false, true, true), (true, false, true), (true, true, true), (true, true, false), (false, true, true), (false, true, true), (true, false, false), (false, true, true)]
+    var packets = blocks(setup, shapes).map { audioPacket(setup, $0) }.toArray()
+    packets.insert([0x01], at: 3)
+    let frames = try directly(setup, packets).count / 2
+    let first = try directly(setup, U8[][](packets[0..<5])).count / 2
+    var bytes = oggStream(setup, packets, perPage: [5, 4], granules: [first - 20, frames - 20 - 11], serial: 1)
+    bytes.append(contentsOf: oggStream(setup, packets, perPage: [9], granules: [frames], serial: 2))
+    let file = try OggVorbisFile(parsing: bytes)
+    let whole = try file.decode().samples
+    let count = whole.count / 2
+    assertEqual(count, 2 * frames - 31)
+    for size in [1, 33, 1000] {
+        var reader = try file.reader()
+        expect(reader.sampleRate == 44100 && reader.channels == 2)
+        expect(try readAll(&reader, by: size) == whole)
+    }
+
+    var reader = try file.reader()
+    for at in (0..<count).reversed() {
+        try reader.seek(toFrame: at)
+        assertEqual(reader.position, at)
+        expect(try readAll(&reader, by: 50, most: 200) == whole[at * 2..<(at * 2 + 200).min(other: whole.count)])
+    }
+
+    for past in [count, count + 1, Int.max] {
+        try reader.seek(toFrame: past)
+        assertEqual(reader.position, count)
+        expect(try readAll(&reader, by: 10).isEmpty)
+    }
+}

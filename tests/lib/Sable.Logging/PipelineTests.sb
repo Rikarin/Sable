@@ -1318,6 +1318,18 @@ fn whatACloseGivesUpStaysInTheBuffer() async {
     await closing.value
     expect(DurableLogBuffer("b", files: files).pending().count == 2 && log.deliveries[0].failed == 0)
 }
+
+fn saying(_ body: async () -> Void) async -> String[] {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    await body()
+    SelfLog.disable()
+    return said.withLock { $0 }
+}
+
 // Of the files of its directory a buffer takes only those named as it names
 // its own, and numbers its own on from no number that leaves none after it
 // (#5831).
@@ -1339,4 +1351,89 @@ fn aBuffersFilesAreThoseNamedAsItNamesThem() {
     expect(buffer.store([LogEvent(level: .Info, template: "one")]))
     let pending = buffer.pending().map { $0.fileName ?? "" }
     expect(pending.count == 3 && pending[1].hasPrefix("000000000042-") && pending[2] == "9223372036854775807-1b4e28ba.clef", "\(pending)")
+}
+
+// A clock that counts how often it is waited on.
+struct Counted: Clock {
+    let clock: TestClock<Instant>
+    let waits: Atomic<Int>
+
+    fn now() -> Instant => clock.now()
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        waits.add(1)
+        try await clock.sleep(until: deadline)
+    }
+}
+
+// A period of no time is none: what is logged is sent at once, and nothing
+// waits for a tick that comes all the time (#5836).
+@test(arguments: [Duration.zero, .seconds(-1)])
+fn aPeriodOfNoTimeIsNone(_ period: Duration) async {
+    let sink = InMemoryEventSink()
+    let clock = Counted { clock: TestClock(), waits: Atomic(0) }
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, batching: .size(100, every: period)).create()
+    log.info("a")
+    // No flush, and a bounded wait for the sink's task.
+    for _ in 0..<10_000 {
+        if !sink.events.isEmpty {
+            break
+        }
+
+        await Task.settle()
+    }
+
+    expect(sink.messages == ["a"] && clock.waits.load() == 0)
+    await log.close(timeout: none)
+}
+
+// Why an event is dropped is said for each of the two reasons, the first time
+// (#5837).
+@test
+fn whyAnEventIsDroppedIsSaid() async {
+    let sink = Gated()
+    var batching = LogBatching()
+    batching.size = 1
+    batching.queueLimit = 1
+    let log = LoggerConfiguration().writeTo(sink, batching: batching).create()
+    let lines = await saying {
+        log.info("first")
+        _ = await sink.entered.receive()
+        for _ in 0..<3 {
+            log.info("more")
+        }
+
+        sink.gate.send(true)
+        await log.close()
+        log.info("late")
+        log.info("later")
+    }
+
+    expect(lines == ["a sink's queue is full (1): events are dropped", "an event was logged after its pipeline was closed: it is dropped, as is any after it"], "\(lines)")
+    expect(log.deliveries[0].dropped == 4 && log.deliveries[0].emitted == 2)
+}
+
+// Each event logged while the pipeline is closed is given to the sink or
+// counted as dropped, however the two meet (#5837).
+@test
+fn anEventLoggedDuringACloseIsSentOrCounted() async {
+    for _ in 0..<20 {
+        let sink = InMemoryEventSink()
+        let log = LoggerConfiguration().writeTo(sink).create()
+        let begun = Oneshot<Bool>()
+        let logging = Task.detached {
+            for i in 0..<500 {
+                log.info("{N}", i)
+                if i == 50 {
+                    begun.send(true)
+                }
+            }
+        }
+
+        _ = await begun.receive()
+        await log.close(timeout: none)
+        await logging.value
+        let delivery = log.deliveries[0]
+        expect(delivery.emitted + delivery.dropped == 500 && sink.events.count == delivery.emitted, "\(delivery.emitted) and \(delivery.dropped)")
+    }
 }

@@ -39,7 +39,9 @@ public final class LoggerConfiguration {
     var destinations: LogDestinationSpec[] = []
     package var policy: DestructuringPolicy? = none
     var redaction: (any Redactor)? = none
-    var sleep: any LogSleeper = ClockSleeper(MonotonicClock(), { F64.random(in: 0.0..<1.0) })
+
+    // None for that of the pipeline above, or the system's clock.
+    var sleep: (any LogSleeper)? = none
 
     // The directories of the buffers settings gave its sinks, one each.
     package var bufferPaths: FilePath[] = []
@@ -152,7 +154,8 @@ public final class LoggerConfiguration {
     }
 
     /// What the sinks' tasks wait with between batches and tries: a test's
-    /// clock (`TestClock`) in place of the system's. `random` draws how much
+    /// clock (`TestClock`) in place of the system's, for the pipelines below
+    /// that have none of their own too. `random` draws how much
     /// of a wait before another try is waited (`LogBatching.backoff`).
     @discardable
     public fn sleeping<C: Clock>(on clock: C, random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) }) -> LoggerConfiguration {
@@ -183,12 +186,10 @@ public final class LoggerConfiguration {
     }
 
     /// The configuration of a pipeline below this one, for `writeTo(inner:)`:
-    /// of every level, its sinks waiting as this one's do, and knowing the
-    /// directories this one's buffers have.
+    /// of every level, and knowing the directories this one's buffers have.
     package fn inner() -> LoggerConfiguration {
         let made = LoggerConfiguration()
         made.minimumFixed = .Trace
-        made.sleep = sleep
         made.bufferPaths = bufferPaths
         return made
     }
@@ -206,11 +207,12 @@ public final class LoggerConfiguration {
 
     /// The pipeline, whose sinks' tasks start now.
     public fn create() -> LogPipeline {
-        return create(under: none, none)
+        return create(under: none, none, ClockSleeper(MonotonicClock(), { F64.random(in: 0.0..<1.0) }))
     }
 
-    // The pipeline, below one of the policy and the redactor.
-    fn create(under above: DestructuringPolicy?, _ redactorAbove: (any Redactor)?) -> LogPipeline {
+    // The pipeline, below one of the policy, the redactor and the clock.
+    fn create(under above: DestructuringPolicy?, _ redactorAbove: (any Redactor)?, _ sleepAbove: any LogSleeper) -> LogPipeline {
+        let sleep = self.sleep ?? sleepAbove
         let redactor = redaction ?? redactorAbove ?? ErasingRedactor()
         var policy = self.policy ?? above ?? DestructuringPolicy()
         for name in above?.masked ?? [] {
@@ -226,7 +228,7 @@ public final class LoggerConfiguration {
                     made.append(.Delivery(LogDelivery(sink, batching, level, durable, sleep)))
                 }
                 case .Sub(let inner) => {
-                    made.append(.Sub(inner.create(under: policy, redactor).core))
+                    made.append(.Sub(inner.create(under: policy, redactor, sleep).core))
                 }
             }
         }

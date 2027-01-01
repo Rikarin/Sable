@@ -96,7 +96,7 @@ def subset(bidi, character):
                     kept.append(current[name])
                     written[name] = current[name]
             kept.append(line)
-    (out / "BidiTest.txt").write_text("\n".join(kept) + "\n", encoding="utf-8")
+    (out / "BidiTest.txt").write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
     kept = [note] + header(character)
     generated = False
     data = 0
@@ -111,7 +111,7 @@ def subset(bidi, character):
         data += 1
         if not generated or data % 60 == 1:
             kept.append(line)
-    (out / "BidiCharacterTest.txt").write_text("\n".join(kept) + "\n", encoding="utf-8")
+    (out / "BidiCharacterTest.txt").write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {out}/BidiTest.txt and BidiCharacterTest.txt")
 
 

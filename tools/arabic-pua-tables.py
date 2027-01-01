@@ -17,18 +17,17 @@ of the scalar shifted left 16 bits, or'ed with its PUA code, found by
 bisection.
 """
 
+import argparse
 import pathlib
-import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SOURCE = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "tools" / "harfbuzz"
 OUTPUT = ROOT / "lib" / "Sable.Drawing" / "ArabicPuaTables.sb"
 PER_LINE = 8
 
 
-def records(name):
+def records(source, name):
     pairs = {}
-    with open(SOURCE / name, encoding="utf-8") as f:
+    with open(source / name, encoding="utf-8") as f:
         for line in f:
             if line[:1] == "#" or not line.strip():
                 continue
@@ -46,7 +45,10 @@ def table(name, what, values):
     return out
 
 
-def main():
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("directory", nargs="?", type=pathlib.Path, default=ROOT / "tools" / "harfbuzz", help="where ArabicPUASimplified.txt and ArabicPUATraditional.txt are")
+    source = parser.parse_args(arguments).directory
     out = [
         "module Sable.Drawing",
         "",
@@ -56,10 +58,11 @@ def main():
         "// licenses/harfbuzz.txt has HarfBuzz's license.",
         "",
     ]
-    out += table("arabicPuaSimplified", "The Simplified Arabic encoding", records("ArabicPUASimplified.txt"))
+    out += table("arabicPuaSimplified", "The Simplified Arabic encoding", records(source, "ArabicPUASimplified.txt"))
     out.append("")
-    out += table("arabicPuaTraditional", "The Traditional Arabic encoding", records("ArabicPUATraditional.txt"))
+    out += table("arabicPuaTraditional", "The Traditional Arabic encoding", records(source, "ArabicPUATraditional.txt"))
     OUTPUT.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 
 
-main()
+if __name__ == "__main__":
+    main()

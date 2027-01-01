@@ -31,6 +31,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+if (process.argv.length > 2) {
+    console.error("usage: node tools/calendar-tables.mjs\nIt takes no argument, and writes lib/Sable.Globalization/LunarCalendarTables.sb.");
+    process.exit(2);
+}
+
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CHINESE_FIRST = 1600, CHINESE_LAST = 2399;
 const ISLAMIC_FIRST = 1010, ISLAMIC_LAST = 1830;

@@ -17,12 +17,11 @@ packed as a tag is, padded with spaces; a system tag of 0 is HarfBuzz's
 HB_TAG_NONE.
 """
 
+import argparse
 import pathlib
 import re
-import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SOURCE = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "tools" / "harfbuzz"
 OUTPUT = ROOT / "lib" / "Sable.Drawing" / "OpenTypeLanguageTables.sb"
 PER_LINE = 8
 TAG = r"HB_TAG\('(.)','(.)','(.)','(.)'\)"
@@ -36,10 +35,10 @@ def packed(letters):
     return value
 
 
-def records():
+def records(source):
     found = []
     inside = False
-    with open(SOURCE / "hb-ot-tag-table.hh", encoding="utf-8") as f:
+    with open(source / "hb-ot-tag-table.hh", encoding="utf-8") as f:
         for line in f:
             if line.startswith("static const LangTag ot_languages"):
                 inside = True
@@ -67,8 +66,11 @@ def table(name, what, values):
     return out
 
 
-def main():
-    found = records()
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("directory", nargs="?", type=pathlib.Path, default=ROOT / "tools" / "harfbuzz", help="where hb-ot-tag-table.hh is")
+    source = parser.parse_args(arguments).directory
+    found = records(source)
     out = [
         "module Sable.Drawing",
         "",
@@ -84,4 +86,5 @@ def main():
         f.write("\n".join(out) + "\n")
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -146,11 +146,11 @@ def main() -> None:
     jaeger = protos / "jaeger" / "api_v2" / "sampling.proto"
     jaeger.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://raw.githubusercontent.com/jaegertracing/jaeger-idl/{JAEGER_IDL_COMMIT}/proto/api_v2/sampling.proto"
-    jaeger.write_text(jaeger_sampling(fetching.fetched(url, JAEGER_IDL_DIGEST).decode("utf-8")), encoding="utf-8")
-    (protos / "otlp.proto").write_text(ROOT_PROTO, encoding="utf-8")
-    (scratch / "package.sb").write_text(MANIFEST, encoding="utf-8")
+    jaeger.write_text(jaeger_sampling(fetching.fetched(url, JAEGER_IDL_DIGEST).decode("utf-8")), encoding="utf-8", newline="\n")
+    (protos / "otlp.proto").write_text(ROOT_PROTO, encoding="utf-8", newline="\n")
+    (scratch / "package.sb").write_text(MANIFEST, encoding="utf-8", newline="\n")
     (scratch / "src").mkdir(exist_ok=True)
-    (scratch / "src" / "main.sb").write_text(MAIN, encoding="utf-8")
+    (scratch / "src" / "main.sb").write_text(MAIN, encoding="utf-8", newline="\n")
     subprocess.run([str(SABLE), "check"], cwd=scratch, check=True)
 
     generated = scratch / "target" / "generated" / "otlpproto" / "protobuf"

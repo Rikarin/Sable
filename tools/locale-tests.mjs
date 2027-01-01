@@ -15,6 +15,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+if (process.argv.length > 2) {
+    console.error("usage: node tools/locale-tests.mjs\nIt takes no argument, and writes tests/lib/Sable.Globalization/data.");
+    process.exit(2);
+}
+
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const out = path.join(root, "tests/lib/Sable.Globalization/data");
 fs.mkdirSync(out, { recursive: true });

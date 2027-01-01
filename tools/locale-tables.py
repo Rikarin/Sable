@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes Sable.Globalization's tables from CLDR, as ICU carries it.
 
-    python3 -I tools/locale-tables.py [--icu <prefix>] [--all]
+    python3 -I tools/locale-tables.py [--icu <prefix> [--license <file>]] [--all]
     python3 -I tools/locale-tables.py --cldr <directory>
     python3 -I tools/locale-tables.py --names <directory>
     python3 -I tools/locale-tables.py --aliases <directory>
@@ -12,7 +12,10 @@ The data is the Unicode CLDR's, read through the C API of an ICU that is
 already on the machine: an unmodified ICU4C with its data, as Homebrew's and
 Linux distributions' are. macOS's own libicucore is not used, as Apple changes
 its data. <prefix> is where ICU is (default: the newest of Homebrew's
-icu4c); the library's version suffix is worked out. Nothing is fetched and
+icu4c, on Apple silicon or an Intel Mac; /usr for a distribution's packages),
+with its libraries in lib/, lib64/ or lib/<triple>/, whose version suffix is
+worked out. <file> is ICU's LICENSE, where it is not in the prefix (Debian's
+and Ubuntu's packages have none of its form). Nothing is fetched and
 nothing is built, and the compiler never runs this: the tables it writes are
 committed. docs/09-globalization.md says why the data is tables rather than
 the system's, and what is in them.
@@ -151,9 +154,12 @@ collations; time zone names; the calendars' quarters, weeks and relative and
 interval formats.
 """
 
+import argparse
 import ctypes as C
+import functools
 import glob
 import os
+import platform
 import re
 import sys
 import unicodedata
@@ -176,8 +182,6 @@ COLLATIONS = """
     sv da nb de-u-co-phonebk es es-u-co-trad fr-CA pl cs sk sl hr sr hu ro bg ru uk
     el tr lt lv et fi is cy mt ar fa he hi bn mr ta th vi
 """.split()
-
-FULL = "--all" in sys.argv
 
 
 # ---- Writing -----------------------------------------------------------------
@@ -922,59 +926,77 @@ def write_counted(base):
                   "unitRecord", "units", tags, emit(units, unit_runtime))
 
 
-if "--counted" in sys.argv:
-    write_counted(sys.argv[sys.argv.index("--counted") + 1])
-    sys.exit(0)
 
-if "--compact" in sys.argv:
-    write_compact(sys.argv[sys.argv.index("--compact") + 1])
-    sys.exit(0)
+# ---- ICU ---------------------------------------------------------------------
 
-if "--cldr" in sys.argv:
-    write_calendars(sys.argv[sys.argv.index("--cldr") + 1])
-    sys.exit(0)
-
-if "--aliases" in sys.argv:
-    write_aliases(sys.argv[sys.argv.index("--aliases") + 1])
-    sys.exit(0)
-
-if "--names" in sys.argv:
-    write_names(sys.argv[sys.argv.index("--names") + 1])
-    sys.exit(0)
+# Where a machine's ICU is, if --icu does not say: Homebrew's, on Apple
+# silicon and on an Intel Mac.
+HOMEBREW = ("/opt/homebrew/opt", "/usr/local/opt")
 
 
-
-def icu_prefix():
-    if "--icu" in sys.argv:
-        return sys.argv[sys.argv.index("--icu") + 1]
-    found = sorted(glob.glob("/opt/homebrew/opt/icu4c@*"), key=lambda p: int(p.rsplit("@", 1)[1]))
+def icu_prefix(roots=HOMEBREW):
+    """The newest of Homebrew's."""
+    found = sorted((p for root in roots for p in glob.glob(f"{root}/icu4c@*") if p.rsplit("@", 1)[1].isdigit()),
+                   key=lambda p: int(p.rsplit("@", 1)[1]))
     if not found:
-        sys.exit("no ICU found; pass --icu <prefix>")
+        sys.exit(f"no ICU found: {' and '.join(f'{root}/icu4c@<version>' for root in roots)} were looked for; pass --icu <prefix>")
     return found[-1]
 
 
-PREFIX = icu_prefix()
+def icu_libraries(prefix, machine=platform.machine()):
+    """The paths of ICU's three libraries below the prefix, and its version:
+    in lib/ (Homebrew's, and one built by hand), lib64/ (Fedora's) or
+    lib/<triple>/ (Debian's and Ubuntu's, this machine's first)."""
+    directories = [f"{prefix}/lib", f"{prefix}/lib64"]
+    directories += sorted((p for p in glob.glob(f"{prefix}/lib/*") if re.search(r"-linux-gnu\w*$", p)), key=lambda p: (not os.path.basename(p).startswith(machine), p))
+    for directory in directories:
+        named = [sorted(p for e in ("*.dylib", "*.so", "*.so.*") for p in glob.glob(f"{directory}/{name}{e}"))
+                 for name in ("libicudata", "libicuuc", "libicui18n")]
+        version = next((m.group(1) for p in named[1] if (m := re.search(r"libicuuc\.(?:so\.)?(\d+)", p))), None)
+        if version and all(named):
+            # One directory may hold two versions of them.
+            return [next(p for p in paths if f".{version}" in os.path.basename(p)) for paths in named], version
+    sys.exit(f"no ICU in {prefix}: libicudata, libicuuc and libicui18n, their version in their names, were looked for in {', '.join(directories)}")
 
 
-def load(name):
-    paths = sorted(p for e in ("dylib", "so") for p in glob.glob(f"{PREFIX}/lib/{name}*.{e}*"))
-    return C.CDLL(paths[0])
+def icu_license(prefix):
+    """ICU's LICENSE, whose notice goes into what is made from its data."""
+    places = [f"{prefix}/LICENSE", f"{prefix}/share/licenses/libicu*/LICENSE", f"{prefix}/share/icu/*/LICENSE"]
+    found = [p for place in places for p in sorted(glob.glob(place))]
+    if not found:
+        sys.exit(f"ICU's license is not in {prefix}: {', '.join(places)} were looked for; pass --license <file>")
+    return found[0]
 
 
-load("libicudata")
-UC, I18N = load("libicuuc"), load("libicui18n")
-VERSION = next(m.group(1) for p in glob.glob(f"{PREFIX}/lib/libicuuc*")
-               if (m := re.search(r"libicuuc\.(?:so\.)?(\d+)", p)))
+def open_icu(prefix, license):
+    """Loads ICU, which the functions `icu` names are in. Only what is made
+    from ICU needs it."""
+    global UC, I18N, VERSION, LICENSE, CURRENCIES, SYMBOLS_ROOT, NARROW_ROOT, NFD
+    (data, uc, i18n), VERSION = icu_libraries(prefix)
+    LICENSE = license or icu_license(prefix)
+    C.CDLL(data)
+    UC, I18N = C.CDLL(uc), C.CDLL(i18n)
+    CURRENCIES = currencies(1 | 8)  # UCURR_COMMON | UCURR_NON_DEPRECATED
+    SYMBOLS_ROOT = {c: currency_name(c, "root", 0) for c in CURRENCIES}
+    NARROW_ROOT = {c: currency_name(c, "root", 2) for c in CURRENCIES}
+    NFD = unorm2_getNFD(ERR)
+
+
 VP, INT, STR = C.c_void_p, C.c_int32, C.c_char_p
 error = C.c_int(0)
 ERR = C.byref(error)
 
 
-def icu(name, result, *args, lib=None):
-    f = getattr(lib or UC, f"{name}_{VERSION}", None) or getattr(I18N, f"{name}_{VERSION}")
-    f.restype = result
-    f.argtypes = args
-    return f
+def icu(name, result, *args):
+    """ICU's function of the name, found when it is first called."""
+    @functools.cache
+    def found():
+        f = getattr(UC, f"{name}_{VERSION}", None) or getattr(I18N, f"{name}_{VERSION}")
+        f.restype = result
+        f.argtypes = args
+        return f
+
+    return lambda *given: found()(*given)
 
 
 def check(what):
@@ -1242,11 +1264,6 @@ def currency_name(code, locale, style):
     return C.string_at(p, n.value * 2).decode("utf-16-le")
 
 
-CURRENCIES = currencies(1 | 8)  # UCURR_COMMON | UCURR_NON_DEPRECATED
-SYMBOLS_ROOT = {c: currency_name(c, "root", 0) for c in CURRENCIES}
-NARROW_ROOT = {c: currency_name(c, "root", 2) for c in CURRENCIES}
-
-
 def locale_record(tag):
     locale = canonical(tag)
     default = numbering_of(locale)
@@ -1282,7 +1299,7 @@ def locale_record(tag):
 # ---- Writing -----------------------------------------------------------------
 
 def notice():
-    text = open(f"{PREFIX}/LICENSE", encoding="utf-8").read().split("-----")[0]
+    text = open(LICENSE, encoding="utf-8").read().split("-----")[0]
     return "".join(("// " + l).rstrip() + "\n" for l in text.strip().split("\n"))
 
 
@@ -1338,9 +1355,9 @@ def parents(tags):
     return [f"{k.replace('_', '-')}={v.replace('_', '-')}" for k, v in sorted(found.items())]
 
 
-def write_locales():
+def write_locales(full):
     tags = LOCALES
-    if FULL:
+    if full:
         tags = [n.replace("_", "-") for n in available() if n != "en_US_POSIX"]
     out = [header(f"{cldr_version()} (ICU {VERSION})")]
     out.append(f'/// The version of the Unicode CLDR the locales\' data is from.\npublic const cldrVersion = "{cldr_version().split()[1]}"\n\n')
@@ -1384,7 +1401,7 @@ def write_locales():
     out.append(matched([(i, name) for i, (_, name) in enumerate(cases)], "index", "invariantRecord"))
     out.append("\n".join(records))
     path = os.path.join(ROOT, "lib/Sable.Globalization/LocaleTables.sb")
-    open(path, "w", encoding="utf-8").write("".join(out))
+    open(path, "w", encoding="utf-8", newline="\n").write("".join(out))
     print(path, os.path.getsize(path))
 
 
@@ -1407,8 +1424,6 @@ uset_getItem = icu("uset_getItem", INT, VP, INT, VP, VP, VP, INT, VP)
 u_charAge = icu("u_charAge", None, INT, VP)
 unorm2_getNFD = icu("unorm2_getNFDInstance", VP, VP)
 unorm2_normalize = icu("unorm2_normalize", INT, VP, STR, INT, VP, INT, VP)
-NFD = unorm2_getNFD(ERR)
-
 
 def nfd(text):
     b, n = u16(text)
@@ -1487,7 +1502,7 @@ def han_rank(cp):
     return 0x17000 + cp - 0x20000
 
 
-def write_collation():
+def write_collation(full):
     def opened(name):
         c = ucol_open(name.encode(), ERR)
         check(name)
@@ -1517,7 +1532,7 @@ def write_collation():
             contracted[d] = elements(root, s)
     tailored, settings, reorders = {}, {}, {}
     names = COLLATIONS
-    if FULL:
+    if full:
         names = [n for n in available() if "_" not in n] + ["de-u-co-phonebk", "es-u-co-trad", "fr-CA"]
     for tag in names:
         collator = opened(icu_locale(tag))
@@ -1681,10 +1696,35 @@ def write_collation():
             i = j + 1
         out.append(block(var("reorder", tag), ["".join(base32(a, 4) + base32(b, 4) for a, b in found[i:i + 12]) for i in range(0, len(found), 12)]) + "\n")
     path = os.path.join(ROOT, "lib/Sable.Globalization/CollationTables.sb")
-    open(path, "w", encoding="utf-8").write("".join(out).rstrip() + "\n")
+    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
     print(path, os.path.getsize(path), "runs", len(table), "pool", len(pool), "contractions", len(pairs))
 
 
-os.makedirs(os.path.join(ROOT, "lib/Sable.Globalization"), exist_ok=True)
-write_locales()
-write_collation()
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--icu", metavar="<prefix>", help="where ICU is (default: the newest of Homebrew's)")
+    parser.add_argument("--license", metavar="<file>", help="ICU's LICENSE, where the prefix does not hold it")
+    parser.add_argument("--all", action="store_true", help="every locale ICU has")
+    made = parser.add_mutually_exclusive_group()
+    writers = {"cldr": write_calendars, "names": write_names, "aliases": write_aliases, "compact": write_compact, "counted": write_counted}
+    for name, what in (("cldr", "CalendarTables.sb"), ("names", "LocaleNameTables.sb"), ("aliases", "LocaleTag.sb's table"),
+                       ("compact", "CompactTables.sb"), ("counted", "UnitTables.sb")):
+        made.add_argument(f"--{name}", metavar="<directory>", help=f"write {what} alone, from the CLDR's JSON")
+    options = parser.parse_args(arguments)
+    for name, write in writers.items():
+        directory = getattr(options, name)
+        if directory is not None:
+            if options.icu or options.license or options.all:
+                parser.error(f"--{name} reads no ICU: --icu, --license and --all are for what is made from it")
+            if not os.path.isdir(directory):
+                parser.error(f"{directory} is no directory")
+            write(directory)
+            return
+    open_icu(options.icu or icu_prefix(), options.license)
+    os.makedirs(os.path.join(ROOT, "lib/Sable.Globalization"), exist_ok=True)
+    write_locales(options.all)
+    write_collation(options.all)
+
+
+if __name__ == "__main__":
+    main()

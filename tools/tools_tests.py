@@ -34,6 +34,7 @@ time limit.
 """
 
 import ast
+import concurrent.futures
 import contextlib
 import gzip
 import hashlib
@@ -2522,6 +2523,153 @@ class AFileThatIsFetched(unittest.TestCase):
                         and not any(k.arg == "timeout" for k in call.keywords):
                     unlimited.append(f"{path.relative_to(HERE).as_posix()}:{call.lineno}")
         self.assertEqual(unlimited, [])
+
+
+
+class AGeneratorsFile(unittest.TestCase):
+    """The scripts of tools/ that write tables and fixtures."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        return path
+
+    def test_its_lines_end_in_lf_on_every_system(self):
+        found = []
+        for path in sorted(pathlib.Path(HERE).rglob("*.py")):
+            if path.name.endswith("tests.py"):
+                continue
+            for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(call, ast.Call) and "newline" not in {keyword.arg for keyword in call.keywords}:
+                    opens = ast.unparse(call.func) == "open" and any(ast.unparse(a) in ("'w'", "'a'") for a in call.args[1:])
+                    if opens or isinstance(call.func, ast.Attribute) and call.func.attr == "write_text":
+                        found.append(f"{path.relative_to(HERE).as_posix()}:{call.lineno}")
+        self.assertEqual(found, [], "these write text with no newline=\"\\n\"")
+
+    def test_a_check_sees_lines_that_end_in_cr_lf(self):
+        script = load("float-tables.py")
+        committed = pathlib.Path(HERE).parent / "lib/Sable.Core/PowersOfTen.sb"
+        copy = self.root / "lib/Sable.Core/PowersOfTen.sb"
+        copy.parent.mkdir(parents=True)
+        with mock.patch.object(script, "__file__", str(self.root / "tools" / "float-tables.py")):
+            copy.write_bytes(committed.read_bytes())
+            script.main(["--check"])
+            copy.write_bytes(committed.read_bytes().replace(b"\n", b"\r\n"))
+            with self.assertRaisesRegex(SystemExit, "is not what tools/float-tables.py writes"):
+                script.main(["--check"])
+            script.main([])
+            self.assertEqual(copy.read_bytes(), committed.read_bytes())
+
+    def test_the_files_of_the_unicode_blocks_are_those_committed(self):
+        script = load("web-encoding-tables.py")
+        root = pathlib.Path(HERE).parent
+        ranges, test = ((root / name).read_text(encoding="utf-8") for name in ("lib/Sable.Text/UnicodeRange+Blocks.sb", "tests/lib/Sable.Text/UnicodeBlocks.sb"))
+        blocks = re.findall(r"/// U\+(\w+) to U\+(\w+): (.*)\.\n", ranges)
+        text = f"# Blocks-{script.ucd.VERSION}.txt\n\n" + "".join(f"{first}..{last}; {name}\n" for first, last, name in blocks)
+        text += "D800..DB7F; High Surrogates\n10000..1007F; Linear B Syllabary\n"
+        self.assertEqual(script.blocks(self.write("Blocks.txt", text)), (ranges, test))
+
+    def test_a_file_of_another_version_of_unicode_is_named(self):
+        ucd = load("ucd.py")
+        for name, head in (("Scripts.txt", "# Scripts-{}.txt\n# Date: 2024\n"), ("IdnaMappingTable.txt", "# IdnaMappingTable.txt\n# Date: 2024\n# Version: {}\n"),
+                           ("emoji-data.txt", "# emoji-data.txt\n# Used with Emoji Version {} and subsequent minor revisions\n")):
+            path = self.write(name, head.format("16.0" if name.startswith("emoji") else "16.0.0") + "\n0041 ; a # A\n")
+            self.assertEqual(list(ucd.data_lines(path)), [["0041", "a"]])
+            self.write(name, head.format("15.1.0") + "\n0041 ; a\n")
+            with self.assertRaisesRegex(SystemExit, rf"{re.escape(name)} is of Unicode 15\.1\.0, and 16\.0\.0's is wanted"):
+                ucd.read(path)
+        with self.assertRaisesRegex(SystemExit, "IdnaMappingTable.txt does not say which version"):
+            ucd.read(self.write("IdnaMappingTable.txt", "0000..10FFFF ; valid # Version: 16.0.0\n"))
+        self.assertEqual(ucd.read(self.write("UnicodeData.txt", "0041;A\n")), "0041;A\n")
+
+    def test_a_missing_data_file_leaves_the_shaping_tables_whole(self):
+        script = load("shaping-tables.py")
+        output = self.write("ShapingTables.sb", "the tables\n")
+        self.write("IndicShapingInvalidCluster.txt", "").unlink()
+        with mock.patch.object(script, "OUTPUT", output), mock.patch.object(script, "general_categories", lambda directory: [0] * 0x110000), \
+                mock.patch.object(script, "indic_properties", lambda directory: {}), mock.patch.object(script, "use_properties", lambda directory: {}), \
+                mock.patch.object(script, "right_to_left_scripts", lambda directory: ""):
+            with self.assertRaisesRegex(SystemExit, "IndicShapingInvalidCluster.txt: no such file"):
+                script.main([str(self.root)])
+            self.assertEqual(output.read_text(encoding="utf-8"), "the tables\n")
+            self.write("IndicShapingInvalidCluster.txt", "0905 0946 ;\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                script.main([str(self.root)])
+            self.assertTrue(output.read_text(encoding="utf-8").endswith("let vowelConstraints: Int[] = [\n    2, 0x905, 0x946,\n]\n"))
+
+    def icu(self, directory, version, *endings):
+        for name in ("libicudata", "libicuuc", "libicui18n"):
+            for ending in endings:
+                self.write(f"{directory}/{name}{ending.format(version)}", "")
+
+    def test_icu_is_found_as_homebrew_and_distributions_lay_it_out(self):
+        script = load("locale-tables.py")
+        for root, version in (("arm", 77), ("intel", 78), ("intel", 9)):
+            self.write(f"{root}/icu4c@{version}/LICENSE", "")
+        homebrew = tuple((self.root / root).as_posix() for root in ("arm", "intel"))
+        self.assertEqual(pathlib.Path(script.icu_prefix(homebrew)), self.root / "intel/icu4c@78")
+        with self.assertRaisesRegex(SystemExit, "no ICU found: .*nowhere/icu4c@<version> were looked for"):
+            script.icu_prefix(("nowhere",))
+        self.icu("brew/lib", 78, ".{}.dylib", ".{}.1.dylib", ".dylib")
+        self.icu("debian/lib/i386-linux-gnu", 74, ".so.{}")
+        self.icu("debian/lib/x86_64-linux-gnu", 74, ".so.{}", ".so.{}.2", ".so")
+        self.icu("fedora/lib64", 76, ".so.{}", ".so.{}.1")
+        for prefix, directory, version in (("brew", "lib", "78"), ("debian", "lib/x86_64-linux-gnu", "74"), ("fedora", "lib64", "76")):
+            paths, found = script.icu_libraries((self.root / prefix).as_posix(), "x86_64")
+            self.assertEqual(found, version)
+            self.assertEqual([pathlib.Path(path).name.split(".")[0] for path in paths], ["libicudata", "libicuuc", "libicui18n"])
+            self.assertTrue(all(pathlib.Path(path).parent == self.root / prefix / directory and f".{version}" in path for path in paths), paths)
+        with self.assertRaisesRegex(SystemExit, "no ICU in .*arm: .*were looked for in .*arm/lib, .*arm/lib64"):
+            script.icu_libraries((self.root / "arm").as_posix())
+        self.write("fedora/share/licenses/libicu/LICENSE", "")
+        self.assertEqual(pathlib.Path(script.icu_license((self.root / "fedora").as_posix())), self.root / "fedora/share/licenses/libicu/LICENSE")
+        with self.assertRaisesRegex(SystemExit, "pass --license <file>"):
+            script.icu_license((self.root / "debian").as_posix())
+
+
+class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
+    """A misspelled option started the work, or was a file's name."""
+
+    SCRIPTS = ["arabic-pua-tables.py", "brotli-dictionary.py", "float-tables.py", "hyphenation-patterns.py", "idna-tables.py", "language-tag-tables.py",
+               "locale-tables.py", "lsp-bench.py", "shaping-tables.py", "unicode-tables.py", "web-encoding-tables.py", "ziggurat-tables.py"]
+
+    def said(self, script, *arguments):
+        done = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(HERE, script), *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        return done.returncode, done.stdout, done.stderr
+
+    def test_each_says_its_usage(self):
+        # None of them may come to its work: each has a parser, which is asked first.
+        for script in self.SCRIPTS:
+            self.assertIn("argparse.ArgumentParser(", pathlib.Path(HERE, script).read_text(encoding="utf-8"), script)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for script, (status, out, said) in zip(self.SCRIPTS, pool.map(lambda script: self.said(script, "--nonsense"), self.SCRIPTS)):
+                self.assertEqual((status, out), (2, ""), script)
+                self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
+            for script, (status, out, said) in zip(self.SCRIPTS, pool.map(lambda script: self.said(script, "--help"), self.SCRIPTS)):
+                self.assertEqual((status, said), (0, ""), script)
+                self.assertTrue(out.startswith("usage: "), script)
+
+    def test_one_imported_does_nothing(self):
+        for script in self.SCRIPTS:
+            load(script)
+
+    def test_a_plan_of_no_shards_is_bad_usage(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for count in ("0", "-1"):
+                self.assertEqual(library_tests.main(["--plan", count]), 2)
+
+    def test_a_number_that_makes_no_run_is_refused(self):
+        for arguments in (["--files", "0"], ["--sites", "-1"], ["--asks", "none"], ["--pause", "-1"], ["--fils", "60"]):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as ended, mock.patch.object(lsp_bench, "generate", side_effect=AssertionError):
+                lsp_bench.main(arguments)
+            self.assertEqual(ended.exception.code, 2)
 
 
 if __name__ == "__main__":

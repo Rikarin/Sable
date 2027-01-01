@@ -171,7 +171,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="sable-otel-") as out:
             grpc, http = common.free_ports(2)
             config = pathlib.Path(out) / "config.yaml"
-            config.write_text(CONFIG.format(grpc=grpc, http=http, out=pathlib.Path(out).as_posix()), encoding="utf-8")
+            config.write_text(CONFIG.format(grpc=grpc, http=http, out=pathlib.Path(out).as_posix()), encoding="utf-8", newline="\n")
             log_path = pathlib.Path(out) / "collector.log"
             with open(log_path, "wb") as log:
                 with common.serving([collector, f"--config={config}"], [grpc, http], "the collector", stdout=log, stderr=subprocess.STDOUT):

@@ -1576,8 +1576,8 @@ same speed, before and after. A builtin that answers with a flag — parsing,
 a fallible runtime call — is a raw, internal `@builtin` with a public Sable
 function over it (`toInt`, `Char.fromCodePoint`, `Runtime.readLine`), which
 LTO inlines. Writing them in Sable gave real bodies to members the compiler
-used to declare and could not lower: `toI8`…`toUInt`, `abs`/`min`/`max` on
-every width, `Char.code`.
+used to declare and could not lower: `toInt`, `abs`/`min`/`max` on every
+width.
 
 The library's calls into its own runtime are builtins too, not `@extern`:
 `@builtin("ipc_lock")` is `sable_ipc_lock` called as it is

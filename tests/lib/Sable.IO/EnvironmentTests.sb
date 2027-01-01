@@ -66,12 +66,12 @@ fn argumentsAsTextAndAsBytes() {
 }
 
 @test
-fn theProgramsPlaces() {
+fn theProgramsPlaces() throws {
     let here = require(Environment.currentDirectory)
     expect(here.isAbsolute)
-    expect(Environment.changeCurrentDirectory(to: here) && Environment.changeCurrentDirectory(to: "\(here)"))
-    expect(Process.changeDirectory(here) && Process.changeDirectory("\(here)"))
-    expect(!Environment.changeCurrentDirectory(to: FilePath("sable-no-such-directory")))
+    try Environment.changeCurrentDirectory(to: here)
+    try Environment.changeCurrentDirectory(to: "\(here)")
+    expect(Environment.currentDirectory == here)
     let home = require(Environment.homeDirectory)
     expect(home.isAbsolute)
     expect(Directory.exists("\(home)"))
@@ -189,8 +189,7 @@ fn aNameWithEqualsTraps() {
 @test
 fn aNameWithANulNamesNothing() {
     // What is before the NUL is there: it is not what was named.
-    expect(!Environment.changeCurrentDirectory(to: FilePath(".\u{0}no such directory")))
-    expect(!Process.changeDirectory(".\u{0}no such directory"))
+    expectIoError("InvalidInput") { try Environment.changeCurrentDirectory(to: FilePath(".\u{0}no such directory")) }
     var name = ""
     for (each, _) in Environment.variables() {
         name = each
@@ -223,7 +222,7 @@ fn aWorkingDirectoryThatIsGoneIsNone() async throws {
 
     let temp = try Temp.directory()
     let place = try temp.path.absolute()
-    require(Environment.changeCurrentDirectory(to: place))
+    try Environment.changeCurrentDirectory(to: place)
     try Directory.remove(place)
     expect(Environment.currentDirectory == none)
     expect(Process.currentDirectory() == none)
@@ -246,14 +245,14 @@ fn whatAnotherThreadChangesIsReadWhole() async throws {
     let start = require(Environment.currentDirectory)
     let long = try temp.path.canonical().appending("d".repeated(60))
     try Directory.create(long)
-    require(Environment.changeCurrentDirectory(to: long))
+    try Environment.changeCurrentDirectory(to: long)
     let reached = require(Environment.currentDirectory)
     let short = FilePath(Platform.operatingSystem == .Windows ? "C:\\" : "/")
     let done = Atomic(false)
     let changer = Thread.spawn {
         while !done.load() {
-            _ = Environment.changeCurrentDirectory(to: short)
-            _ = Environment.changeCurrentDirectory(to: long)
+            try? Environment.changeCurrentDirectory(to: short)
+            try? Environment.changeCurrentDirectory(to: long)
         }
     }
 
@@ -268,7 +267,7 @@ fn whatAnotherThreadChangesIsReadWhole() async throws {
     done.store(true)
     changer.join()
     expect(others.isEmpty, "\(others)")
-    require(Environment.changeCurrentDirectory(to: start))
+    try Environment.changeCurrentDirectory(to: start)
 
     // A variable too, on Windows, where the system keeps them: longer than
     // what is first given it, now and then.
@@ -327,7 +326,7 @@ fn aLongWorkingDirectoryIsGivenWhole() async throws {
     // Longer than a call takes a path: gone down to a step at a time.
     let temp = try Temp.directory()
     let start = try temp.path.canonical()
-    require(Environment.changeCurrentDirectory(to: start))
+    try Environment.changeCurrentDirectory(to: start)
     let name = "d".repeated(200)
     #if os(macos) || os(ios)
     let steps = 4
@@ -336,12 +335,12 @@ fn aLongWorkingDirectoryIsGivenWhole() async throws {
     #endif
     for _ in 0..<steps {
         try Directory.create(name)
-        require(Environment.changeCurrentDirectory(to: FilePath(name)))
+        try Environment.changeCurrentDirectory(to: FilePath(name))
     }
 
     let here = require(Environment.currentDirectory)
     assertEqual(here.bytes.count, start.bytes.count + steps * 201)
-    require(Environment.changeCurrentDirectory(to: start))
+    try Environment.changeCurrentDirectory(to: start)
     try Directory.remove(name, recursive: true)
 }
 
@@ -546,3 +545,36 @@ fn aNameIsFoundAlikeAsTextAndAsTheSystemsOnWindows() async throws {
 }
 
 #endif
+
+// What went wrong is the system's word (#4824).
+@test
+fn aDirectoryThatCannotBeChangedToSaysWhy() throws {
+    let here = Environment.currentDirectory
+    let temp = try Temp.directory()
+    let missing = temp.path.appending("missing")
+    let error = require(expectThrows(IoError.self) { try Environment.changeCurrentDirectory(to: missing) })
+    expect(error == .NotFound(path: "\(missing)"))
+    let file = temp.path.appending("file")
+    try File.write(file, "")
+    expectIoError("NotADirectory") { try Environment.changeCurrentDirectory(to: file) }
+    expectIoError("NotFound") { try Environment.changeCurrentDirectory(to: "") }
+    expect(Environment.currentDirectory == here)
+}
+
+// A name that is not text, as the system may give one: a byte that is not
+// UTF-8 on POSIX, half of a surrogate pair on Windows (#4829).
+@test
+fn aVariableWhoseNameIsNotTextIsRemoved() {
+    let name = OsString(bytes: Platform.operatingSystem == .Windows ? [0x53, 0xED, 0xA0, 0x80] : [0x53, 0xFF])
+    expect(name.string == none)
+    unsafe {
+        Environment.set(name, OsString("here"))
+    }
+
+    expect(Environment.variable(name) == OsString("here") && Environment.osVariables()[name] == OsString("here"))
+    unsafe {
+        Environment.remove(name)
+    }
+
+    expect(Environment.variable(name) == none && Environment.osVariables()[name] == none)
+}

@@ -1495,10 +1495,6 @@ static char *current_directory(void) {
     return getcwd(path, sizeof path) == NULL ? NULL : copy_text(path);
 }
 
-static bool change_directory(const char *name) {
-    return chdir(name) == 0;
-}
-
 // A module is no process of the system's, and has no id: 1, as the only one.
 static int64_t process_id(void) {
     return 1;

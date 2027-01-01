@@ -1097,6 +1097,19 @@ typedef struct DirectoryReader {
     bool first; // 'entry' is still to be given
 } DirectoryReader;
 
+static bool change_directory(const char *name, FileError *error) {
+    wchar_t *wide = to_wide(name);
+    // (The system calls an empty one a name that can never be.)
+    SetLastError(ERROR_PATH_NOT_FOUND);
+    bool changed = *wide != L'\0' && SetCurrentDirectoryW(wide) != FALSE;
+    if (!changed) {
+        file_failed(error);
+    }
+
+    free(wide);
+    return changed;
+}
+
 static void *directory_open(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);
     DWORD attributes = GetFileAttributesW(wide);

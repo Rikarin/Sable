@@ -2637,13 +2637,6 @@ static char *current_directory(void) {
     return result;
 }
 
-static bool change_directory(const char *name) {
-    wchar_t *wide = to_wide(name);
-    bool changed = SetCurrentDirectoryW(wide) != FALSE;
-    free(wide);
-    return changed;
-}
-
 static int64_t process_id(void) {
     return (int64_t)GetCurrentProcessId();
 }

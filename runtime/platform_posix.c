@@ -4234,10 +4234,6 @@ static char *current_directory(void) {
     }
 }
 
-static bool change_directory(const char *name) {
-    return chdir(name) == 0;
-}
-
 static int64_t process_id(void) {
     return (int64_t)getpid();
 }

@@ -1566,7 +1566,7 @@ static intptr_t pty_terminal(const Pty *pty);
 static bool pty_attach(const char *name, bool controlling);
 
 static char *current_directory(void);
-static bool change_directory(const char *name);
+static bool change_directory(const char *name, FileError *error);
 static int64_t process_id(void);
 // The path the program can be started by again, from its arguments or the system.
 static char *executable_path(int argc, char **argv);

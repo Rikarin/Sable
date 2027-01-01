@@ -933,14 +933,29 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
 
 // ---- Directories, an entry at a time --------------------------------------------
 
+// What errno says of a path that should have been a directory's: another
+// kind than that nothing is there, where something else is.
+static void directory_failed(const char *name, FileError *error) {
+    file_failed(error);
+    struct stat info;
+    if (error->code == ENOTDIR && stat(name, &info) == 0) {
+        error->kind = FILE_ERROR_NOT_DIRECTORY;
+    }
+}
+
+static bool change_directory(const char *name, FileError *error) {
+    if (chdir(name) != 0) {
+        directory_failed(name, error);
+        return false;
+    }
+
+    return true;
+}
+
 static void *directory_open(const char *name, FileError *error) {
     DIR *entries = opendir(name);
     if (entries == NULL) {
-        file_failed(error);
-        struct stat info;
-        if (error->code == ENOTDIR && stat(name, &info) == 0) {
-            error->kind = FILE_ERROR_NOT_DIRECTORY;
-        }
+        directory_failed(name, error);
     }
 
     return entries;

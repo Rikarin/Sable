@@ -8674,6 +8674,7 @@ is lost, and what it had changed is changed.
   job sets once it is done, as for a socket (runtime/io.c; no system has a
   readiness for files; IOCP needs a handle opened overlapped, and io_uring
   is yet to be measured against the pool). On WASI, with no thread to give it to, the job is done at once.
+  All of it is in one queue and begun in the order it was asked for.
   (See docs/04, "Async, as implemented".)
 - Timers on Windows are as fine as the system's tick: a wait of 1 ms takes
   15.8 ms (the median), as in .NET. They are kept so. A high-resolution

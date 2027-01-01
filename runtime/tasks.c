@@ -164,6 +164,12 @@ enum { WAITS_FOR_ACTOR = 1, WAITS_BUSY = 2 };
 // The main actor, as compiled code names it: an actor identity, not an object.
 #define MAIN_ACTOR ((void *)1)
 
+// Work for the blocking pool, in its queue: a task's, or the runtime's own.
+typedef struct BlockingJob {
+    void (*run)(struct BlockingJob *job);
+    struct BlockingJob *next;
+} BlockingJob;
+
 typedef struct SableTask {
     void *(*start)(void *context);   // makes the root frame
     bool (*resume)(void *frame);     // runs it: whether it finished
@@ -205,10 +211,12 @@ typedef struct SableTask {
     bool io_background;              // and what it waits for is a background event
     void *io_source;                 // the socket it waits on, or NULL; under the source's lock
     int64_t io_handle;               // the handle it named it by, which a close since makes stale
-    struct SableTask *next_io;       // among the tasks waiting on one socket the same way
-    void (*blocking_run)(void *context); // PENDING_BLOCKING: the work, and what it is given
-    void *blocking_context;
-    struct SableTask *next_blocking; // in the blocking pool's queue
+    union {                          // it waits for one of the two at most:
+        struct SableTask *next_io;   // among the tasks waiting on one socket the same way
+        void *blocking_context;      // PENDING_BLOCKING: what its work is given,
+    };
+    void (*blocking_run)(void *context); // the work,
+    BlockingJob blocking_job;        // and that in the blocking pool's queue
     int32_t runnable;                // queued and not yet taken: the first to take it runs it
     int32_t inject_band;             // the injection queue it is in, or -1; under inject_lock
     int32_t references;              // what may reach it still: task_release
@@ -2432,17 +2440,13 @@ static void io_cancel(SableTask *task, bool resume) {
 // a file read or write that a task waits for the event of (io.c).
 enum { BLOCKING_MOST = 512 };
 
-typedef struct BlockingJob {
-    void (*run)(struct BlockingJob *job);
-    struct BlockingJob *next;
-} BlockingJob;
-
-static SableTask *blocking_head, *blocking_tail;
-static BlockingJob *jobs_head, *jobs_tail;
+// All are in one queue, and begun in the order they were asked for.
+static BlockingJob *blocking_head, *blocking_tail;
 static int32_t blocking_threads, blocking_idle, blocking_queued, blocking_most;
 
 // The work of a task in the blocking pool, run; the task queued again.
-static void blocking_work(SableTask *task) {
+static void blocking_work(BlockingJob *job) {
+    SableTask *task = (SableTask *)((char *)job - offsetof(SableTask, blocking_job));
     // The work runs as its task: Task.isCanceled asks it.
     SableTask *previous = current_task;
     switch_to(task);
@@ -2458,7 +2462,7 @@ static void blocking_main(void *argument) {
     (void)argument;
     for (;;) {
         mutex_lock(&blocking_lock);
-        while (blocking_head == NULL && jobs_head == NULL) {
+        while (blocking_head == NULL) {
             // What it freed goes back to the slabs, and the slabs it took
             // blocks from to the other threads.
             SableThread *state = this_thread_get();
@@ -2472,26 +2476,14 @@ static void blocking_main(void *argument) {
         }
 
         blocking_queued--;
-        SableTask *task = blocking_head;
-        if (task == NULL) {
-            BlockingJob *job = jobs_head;
-            jobs_head = job->next;
-            if (jobs_head == NULL) {
-                jobs_tail = NULL;
-            }
-
-            mutex_unlock(&blocking_lock);
-            job->run(job);
-            continue;
-        }
-
-        blocking_head = task->next_blocking;
+        BlockingJob *job = blocking_head;
+        blocking_head = job->next;
         if (blocking_head == NULL) {
             blocking_tail = NULL;
         }
 
         mutex_unlock(&blocking_lock);
-        blocking_work(task);
+        job->run(job);
     }
 }
 
@@ -2524,30 +2516,8 @@ static void blocking_grow(bool more) {
     }
 }
 
-static void blocking_submit(SableTask *task) {
-    __atomic_fetch_add(&waits.blocking_running, 1, __ATOMIC_SEQ_CST);
-    if (!PLATFORM_THREADS) {
-        // No thread to give it to: it runs here, and the task goes on after.
-        blocking_work(task);
-        return;
-    }
-
-    mutex_lock(&blocking_lock);
-    task->next_blocking = NULL;
-    if (blocking_tail != NULL) {
-        blocking_tail->next_blocking = task;
-    } else {
-        blocking_head = task;
-    }
-
-    blocking_tail = task;
-    bool more = blocking_queued_one();
-    mutex_unlock(&blocking_lock);
-    blocking_grow(more);
-}
-
-// The runtime's own work run on the blocking pool, after the tasks' queued
-// before it; here, now, where there is no thread to give it to.
+// The work run on the blocking pool, after what was queued before it; here,
+// now, where there is no thread to give it to.
 static void blocking_job(BlockingJob *job) {
     if (!PLATFORM_THREADS) {
         job->run(job);
@@ -2556,16 +2526,22 @@ static void blocking_job(BlockingJob *job) {
 
     mutex_lock(&blocking_lock);
     job->next = NULL;
-    if (jobs_tail != NULL) {
-        jobs_tail->next = job;
+    if (blocking_tail != NULL) {
+        blocking_tail->next = job;
     } else {
-        jobs_head = job;
+        blocking_head = job;
     }
 
-    jobs_tail = job;
+    blocking_tail = job;
     bool more = blocking_queued_one();
     mutex_unlock(&blocking_lock);
     blocking_grow(more);
+}
+
+static void blocking_submit(SableTask *task) {
+    __atomic_fetch_add(&waits.blocking_running, 1, __ATOMIC_SEQ_CST);
+    task->blocking_job.run = blocking_work;
+    blocking_job(&task->blocking_job);
 }
 
 // 'await Task.blocking { … }': the running task suspends, and 'run(context)'

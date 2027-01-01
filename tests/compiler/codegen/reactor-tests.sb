@@ -750,3 +750,37 @@ fn main() {
         _ = try NetworkChange.events()
     }
 }
+//=== a-file-is-read-before-blocking-work-asked-for-after-it
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_BLOCKING_THREADS=1
+// The one thread for calls that block is held as both are asked for. What is
+// asked for last sees by the file's position whether it was read (#1993).
+module Test
+import Sable.Concurrency
+import Sable.IO
+
+@main
+fn main() async throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("file")
+    try File.write(path, "12345678")
+    let file = try AsyncFileHandle(taking: try File.open(path))
+    let held = Oneshot<Bool>()
+    let gate = ManualResetEvent()
+    let holder = Task.spawn {
+        await Task.blocking {
+            held.send(true)
+            gate.wait()
+        }
+    }
+    _ = await held.receive()
+    let read = Task.spawn { (try? await file.read(upTo: 4))?.count ?? -1 }
+    await Task.settle()
+    let after = Task.spawn {
+        await Task.blocking { (try? file.seek(0, from: .Current)) ?? -1 }
+    }
+    await Task.settle()
+    gate.set()
+    await holder.value
+    print("read \(await read.value), then at \(await after.value)")
+    file.close()
+}

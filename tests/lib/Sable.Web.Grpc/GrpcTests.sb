@@ -1874,3 +1874,27 @@ fn theHealthServiceForgetsAndShutsDownAndResumes() async throws {
     expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .Serving)
     expect(health.statuses == ["": .Serving, "x": .Serving, "y": .Serving])
 }
+
+/// Tasks that a method leaves behind may be sending as its call ends: a
+/// response begun before is sent or is an error, and never written once the
+/// stream is completed, which would end the program (#4856).
+@test
+fn whatIsLeftBehindMaySendAsTheCallEnds() async throws {
+    let method = GrpcMethod.serverStreaming("/demo.Given/Run", { (request: Demo.Number, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+        try await responses.send(request)
+        for _ in 0..<4 {
+            _ = Task.detached {
+                while (try? await responses.send(request)) != none { }
+            }
+        }
+
+        await Task.yield()
+    })
+
+    let app = application(method)
+    for _ in 0..<100 {
+        let response = await app.handle(asked())
+        _ = try await response.body.bytes()
+        expect(response.body.trailers["grpc-status"] == "0")
+    }
+}

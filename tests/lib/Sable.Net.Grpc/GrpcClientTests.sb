@@ -1584,3 +1584,35 @@ fn theBodyThatATaskReadsIsClosedByThatTaskAlone() async throws {
     expect(try await body.read(upTo: 1) == [])
     expect(held.reads.load() == 2)
 }
+
+// Nothing may be written to a pipe whose writer completed, which would end the
+// program (#4856): the call says so first.
+@test
+fn aRequestAfterTheLastIsAnError() async throws {
+    let server = Listening([])
+    let call = try await Health.start(try GrpcChannel("http://127.0.0.1:1", over: server), method)
+    await call.complete()
+    let thrown = await expectThrows(GrpcStatus.self) { try await call.send(GrpcHealthCheckRequest(service: "late")) }
+    expect(thrown?.code == .failedPrecondition)
+    await call.complete()
+    call.cancel()
+}
+
+// A call that ends as its requests are being sent, by several tasks.
+@test
+fn aCallMayEndAsItsRequestsAreSent() async throws {
+    for _ in 0..<50 {
+        let call = try await Health.start(try GrpcChannel("http://127.0.0.1:1", over: Holding(fails: false)), method)
+        let senders = (0..<4).map { _ in
+            Task.spawn {
+                while (try? await call.send(GrpcHealthCheckRequest(service: "more"))) != none { }
+            }
+        }
+
+        await Task.yield()
+        call.cancel()
+        for sender in senders {
+            await sender.value
+        }
+    }
+}

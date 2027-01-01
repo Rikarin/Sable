@@ -47,6 +47,9 @@ struct GrpcCallState {
     var stopper: HttpBodyStopper? = none
     var isGivenUp: Bool = false
 
+    /// Whether `complete` has ended the requests: set while `writing` is held.
+    var isSendingOver: Bool = false
+
     /// What sends the request and waits for the response's head: canceled
     /// where the call ends before the head has come, so that the server is
     /// told (over HTTP/2, the stream is reset with CANCEL).
@@ -138,8 +141,13 @@ final class GrpcCallCore {
     let state: Mutex<GrpcCallState> = Mutex(GrpcCallState())
     let head: Oneshot<Bool> = Oneshot()
 
+    /// Held by who writes a request or ends them, as nothing may be written
+    /// once the writer is completed; none where there is no writer.
+    let writing: AsyncMutex?
+
     init(_ writer: PipeWriter?) {
         self.writer = writer
+        writing = writer.map { _ in AsyncMutex() }
     }
 
     fn arrived(_ response: HttpResponse) {
@@ -216,20 +224,24 @@ final class GrpcCallCore {
 
         head.send(true)
         if let writer = self.writer {
+            let writing = self.writing!
             unsafe {
                 _ = Task.detached {
+                    // What waits for room is let go, whether or not anything
+                    // reads the requests still; what comes after it sees that
+                    // the call has ended.
+                    await writer.cancelPendingFlush()
+                    try! await writing.lock()
                     if status.code == .ok {
                         await writer.complete()
-                        return
+                    } else {
+                        // Requests cut short end with an error, never as whole
+                        // ones, so that what sends them resets the stream, and
+                        // the server does not take a part of them for all.
+                        await writer.complete(throwing: .Canceled)
                     }
 
-                    // Requests cut short end with an error, never as whole
-                    // ones, so that what sends them resets the stream, and
-                    // the server does not take a part of them for all.
-                    await writer.complete(throwing: .Canceled)
-                    // What waits for room is let go, whether or not anything
-                    // reads the requests still.
-                    await writer.cancelPendingFlush()
+                    writing.unlock()
                 }
             }
         }
@@ -290,7 +302,6 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     let state: Mutex<GrpcCallState>
     let head: Oneshot<Bool>
     let reading: AsyncMutex = AsyncMutex()
-    let writing: AsyncMutex = AsyncMutex()
 
     init(_ method: String, _ core: GrpcCallCore, _ compressed: Bool, _ maxReceive: Int, _ web: GrpcWebMode?) {
         self.method = method
@@ -744,10 +755,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
     /// The message sent; once the call has ended, its status is thrown
     /// unless it is `ok`. A call whose one request went with its head
-    /// (unary, server-streaming) takes no more: `failedPrecondition`.
-    /// `compressed` says for this message whether it is compressed; none
-    /// takes the call's options. A call begun uncompressed named no
-    /// encoding, so its messages are never compressed.
+    /// (unary, server-streaming) takes no more, nor one after `complete`:
+    /// `failedPrecondition`. `compressed` says for this message whether it is
+    /// compressed; none takes the call's options. A call begun uncompressed
+    /// named no encoding, so its messages are never compressed.
     public fn send(_ message: Request, compressed: Bool? = none) async throws(GrpcStatus) {
         if let ended = state.withLock({ $0.status }) {
             if ended.code == .ok {
@@ -766,15 +777,26 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             frame = grpcWebText(frame)
         }
 
+        let writing = core.writing!
         do {
             try await writing.lock()
         } catch {
             throw GrpcCallState.waitCanceled
         }
 
-        if let failure = failed() {
+        // Ended, or its requests, while it waited: nothing may be written.
+        let (ended, isSendingOver) = state.withLock { ($0.status, $0.isSendingOver) }
+        if ended != none || isSendingOver {
             writing.unlock()
-            throw failure
+            if let status = ended {
+                if status.code == .ok {
+                    return
+                }
+
+                throw status
+            }
+
+            throw GrpcStatus(.failedPrecondition, "the call's requests have been completed")
         }
 
         do {
@@ -823,10 +845,12 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         // Told whether or not the task is canceled, as the server waits for it.
+        let writing = core.writing!
         await withTaskCancellationShield { try! await writing.lock() }
         // A call that has failed ends its requests itself, with an error: an
         // end said here first could be read as that of all of them.
         if failed() == none {
+            state.withLock { $0.isSendingOver = true }
             await writer.complete()
         }
 

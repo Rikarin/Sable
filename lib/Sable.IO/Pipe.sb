@@ -26,6 +26,11 @@ import Sable.Concurrency
 /// An end whose work went wrong completes with the error, and the other end
 /// is thrown it: a message cut short is not taken for a whole one.
 ///
+/// An end is used no more once it has completed: a read after the reader's
+/// `complete()`, or a write, a buffer rented or one committed after the
+/// writer's, ends the program. Completing again does nothing more, and a flush
+/// then only waits for the reader.
+///
 /// `reader` and `writer` are its two ends.
 ///
 /// ```sable
@@ -97,21 +102,31 @@ public final class Pipe {
     // ---- Writing -----------------------------------------------------------
 
     fn copyIn(_ bytes: U8[:]) {
-        state.withLock { $0.copyIn(bytes, segmentSize) }
+        state.withLock { (state: inout PipeState) in
+            state.checkWriting()
+            state.copyIn(bytes, segmentSize)
+        }
     }
 
     fn takeIn(_ segment: U8[]) {
-        state.withLock { $0.takeIn(segment) }
+        state.withLock { (state: inout PipeState) in
+            state.checkWriting()
+            state.takeIn(segment)
+        }
     }
 
     fn flushWritten() async -> FlushResult {
-        return await flushed([])
+        return await flushed([], isWrite: false)
     }
 
     // The bytes copied in and flushed, with whatever was before them: under
     // the lock once, unless the flush must wait.
-    fn flushed(_ bytes: U8[:]) async -> FlushResult {
+    fn flushed(_ bytes: U8[:], isWrite: Bool = true) async -> FlushResult {
         let (wakes, ended) = state.withLock { (state: inout PipeState) in
+            if isWrite {
+                state.checkWriting()
+            }
+
             let onto = state.copyOn(bytes)
             state.copyIn(bytes[onto..<bytes.count], segmentSize)
             let published = state.publish()
@@ -165,7 +180,10 @@ public final class Pipe {
 
     fn rentBuffer(_ minimumCapacity: Int) -> U8[] {
         let least = minimumCapacity < segmentSize ? segmentSize : minimumCapacity
-        return state.withLock { $0.rent(least) }
+        return state.withLock { (state: inout PipeState) in
+            state.checkWriting()
+            return state.rent(least)
+        }
     }
 
     // ---- Reading -----------------------------------------------------------
@@ -310,6 +328,12 @@ struct PipeState {
         let canceled = flushCanceled
         flushCanceled = false
         return FlushResult { isCompleted: readerCompleted, isCanceled: canceled, error: readerError }
+    }
+
+    // That the writer may write still: what comes after its last is a mistake,
+    // which its reader would not hear of.
+    fn checkWriting() {
+        precondition(!writerCompleted, "a pipe written after its writer completed")
     }
 
     // As many of the bytes as the last segment flushed has room for, if the

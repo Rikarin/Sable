@@ -4378,8 +4378,8 @@ nothing (reported as `stoppedEarly`, not thrown), and reports the true
 residual; asked to, it records the residual of each iteration. Wrong shapes
 and negative budgets are a caller's bug and trap.
 
-On one thread — at `degree` 1, or with fewer rows than
-`SparseMatrix.parallelThreshold` — a solve that records nothing allocates
+On one thread — at `degree` 1, or where the matrix's entries and rows together
+are fewer than `SparseMatrix.parallelThreshold` — a solve that records nothing allocates
 nothing an iteration, and a V-cycle allocates nothing. On several, what each
 loop that is shared out needs is allocated: an object for each run of rows
 handed out (at a `grain` of 0 at most four a thread and four more) and about

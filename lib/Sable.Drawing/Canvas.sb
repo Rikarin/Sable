@@ -47,6 +47,10 @@ public struct Canvas {
     /// A row's coverage, kept from one fill to the next.
     var rowCoverage: U8[] = []
 
+    /// A row's colors, for a blend mode that is not source-over, kept from one
+    /// fill to the next.
+    var rowColors: Rgba8[] = []
+
     /// The stroker, its buffers kept from one stroke to the next.
     var outliner: Outliner = Outliner()
 
@@ -242,7 +246,29 @@ public struct Canvas {
             }
         }
 
-        paintRow(&surface.pixels, rowCoverage, (deviceY - top) * surface.stride + window.x - left, window.width, F32(window.x) + 0.5, F32(deviceY) + 0.5, shader, blendMode)
+        let start = (deviceY - top) * surface.stride + window.x - left
+        if blendMode == .SourceOver {
+            paintRow(&surface.pixels, rowCoverage, start, window.width, F32(window.x) + 0.5, F32(deviceY) + 0.5, shader)
+            return
+        }
+
+        growColors(window.width)
+        if shader.kind != 0 || y == 0 {
+            var x = F32(window.x) + 0.5
+            for i in 0..<window.width {
+                rowColors[i] = shader.shade(x, F32(deviceY) + 0.5)
+                x += 1
+            }
+        }
+
+        compositeRow(&surface.pixels, start, &rowColors, &rowCoverage, window.width, blendMode)
+    }
+
+    /// Has `rowColors` hold so many.
+    mutating fn growColors(_ width: Int) {
+        if rowColors.count < width {
+            rowColors.append(contentsOf: Rgba8[](repeating: Rgba8(r: 0, g: 0, b: 0, a: 0), count: width - rowColors.count))
+        }
     }
 
     /// Composites the color, premultiplied, through each row's coverage.
@@ -395,7 +421,7 @@ public struct Canvas {
         clipMask = none
         // Where the source is transparent, the mode's factor of what is
         // there is not 1.
-        if factors(blend, 0, 1).1 != 1 {
+        if factors(blend, 0, 255).1 != 255 {
             makeRoom(layerBounds)
         }
     }
@@ -484,6 +510,13 @@ public struct Canvas {
         layerWork += inked.width * inked.height
         let alpha = Int(clamp(layer.opacity) * 255 + 0.5)
         let separate = layer.blend != .SourceOver
+        if separate {
+            growColors(inked.width)
+            if rowCoverage.count < inked.width {
+                rowCoverage.append(contentsOf: U8[](repeating: 0, count: inked.width - rowCoverage.count))
+            }
+        }
+
         // The clip is the one the layer began with, which has all of the
         // layer's pixels in its bounds.
         let bounds = drawable
@@ -498,16 +531,18 @@ public struct Canvas {
                 var c = 255
                 if let mask = clipMask {
                     c = Int(mask.values[row + x])
-                    if c == 0 {
-                        continue
-                    }
                 }
 
                 if let mask = layer.mask {
                     c = div255(c * Int(mask.values[maskRow + x]))
-                    if c == 0 {
-                        continue
-                    }
+                }
+
+                if separate {
+                    rowCoverage[x] = U8(c)
+                }
+
+                if c == 0 {
+                    continue
                 }
 
                 var src = layer.under.pixels[above + x]
@@ -516,10 +551,14 @@ public struct Canvas {
                 }
 
                 if separate {
-                    surface.pixels[i] = composite(src, surface.pixels[i], c, layer.blend)
+                    rowColors[x] = src
                 } else if src.a != 0 {
                     surface.pixels[i] = sourceOver(src, surface.pixels[i], c)
                 }
+            }
+
+            if separate {
+                compositeRow(&surface.pixels, below, &rowColors, &rowCoverage, inked.width, layer.blend)
             }
         }
     }
@@ -689,29 +728,15 @@ fn blend(_ cells: inout F32[], _ pixels: inout Rgba8[], _ stride: Int, _ window:
 }
 
 /// Composites the paint, found at each pixel's center, through the row's
-/// coverage onto `width` pixels from `rowStart`, by the mode.
-fn paintRow(_ pixels: inout Rgba8[], _ coverage: U8[], _ rowStart: Int, _ width: Int, _ x0: F32, _ y: F32, _ shader: Shader, _ mode: BlendMode) {
-    if mode == .SourceOver {
-        // A loop for each kind of shader, the kind a constant in it.
-        match shader.kind {
-            case 0 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 0)
-            case 1 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 1)
-            case 2 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 2)
-            case 3 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 3)
-            case _ => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 4)
-        }
-
-        return
-    }
-
-    var fx = x0
-    for x in 0..<width {
-        let c = Int(coverage[x])
-        if c != 0 {
-            pixels[rowStart + x] = composite(shader.shade(fx, y), pixels[rowStart + x], c, mode)
-        }
-
-        fx += 1
+/// coverage onto `width` pixels from `rowStart`, source-over.
+fn paintRow(_ pixels: inout Rgba8[], _ coverage: U8[], _ rowStart: Int, _ width: Int, _ x0: F32, _ y: F32, _ shader: Shader) {
+    // A loop for each kind of shader, the kind a constant in it.
+    match shader.kind {
+        case 0 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 0)
+        case 1 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 1)
+        case 2 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 2)
+        case 3 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 3)
+        case _ => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 4)
     }
 }
 

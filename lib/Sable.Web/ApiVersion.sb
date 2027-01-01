@@ -1,11 +1,13 @@
 module Sable.Web
 
+import Sable.Net.Http
 import Sable.Text
 
 // API versions (Asp.Versioning's): a controller says the versions it
 // answers (`@controller("orders", versions: ["1.0", "2.0"])`), an action
-// may say its own (`@apiVersion("2.0")`), and the request says which it
-// asks for, by its query, a header or its route. Actions of one route and
+// may say its own (`@apiVersion("2.0")`), either may say which are going
+// away (`deprecated: ["1.0"]`), and the request says which it asks for, by
+// its query, a header, its route or a media type. Actions of one route and
 // methods are one endpoint, which answers by the version asked for.
 
 /// A version of an API: a major and a minor number, written "1.0"; "1"
@@ -73,13 +75,39 @@ public union ApiVersionReader: Sendable {
     /// asked for by the others'.
     Route(String)
 
-    /// The text it says, if it says one.
-    fn read(_ context: RequestContext) -> String? {
+    /// The parameter of the name of a media type, in `Accept` or in
+    /// `Content-Type`: `application/json;v=2.0`. Of those `Accept` has with
+    /// one, the media type of the greatest weight says it. The parameter is
+    /// no part of what the value is written as.
+    MediaType(String)
+
+    /// The texts it says: two where it reads two fields.
+    fn read(_ context: RequestContext) -> (String?, String?) {
         return match self {
-            case .Query(let name)  => context.query(name)
-            case .Header(let name) => context.header(name)
-            case .Route(let name)  => context.route(name)
+            case .Query(let name)     => (context.query(name), none)
+            case .Header(let name)    => (context.header(name), none)
+            case .Route(let name)     => (context.route(name), none)
+            case .MediaType(let name) => ApiVersionReader.read(name, context)
         }
+    }
+
+    /// What `Accept` and `Content-Type` have as the parameter.
+    static fn read(_ name: String, _ context: RequestContext) -> (String?, String?) {
+        var accepted: String? = none
+        var greatest: F64 = 0
+        for range in context.request.headers.accept {
+            if let text = range.parameter(name), range.quality > greatest {
+                greatest = range.quality
+                accepted = text
+            }
+        }
+
+        if accepted != none {
+            context.versionParameter = name
+        }
+
+        let sent = context.header("Content-Type").flatMap { try? Sable.Net.Http.MediaType.parse($0) }
+        return (accepted, sent?.parameter(name))
     }
 }
 
@@ -91,8 +119,9 @@ public union ApiVersionReader: Sendable {
 /// versioning.defaultVersion = ApiVersion(1)
 /// ```
 public struct ApiVersioning: Sendable {
-    /// Where the version is read, the first that says one: the query's
-    /// `api-version` unless said otherwise.
+    /// Where the version is read: the query's `api-version` unless said
+    /// otherwise. A request may say it in several of them, and is answered
+    /// 400 if they are not the same.
     public var readers: ApiVersionReader[] = [.Query("api-version")]
 
     /// The version of a request that asks for none; with none, such a
@@ -100,7 +129,8 @@ public struct ApiVersioning: Sendable {
     public var defaultVersion: ApiVersion? = none
 
     /// Whether responses of versioned actions say the versions there are,
-    /// in `api-supported-versions`.
+    /// in `api-supported-versions`, and those that are going away in
+    /// `api-deprecated-versions`.
     public var reportsVersions: Bool = true
 
     public init() { }

@@ -12,7 +12,7 @@ import Sable.Text
 // looked up as the program runs: what binds each parameter is chosen here.
 //
 // The controller's attribute says its route (default "[controller]") and,
-// for all its actions, `versions:`, `authorize:`, `filters:`, `produces:`
+// for all its actions, `versions:`, `deprecated:`, `authorize:`, `filters:`, `produces:`
 // and `consumes:`; an action's own attributes say the same of it alone
 // ('@apiVersion', '@authorize', '@allowAnonymous', '@filter', '@produces',
 // '@consumes'). A parameter's attribute says where it is bound from
@@ -107,8 +107,8 @@ fn controller(_ declaration: Declaration, _ output: inout Output) -> String? {
             }
 
             base = text
-        } else if argument.label != "versions" && argument.label != "authorize" && argument.label != "filters" && argument.label != "produces" && argument.label != "consumes" {
-            output.error("'@controller' takes a route, 'versions:', 'authorize:', 'filters:', 'produces:' and 'consumes:', not '\(argument.label):'", at: declaration.location)
+        } else if argument.label != "versions" && argument.label != "deprecated" && argument.label != "authorize" && argument.label != "filters" && argument.label != "produces" && argument.label != "consumes" {
+            output.error("'@controller' takes a route, 'versions:', 'deprecated:', 'authorize:', 'filters:', 'produces:' and 'consumes:', not '\(argument.label):'", at: declaration.location)
             return none
         }
     }
@@ -488,6 +488,7 @@ fn version(_ text: String) -> String? {
 // What is said of a controller's actions, or of one.
 struct Settings {
     var versions: String[] = []
+    var deprecated: String[] = []
     var policies: String[] = []
     var allowsAnonymous = false
     var filters: String[] = []
@@ -518,6 +519,12 @@ struct Settings {
                 }
 
                 settings.versions = versions
+            } else if argument.label == "deprecated" {
+                guard let versions = Settings.versions(texts, location, &output) else {
+                    return none
+                }
+
+                settings.deprecated = versions
             } else if argument.label == "authorize" {
                 settings.policies = texts
             } else if argument.label == "produces" {
@@ -565,7 +572,8 @@ struct Settings {
             }
 
             for argument in attribute.arguments {
-                if !argument.label.isEmpty {
+                let isDeprecated = attribute.name == "apiVersion" && argument.label == "deprecated"
+                if !argument.label.isEmpty && !isDeprecated {
                     output.error("'@\(attribute.name)' takes no '\(argument.label):'", at: method.location)
                     return none
                 }
@@ -575,7 +583,7 @@ struct Settings {
                     continue
                 }
 
-                guard let texts = strings(argument, "'@\(attribute.name)'", method.location, &output) else {
+                guard let texts = strings(argument, "'@\(attribute.name)'" + (isDeprecated ? " 'deprecated:'" : ""), method.location, &output) else {
                     return none
                 }
 
@@ -584,7 +592,11 @@ struct Settings {
                         return none
                     }
 
-                    settings.versions.append(contentsOf: versions)
+                    if isDeprecated {
+                        settings.deprecated.append(contentsOf: versions)
+                    } else {
+                        settings.versions.append(contentsOf: versions)
+                    }
                 } else if attribute.name == "authorize" {
                     settings.policies.append(contentsOf: texts)
                 } else if attribute.name == "produces" {
@@ -618,9 +630,17 @@ struct Settings {
 
     // The action's settings, its own over its controller's.
     fn write(over common: Settings, _ action: String, _ body: TextBuilder) {
-        let versions = self.versions.isEmpty ? common.versions : self.versions
+        // Those going away are answered as the others are, and what the
+        // controller says of one holds for each action of it.
+        let own = Settings.joined(self.versions, self.deprecated)
+        let versions = own.isEmpty ? Settings.joined(common.versions, common.deprecated) : own
         if !versions.isEmpty {
             body.appendLine("        \(action).versions = [\(versions.joined(separator: ", "))]")
+        }
+
+        let deprecated = Settings.joined(self.deprecated, common.deprecated.filter({ versions.contains($0) }))
+        if !deprecated.isEmpty {
+            body.appendLine("        \(action).deprecatedVersions = [\(deprecated.joined(separator: ", "))]")
         }
 
         var policies = common.policies
@@ -651,6 +671,18 @@ struct Settings {
         if !consumes.isEmpty {
             body.appendLine("        \(action).consumes = [\(Settings.quotedList(consumes))]")
         }
+    }
+
+    // The texts of both, each once.
+    static fn joined(_ texts: String[], _ more: String[]) -> String[] {
+        var all = texts
+        for text in more {
+            if !all.contains(text) {
+                all.append(text)
+            }
+        }
+
+        return all
     }
 
     static fn quotedList(_ texts: String[]) -> String {

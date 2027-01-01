@@ -646,7 +646,7 @@ fn everyControllersActionsAreRoutesOfOneRouter() throws {
     let app = application()
     let endpoints = try app.mapControllers()
     _ = try app.routes()
-    expect(endpoints.count == 28)
+    expect(endpoints.count == 30)
     expect(app.url(name: "order", ["id": "5"]) == "/api/orders/5")
 }
 
@@ -927,4 +927,101 @@ fn theBestOfMediaTypesIsNoneOfWhatIsNotOne() {
     expect(Negotiation.best(HttpHeaders(), of: ["nonsense", "text/plain"]) == 1)
     expect(Negotiation.best(HttpHeaders(), of: []) == none)
     expect(Negotiation.best(HttpHeaders([HttpField("Accept", "nonsense")]), of: ["text/plain"]) == none)
+}
+
+@controller("leaving", versions: ["1.0", "3.0"], deprecated: ["1.0", "0.9"])
+struct LeavingController {
+    @get
+    fn old(action: ActionContext) -> String {
+        return "old \(action.version!)"
+    }
+
+    @get
+    @apiVersion("2.0", deprecated: "1.5")
+    fn new(action: ActionContext) -> String {
+        return "new \(action.version!)"
+    }
+
+    @post
+    @apiVersion("1.0")
+    fn posted() -> String {
+        return "posted"
+    }
+}
+
+/// The application of the actions, their versions read so.
+fn versionedApp(_ actions: ControllerAction[], _ readers: ApiVersionReader[], _ change: (inout ControllerOptions) -> Void = { _ in }) throws -> WebApplication {
+    let app = WebApplication()
+    var given = ControllerOptions()
+    given.versioning.readers = readers
+    change(&given)
+    try app.mapActions(actions, given)
+    return app
+}
+
+@test
+fn versionsThatAreGoingAwayAreAnsweredAndSaidToBeSo() async throws {
+    let app = try versionedApp(LeavingController.actions(), [.Query("v")])
+    for (version, expected) in [("0.9", "old 0.9"), ("1.0", "old 1.0"), ("3.0", "old 3.0"), ("1.5", "new 1.5"), ("2.0", "new 2.0")] {
+        let response = await app.handle(HttpServerRequest(.get, "/leaving?v=" + version))
+        expect(try await response.body.text() == expected, version)
+        expect(response.headers["api-supported-versions"] == "2.0, 3.0" && response.headers["api-deprecated-versions"] == "0.9, 1.0, 1.5")
+    }
+
+    // What the controller says of a version is so of an action that says it
+    // answers it; of this one there is no other.
+    let posted = await app.handle(HttpServerRequest(.post, "/leaving?v=1.0"))
+    expect(posted.status == .ok && posted.headers["api-supported-versions"] == none && posted.headers["api-deprecated-versions"] == "1.0")
+    let quiet = try versionedApp(LeavingController.actions(), [.Query("v")]) { $0.versioning.reportsVersions = false }
+    expect((await quiet.handle(HttpServerRequest(.get, "/leaving?v=1.0"))).headers["api-deprecated-versions"] == none)
+}
+
+@test
+fn aVersionGoingAwayIsAnsweredByAnActionMadeByHandToo() async throws {
+    var action = versioned([.get], "{a}", "one", [ApiVersion(2)])
+    action.deprecatedVersions = [ApiVersion(1), ApiVersion(2)]
+    let app = try versionedApp([action], [.Query("v")])
+    let response = await app.handle(HttpServerRequest(.get, "/m/x?v=1"))
+    expect(response.status == .ok && response.headers["api-deprecated-versions"] == "1.0, 2.0" && response.headers["api-supported-versions"] == none)
+}
+
+@test(arguments: [
+    (["Accept": "application/json;v=2.0"], "two"), (["Accept": "application/json; V=1"], "one"), (["Content-Type": "application/json;v=2.0"], "two"),
+    (["Accept": "application/json;v=1.0;q=0.1, */*;v=2.0;q=0.4"], "two"), (["Accept": "application/json;v=2", "Content-Type": "text/plain; v=2.0"], "two"),
+    (["Accept": "application/json"], "required"), ([:], "required"), (["Accept": "application/json;v=x"], "not valid"), (["Accept": "application/json;v=7"], "not supported"),
+    (["Accept": "application/json;v=2.0", "Content-Type": "application/json;v=1.0"], "the API versions '2.0' and '1.0'"),
+])
+fn aVersionIsReadFromAMediaType(_ fields: [String: String], _ expected: String) async throws {
+    let app = try versionedApp([versioned([.get], "{a}", "one", [ApiVersion(1)]), versioned([.get], "{a}", "two", [ApiVersion(2)])], [.MediaType("v")])
+    var headers = HttpHeaders()
+    for (name, value) in fields {
+        headers.add(name, value)
+    }
+
+    let response = await app.handle(HttpServerRequest(.get, "/m/x", headers: headers))
+    let text = try await response.body.text()
+    expect(text.contains(expected) && response.status == (expected == "one" || expected == "two" ? .ok : .badRequest), text)
+}
+
+@test(arguments: [
+    ("/r/1/x?v=1", "1.0", HttpStatus.ok), ("/r/1/x?v=1", "2.0", .badRequest), ("/r/1/x?v=2", "1.0", .badRequest), ("/r/2/x?v=1", "1.0", .badRequest),
+    ("/r/2/x", "2", .ok), ("/r/2/x?v=2", "", .ok), ("/r/2/x?v=two", "2", .badRequest),
+])
+fn aRequestThatAsksForTwoVersionsIsRefused(_ target: String, _ header: String, _ expected: HttpStatus) async throws {
+    for other in ["{version}/{a}", "{number}/{b}"] {
+        var actions = [versioned([.get], "{version}/{a}", "one", [ApiVersion(1)]), versioned([.get], other, "two", [ApiVersion(2)])]
+        for i in 0..<actions.count {
+            actions[i].base = "r"
+        }
+
+        for readers in [[ApiVersionReader.Query("v"), .Header("X-V"), .Route("version")], [ApiVersionReader.Route("version"), .Query("v"), .Header("X-V")]] {
+            let app = try versionedApp(actions, readers)
+            let headers = header.isEmpty ? HttpHeaders() : HttpHeaders([HttpField("X-V", header)])
+            let response = await app.handle(HttpServerRequest(.get, target, headers: headers))
+            expect(response.status == expected)
+            if expected == .badRequest && !target.hasSuffix("two") {
+                expect((try await response.body.text()).contains("asks for the API versions"))
+            }
+        }
+    }
 }

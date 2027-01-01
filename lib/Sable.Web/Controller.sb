@@ -98,6 +98,11 @@ public struct ControllerAction: Sendable {
     /// The versions it answers; none, any.
     public var versions: ApiVersion[] = []
 
+    /// Those of them that are going away, answered as the others and said in
+    /// `api-deprecated-versions`: one that `versions` does not have is
+    /// answered too.
+    public var deprecatedVersions: ApiVersion[] = []
+
     /// The policies a request must meet, by their names in
     /// `AuthorizationOptions`: what `Endpoint.requireAuthorization` says of an
     /// endpoint, said of this action, and `AuthorizationMiddleware` holds its
@@ -442,6 +447,12 @@ extension RouteBuilder {
                 convention.apply(&action)
             }
 
+            for version in action.deprecatedVersions {
+                if !action.versions.contains(version) {
+                    action.versions.append(version)
+                }
+            }
+
             action.consumes = action.consumes.map { $0.asciiLowercased() }
             if let media = action.consumes.first, !action.consumes.contains(where: { action.reads.isRead($0) }) {
                 throw .UnreadBody(action.pattern, media, action.reads)
@@ -652,27 +663,45 @@ struct ControllerDispatch {
     /// what it asks for.
     static fn choose(_ context: RequestContext, _ all: MappedAction[], _ versioning: ApiVersioning) -> ActionChoice {
         let group = ControllerDispatch.answering(context, all)
-        var asked = versioning.defaultVersion
+        var asked: ApiVersion? = none
+        var ofRoute: ActionChoice? = none
         for reader in versioning.readers {
             if case .Route(let name) = reader, all.contains(where: { $0.segments != none }) {
                 if let choice = ControllerDispatch.choose(context, group, among: all, byRoute: name) {
-                    return choice
+                    guard case .Chosen(_, let version) = choice else {
+                        return choice
+                    }
+
+                    if let other = asked, other != version {
+                        return ControllerDispatch.twice(other, version)
+                    }
+
+                    asked = version
+                    ofRoute = choice
                 }
 
                 continue
             }
 
-            if let text = reader.read(context) {
-                guard let parsed = try? ApiVersion.parse(text) else {
-                    return .Refused(detail: "the API version '\(text)' is not valid")
+            let (one, another) = reader.read(context)
+            if let text = one {
+                if let refused = ControllerDispatch.note(text, &asked) {
+                    return refused
                 }
+            }
 
-                asked = parsed
-                break
+            if let text = another {
+                if let refused = ControllerDispatch.note(text, &asked) {
+                    return refused
+                }
             }
         }
 
-        guard let wanted = asked else {
+        if let choice = ofRoute {
+            return choice
+        }
+
+        guard let wanted = asked ?? versioning.defaultVersion else {
             return .Refused(detail: "an API version is required: one of \(ControllerDispatch.list(ControllerDispatch.supported(group)))")
         }
 
@@ -681,6 +710,26 @@ struct ControllerDispatch {
         }
 
         return .Chosen(action: found, version: wanted)
+    }
+
+    /// The version of the text noted as the one asked for; the refusal of one
+    /// that is not valid, or is another than one the request says elsewhere.
+    static fn note(_ text: String, _ asked: inout ApiVersion?) -> ActionChoice? {
+        guard let version = try? ApiVersion.parse(text) else {
+            return .Refused(detail: "the API version '\(text)' is not valid")
+        }
+
+        if let other = asked, other != version {
+            return ControllerDispatch.twice(other, version)
+        }
+
+        asked = version
+        return none
+    }
+
+    /// The refusal of a request that asks for two versions.
+    static fn twice(_ one: ApiVersion, _ another: ApiVersion) -> ActionChoice {
+        return .Refused(detail: "the request asks for the API versions '\(one)' and '\(another)': it is to ask for one")
     }
 
     /// The action of the group whose version the route says, each asked by
@@ -739,6 +788,28 @@ struct ControllerDispatch {
         return all
     }
 
+    /// The versions the actions answer said in the response's fields, those
+    /// that are going away in one of their own.
+    static fn report(_ group: MappedAction[], in context: RequestContext) {
+        var texts: String[] = []
+        var deprecated: String[] = []
+        for each in ControllerDispatch.supported(group) {
+            if group.contains(where: { $0.action.deprecatedVersions.contains(each) }) {
+                deprecated.append("\(each)")
+            } else {
+                texts.append("\(each)")
+            }
+        }
+
+        if !texts.isEmpty {
+            context.responseHeaders.add("api-supported-versions", texts.joined(separator: ", "))
+        }
+
+        if !deprecated.isEmpty {
+            context.responseHeaders.add("api-deprecated-versions", deprecated.joined(separator: ", "))
+        }
+    }
+
     /// The request answered by the action of the version it asks for: its
     /// policies were held to by `AuthorizationMiddleware`.
     static fn run(_ context: RequestContext, _ group: MappedAction[], _ options: ControllerOptions) async throws -> HttpResponse {
@@ -746,12 +817,7 @@ struct ControllerDispatch {
         var version: ApiVersion? = none
         if !chosen.action.versions.isEmpty {
             if options.versioning.reportsVersions {
-                var texts: String[] = []
-                for each in ControllerDispatch.supported(ControllerDispatch.answering(context, group)) {
-                    texts.append("\(each)")
-                }
-
-                context.responseHeaders.add("api-supported-versions", texts.joined(separator: ", "))
+                ControllerDispatch.report(ControllerDispatch.answering(context, group), in: context)
             }
 
             match context.item(VersionedActions.itemKey, as: ActionChoice.self) ?? ControllerDispatch.choose(context, group, options.versioning) {

@@ -3800,6 +3800,10 @@ ages = count = 1 = {["ann"] = 31}
 times = Values.main$closure0 = {scale = 3}
 ```
 
+A `String` shows as many characters as C's do in gdb (`set print elements`,
+200 at first), and in lldb its first 1,024 bytes. One that has more says so
+with dots after its quotes, `"abc"...`: inside of them they are its own text.
+
 gdb names a function by its linkage name (`Demo.describe<Int>`), and `break
 Steps.triple` finds one that is no generic's; `sable-break Demo.describe`
 sets a breakpoint in every instance of a generic (`rbreak` by a POSIX basic

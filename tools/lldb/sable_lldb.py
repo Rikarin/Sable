@@ -84,7 +84,7 @@ import lldb
 
 CATEGORY = "sable"
 
-# How much of a string is read, at most.
+# How much of a string is shown, at most, in bytes.
 STRING_LIMIT = 1024
 
 # What a sane record has, at most: a type's name in bytes, its fields or
@@ -744,7 +744,7 @@ def _quote(text):
 # ---------------------------------------------------------------------------
 
 def string_text(valobj):
-    """The text of a String value, or None if it cannot be read."""
+    """The text of a String value, as much of it as is shown, and whether that is all; or None if it cannot be read."""
     address = _raw(valobj).GetValueAsUnsigned(0)
     if address == 0:
         return None
@@ -752,19 +752,24 @@ def string_text(valobj):
     if _metadata_name(process, address) != "String":
         return None
     length = _word(process, address + 16)
-    data = _read(process, address + 32, min(length, STRING_LIMIT)) if length <= 1 << 32 else None
+    # A byte more, which says whether the limit is in the middle of a character.
+    data = _read(process, address + 32, min(length, STRING_LIMIT + 1)) if length <= 1 << 32 else None
     if data is None:
         return None
-    text = data.decode("utf-8", "replace")
-    return text + ("..." if length > STRING_LIMIT else "")
+    end = len(data)
+    if length > STRING_LIMIT:
+        end = next((at for at in range(STRING_LIMIT, STRING_LIMIT - 4, -1) if data[at] & 0xC0 != 0x80), STRING_LIMIT)
+    return data[:end].decode("utf-8", "replace"), end == length
 
 
 def string_summary(valobj, internal_dict):
-    text = string_text(valobj)
-    if text is None:
+    found = string_text(valobj)
+    if found is None:
         address = _raw(valobj).GetValueAsUnsigned(0)
         return "<null>" if address == 0 else "<invalid string at 0x%x>" % address
-    return _quote(text)
+    text, whole = found
+    # The dots after the quotes are no text of the string's.
+    return _quote(text) + ("" if whole else "...")
 
 
 # From a PDB a scalar's type is C's: CodeView keeps no typedef of a

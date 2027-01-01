@@ -30,24 +30,53 @@ public struct Utf8Decoder {
     /// ill-formed sequence as U+FFFD, and none of a sequence it ends
     /// partway through, which waits for the next chunk.
     public mutating fn decode(_ chunk: U8[:]) -> String {
-        var bytes = pending
-        for byte in chunk {
-            bytes.append(byte)
+        // The scalar that what was held back begins, with the bytes of it that
+        // are here: its code point, or the text that stands for what is none.
+        var first = -1
+        var replaced = ""
+        var start = 0
+        if !pending.isEmpty {
+            let length = Utf8.sequenceLength(lead: pending[0])!
+            while start < chunk.count && pending.count < length && (chunk[start] & 0xC0) == 0x80 {
+                pending.append(chunk[start])
+                start += 1
+            }
+
+            if start == chunk.count && Utf8Decoder.incompleteTail(pending) == 0 {
+                return ""
+            }
+
+            let (code, width) = decodeUtf8(pending, 0)
+            if code >= 0 && width == pending.count {
+                first = code
+            } else {
+                replaced = self.decodeLossy(pending)
+            }
+
+            pending.removeAll(keepingCapacity: true)
         }
 
-        pending = []
         // A sequence cut short at the end is held back: it may be the
         // start of one the next chunk finishes.
-        let cut = Utf8Decoder.incompleteTail(bytes)
-        if cut < bytes.count {
-            var i = cut
-            while i < bytes.count {
-                pending.append(bytes[i])
-                i = i + 1
-            }
+        let rest = chunk[start...]
+        let cut = Utf8Decoder.incompleteTail(rest)
+        pending.append(contentsOf: rest[cut...])
+        let whole = rest[..<cut]
+        if first < 0 {
+            let text = self.decodeLossy(whole)
+            return replaced.isEmpty ? text : replaced + text
         }
 
-        return self.decodeLossy(bytes[..<cut])
+        if !Utf8.isValid(whole) {
+            return .fromChar(Char.fromCodePoint(first)!) + self.decodeLossy(whole)
+        }
+
+        unsafe {
+            var writer = StringWriter.allocate(capacity: whole.count + 4)
+            writer.append(codePoint: first)
+            writer.append(bytes: whole)
+            return writer.finish()
+        }
     }
 
     /// The end of the input: a sequence left partway through is U+FFFD.
@@ -62,8 +91,8 @@ public struct Utf8Decoder {
     }
 
     mutating fn decodeLossy(_ bytes: U8[:]) -> String {
-        if Utf8.isValid(bytes) {
-            return Runtime.decodeUtf8(bytes)!
+        if let text = Runtime.decodeUtf8(bytes: bytes) {
+            return text
         }
 
         sawInvalid = true

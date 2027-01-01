@@ -48,6 +48,82 @@ extension U16[:] {
     }
 }
 
+/// The text of the UTF-16 units, each surrogate without its other half as
+/// U+FFFD, after the scalar of the code point given, if one is; and
+/// whether there was no such surrogate. The text alone is allocated, of
+/// the room it takes.
+package fn utf16Text(_ units: U16[:], after first: Int = -1) -> (text: String, isWellFormed: Bool) {
+    let count = units.count
+    if count == 0 && first < 0 {
+        return (text: "", isWellFormed: true)
+    }
+
+    var isWellFormed = true
+    return unsafe {
+        let from = RawMemory.sliceAddress(units)
+        var writer = StringWriter.allocate(capacity: utf8Length(ofUtf16: from, count) &+ (first < 0 ? 0 : 4))
+        if first >= 0 {
+            writer.append(codePoint: first)
+        }
+
+        var i = 0
+        while i < count {
+            let (read, written) = utf8(ofUtf16: from &+ 2 &* i, count &- i, to: writer.buffer.address &+ writer.count)
+            writer.count = writer.count &+ written
+            i = i &+ read
+            if i < count {
+                isWellFormed = false
+                writer.append(word: 0xBD_BFEF, length: 3)
+                i = i &+ 1
+            }
+        }
+
+        RawMemory.sliceEnd(units)
+        return (text: writer.finish(), isWellFormed: isWellFormed)
+    }
+}
+
+/// How many bytes the UTF-8 of so many units from an address takes, three for
+/// each surrogate without its other half.
+unsafe fn utf8Length(ofUtf16 start: Int, _ count: Int) -> Int {
+    let end = start &+ 2 &* count
+    var from = start
+    // A byte for each unit, and one more for those from 0x80 and from 0x800.
+    var length = count
+    unsafe {
+        while from < end {
+            var until = end
+            if end &- from >= 32 {
+                let block: SIMD<U16, 16> = RawMemory.loadUnaligned(from)
+                let surrogates = (block &- SIMD(repeating: 0xD800)).lanesLess(than: SIMD(repeating: 0x800))
+                if !surrogates.anyTrue {
+                    length = length &+ 32 &- block.lanesLess(than: SIMD(repeating: 0x80)).trueCount &- block.lanesLess(than: SIMD(repeating: 0x800)).trueCount
+                    from = from &+ 32
+                    continue
+                }
+
+                until = from &+ 32
+            }
+
+            while from < until {
+                let first = unit(at: from)
+                from = from &+ 2
+                if first >= 0x800 {
+                    length = length &+ 2
+                    if first &- 0xD800 < 0x400 && from < end && unit(at: from) &- 0xDC00 < 0x400 {
+                        // A pair: four bytes, of its two units' one each.
+                        from = from &+ 2
+                    }
+                } else if first >= 0x80 {
+                    length = length &+ 1
+                }
+            }
+        }
+    }
+
+    return length
+}
+
 /// The byte at an address.
 @inline(always)
 unsafe fn byte(at address: Int) -> U32 {

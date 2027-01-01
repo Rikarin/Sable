@@ -43,7 +43,9 @@ fn openSslsRequestsAreRead() throws {
 @test
 fn openSslsAnswerIsVerified() throws {
     let request = try TimestampRequest.parse(der: bytes("request.tsq"))
-    let token = try TimestampToken.parse(response: bytes("reply.tsr"))
+    let answer = try TimestampResponse.parse(der: bytes("reply.tsr"))
+    let token = answer.token!
+    expect(answer.status == .Granted && answer.failure == .None && answer.der == bytes("reply.tsr"))
     expect(token.policy == ObjectIdentifier([1, 2, 3, 4, 1]) && token.serialNumber == [2])
     expect(token.hashAlgorithm == .Sha256 && token.nonce == request.nonce && token.isOrdered)
     expect(token.accuracy == Duration.nanoseconds(1_500_100_000))
@@ -74,14 +76,16 @@ fn aTokenWithoutCertificatesIsVerifiedWithTheAuthoritys() throws {
 }
 
 @test
-fn aRefusalIsAnError() {
-    expectThrows(
-        CertificateError.Invalid(reason: "the timestamping authority refused (status 2: Message digest algorithm is not supported., failure 1)")
-    ) {
-        _ = try TimestampToken.parse(response: bytes("reply-refused.tsr"))
-    }
+fn aRefusalIsReadWithItsReason() throws {
+    let refused = try TimestampResponse.parse(der: bytes("reply-refused.tsr"))
+    expect(refused.token == none && refused.status == .Rejection && refused.failure == .BadAlgorithm)
+    assertEqual(refused.texts, ["Message digest algorithm is not supported."])
+    expect(refused == TimestampResponse(refusing: .BadAlgorithm, texts: refused.texts) && refused.der == bytes("reply-refused.tsr"))
+}
 
-    expectThrows { _ = try TimestampToken.parse(response: [0x30, 0x00]) }
+@test
+fn whatIsNoTimestampIsRefused() {
+    expectThrows { _ = try TimestampResponse.parse(der: [0x30, 0x00]) }
     expectThrows { _ = try TimestampToken.parse(der: bytes("request.tsq")) }
     expectThrows { _ = try TimestampToken.parse(der: try! File.readBytes("tests/lib/Sable.Crypto.X509/cms/signed-ec.der")) }
     expectThrows { _ = try TimestampRequest.parse(der: [0x30, 0x03, 0x02, 0x01, 0x02]) }
@@ -115,7 +119,7 @@ fn theLibrarysTokensAreVerified(_ wantsCertificates: Bool) throws {
         accuracy: .microseconds(2_003_004),
         isOrdered: true
     )
-    let token = try TimestampToken.parse(response: issued.response)
+    let token = try TimestampResponse.parse(der: TimestampResponse(granting: issued).der).token!
     expect(token.der == issued.der && token.time == time && token.serialNumber == [0, 0x80, 0x01])
     expect(token.policy == ObjectIdentifier([1, 2, 3, 4, 5]) && token.accuracy == Duration.microseconds(2_003_004) && token.isOrdered)
     expect(token.signedData.certificates.count == (wantsCertificates ? 2 : 0))
@@ -193,7 +197,7 @@ fn openSslAnswersAndVerifiesTheLibrarys() throws {
     expect(text.succeeded && text.output.contains("sha512") && text.output.contains("Certificate required: yes"))
     let answered = try openSsl(["-reply", "-queryfile", requestFile, "-out", replyFile], scratch)
     expect(answered.succeeded)
-    let token = try TimestampToken.parse(response: try File.readBytes(replyFile))
+    let token = try TimestampResponse.parse(der: try File.readBytes(replyFile)).token!
     expect(try token.verify(request) == authority)
     // OpenSSL counts on from the serial file's number.
     expect(token.serialNumber == [0x2B])
@@ -201,7 +205,7 @@ fn openSslAnswersAndVerifiesTheLibrarys() throws {
     // The library answers it; OpenSSL verifies the answer, of the request
     // and of the content.
     let issued = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, chain: [root], serialNumber: [9], policy: ObjectIdentifier([1, 2, 3, 4, 1]))
-    try File.writeBytes(ownFile, issued.response)
+    try File.writeBytes(ownFile, TimestampResponse(granting: issued).der)
     let roots = "\(directory)/root.crt"
     let ofRequest = try openSsl(["-verify", "-queryfile", requestFile, "-in", ownFile, "-CAfile", roots], scratch)
     expect(ofRequest.succeeded, ofRequest.errors)
@@ -324,7 +328,7 @@ fn extensionsAreReadAndNotPassedOver(_ isCritical: Bool) throws {
     expect(try plain.extensions.isEmpty && plain.verify(request) == authority)
     let said = CertificateExtension(ObjectIdentifier([1, 2, 3, 5]), isCritical: isCritical, value: [1])
     let issued = try TimestampToken.issue(for: read, key: authorityKey, certificate: authority, serialNumber: [1], policy: policy, understood: [asked.identifier], extensions: [said])
-    let token = try TimestampToken.parse(response: issued.response)
+    let token = try TimestampResponse.parse(der: TimestampResponse(granting: issued).der).token!
     expect(token.extensions == [said])
     if isCritical {
         let refusal = CertificateError.Unsupported(reason: "a timestamp with a critical extension the library does not know: 1.2.3.5")
@@ -425,5 +429,81 @@ fn aTimeThatCannotBeWrittenIsRefused() throws {
         let time = require(UtcDateTime.of(year: year, month: 12, day: 31, hour: 23, minute: 59, second: 59))
         let token = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [1], time: time, policy: ObjectIdentifier([1, 2]))
         expect(token.time == time && token.signedData.signers[0].signingTime == time)
+    }
+}
+
+let failures: (TimestampFailure, U64)[] = [
+    (TimestampFailure.BadAlgorithm, 0), (.BadRequest, 2), (.BadDataFormat, 5), (.TimeNotAvailable, 14), (.UnacceptedPolicy, 15),
+    (.UnacceptedExtension, 16), (.AdditionalInformationNotAvailable, 17), (.SystemFailure, 25),
+]
+
+/// An answer of a status and a failure's bits, with what is after them.
+fn answer(_ status: Int, _ bits: U64, _ rest: U8[] = []) throws -> U8[] {
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.beginSequence()
+    try writer.writeInt(status)
+    if bits != 0 {
+        try writer.writeNamedBits(flags: bits)
+    }
+
+    try writer.endSequence()
+    if !rest.isEmpty {
+        try writer.writeEncoded(rest)
+    }
+
+    try writer.endSequence()
+    return try writer.bytes()
+}
+
+// Each failure by RFC 3161's number of its bit, §2.4.2.
+@test(arguments: failures)
+fn eachFailureIsReadAndWritten(_ failure: TimestampFailure, _ bit: U64) throws {
+    let read = try TimestampResponse.parse(der: try answer(2, 1 << bit))
+    expect(read.failure == failure && read.texts.isEmpty && read == TimestampResponse(refusing: failure))
+    expect(read.der == try answer(2, 1 << bit))
+}
+
+@test(arguments: [(2, TimestampStatus.Rejection), (3, .Waiting), (4, .RevocationWarning), (5, .RevocationNotification)])
+fn eachStatusWithoutATokenIsRead(_ number: Int, _ status: TimestampStatus) throws {
+    let read = try TimestampResponse.parse(der: try answer(number, 0))
+    expect(read.status == status && read.token == none && read.der == try answer(number, 0))
+}
+
+@test
+fn anAnswerThatIsNotWhatItSaysIsRefused() throws {
+    let token = bytes("token-short.der")
+    let changed = try TimestampResponse.parse(der: try answer(1, 0, token))
+    expect(changed.status == .GrantedWithChanges && changed.token!.der == token && changed.der == try answer(1, 0, token))
+    fn refused(_ der: U8[], _ reason: String) {
+        do {
+            _ = try TimestampResponse.parse(der: der)
+            recordFailure("taken, not \(reason)")
+        } catch {
+            expect("\(error)".contains(reason), "\(error), not \(reason)")
+        }
+    }
+
+    refused(try answer(6, 0), "a status of 6")
+    refused(try answer(-1, 0), "a status of -1")
+    refused(try answer(2, 2), "a failure of no name")
+    refused(try answer(2, 1 << 26 | 1), "a failure of no name")
+    // Granted with no token, refused with one, and a token that is none.
+    refused(try answer(0, 0), "not a timestamp response")
+    refused(try answer(2, 1, token), "not a timestamp response")
+    refused(try answer(0, 0, [0x30, 0x00]), "not a CMS SignedData")
+}
+
+@test
+fn openSslReadsARefusal() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let made = try Temp.directory()
+    let file = "\(made.path)/refused.tsr"
+    try File.writeBytes(file, TimestampResponse(refusing: [.BadAlgorithm, .SystemFailure], texts: ["Not today."]).der)
+    let shown = try openSsl(["-reply", "-in", file, "-text"], "\(made.path)")
+    expect(shown.succeeded, shown.errors)
+    for part in ["Status: Rejected.", "Not today.", "unrecognized or unsupported algorithm identifier", "the request cannot be handled due to system failure"] {
+        expect(shown.output.contains(part), "\(part) in \(shown.output)")
     }
 }

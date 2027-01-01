@@ -2572,8 +2572,9 @@ Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     (the system's stores), CertificateBuilder,
                     CertificateRequest, CertificateRevocationListBuilder,
                     Pkcs12 (and PEM bundles),
-                    CmsSignedData, CmsEnvelopedData, TimestampRequest and
-                    TimestampToken (RFC 3161), OcspRequest and
+                    CmsSignedData, CmsEnvelopedData, TimestampRequest,
+                    TimestampResponse and TimestampToken (RFC 3161), both
+                    sides of it, OcspRequest and
                     OcspResponse (RFC 6960), a responder's side with them
 Sable.Crypto.Revocation
                     RevocationChecker (responders, revocation lists and

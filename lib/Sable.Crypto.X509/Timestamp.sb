@@ -8,7 +8,8 @@ import Sable.Time
 /// timestamp of a message's digest, with a nonce to know the answer by, the
 /// authority's certificate in it if it is wanted, and a policy if one is.
 /// It is sent as `der` (HTTP's `application/timestamp-query`); the answer
-/// is read by `TimestampToken.parse(response:)` and checked by `verify`.
+/// is read by `TimestampResponse.parse(der:)`, and its token checked by
+/// `verify`.
 ///
 /// ```sable
 /// import Sable.Text
@@ -155,7 +156,8 @@ public struct TimestampRequest: Sendable {
 /// A timestamp (RFC 3161's TimeStampToken): a CMS SignedData of a TSTInfo,
 /// in which a timestamping authority signs that a digest was at a time.
 /// Reading takes what OpenSSL's `ts`, .NET's `Rfc3161TimestampToken` and
-/// the public authorities answer; `issue` makes one, as an authority does.
+/// the public authorities answer; `issue` makes one, as an authority does,
+/// which sends it in a `TimestampResponse`.
 ///
 /// `verify` checks that it is of the request or of the message, that its
 /// one signer signed it, with a certificate for timestamping alone (the
@@ -182,8 +184,8 @@ public struct TimestampRequest: Sendable {
 ///
 /// let message = "Hello".utf8Bytes()
 /// let request = try! TimestampRequest(hashing: message)
-/// let answer = try! TimestampToken.issue(for: request, key: key, certificate: authority, serialNumber: [7], policy: ObjectIdentifier([1, 2, 3]))
-/// let token = try! TimestampToken.parse(response: answer.response)
+/// let made = try! TimestampToken.issue(for: request, key: key, certificate: authority, serialNumber: [7], policy: ObjectIdentifier([1, 2, 3]))
+/// let token = try! TimestampResponse.parse(der: TimestampResponse(granting: made).der).token!
 /// assert(token.digest == HashAlgorithm.Sha256.digest(of: message).bytes && token.serialNumber == [7])
 /// assert((try! token.verify(request)) == authority)
 /// assert((try! token.verify(message: message)) == authority)
@@ -228,23 +230,6 @@ public struct TimestampToken: Hashable, Debug, Sendable {
     /// The token in DER, a ContentInfo, as a signature keeps it.
     public var der: U8[] => signedData.der
 
-    /// The answer an authority sends with it (a TimeStampResp, of the status
-    /// granted), in DER: HTTP's `application/timestamp-reply`.
-    public var response: U8[] =>
-        // The token was read, so writing it again does not fail.
-        try! self.responseWritten()
-
-    fn responseWritten() throws(AsnError) -> U8[] {
-        let writer = AsnWriter(rules: .Der)
-        try writer.beginSequence()
-        try writer.beginSequence()
-        try writer.writeInt(0)
-        try writer.endSequence()
-        try writer.writeEncoded(signedData.der)
-        try writer.endSequence()
-        return try writer.bytes()
-    }
-
     /// A token in DER, a ContentInfo of a SignedData.
     public static fn parse(der: U8[:]) throws(CertificateError) -> TimestampToken {
         let signed = try CmsSignedData.parse(der: der)
@@ -261,57 +246,6 @@ public struct TimestampToken: Hashable, Debug, Sendable {
         } catch {
             throw .Malformed(reason: "a timestamp's TSTInfo: \(error.description())")
         }
-    }
-
-    /// The token of an authority's answer, a TimeStampResp in DER. An answer
-    /// that is not granted, with or without changes, is an Invalid error of
-    /// its status, its text and its failure.
-    ///
-    /// ```sable
-    /// do {
-    ///     _ = try TimestampToken.parse(response: [0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x02])
-    ///     assertionFailure("a refusal")
-    /// } catch {
-    ///     assert(error == .Invalid(reason: "the timestamping authority refused (status 2)"))
-    /// }
-    /// ```
-    public static fn parse(response: U8[:]) throws(CertificateError) -> TimestampToken {
-        var token: U8[]? = none
-        var refusal: String? = none
-        do {
-            var reader = AsnReader(response, rules: .Ber)
-            var answer = try reader.readSequence()
-            try reader.finish()
-            var info = try answer.readSequence()
-            let status = try info.readInt()
-            if status != 0 && status != 1 {
-                var said = "the timestamping authority refused (status \(status)"
-                if info.isNext(.sequence) {
-                    var texts = try info.readSequence()
-                    while !texts.isAtEnd {
-                        said += ": \(try texts.readString(.Utf8))"
-                    }
-                }
-
-                if info.isNext(.bitString) {
-                    let failure = try info.readNamedBitsAsFlags()
-                    said += ", failure \(failure)"
-                }
-
-                refusal = said + ")"
-            } else {
-                token = (try answer.readEncoded()).toArray()
-                try answer.finish()
-            }
-        } catch {
-            throw .Malformed(reason: "not a timestamp response: \(error.description())")
-        }
-
-        if let refusal {
-            throw .Invalid(reason: refusal)
-        }
-
-        return try .parse(der: token!)
     }
 
     /// Whether the two are the same bytes.

@@ -1,5 +1,7 @@
 module Sable.Math.Tensors
 
+import Sable.Math
+
 // Matrix products, as NumPy's matmul: of two matrices; a vector on either side
 // taken as a row or a column and its dimension dropped after; and stacks of
 // matrices, their leading dimensions broadcast together. F32 and F64 matrices
@@ -20,9 +22,7 @@ extension Tensor where T: Numeric {
     /// assert(Tensor.matmul(a, v).toArray() == [4, 10])
     /// ```
     public static fn matmul(_ a: Tensor<T>, _ b: Tensor<T>) -> Tensor<T> {
-        return matrixProduct(a.view, b.view) { x, y, m, k, n, c, at in
-            multiplied(x, y, m, k, n, &c, at)
-        }
+        return matmul(a.view, b.view)
     }
 
     /// The dot product of two vectors of the same length.
@@ -32,37 +32,116 @@ extension Tensor where T: Numeric {
     /// assert(Tensor.dot(x, x) == 14)
     /// ```
     public static fn dot(_ a: Tensor<T>, _ b: Tensor<T>) -> T {
-        if a.rank != 1 || b.rank != 1 || a.shape[0] != b.shape[0] {
-            preconditionFailure("the dot product of shapes \(a.shape) and \(b.shape), which are not vectors of one length")
-        }
+        return dot(a.view, b.view)
+    }
 
+    /// The matrix product of two views, as NumPy's `matmul`: one whose matrices
+    /// lie row-major one element after another is not copied.
+    ///
+    /// ```sable
+    /// let stack = Tensor<Int>(shape: [2, 2, 2]) { $0[0] * 4 + $0[1] * 2 + $0[2] }
+    /// assert(Tensor.matmul(stack[.At(0)], stack[.At(1)]).toArray() == [6, 7, 26, 31])
+    /// ```
+    public static fn matmul(_ a: TensorView<T>, _ b: TensorView<T>) -> Tensor<T> {
+        return matrixProduct(a, b) { x, y, m, k, n, c, at in
+            multiplied(x, y, m, k, n, &c, at)
+        }
+    }
+
+    /// The dot product of two views of rank 1 and the same length.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
+    /// assert(Tensor.dot(t[.At(0)], t[.All, .At(1)]) == 10)
+    /// ```
+    public static fn dot(_ a: TensorView<T>, _ b: TensorView<T>) -> T {
+        checkDot(a, b)
+        let (x, y) = (a.storage, b.storage)
+        var (p, q) = (a.offset, b.offset)
         var total = T.zero
-        var i = 0
-        while i < a.count {
-            total = total + a.storage[i] * b.storage[i]
-            i += 1
+        for _ in 0..<a.shape[0] {
+            total = total + x[p] * y[q]
+            p += a.strides[0]
+            q += b.strides[0]
         }
 
         return total
     }
 }
 
+/// Traps unless two views are vectors of one length.
+fn checkDot<T>(_ a: TensorView<T>, _ b: TensorView<T>) {
+    if a.rank != 1 || b.rank != 1 || a.shape[0] != b.shape[0] {
+        preconditionFailure("the dot product of shapes \(a.shape) and \(b.shape), which are not vectors of one length")
+    }
+}
+
+/// The dot product of two vectors by a kernel, given each's elements as they
+/// lie where they lie one after another, else copied.
+@inline(always)
+fn dotProduct<T>(_ a: TensorView<T>, _ b: TensorView<T>, _ kernel: (T[:], T[:]) -> T) -> T {
+    checkDot(a, b)
+    return kernel(a.contiguousElements ?? a.toArray()[0...], b.contiguousElements ?? b.toArray()[0...])
+}
+
 extension Tensor where T == F32 {
     /// The matrix product, as NumPy's `matmul`, by vectors.
     public static fn matmul(_ a: Tensor<F32>, _ b: Tensor<F32>) -> Tensor<F32> {
-        return matrixProduct(a.view, b.view) { x, y, m, k, n, c, at in
+        return matmul(a.view, b.view)
+    }
+
+    /// The matrix product of two views, by vectors.
+    public static fn matmul(_ a: TensorView<F32>, _ b: TensorView<F32>) -> Tensor<F32> {
+        return matrixProduct(a, b) { x, y, m, k, n, c, at in
             multipliedF32(x, y, m, k, n, &c, at)
         }
     }
+
+    /// The dot product of two vectors of the same length: `TensorPrimitives.dot`
+    /// of their elements.
+    public static fn dot(_ a: Tensor<F32>, _ b: Tensor<F32>) -> F32 => dot(a.view, b.view)
+
+    /// The dot product of two views of rank 1 and the same length.
+    public static fn dot(_ a: TensorView<F32>, _ b: TensorView<F32>) -> F32 => dotProduct(a, b) { TensorPrimitives.dot($0, $1) }
 }
 
 extension Tensor where T == F64 {
     /// The matrix product, as NumPy's `matmul`, by vectors.
     public static fn matmul(_ a: Tensor<F64>, _ b: Tensor<F64>) -> Tensor<F64> {
-        return matrixProduct(a.view, b.view) { x, y, m, k, n, c, at in
+        return matmul(a.view, b.view)
+    }
+
+    /// The matrix product of two views, by vectors.
+    public static fn matmul(_ a: TensorView<F64>, _ b: TensorView<F64>) -> Tensor<F64> {
+        return matrixProduct(a, b) { x, y, m, k, n, c, at in
             multipliedF64(x, y, m, k, n, &c, at)
         }
     }
+
+    /// The dot product of two vectors of the same length: `TensorPrimitives.dot`
+    /// of their elements.
+    public static fn dot(_ a: Tensor<F64>, _ b: Tensor<F64>) -> F64 => dot(a.view, b.view)
+
+    /// The dot product of two views of rank 1 and the same length.
+    public static fn dot(_ a: TensorView<F64>, _ b: TensorView<F64>) -> F64 => dotProduct(a, b) { TensorPrimitives.dot($0, $1) }
+}
+
+extension Tensor where T == F16 {
+    /// The dot product of two vectors of the same length: `TensorPrimitives.dot`
+    /// of their elements, added in F64 and rounded once.
+    public static fn dot(_ a: Tensor<F16>, _ b: Tensor<F16>) -> F16 => dot(a.view, b.view)
+
+    /// The dot product of two views of rank 1 and the same length.
+    public static fn dot(_ a: TensorView<F16>, _ b: TensorView<F16>) -> F16 => dotProduct(a, b) { TensorPrimitives.dot($0, $1) }
+}
+
+extension Tensor where T == BF16 {
+    /// The dot product of two vectors of the same length: `TensorPrimitives.dot`
+    /// of their elements, added in F64 and rounded once.
+    public static fn dot(_ a: Tensor<BF16>, _ b: Tensor<BF16>) -> BF16 => dot(a.view, b.view)
+
+    /// The dot product of two views of rank 1 and the same length.
+    public static fn dot(_ a: TensorView<BF16>, _ b: TensorView<BF16>) -> BF16 => dotProduct(a, b) { TensorPrimitives.dot($0, $1) }
 }
 
 /// NumPy's matmul over shapes, each pair of matrices multiplied by the kernel

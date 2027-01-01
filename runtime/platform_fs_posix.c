@@ -572,6 +572,49 @@ static bool fs_remove_tree(const char *name, FileError *error) {
 
 // ---- Renaming and links ------------------------------------------------------
 
+// Why a directory is not renamed without replacing where the system, or the
+// file system, has no such call: something is there, it would be in itself,
+// or, for neither, that there is no such call.
+static int rename_refusal(const char *from, const char *to) {
+    struct stat there;
+    if (lstat(to, &there) == 0) {
+        return EEXIST;
+    }
+
+    bool inside = false;
+#if !defined(__wasi__)
+    // Where the new name is to be, which need not be told by its text alone.
+    char *parent = strdup(to);
+    if (parent == NULL) {
+        sable_trap("out of memory");
+    }
+
+    size_t length = strlen(parent);
+    while (length > 0 && parent[length - 1] == '/') {
+        length--;
+    }
+
+    while (length > 0 && parent[length - 1] != '/') {
+        length--;
+    }
+
+    parent[length] = '\0';
+    char *above = realpath(length == 0 ? "." : parent, NULL);
+    char *whole = realpath(from, NULL);
+    if (above != NULL && whole != NULL) {
+        length = strlen(whole);
+        inside = strncmp(above, whole, length) == 0 && (above[length] == '\0' || above[length] == '/');
+    }
+
+    free(whole);
+    free(above);
+    free(parent);
+#else
+    (void)from;
+#endif
+    return inside ? EINVAL : ENOTSUP;
+}
+
 static bool fs_rename(const char *from, const char *to, bool replace, FileError *error) {
     int result;
     if (replace) {
@@ -589,7 +632,13 @@ static bool fs_rename(const char *from, const char *to, bool replace, FileError 
             // A system or file system that has no such call: a link, which
             // replaces nothing, and the old name then taken away. A
             // directory, which has no second name, is not renamed so.
-            result = link(from, to);
+            struct stat moved;
+            if (lstat(from, &moved) == 0 && S_ISDIR(moved.st_mode)) {
+                errno = rename_refusal(from, to);
+            } else {
+                result = link(from, to);
+            }
+
             if (result == 0 && unlink(from) != 0) {
                 int code = errno;
                 unlink(to);

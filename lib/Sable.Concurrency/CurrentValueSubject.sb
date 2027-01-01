@@ -2,16 +2,17 @@ module Sable.Concurrency
 
 /// A value, and the subscribers that watch it change: Combine's
 /// `CurrentValueSubject`, Rx's `BehaviorSubject`. Each `for await` over it
-/// gets the value as it is then, and every value after; setting `value`
-/// sends it. Unlike a `Watch`, whose slow receiver skips to the newest,
+/// gets the value as it is then, and every value after, until the subject is
+/// finished or let go of. `send` puts another in its place, and `update`
+/// changes it where that depends on what it is. Unlike a `Watch`, whose slow receiver skips to the newest,
 /// each subscriber here gets every value, held as its buffering policy
 /// says.
 ///
 /// ```sable
 /// let volume = CurrentValueSubject(5)
 /// var listener = volume.makeAsyncIterator()
-/// volume.value = 6
-/// volume.send(7)
+/// volume.send(6)
+/// volume.update { $0 += 1 }
 /// assert(await listener.next() == 5)
 /// assert(await listener.next() == 6)
 /// assert(await listener.next() == 7)
@@ -30,22 +31,36 @@ public final class CurrentValueSubject<Element: Sendable>: AsyncSequence {
         _ = core.send(value)
     }
 
-    /// The value now; set, sent to every subscriber — unless the subject is
-    /// finished, which keeps the last.
-    public var value: Element {
-        get {
-            return core.latest()!
-        }
-        set {
-            _ = core.send(newValue)
-        }
+    // Its subscribers hold the core alone, so nobody is left to send.
+    deinit {
+        core.end(none)
     }
 
-    /// The value set, and sent to every subscriber: whether it was, false
+    /// The value now: the last, once the subject is finished.
+    public var value: Element => core.latest()!
+
+    /// The value replaced, and sent to every subscriber: whether it was, false
     /// once the subject is finished.
     @discardable
     public fn send(_ value: Element) -> Bool {
         return core.send(value)
+    }
+
+    /// The value changed in place by the closure, and sent to every
+    /// subscriber, as one step: a change made meanwhile by another thread comes
+    /// before it or after. Whether it was, false once the subject is finished.
+    /// The closure runs with the subject's lock held, as does the `deinit` of
+    /// what it replaces in the value: neither may use the subject, which would
+    /// wait for itself for ever.
+    ///
+    /// ```sable
+    /// let count = CurrentValueSubject(0)
+    /// count.update { $0 += 5 }
+    /// assert(count.value == 5)
+    /// ```
+    @discardable
+    public fn update(_ change: (inout Element) -> Void) -> Bool {
+        return core.update(change)
     }
 
     /// No more values: each subscriber has those sent, then none.

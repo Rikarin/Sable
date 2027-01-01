@@ -155,7 +155,7 @@ fn subscribersOnOtherTasksGetEveryValue() async {
 fn aCurrentValueSubjectGivesItsValueFirst() async {
     let subject = CurrentValueSubject("idle")
     var watcher = subject.makeAsyncIterator()
-    subject.value = "busy"
+    subject.send("busy")
     expect(subject.value == "busy")
     subject.finish()
     expect(await watcher.next() == "idle")
@@ -207,4 +207,85 @@ fn aValueNoLongerReplayedGoesAtOnce() {
         subject.send(Farewell { gone.add(1) })
         assertEqual(gone.load(), i < 2 ? 0 : i - 1)
     }
+}
+
+// Nobody is left to send: a subscriber has what was sent, and then none (#4738).
+@test(timeout: .seconds(60))
+fn aSubjectLetGoOfIsFinished() async {
+    fn subscribed() -> SubjectIterator<Int, Never> {
+        let subject = BroadcastSubject<Int>()
+        let first = subject.makeAsyncIterator()
+        assertEqual(subject.subscriberCount, 1)
+        subject.send(1)
+        subject.send(2)
+        return first
+    }
+
+    var it = subscribed()
+    assertEqual(await it.next(), 1)
+    assertEqual(await it.next(), 2)
+    assertEqual(await it.next(), none)
+
+    fn watching() -> SubjectIterator<String, Never> => CurrentValueSubject("only").makeAsyncIterator()
+
+    var watcher = watching()
+    assertEqual(await watcher.next(), "only")
+    assertEqual(await watcher.next(), none)
+}
+
+// One that waits already is told.
+@test(timeout: .seconds(60))
+fn aSubscriberThatWaitsIsToldThatItsSubjectIsGone() async {
+    let held: Mutex<BroadcastSubject<Int>?> = Mutex(BroadcastSubject())
+    let subscriber = held.withLock { $0!.makeAsyncIterator() }
+    let waiting = Task.spawn {
+        var it = subscriber
+        return await it.next()
+    }
+
+    await Task.settle()
+    held.withLock { $0 = none }
+    assertEqual(await waiting.value, none)
+}
+
+// Changes that depend on the value are not lost, and a subscriber sees each
+// once, in order (#4672).
+@test(arguments: [1, 4, 32])
+fn updatesOnManyThreadsAreEachMadeAndSeen(_ count: Int) async {
+    let subject = CurrentValueSubject(0)
+    var all = subject.makeAsyncIterator()
+    let each = 2000
+    let threads = (0..<count).map { _ in
+        Thread.spawn {
+            for _ in 0..<each {
+                subject.update { $0 += 1 }
+            }
+        }
+    }
+
+    for thread in threads {
+        await thread.value()
+    }
+
+    assertEqual(subject.value, count * each)
+    subject.finish()
+    expect(!subject.update { $0 = -1 })
+    assertEqual(subject.value, count * each)
+    var next = 0
+    while let value = await all.next() {
+        require(value == next)
+        next += 1
+    }
+
+    assertEqual(next, count * each + 1)
+}
+
+@test
+fn anUpdateChangesTheValueWhereItIs() async {
+    let subject = CurrentValueSubject([1], bufferingPolicy: .BufferingNewest(1))
+    var late = subject.makeAsyncIterator()
+    subject.update { $0.append(2) }
+    subject.update { $0.append(3) }
+    assertEqual(subject.value, [1, 2, 3])
+    assertEqual(await late.next(), [1, 2, 3])
 }

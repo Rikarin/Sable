@@ -3,72 +3,84 @@ module Sable.Crypto
 /// RFC 6979's nonces: HMAC-DRBG begun with a key and a digest, and with
 /// bytes of any kind added (§3.6). With random bytes added a signature does
 /// not depend on them being good ones, as it would with a random nonce, nor
-/// is made twice alike, which helps who can make the signer err.
+/// is made twice alike, which helps who can make the signer err. What is in
+/// it is in the frame, and zeroed by 'clear'.
 struct DeterministicNonces {
     let hash: HashAlgorithm
-    var key: U8[]
-    var value: U8[]
+    var key: U8[..64]
+    var value: U8[..64]
 
-    init(_ hash: HashAlgorithm, key secret: U8[:], digest: U8[:], added: U8[:]) {
+    /// Whether a nonce has been given: the next is of a state changed.
+    var hasGiven: Bool
+
+    /// The generator before it is begun.
+    init(_ hash: HashAlgorithm) {
         self.hash = hash
-        value = U8[](repeating: 1, count: hash.digestByteCount)
-        key = U8[](repeating: 0, count: hash.digestByteCount)
+        value = []
+        key = []
+        hasGiven = false
+        value.append(repeating: 1, count: hash.digestByteCount)
+        key.append(repeating: 0, count: hash.digestByteCount)
+    }
+
+    /// Begun with the secret and the digest, a scalar's bytes each, 66 at
+    /// most, and 32 added at most. Not the initializer's: buffers in the
+    /// caller's frame would be copied to the heap for one.
+    mutating fn begin(key secret: U8[:], digest: U8[:], added: U8[:]) {
         self.mix(0, secret, digest, added)
         self.mix(1, secret, digest, added)
     }
 
-    /// A digest's bytes of zeros in the frame, for a code to be written into.
-    fn room() -> U8[..64] {
-        var made: U8[..64] = []
-        while made.count < hash.digestByteCount {
-            made.append(0)
-        }
-
-        return made
-    }
-
     /// The generator's state made another, by the byte and what follows it.
     mutating fn mix(_ byte: U8, _ secret: U8[:], _ digest: U8[:], _ added: U8[:]) {
-        var message: U8[] = []
-        message.reserveCapacity(value.count + 1 + secret.count + digest.count + added.count)
-        message.append(contentsOf: value)
+        var message: U8[..256] = []
+        DeterministicNonces.append(value, to: &message)
         message.append(byte)
-        message.append(contentsOf: secret)
-        message.append(contentsOf: digest)
-        message.append(contentsOf: added)
-        var made = self.room()
+        DeterministicNonces.append(secret, to: &message)
+        DeterministicNonces.append(digest, to: &message)
+        DeterministicNonces.append(added, to: &message)
+        var made: U8[..64] = []
+        made.append(repeating: 0, count: hash.digestByteCount)
         hash.authenticationCode(for: message, keyBytes: key, into: &made)
         message.zeroSecurely()
-        DeterministicNonces.copy(made, into: &key)
+        key = made
         hash.authenticationCode(for: value, keyBytes: key, into: &made)
-        DeterministicNonces.copy(made, into: &value)
+        value = made
         made.zeroSecurely()
     }
 
-    /// So many bytes, the next nonce there might be. What made them is then
-    /// changed, as it is for one that will not do: a signature takes one.
-    mutating fn next(count: Int) -> U8[] {
-        var bytes: U8[] = []
-        bytes.reserveCapacity(count + value.count)
-        var made = self.room()
-        while bytes.count < count {
+    /// The next nonce there might be, written into all of 'nonce': for one
+    /// that will not do, another is asked for.
+    mutating fn next(into nonce: inout U8[:]) {
+        if hasGiven {
+            self.mix(0, [], [], [])
+        }
+
+        hasGiven = true
+        var made: U8[..64] = []
+        made.append(repeating: 0, count: hash.digestByteCount)
+        var at = 0
+        while at < nonce.count {
             hash.authenticationCode(for: value, keyBytes: key, into: &made)
-            DeterministicNonces.copy(made, into: &value)
-            bytes.append(contentsOf: value)
+            value = made
+            let taken = made.count < nonce.count - at ? made.count : nonce.count - at
+            nonce[at..<at + taken].copy(from: made[0..<taken])
+            at += taken
         }
 
         made.zeroSecurely()
-        let nonce = bytes[..<count].toArray()
-        bytes.zeroSecurely()
-        self.mix(0, [], [], [])
-        return nonce
     }
 
-    /// The bytes written over those of 'target', which has as many.
-    static fn copy(_ bytes: U8[:], into target: inout U8[]) {
+    /// The state zeroed: no nonce is asked for after.
+    mutating fn clear() {
+        key.zeroSecurely()
+        value.zeroSecurely()
+    }
+
+    static fn append(_ bytes: U8[:], to message: inout U8[..256]) {
         var i = 0
         while i < bytes.count {
-            target[i] = bytes[i]
+            message.append(bytes[i])
             i += 1
         }
     }

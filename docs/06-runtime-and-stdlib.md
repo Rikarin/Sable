@@ -2795,6 +2795,26 @@ for code inside a module; anywhere else the result's type is a metatype
 argument. Where `parse()`'s result is not annotated, `text.parse<Int>()`
 names it.
 
+### Flushing, closing, stopping and shutting down
+
+What ends a thing, or sends on what it holds, has the same name everywhere,
+and a name says whether the call waits:
+
+| Name | Means |
+|---|---|
+| `flush()`, not `async` | what is held back is handed on now, to the system, a sink or a queue; nobody waits for a network or a task: a `Writer`'s, a `LogSink`'s, a `SpanExporter`'s, a processor's |
+| `flush(timeout:) async -> Bool` | everything given before is sent, or given up on, as the call returns; false where the timeout passed first or the object had been shut down, and what is left is still being sent: `LogPipeline`, `OtlpExporter`, `OpenTelemetry` |
+| `flushNow(timeout:) -> Bool` | the same, blocking the thread, for code that is not `async` |
+| `shutdown(timeout:) async` | the end, after a flush: nothing more is taken, and the tasks are over as it returns; what the timeout leaves unsent is given up on and counted. Again, it does nothing. Without `async` where nothing is waited for: `MetricReader`, `BatchSpanProcessor` |
+| `stop(cancellation:) async` | what runs is ended and waited for, until the token is canceled, which cuts it off: a `HostedService`'s |
+| `requestStop()` | asks for the end and returns; who waits for it waits for something else (`lifetime.stopped`) |
+| `close()` | a handle is given back at once: a file, a socket, a channel, a `Meter` |
+| `cancel()` | a registration, or work under way, is taken back |
+
+A timeout is 30 seconds unless given, and `none` is as long as it takes.
+`OtlpExporter` is a `LogSink` and a `SpanExporter` as well, whose `flush()`
+does not wait, so its `flush(timeout:)` is always given the timeout.
+
 ### Errors, progress, events and randomness
 
 What Sable.Core has, and has decided not to have, of .NET's `System`
@@ -5095,8 +5115,9 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   exporter encodes on the caller and sends on a task of its own, retrying
   429, 502, 503, 504 and failed connections with backoff, all the attempts
   of a request within the one `timeout`: a delay the collector asks for that
-  goes past it fails the request at once. `forceFlush`, `flush` and
-  `shutdown` take a timeout, 30 seconds unless given; what `shutdown` leaves
+  goes past it fails the request at once. `flush(timeout:)` and `shutdown`
+  take a timeout, 30 seconds unless given; the first says whether all was
+  sent by then, and what `shutdown` leaves
   unsent by then is counted as `failed`.
 - **OTLP over HTTP, as protobuf or JSON, or over gRPC.** The export
   requests are written field by field from what the SDK holds (`Otlp`); the
@@ -5330,9 +5351,9 @@ parts; "No" is not done, and "—" does not apply.
   go of a batch the sink refuses for good, as the HTTP sinks say of one
   answered 400, 413, 415 or 422. A reply of Elasticsearch's that cannot be
   read says nothing of its documents, and they are sent again: one may be
-  indexed twice, and none is lost. `flush()` and `close()` wait for the sinks,
+  indexed twice, and none is lost. `flush()` and `shutdown()` wait for the sinks,
   all at once, for 30 seconds unless told (`timeout`): what a sink has not
-  taken as a close's time is over is given up, counted as failed and said to
+  taken as a shutdown's time is over is given up, counted as failed and said to
   `SelfLog`, so that no server that stopped reading keeps a program. Those
   that send have a limit of their own for a batch as well: `SyslogSink` 10
   seconds, an `HttpClient` 100.
@@ -5355,7 +5376,7 @@ parts; "No" is not done, and "—" does not apply.
   configuration source, JSON or TOML; `LogSettings` names the sinks and
   enrichers it knows. A key or an argument that nothing reads is an error, as
   a misspelled one is. A host's `useLogPipeline()` makes the pipeline from
-  its configuration, follows `MinimumLevel` on reload, and closes it once
+  its configuration, follows `MinimumLevel` on reload, and shuts it down once
   stopped, or where the host is not run after all
   (`ApplicationBuilder.onAbandoned`: its build failed, or it was disposed),
   what was logged before there was a pipeline then written to the sinks

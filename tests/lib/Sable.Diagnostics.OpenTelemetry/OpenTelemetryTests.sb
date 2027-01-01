@@ -345,7 +345,7 @@ fn aContainerShutsDownTheExporterItMade(_ made: Bool) async throws {
     let provider = try services.build()
     let exporter = try provider.resolve(OtlpExporter.self)
     await provider.disposeAsync()
-    expect(await exporter.forceFlush() != made)
+    expect(await exporter.flush(timeout: none) != made)
     await exporter.shutdown()
 }
 
@@ -395,4 +395,33 @@ fn aHistogramOfNoBucketsHasThoseOfTheDefaultAggregation(_ aggregation: String, _
 
     expect(counts == ["aggregated.plain": bounds, "aggregated.own": 2, "aggregated.viewed": 1])
     await otel.shutdown()
+}
+
+// A collector that does not answer until the gate is opened.
+@test
+fn aFlushSaysWhetherEverythingWasSentInTime() async throws {
+    let gate = Channel<Void>(capacity: 1)
+    let collector = FakeHttpHandler()
+    collector.respond(always: true) { _ in
+        _ = await gate.receive()
+        return HttpResponse(.ok)
+    }
+
+    let clock = TestClock()
+    var set = options(collector)
+    set.exporter = OtlpExporter(resource: Resource([]), timeout: .seconds(600), pipeline: collector, clock: clock)
+    set.metrics = false
+    let otel = OpenTelemetry(set)
+    expect(await otel.flush())
+    otel.logSink.write(LogRecord(level: .Info, name: "", message: "m", fields: []))
+    let flushing = Task.spawn { await otel.flush(timeout: .seconds(2)) }
+    // The request's own timeout, and the flush's.
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(2))
+    expect(!(await flushing.value))
+    gate.close()
+    expect(await otel.flush(timeout: none))
+    expect(otel.exporter!.exported == 1)
+    await otel.shutdown()
+    expect(!(await otel.flush()))
 }

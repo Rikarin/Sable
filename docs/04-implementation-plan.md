@@ -3856,7 +3856,10 @@ in the program and write nothing to it (#1174, #1187):
   would need the program's code (a call, a computed property, an `==` of its
   own), and what is not there to read (a local before its declaration, `none`
   unwrapped, a key past a dictionary's first 4,096 entries), is
-  `{"expression", "error"}`, which says why. `p` reads the same expressions,
+  `{"expression", "error"}`, which says why. On the line that declares a
+  local, what a `for` or an `if let` declares is read in a call of its body, and
+  what a statement does is not, until the line is done or the debug information
+  has the column of a later one. `p` reads the same expressions,
   for a person, and hands on to lldb's C what it cannot read, and what names a
   result or a register of lldb's (`$0`, `$rip`). lldb's options come before a
   `--`, `p -f x -- size`, and a format by itself, `p /x size`: without one of

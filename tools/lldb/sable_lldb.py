@@ -3151,9 +3151,7 @@ class _FrameScope(object):
         if not at.IsValid() or at.GetLine() == 0:
             return
         if not declared.IsValid() or declared.GetLine() == 0:
-            line = self._declared_in_a_pdb(name)
-            if line >= at.GetLine():
-                raise SableExpressionError("'%s' has no value yet: it is declared on line %d" % (name, line))
+            self._check_line(name, self._declared_in_a_pdb(name), at)
             return
         if declared.GetFileSpec().GetFilename() != at.GetFileSpec().GetFilename():
             return
@@ -3162,8 +3160,43 @@ class _FrameScope(object):
         function = self.frame.GetFunction()
         if function.IsValid() and declared.GetLine() == function.GetStartAddress().GetLineEntry().GetLine():
             return
-        if declared.GetLine() >= at.GetLine():
-            raise SableExpressionError("'%s' has no value yet: it is declared on line %d" % (name, declared.GetLine()))
+        self._check_line(name, declared.GetLine(), at)
+
+    def _check_line(self, name, line, at):
+        """An error for a local declared on a line that the frame, which is at 'at', is not past, or not known to be."""
+        if line < at.GetLine():
+            return
+        # A breakpoint and a step stop where the line's code begins; the call a caller's frame is in is further on.
+        if line > at.GetLine() or self.frame.GetFrameID() == 0 and self.frame.GetPCAddress() == at.GetStartAddress():
+            raise SableExpressionError("'%s' has no value yet: it is declared on line %d" % (name, line))
+        if not self._is_past_declaration(name, at):
+            raise SableExpressionError("'%s' may have no value yet: it is declared on line %d, which the frame is at" % (name, line))
+
+    def _is_past_declaration(self, name, at):
+        """Whether the code the frame is at, on the line that declares a local, comes after that has its value.
+
+        No debugger says what in a line a local is declared by: its text does.
+        What a 'for' or an 'if let' declares has its value in the body, what a
+        statement does after the statement. DWARF has the frame's column; where
+        there is none, a call on such a line is taken to be the body's.
+        """
+        try:
+            with open(at.GetFileSpec().fullpath, encoding="utf-8") as file:
+                text = next(text for number, text in enumerate(file, 1) if number == at.GetLine())
+        except (OSError, TypeError, ValueError, StopIteration):
+            return False
+        # What a literal or a comment says is no code.
+        text = re.sub(r'"(?:[^"\\\n]|\\.)*"|//.*', lambda quoted: ("x" if quoted.group()[0] == '"' else " ") * len(quoted.group()), text.rstrip("\n"))
+        declared = re.search(r"\b(for|let|var)\b(?:(?!\b(?:let|var|in)\b)[^=;{])*?\b%s\b" % re.escape(name), text)
+        if declared is None:
+            return False
+        before = text[:declared.start()].rstrip()
+        bound = declared.group(1) == "for" or re.search(r"(\b(if|while|case|catch)|[,(])$", before) is not None and re.search(r"\bguard\b", before) is None
+        body = re.search(r"(\{|=>)\s*(?=[^\s}])" if bound else r";\s*(?=[^\s}])", text[declared.end():])
+        if body is None:
+            return False
+        column = at.GetColumn()
+        return column > declared.end() + body.start() if column else bound
 
     def _declared_in_a_pdb(self, name):
         """The line a local is declared on, which a PDB's own record of it has no place for: the compiler keeps each function's, 'total@12', with the types. 0 where it is not known."""

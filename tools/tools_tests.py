@@ -591,12 +591,70 @@ class WhichSystemsAChangeRunsOn(unittest.TestCase):
         plan.jobs = dict.fromkeys(select.JOBS, "a change")
         for system, runners, ios, cross in (("windows", {"ubuntu-24.04", "windows-2025"}, "false", "true"), ("macos", {"ubuntu-24.04"}, "true", "false")):
             plan.platforms = {system: "a change"}
+            plan.cross_built = None
             outputs = select.matrices(plan, [])
             self.assertEqual({entry["os"] for entry in json.loads(outputs["compiler-matrix"])["include"]}, runners)
             self.assertEqual(outputs["compiler-matrix-macos"] != "", system == "macos")
             self.assertEqual((outputs["macos"], outputs["ios"], outputs["cross"]), ("true" if system == "macos" else "false", ios, cross))
 
 
+class WhichJobsAChangeRuns(unittest.TestCase):
+    """#6034: two lists of select.py had not what the jobs of ci.yml run."""
+
+    WORKFLOW = pathlib.Path(HERE).parent / ".github" / "workflows" / "ci.yml"
+
+    def outputs(self, file, module=None):
+        lib = {"tests": [{"name": f"tests/lib/{module}", "kind": "program", "reason": file}] if module else [], "everything": None}
+        modules = ["Sable.Math.Tensors", "Sable.Text"]
+        return select.matrices(select.choose([file], lib, {"tests": [], "reached": []}, modules), modules)
+
+    def test_the_modules_run_at_each_width_are_the_workflows(self):
+        modules = re.findall(r'(?m)^ +modules="(Sable\.[^"]+)"$', self.WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(len(modules), 1)
+        self.assertEqual(set(modules[0].split()), select.VECTOR_MODULES)
+        self.assertEqual(self.outputs("lib/Sable.Math.Tensors/Tensor.sb", "Sable.Math.Tensors")["vectorized"], "true")
+
+    def test_what_the_cross_builds_are_made_with_runs_them(self):
+        for file in (*select.CROSS_EXAMPLES, *select.SYSROOTS):
+            self.assertTrue((select.ROOT / file).is_file(), file)
+            self.assertEqual(self.outputs(file)["cross"], "true", file)
+        self.assertEqual(self.outputs("examples/03-nothing.sb")["cross"], "false")
+
+    def test_what_is_formatted_is_checked_the_same_in_each_place(self):
+        # #6035: ci.yml left out tests/lib.
+        agents = (select.ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        said = re.search(r"fmt --check (.+)", agents)[1]
+        self.assertIn(f"fmt --check {said}'", self.WORKFLOW.read_text(encoding="utf-8"))
+        with mock.patch.object(affected_tests, "run_gently", side_effect=lambda command, _: steps.append(command) or 0), \
+                mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), contextlib.redirect_stdout(io.StringIO()):
+            steps = []
+            plan = affected_tests.Plan()
+            plan.fmt = True
+            affected_tests.run(plan, [])
+        self.assertEqual(" ".join(steps[0][3:]), said)
+        repository = (select.ROOT / "tests/compiler/syntax/formatter-repository.sb").read_text(encoding="utf-8")
+        self.assertIn("{root}/tests/lib ", repository)
+
+
+class AStepOfAffectedTests(unittest.TestCase):
+    """#6065: each step was started by `nice`, which Windows has not."""
+
+    def test_it_runs_at_a_lower_priority_with_nice_or_without(self):
+        with mock.patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(affected_tests.run_gently([sys.executable, "-I", "-c", "raise SystemExit(3)"], dict(os.environ)), 3)
+        if os.name != "nt":
+            self.assertEqual(affected_tests.run_gently([sys.executable, "-I", "-c", "raise SystemExit(4)"], dict(os.environ)), 4)
+
+    def test_one_that_cannot_start_fails_and_the_rest_run(self):
+        plan = affected_tests.Plan()
+        plan.coverage, plan.fmt = {"Sable.Text"}, True
+        said = io.StringIO()
+        with mock.patch.object(affected_tests, "find_bash", lambda: None), mock.patch.object(affected_tests, "run_gently", side_effect=FileNotFoundError("none")), \
+                mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), contextlib.redirect_stdout(said):
+            self.assertEqual(affected_tests.run(plan, []), 1)
+        self.assertIn("there is no bash to run tools/stdlib-coverage.sh with", said.getvalue())
+        self.assertIn("FAILED coverage", said.getvalue())
+        self.assertIn("FAILED formatting", said.getvalue())
 
 
 class ABackgroundProgramsReader(unittest.TestCase):

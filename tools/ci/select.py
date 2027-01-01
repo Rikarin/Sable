@@ -85,8 +85,10 @@ WASI_MODULES = {"Sable.Core", "Sable.Text", "Sable.IO.Hashing", "Sable.Math", "S
 MOBILE_MODULES = {"Sable.Core", "Sable.Math.Geometry"}
 TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency", "Sable.Net.Grpc", "Sable.Net.Http"}
 VECTOR_MODULES = {"Sable.Core", "Sable.Collections", "Sable.IO.Hashing", "Sable.Math", "Sable.Text",
-                  "Sable.Serialize.Csv", "Sable.Serialize.Json"}
+                  "Sable.Math.Tensors", "Sable.Serialize.Csv", "Sable.Serialize.Json"}
 CROSS_EXAMPLES = ("examples/01-hello.sb", "examples/02-shapes.sb")
+# What `sable target add` gets and a cross-build links with.
+SYSROOTS = ("compiler/src/Driver/Sysroots.sb", "compiler/src/Driver/TargetCommand.sb")
 # What makes shared libraries, whose programs the cross job builds for arm64.
 SHARED_LIBRARIES = (
     "compiler/src/CodeGen/SharedImages.sb", "compiler/src/Driver/Build/SharedLibraries.sb", "compiler/src/Driver/Build/InstalledLibraries.sb",
@@ -170,6 +172,7 @@ class Plan:
         self.notes: list[str] = []
         self.unmapped: list[str] = []
         self.platforms: dict[str, str] = {}        # "macos" and "windows", where they run -> why
+        self.cross_built: str | None = None        # a changed file the cross-builds are there for
 
     def run_everything(self, why: str) -> None:
         self.full = why
@@ -298,6 +301,7 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str], wa
     if plan.full:
         return plan
     plan.platforms = platform_sensitive(changed, [lib, compiler], was)
+    plan.cross_built = next((f for f in changed if f.startswith((*CROSS_EXAMPLES, *SYSROOTS, *SHARED_LIBRARIES))), None)
 
     # The end-to-end set: the compiler's code generator reached, or the
     # runtime, which every program built links.
@@ -372,7 +376,7 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str], wa
     job("ios", module_in(MOBILE_MODULES) or compiler_test("tests/compiler/codegen/mobile-tests.sb"))
     job("android", module_in(MOBILE_MODULES) or compiler_test("tests/compiler/codegen/mobile-tests.sb")
         or changed_under("tools/android/", CROSS_EXAMPLES[0]))
-    job("cross", changed_under(*CROSS_EXAMPLES, *SHARED_LIBRARIES))
+    job("cross", plan.cross_built)
     job("tsan", module_in(TSAN_MODULES) or changed_under("tools/tsan/"))
     job("vectorized", module_in(VECTOR_MODULES))
     job("symbols-interface", compiler_test("tests/compiler/symbols/core-library.sb") or changed_under("lib/"))
@@ -446,11 +450,12 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
     split_macos(outputs, "library-matrix", include)
     for job in JOBS:
         outputs[job] = "true" if plan.jobs[job] else "false"
-    # macOS's and Windows' jobs (#773): the iOS simulator and the
-    # Windows-run cross-build are theirs alone.
+    # macOS's and Windows' jobs (#773): the iOS simulator is macOS's alone,
+    # and the cross-builds, one of them run on Windows, run without a change
+    # Windows can tell where it is of what they themselves run.
     if "macos" not in plan.platforms:
         outputs["ios"] = "false"
-    if "windows" not in plan.platforms:
+    if "windows" not in plan.platforms and not plan.cross_built:
         outputs["cross"] = "false"
     outputs["oses"] = json.dumps([o for o in ALL_OSES if o != MACOS and (o in LINUX or system_of(o) in plan.platforms)])
     outputs["test-oses"] = json.dumps([o for o in TEST_OSES if o != MACOS and (o in LINUX or system_of(o) in plan.platforms)])
@@ -483,9 +488,7 @@ def summary(plan: Plan, outputs: dict[str, str], modules: list[str]) -> str:
         lines += [f"- The library's tests and doc examples: {len(plan.library)} of {len(modules)} modules; shards {shards(library)}"]
         lines += ["", "| Job | Runs | Why |", "|---|---|---|"]
         for job, what in JOBS.items():
-            why = plan.jobs[job]
-            if {"ios": "macos", "cross": "windows"}.get(job, "linux") not in {"linux", *plan.platforms}:
-                why = None
+            why = plan.jobs[job] if outputs[job] == "true" else None
             lines.append(f"| {what} | {'yes' if why else 'no'} | {why.replace('|', '/') if why else 'nothing it runs is reached'} |")
         if plan.compiler_tests and "tests/compiler" not in plan.compiler_tests:
             lines += ["", "<details><summary>tests/compiler files selected</summary>", ""]

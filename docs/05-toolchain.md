@@ -3000,8 +3000,9 @@ it, before the change or after, with `#if os(...)` or
 or none, for both); one that asks for the processor (`#if arch(...)`,
 `Platform.architecture`), for macOS, the only one of them on arm64; or a test
 the selection says is for some systems alone, for those. Any other change
-runs Linux's jobs alone, and the build, the bootstrap, the tests, iOS (with
-macOS) and the cross-build run on Windows are not started on the others. A push
+runs Linux's jobs alone, and the build, the bootstrap, the tests and iOS (with
+macOS) are not started on the others; nor are the cross-builds, unless the
+change is to what they build or are made with. A push
 to master, the nightly workflows, a dispatch, and a pull request labeled
 `ci:full` run everything on every platform, and so does a change to CI's own workings
 (`.github/`, the test scripts, the bootstrap), a missing merge base, or a

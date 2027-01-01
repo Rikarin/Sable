@@ -4106,7 +4106,9 @@ Quality 11 takes as long as the reference's, 10 two thirds.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte, as it does all that its global headers say. Those give each entry
   after them the fields it has none of its own for (a time, a user); the rest
-  is the reader's, once (`globalAttributes`). What ustar has no room for is
+  is the reader's, once (`globalAttributes`). What no field is for is kept as
+  the bytes it is (`attributes`), a file's extended attributes too
+  (`extendedAttributes`), and is written again so. What ustar has no room for is
   written as pax's records, or as GNU tar's, as the format asks. Nothing is
   said of owners as files are made.
 - **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and

@@ -623,13 +623,14 @@ struct ContainerWriter {
     }
 
     mutating fn functionOf(_ registration: Registration) -> String {
-        let (given, asks) = DependencyInjectionGenerators.arguments(registration.needs, from: "scope", &types)
-        let lead = (asks || registration.isThrowing ? "try " : "") + (registration.isAsync ? "await " : "")
-        let scopeName = given.contains("scope") ? "scope" : "_scope"
+        let others = declaration.methods.filter { $0.name == registration.callee && !isOf($0, registration.needs) }.toArray()
+        let lines = calling("self.\(registration.callee)", (throwing: registration.isThrowing, waiting: registration.isAsync), registration.needs, others, from: "scope", &types)
+        let scopeName = registration.needs.isEmpty ? "_scope" : "scope"
         let key = registration.key.isEmpty ? "" : registration.key + ", "
         let dependencies = dependencyList(registration.needs, &types)
         let service = types.name(registration.service) + ".self"
-        let making = "{ \(scopeName) in \(lead)self.\(registration.callee)(\(given)) }"
+        let body = lines.count == 1 ? " \(lines[0].trimmingPrefix("return ")) " : "\n            \(lines.joined(separator: "\n            "))\n        "
+        let making = "{ \(scopeName) in\(body)}"
         if registration.isAsync {
             return "services.add(ServiceDescriptor.waiting(\(service), \(key)from: \(dependencies)) \(making))"
         }
@@ -701,22 +702,29 @@ fn writeFragment(_ all: Declaration[], _ pkg: Package, _ output: inout Output) {
             continue
         }
 
-        var taken: String[] = []
-        var given: String[] = []
-        for parameter in making.parameters {
-            let label = parameter.label.isEmpty ? "_ " : parameter.label == parameter.name ? "" : parameter.label + " "
-            let type = parameter.resolved.kind != "function" ? "" : need(of: parameter).0.isShared ? "@escaping @Sendable " : "@escaping "
-            taken.append("\(label)\(parameter.name): \(type)\(types.source(parameter.resolved))" + (parameter.defaultText.isEmpty ? "" : " = \(parameter.defaultText)"))
-            given.append(parameter.label.isEmpty ? parameter.name : "\(parameter.label): \(parameter.name)")
-        }
+        // One for each choice of the arguments that a container leaves out.
+        let needs = making.parameters.map { need(of: $0).0 }.toArray()
+        let without = leftOut(needs, notInjected(each))
+        for left in choices(without) {
+            var taken: String[] = []
+            var given: String[] = []
+            for (at, parameter) in making.parameters.enumerated() where !left.contains(at) {
+                let label = parameter.label.isEmpty ? "_ " : parameter.label == parameter.name ? "" : parameter.label + " "
+                let type = parameter.resolved.kind != "function" ? "" : needs[at].isShared ? "@escaping @Sendable " : "@escaping "
+                // What is asked for later is always given.
+                let isWritten = !parameter.defaultText.isEmpty && !needs[at].isDeferred && !without.contains(at)
+                taken.append("\(label)\(parameter.name): \(type)\(types.source(parameter.resolved))" + (isWritten ? " = \(parameter.defaultText)" : ""))
+                given.append(parameter.label.isEmpty ? parameter.name : "\(parameter.label): \(parameter.name)")
+            }
 
-        let effects = making.isAsync ? "async " : ""
-        let lead = (making.isThrowing ? "try " : "") + (making.isAsync ? "await " : "")
-        body.appendLine()
-        body.appendLine("    /// One, for a container that includes these.")
-        body.appendLine("    public static \(effects)fn \(fragmentFunction(each))(\(taken.joined(separator: ", "))) \(making.isThrowing ? "throws " : "")-> \(types.source(service)) {")
-        body.appendLine("        return \(lead)\(types.qualifier(each.moduleName))\(each.qualifiedName)(\(given.joined(separator: ", ")))")
-        body.appendLine("    }")
+            let effects = making.isAsync ? "async " : ""
+            let lead = (making.isThrowing ? "try " : "") + (making.isAsync ? "await " : "")
+            body.appendLine()
+            body.appendLine("    /// One, for a container that includes these.")
+            body.appendLine("    public static \(effects)fn \(fragmentFunction(each))(\(taken.joined(separator: ", "))) \(making.isThrowing ? "throws " : "")-> \(types.source(service)) {")
+            body.appendLine("        return \(lead)\(types.qualifier(each.moduleName))\(each.qualifiedName)(\(given.joined(separator: ", ")))")
+            body.appendLine("    }")
+        }
     }
 
     body.appendLine("}")

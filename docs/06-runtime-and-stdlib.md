@@ -5699,8 +5699,9 @@ provider.withScope { scope in
   called through reflection.
 - **Parameters.** `T`, `LazyService<T>`, `() -> T`, `Lazy<T>`,
   `@Sendable () -> T`, `T[]` (every registration), `T?`, `@keyed(key)`, and a
-  default value for what is not registered. Anything else is an error where
-  the parameter is (S3232). The first two that ask later ask the scope, and
+  default value for what is not registered: where that names anything, the
+  argument is left out, so the default may be what its file keeps private.
+  Anything else is an error where the parameter is (S3232). The first two that ask later ask the scope, and
   as it are not Sendable: one task at a time uses them. A `Lazy` and a
   `@Sendable` closure may be handed to any thread, so they hold no scope and
   give what the provider does: that one would give something scoped is an

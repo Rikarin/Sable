@@ -28,8 +28,9 @@ public struct Environment {
         // and is taken from all of them, as the system has them.
         if value.contains('\u{FFFD}') {
             var found: OsString? = none
+            let wanted = Environment.key(of: name)
             Environment.forEach { other, bytes in
-                if found == none && Environment.isSame(other, name) {
+                if found == none && Environment.key(of: other.toOsString()) == wanted {
                     found = bytes.toOsString()
                 }
             }
@@ -40,12 +41,24 @@ public struct Environment {
         return OsString(value)
     }
 
-    // Windows' names are the same whatever their case.
-    static fn isSame(_ one: OsStr, _ other: OsString) -> Bool {
+    /// What the names of one variable have in common: the name itself, but on
+    /// Windows, where they are the same whatever their case, as
+    /// `CompareStringOrdinal` has it and the system looks one up: by a table
+    /// of its own, of one unit of UTF-16 for another, which is not Unicode's.
+    package static fn key(of name: OsString) -> OsString {
         #if os(windows)
-        return one.toOsString() == other || "\(one)".lowercased() == "\(other)".lowercased()
+        if (name.bytes.allSatisfy { $0 < 0x80 }) {
+            return OsString("\(name)".uppercased())
+        }
+
+        // The interpreter calls no function of the system.
+        if Runtime.executablePath().isEmpty {
+            return OsString("\(name)".lowercased())
+        }
+
+        return OsString(wide: upperCase(name.wide)[0...])
         #else
-        return one.toOsString() == other
+        return name
         #endif
     }
 
@@ -477,3 +490,34 @@ public struct Environment {
         }
     }
 }
+
+#if os(windows)
+
+/// Each unit as the system's table has it in upper case, but the halves of a
+/// pair, which a name keeps: LCMapStringEx goes by the character of the two.
+fn upperCase(_ units: U16[]) -> U16[] {
+    let upperCased: U32 = 0x200 // LCMAP_UPPERCASE
+    let invariant: U16[] = [0]
+    let count = I32(units.count)
+    var upper = units
+    let length = units.withPointer { source in
+        invariant.withPointer { locale in
+            upper.withMutablePointer { mapped in
+                unsafe {
+                    return mapText(locale, upperCased, source, count, mapped, count, 0, 0, 0)
+                }
+            }
+        }
+    }
+
+    for (i, unit) in units.enumerated() where length == 0 || (unit & 0xF800) == 0xD800 {
+        upper[i] = unit
+    }
+
+    return upper
+}
+
+@extern("c", "LCMapStringEx")
+unsafe fn mapText(_ locale: RawPtr<U16>, _ flags: U32, _ source: RawPtr<U16>, _ sourceCount: I32, _ mapped: RawPtr<U16>, _ mappedCount: I32, _ version: Int, _ reserved: Int, _ sortHandle: Int) -> I32
+
+#endif

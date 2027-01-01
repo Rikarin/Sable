@@ -1970,8 +1970,15 @@ static int64_t socket_send_marked(SOCKET handle, const void *bytes, int64_t size
         return (int64_t)sent;
     }
 
-    // A Windows without the offload: the caller sends them one by one.
-    if (segment > 0 && (WSAGetLastError() == WSAEINVAL || WSAGetLastError() == WSAEOPNOTSUPP || WSAGetLastError() == WSAENOPROTOOPT)) {
+    // A Windows without the offload: the caller sends them one by one. One
+    // that has it says WSAEINVAL of a run it will not send.
+    if (segment > 0 && WSAGetLastError() == WSAEINVAL) {
+        DWORD held = 0;
+        int room = sizeof held;
+        return socket_fail_as(getsockopt(handle, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&held, &room) == 0 ? NET_ERROR_INVALID : NET_ERROR_UNSUPPORTED);
+    }
+
+    if (segment > 0 && (WSAGetLastError() == WSAEOPNOTSUPP || WSAGetLastError() == WSAENOPROTOOPT)) {
         return socket_fail_as(NET_ERROR_UNSUPPORTED);
     }
 

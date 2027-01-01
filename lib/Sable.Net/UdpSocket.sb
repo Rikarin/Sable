@@ -21,8 +21,8 @@ public final class UdpSocket {
     /// chose when asked for 0.
     public let localAddress: SocketAddress
 
-    /// Whether the system refused to send datagrams of a size as one
-    /// buffer: they go one by one from then on.
+    /// Whether the system cannot send datagrams of a size as one buffer:
+    /// they go one by one from then on.
     let segmentsRefused: Atomic<Bool>
 
     init(handle: Int, localAddress: SocketAddress) {
@@ -90,8 +90,10 @@ public final class UdpSocket {
     /// The bytes sent to the address as datagrams of 'segmentSize' bytes
     /// each, the last the rest, as QUIC sends a run of packets: in one call
     /// where the system can (Linux's segmentation offload, UDP_SEGMENT;
-    /// Windows' USO), and one call each elsewhere. The system takes 64
-    /// datagrams at most so, and 65,507 bytes in all over IPv4.
+    /// Windows' USO), and one call each elsewhere. A call is of 64 datagrams
+    /// and 65,507 bytes at most, and more go in as many as they need; a run
+    /// the system will not take so, as one of datagrams longer than its link
+    /// has room for, goes one by one.
     ///
     /// ```sable
     /// fn sendThree() async throws(IoError) {
@@ -108,21 +110,30 @@ public final class UdpSocket {
             return
         }
 
-        if !segmentsRefused.load() {
-            if try await sendAsOne(bytes, address, segmentSize) {
-                return
-            }
-
-            segmentsRefused.store(true)
-        }
-
+        // What one call may have: Linux's UDP_MAX_SEGMENTS, which newer
+        // kernels have more of, and the most one of IPv4's datagrams holds.
+        let run = (UdpSocket.longestRun / segmentSize).min(64) * segmentSize
+        var asOne = run > segmentSize && !segmentsRefused.load()
         var at = 0
         while at < bytes.count {
-            let end = at + segmentSize < bytes.count ? at + segmentSize : bytes.count
+            let left = bytes.count - at
+            if asOne && left > segmentSize {
+                let end = at + left.min(run)
+                if try await sendAsOne(bytes[at..<end], address, segmentSize) {
+                    at = end
+                    continue
+                }
+
+                asOne = false
+            }
+
+            let end = at + left.min(segmentSize)
             try await send(bytes[at..<end], to: address)
             at = end
         }
     }
+
+    const longestRun: Int = 65507
 
     /// Datagrams sent to the address, of the sizes, back to back in the
     /// bytes, as QUIC sends packets of sizes of their own: in as few calls
@@ -157,8 +168,9 @@ public final class UdpSocket {
         }
     }
 
-    // Datagrams of the segment size sent in one call: false if the system
-    // will not have them so.
+    // Datagrams of the segment size sent in one call, of no more than one
+    // may have: false if the system will not have these so, or any, which is
+    // kept.
     fn sendAsOne(_ bytes: U8[:], _ address: SocketAddress, _ segment: Int) async throws(IoError) -> Bool {
         var times = 0
         while true {
@@ -168,7 +180,14 @@ public final class UdpSocket {
             }
 
             if !(try await waitToSend(handle, &times)) {
-                if Runtime.socketError() == 10 {
+                // No such call here; or not for these, which are too long
+                // for the link it may be (8, 9).
+                let why = Runtime.socketError()
+                if why == 10 {
+                    segmentsRefused.store(true)
+                }
+
+                if why >= 8 && why <= 10 {
                     return false
                 }
 

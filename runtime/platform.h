@@ -573,7 +573,8 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
 // datagram's codepoint, and is it then, or 0.
 // A 'segment' over 0 and under 'size' sends the bytes as datagrams of so many
 // each, the last the rest, in one call where the system can (Linux's
-// UDP_SEGMENT, Windows' UDP_SEND_MSG_SIZE); NET_ERROR_UNSUPPORTED where not.
+// UDP_SEGMENT, Windows' UDP_SEND_MSG_SIZE); NET_ERROR_UNSUPPORTED where not,
+// and NET_ERROR_INVALID or NET_ERROR_TOO_LONG where it can, but not these.
 // In receiving, 'segment' says whether NET_OPTION_COALESCE was set, and is
 // then the size of each of the datagrams the bytes are, if several came as
 // one, or 0.

@@ -6,8 +6,10 @@ import Sable.IO.Hashing
 /// xz decompressed as it comes: every stream of it, with the padding xz
 /// allows between them; LZMA2, after any of the filters `XzFilter` names;
 /// each block's check (CRC-32, CRC-64 or SHA-256) and the index
-/// checked. Bytes after the last stream that start no other are left unread.
-/// liblzma's `lzma_stream_decoder`.
+/// checked. A stream may have no check, or one of an ID that xz has kept for
+/// later: what it holds is given out unverified then, as liblzma gives it, and
+/// `check` tells. Bytes after the last stream that start no other are left
+/// unread. liblzma's `lzma_stream_decoder`.
 ///
 /// ```sable
 /// let decoder = XzDecoder()
@@ -105,7 +107,7 @@ public final class XzDecoder: Decompressor {
         window = OutputWindow(history: 0, room: 65536)
         chunks = Lzma2Chunks()
         stage = .Start
-        flags = 0
+        flags = -1
         checkSize = 0
         filters = []
         headerSize = 0
@@ -135,6 +137,21 @@ public final class XzDecoder: Decompressor {
         totalWritten = 0
         failure = none
     }
+
+    /// The check of the stream being read, or the last that was: `.None`
+    /// where it has none, and none at all before its header is read or where
+    /// its ID is not one Sable knows. In both, nothing but the sizes says that
+    /// what was decompressed is what was compressed. liblzma's
+    /// `lzma_get_check`.
+    ///
+    /// ```sable
+    /// let decoder = XzDecoder()
+    /// assert(decoder.check == none)
+    /// var bytes = ByteBuffer()
+    /// try! decoder.decompress(Xz.compress([1, 2, 3], check: .Sha256), into: &bytes)
+    /// assert(decoder.check == .Sha256)
+    /// ```
+    public var check: XzCheck? => flags < 0 ? none : XzCheck.of(id: flags & 0xF)
 
     public static var isConcatenable: Bool => true
 
@@ -440,6 +457,10 @@ public final class XzDecoder: Decompressor {
                 }
 
                 if i == count - 1 {
+                    if id != 0x21 && XzFilter.isUnknown(id) {
+                        throw .Unsupported("an xz filter of ID \(id)")
+                    }
+
                     if id != 0x21 || propertiesSize != 1 || load8(at) > 40 {
                         throw .Corrupt("a block that does not end with LZMA2")
                     }
@@ -799,8 +820,14 @@ unsafe fn xzFilterState(_ id: Int, _ at: Int, _ size: Int, encoding: Bool) throw
         filter = .PowerPc
     } else if id == 0x09 {
         filter = .Sparc
+    } else if id == 0x06 {
+        filter = .Ia64
+    } else if id == 0x0B {
+        filter = .RiscV
+    } else if id == 0x21 {
+        throw .Corrupt("LZMA2 before another filter")
     } else if id != 0x04 {
-        throw .Corrupt("a filter Sable does not have, of ID \(id)")
+        throw .Unsupported("an xz filter of ID \(id)")
     }
 
     if size != 0 && size != 4 {
@@ -810,7 +837,13 @@ unsafe fn xzFilterState(_ id: Int, _ at: Int, _ size: Int, encoding: Bool) throw
     // It converts instructions, which start at a multiple of their size (the
     // .xz format, 5.3.2).
     let start = size == 4 ? load32(at) : 0
-    let alignment: U32 = filter == .X86 ? 1 : (filter == .ArmThumb ? 2 : 4)
+    let alignment: U32 = match filter {
+        case .X86               => 1
+        case .ArmThumb | .RiscV => 2
+        case .Ia64              => 16
+        case _                  => 4
+    }
+
     if start % alignment != 0 {
         throw .Corrupt("a branch filter's start is no multiple of \(alignment)")
     }

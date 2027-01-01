@@ -3986,10 +3986,15 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
 - **LZMA** is `.lzma` or lzip's `.lz` (`LzmaFormat`), at levels 0 to 9; an
   archive's, with its properties kept beside it, is read by an `LzmaDecoder`.
 - **Xz** has the `xz` command's levels, 0 to 9, over LZMA2, with its checks
-  (`XzCheck`: CRC-32, CRC-64, SHA-256 or none) and filters (`XzFilter`: delta,
-  and the branch filters), and reads every stream of a file. Its encoder
-  compresses blocks at once where it is given `threads`. A decoder of either
-  holds the window a file asks for to a limit.
+  (`XzCheck`: CRC-32, CRC-64, SHA-256 or none; `XzDecoder.check` tells which a
+  stream has) and filters (`XzFilter`: delta, and the branch filters, IA-64's
+  and RISC-V's too), and reads every stream of a file. A filter of another ID
+  is `CompressionError.Unsupported`, as the file is not damaged. Its encoder
+  compresses blocks at once where it is given `threads`, and writes those
+  before it takes more.
+- **Lzw** and **RunLength** are what PDF and TIFF have, all at once: each says
+  where the data ended (`CompressionProgress.consumed`), and `packBits: true`
+  is TIFF's kind of run-length, with no end of its own.
 - A program that chooses the format as it runs goes through `Compression`:
   `compress`, `decompress`, `detect`, and `reader`, `writer`, `asyncReader`
   and `asyncWriter`, which give existentials (a writer is a

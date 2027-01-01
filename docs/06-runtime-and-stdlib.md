@@ -7057,7 +7057,11 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   and the `LoggerFactory` it registers. All the host
   knows of time is a `HostClock`, which holds any `Clock` of `UtcDateTime`
   (#61) — a test's `TestClock` — and is the system's otherwise, with a
-  sleep that a clock set back does not lengthen.
+  sleep that a clock set back does not lengthen. Only a cron job waits for a
+  date; the timeouts, an interval's job, `HostContext.sleep(for:)`, the
+  watchdog and the health checks' period go by the time that passes
+  (`HostClock.monotonic`), which for a clock of the program's own is that
+  clock's unless it is given another.
 - **Starting and stopping.** A service's `start` is awaited before the next
   service's begins, and its `run` is started as it ends. Stopping goes the
   other way: the last service's token is canceled, its `run` waited for,

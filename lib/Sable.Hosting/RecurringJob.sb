@@ -31,15 +31,14 @@ final class RecurringJob: HostedService {
             var failure: (any Error)? = none
             var running = 0
             var waiting = 0
-            var last = self.context.clock.now()
+            var times = JobTimes(self.schedule, zone: self.options.zone, clock: self.context.clock)
             if self.options.runAtStart {
                 running += 1
                 group.spawn { await self.runOnce(token) }
             }
 
-            var due = self.schedule.next(after: last, now: last, zone: self.options.zone)
-            if let time = due {
-                group.spawn { await self.wait(until: time, token) }
+            if let next = times.wait {
+                group.spawn { await self.wait(next, token) }
             }
 
             while let event = await group.next() {
@@ -48,19 +47,15 @@ final class RecurringJob: HostedService {
                         waiting = 0
                     }
                     case .Due => {
-                        // Not yet, after all: the clock was set back. What
-                        // is due next is asked again, after the last time
-                        // that was run: this one, unless it was set far.
-                        if self.schedule.isCron && self.context.clock.now() < due! {
-                            due = self.schedule.next(after: last, now: self.context.clock.now(), zone: self.options.zone)
-                            if let time = due {
-                                group.spawn { await self.wait(until: time, token) }
-                            }
+                        let hasCome = times.take()
+                        if let next = times.wait {
+                            group.spawn { await self.wait(next, token) }
+                        }
 
+                        if !hasCome {
                             continue
                         }
 
-                        last = due!
                         if running == 0 || self.options.overlap == .Concurrent {
                             running += 1
                             group.spawn { await self.runOnce(token) }
@@ -68,11 +63,6 @@ final class RecurringJob: HostedService {
                             waiting += 1
                         } else {
                             self.log(.Warning, "a run was skipped: the one before has not ended", [])
-                        }
-
-                        due = self.schedule.next(after: last, now: self.context.clock.now(), zone: self.options.zone)
-                        if let time = due {
-                            group.spawn { await self.wait(until: time, token) }
                         }
                     }
                     case .Ended(let error) => {
@@ -107,9 +97,13 @@ final class RecurringJob: HostedService {
         // a reason to stop.
     }
 
-    fn wait(until time: UtcDateTime, _ token: CancellationToken) async -> JobEvent {
+    fn wait(_ next: JobWait, _ token: CancellationToken) async -> JobEvent {
         do {
-            try await context.sleep(until: time, cancellation: token)
+            match next {
+                case .Until(let time)   => try await context.sleep(until: time, cancellation: token)
+                case .For(let duration) => try await context.sleep(for: duration, cancellation: token)
+            }
+
             return token.isCancellationRequested ? .Stopped : .Due
         } catch {
             return .Stopped

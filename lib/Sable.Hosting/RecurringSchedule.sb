@@ -7,39 +7,88 @@ public union RecurringSchedule: Sendable {
     /// When the expression says.
     Cron(expression: CronExpression)
 
-    /// Each time this long has passed since the host started.
+    /// Each time this long has passed since the host started, whatever the
+    /// date is set to meanwhile.
     Every(interval: Duration)
+}
 
-    var isCron: Bool {
-        get {
-            if case .Cron(_) = self {
-                return true
-            }
+// When a job is due, and the wait for it: a cron expression's by the date, an
+// interval's by the time that passes.
+struct JobTimes {
+    let schedule: RecurringSchedule
+    let zone: TimeZone
+    let clock: HostClock
 
-            return false
-        }
+    // The last time that was run, or when the host started; and the next, by
+    // the date for a cron expression.
+    var last: UtcDateTime
+    var due: UtcDateTime?
+
+    // The same for an interval.
+    var lastInstant: Instant
+    var dueInstant: Instant
+
+    init(_ schedule: RecurringSchedule, zone: TimeZone, clock: HostClock) {
+        self.schedule = schedule
+        self.zone = zone
+        self.clock = clock
+        last = clock.now()
+        due = none
+        lastInstant = clock.monotonic.now()
+        dueInstant = lastInstant
+        findNext()
     }
 
-    // When it is next due: after 'last', when it was last or the host
-    // started, and after now, so that what was missed — the machine asleep,
-    // the clock set on — is not made up for. A clock set far back starts it
-    // anew, rather than have it wait for the time to come again.
-    fn next(after last: UtcDateTime, now: UtcDateTime, zone: TimeZone) -> UtcDateTime? {
-        match self {
+    // Whether what was waited for has come: not yet, after all, if the date
+    // was set back. What is due next is asked again then, after the last time
+    // that was run: this one, unless it was set far.
+    mutating fn take() -> Bool {
+        let hasCome = due == none || clock.now() >= due!
+        if hasCome {
+            last = due ?? last
+            lastInstant = dueInstant
+        }
+
+        findNext()
+        return hasCome
+    }
+
+    // When it is next due: after the last, and after now, so that what was
+    // missed — the machine asleep, the clock set on — is not made up for. A
+    // date set far back starts it anew, rather than have it wait for the
+    // time to come again.
+    mutating fn findNext() {
+        match schedule {
             case .Cron(let expression) => {
+                let now = clock.now()
                 let setBack = last > now && last.durationSince(now) > Duration.hours(1)
-                return expression.next(after: last > now && !setBack ? last : now, in: zone)
+                due = expression.next(after: last > now && !setBack ? last : now, in: zone)
             }
             case .Every(let interval) => {
-                let past = now.durationSince(last).totalNanoseconds
-                let step = interval.totalNanoseconds
-                if past < 0 - step {
-                    return now.saturatingAdding(interval)
-                }
-
-                let passed = past < 0 ? 0 : past / step
-                return last.saturatingAdding(interval.saturatingMul(passed + 1))
+                let now = clock.monotonic.now()
+                let past = (now - lastInstant).totalNanoseconds
+                // A clock of the program's own may go back.
+                let passed = past < 0 ? 0 : past / interval.totalNanoseconds
+                let next = lastInstant.saturatingAdding(interval.saturatingMul(passed + 1))
+                dueInstant = past < 0 - interval.totalNanoseconds ? now.saturatingAdding(interval) : next
             }
         }
     }
+
+    // How the next time is waited for; none where there is no more.
+    var wait: JobWait? {
+        get {
+            if case .Every(_) = schedule {
+                return .For(duration: dueInstant - clock.monotonic.now())
+            }
+
+            return due.map { .Until(time: $0) }
+        }
+    }
+}
+
+// What a job waits for.
+union JobWait: Sendable {
+    Until(time: UtcDateTime)
+    For(duration: Duration)
 }

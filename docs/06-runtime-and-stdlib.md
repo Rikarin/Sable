@@ -7424,7 +7424,8 @@ the usage of the command it was made in and a pointer to that one's
   console's escape sequences turned on), or `hidden`, which writes
   nothing, outside a terminal, with `TERM=dumb` or in CI.
   A control character in a label or a message is drawn as a space.
-  A bar dropped while drawn is erased, and one left on standard error by an exit, a panic
+  A finished bar moves no more. One dropped before it is finished is erased,
+  in a group too, and one left on standard error by an exit, a panic
   or Ctrl-C is erased by the runtime as it undoes raw mode
   (`Console.statusLines`).
 - **Completions.** `completionScript(for:)` writes a bash, zsh, fish or

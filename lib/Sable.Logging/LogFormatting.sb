@@ -44,11 +44,15 @@ enum OutputKind: Sendable {
     Message
     NewLine
     Exception
-    Other
+    Properties
+    TraceId
+    SpanId
+    Property
 }
 
 /// A line by an output template, Serilog's: holes for the event's own
-/// parts — `{Timestamp}` (a .NET date pattern after ':', "HH:mm:ss"),
+/// parts — `{Timestamp}` (in UTC, unless given a `zone`, whose offset a
+/// pattern's `zzz` is; a .NET date pattern after ':', "HH:mm:ss zzz"),
 /// `{Level}` (`LogEvent.levelName`'s formats, "u3"), `{Message}` ("l" its
 /// texts without quotes, "j" its values as JSON, "lj" all but the texts), `{Exception}` (the
 /// error and a line break, or nothing), `{NewLine}`, `{Properties}` (those
@@ -70,10 +74,18 @@ enum OutputKind: Sendable {
 ///     LogProperty("Name", .Text("sda")), LogProperty("Used", .Int(91)), LogProperty("Host", .Text("db1")),
 /// ])
 /// assert(formatter.format(event) == "[WRN] Disk sda at 91% { Host: \"db1\" }\n")
+/// let there = TimeZone.fixed(.hours(-5))
+/// let started = LogEvent(level: .Info, template: "Started", timestamp: .fromUnix(1_700_000_000))
+/// assert(OutputTemplateFormatter("{Timestamp:HH:mm:ss zzz} {Message}", zone: there).format(started) == "17:13:20 -05:00 Started")
 /// ```
 public struct OutputTemplateFormatter: LogEventFormatter {
     public let template: MessageTemplate
     public let theme: ConsoleTheme
+
+    /// The zone its times are written in: UTC unless told; the machine's is
+    /// `TimeZone.system()`.
+    public let zone: TimeZone
+    let isUtc: Bool
     let kinds: OutputKind[]
     let indexes: Int[]
     let texts: String[]
@@ -89,10 +101,12 @@ public struct OutputTemplateFormatter: LogEventFormatter {
     /// Serilog's console default.
     public static let defaultTemplate: String = "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}"
 
-    public init(_ template: String = OutputTemplateFormatter.defaultTemplate, theme: ConsoleTheme = .None) {
+    public init(_ template: String = OutputTemplateFormatter.defaultTemplate, theme: ConsoleTheme = .None, zone: TimeZone = .utc) {
         let parsed = MessageTemplate(template)
         self.template = parsed
         self.theme = theme
+        self.zone = zone
+        isUtc = zone == .utc
         var kinds: OutputKind[] = []
         var indexes: Int[] = []
         var texts: String[] = []
@@ -130,12 +144,15 @@ public struct OutputTemplateFormatter: LogEventFormatter {
 
     static fn kind(_ name: String) -> OutputKind {
         return match name {
-            case "Timestamp" => .Timestamp
-            case "Level"     => .Level
-            case "Message"   => .Message
-            case "NewLine"   => .NewLine
-            case "Exception" => .Exception
-            default          => .Other
+            case "Timestamp"  => .Timestamp
+            case "Level"      => .Level
+            case "Message"    => .Message
+            case "NewLine"    => .NewLine
+            case "Exception"  => .Exception
+            case "Properties" => .Properties
+            case "TraceId"    => .TraceId
+            case "SpanId"     => .SpanId
+            default           => .Property
         }
     }
 
@@ -154,7 +171,10 @@ public struct OutputTemplateFormatter: LogEventFormatter {
                     buffer.append(texts[at])
                 }
                 case .Timestamp => {
-                    if holes[at].format.isEmpty && holes[at].alignment == none {
+                    if !isUtc {
+                        let time = zone.at(event.timestamp).offsetDateTime
+                        buffer.append(holes[at].aligned(holes[at].format.isEmpty ? time.toString() : time.format(pattern: holes[at].format)))
+                    } else if holes[at].format.isEmpty && holes[at].alignment == none {
                         writeTimestamp(event.timestamp, into: buffer)
                     } else {
                         let text = holes[at].format.isEmpty ? event.timestamp.toString() : event.timestamp.format(pattern: holes[at].format)
@@ -180,8 +200,19 @@ public struct OutputTemplateFormatter: LogEventFormatter {
                         buffer.append('\n')
                     }
                 }
-                case .Other => {
-                    buffer.append(part(holes[at], event))
+                case .Properties => {
+                    buffer.append(holes[at].aligned(LogText.escaped(rest(event).render(format: holes[at].format))))
+                }
+                case .TraceId => {
+                    buffer.append(holes[at].aligned(event.traceId?.hex ?? ""))
+                }
+                case .SpanId => {
+                    buffer.append(holes[at].aligned(event.spanId?.hex ?? ""))
+                }
+                case .Property => {
+                    if let value = event.property(holes[at].name) {
+                        buffer.append(holes[at].aligned(LogText.escaped(value.render(format: holes[at].format))))
+                    }
                 }
             }
         }
@@ -235,33 +266,18 @@ public struct OutputTemplateFormatter: LogEventFormatter {
         buffer.append('Z')
     }
 
-    fn part(_ hole: TemplateHole, _ event: LogEvent) -> String {
-        match hole.name {
-            case "Properties" => {
-                let named = event.template.names
-                var rest: LogProperty[] = []
-                for property in event.properties {
-                    if !named.contains(property.name) && !template.names.contains(property.name) {
-                        rest.append(property)
-                    }
-                }
-
-                return hole.aligned(LogText.escaped(LogValue.Structure(type: none, properties: rest).render(format: hole.format)))
-            }
-            case "TraceId" => {
-                return hole.aligned(event.traceId?.hex ?? "")
-            }
-            case "SpanId" => {
-                return hole.aligned(event.spanId?.hex ?? "")
-            }
-            default => {
-                guard let value = event.property(hole.name) else {
-                    return ""
-                }
-
-                return hole.aligned(LogText.escaped(value.render(format: hole.format)))
+    // The event's properties that neither its message nor the template holds.
+    fn rest(_ event: LogEvent) -> LogValue {
+        let named = event.template.names
+        let own = template.names
+        var rest: LogProperty[] = []
+        for property in event.properties {
+            if !named.contains(property.name) && !own.contains(property.name) {
+                rest.append(property)
             }
         }
+
+        return .Structure(type: none, properties: rest)
     }
 
     // An error's text, its lines after the first indented by three spaces
@@ -741,7 +757,12 @@ public struct LogJsonNames: Sendable {
     public var level: String? = "Level"
     public var template: String? = "MessageTemplate"
     public var message: String? = "RenderedMessage"
+
+    /// The error's text: its type, its message and its backtrace, less what
+    /// has a name of its own below.
     public var error: String? = "Exception"
+    public var errorKind: String? = none
+    public var errorBacktrace: String? = none
     public var traceId: String? = "TraceId"
     public var spanId: String? = "SpanId"
     public var properties: String? = "Properties"
@@ -753,8 +774,8 @@ public struct LogJsonNames: Sendable {
     public static var serilog: LogJsonNames => LogJsonNames()
 
     /// The Elastic Common Schema's (ECS 8): `@timestamp`, `log.level`,
-    /// `message`, `error.message`, `trace.id`, `span.id`, and the properties
-    /// in `labels`.
+    /// `message`, `error.type`, `error.message`, `error.stack_trace`,
+    /// `trace.id`, `span.id`, and the properties in `labels`.
     public static var ecs: LogJsonNames {
         get {
             var names = LogJsonNames()
@@ -763,6 +784,8 @@ public struct LogJsonNames: Sendable {
             names.template = "message_template.text"
             names.message = "message"
             names.error = "error.message"
+            names.errorKind = "error.type"
+            names.errorBacktrace = "error.stack_trace"
             names.traceId = "trace.id"
             names.spanId = "span.id"
             names.properties = "labels"
@@ -771,8 +794,9 @@ public struct LogJsonNames: Sendable {
         }
     }
 
-    /// OpenTelemetry's: `Timestamp`, `SeverityText`, `Body`, `TraceId`,
-    /// `SpanId`, `Attributes`.
+    /// OpenTelemetry's: `Timestamp`, `SeverityText`, `Body`,
+    /// `exception.type`, `exception.message`, `exception.stacktrace`,
+    /// `TraceId`, `SpanId`, `Attributes`.
     public static var openTelemetry: LogJsonNames {
         get {
             var names = LogJsonNames()
@@ -781,6 +805,8 @@ public struct LogJsonNames: Sendable {
             names.template = none
             names.message = "Body"
             names.error = "exception.message"
+            names.errorKind = "exception.type"
+            names.errorBacktrace = "exception.stacktrace"
             names.traceId = "TraceId"
             names.spanId = "SpanId"
             names.properties = "Attributes"
@@ -858,8 +884,18 @@ public struct JsonEventFormatter: LogEventFormatter {
             writer.writeString(event.template.render(event.properties, format: "l"))
         }
 
-        if let name = names.error {
-            if let error = event.error {
+        if let error = event.error {
+            if let name = names.errorKind, !error.kind.isEmpty {
+                writer.writeKey(name)
+                writer.writeString(error.kind)
+            }
+
+            if let name = names.error {
+                writer.writeKey(name)
+                writer.writeString(error.description(kind: names.errorKind == none, backtrace: names.errorBacktrace == none))
+            }
+
+            if let name = names.errorBacktrace, !error.backtrace.isEmpty {
                 writer.writeKey(name)
                 writer.writeString(error.description())
             }

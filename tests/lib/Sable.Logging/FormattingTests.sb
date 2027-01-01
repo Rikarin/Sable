@@ -225,3 +225,61 @@ fn anAlignedMessageIsPaddedByWhatIsSeen(_ width: String, _ plain: String) {
     let painted = plain.replacing("1", with: "\u{1B}[35m1\u{1B}[0m")
     expect(OutputTemplateFormatter("[{Message,\(width)}]", theme: .Ansi).format(event) == "[\(painted)]")
 }
+
+struct Refused: Error {
+    let code: Int
+
+    fn description() -> String => "refused with \(code)"
+}
+
+union Trouble: Error {
+    Full
+    Lost(String)
+
+    fn description() -> String => "trouble"
+}
+
+// An error's kind is its type's name, of an `any Error` the one it holds (#5839).
+@test
+fn anErrorsKindIsItsType() throws {
+    expect(LogError(Refused { code: 7 }).kind == "FormattingTests.Refused")
+    expect(LogError(Trouble.Lost("x")).kind == "FormattingTests.Trouble")
+    let held: any Error = Trouble.Full
+    expect(LogError(held).kind == "FormattingTests.Trouble" && LogError(held).description().hasPrefix("FormattingTests.Trouble: trouble"))
+    var event = order()
+    event.error = LogError(Refused { code: 7 })
+    expect(try FilterExpression.parse("@x like 'FormattingTests.Refused:%'").matches(event))
+    expect(!(try FilterExpression.parse("@x like '%.Trouble:%'").matches(event)))
+}
+
+@test
+fn anErrorsPartsHaveNamesOfTheirOwn() {
+    var event = LogEvent(level: .Error, template: "Failed", timestamp: at(0))
+    event.error = LogError(kind: "IoError", message: "gone", backtrace: ["main"])
+    let ecs = JsonEventFormatter(.ecs).format(event)
+    expect(ecs.hasSuffix("\"message\":\"Failed\",\"error.type\":\"IoError\",\"error.message\":\"gone\",\"error.stack_trace\":\"IoError: gone\\n   at main\"}"), ecs)
+    let otel = JsonEventFormatter(.openTelemetry).format(event)
+    expect(otel.hasSuffix("\"exception.type\":\"IoError\",\"exception.message\":\"gone\",\"exception.stacktrace\":\"IoError: gone\\n   at main\"}"), otel)
+    let serilog = JsonEventFormatter().format(event)
+    expect(serilog.hasSuffix("\"Exception\":\"IoError: gone\\n   at main\"}"), serilog)
+    event.error = LogError(message: "gone")
+    let bare = JsonEventFormatter(.ecs).format(event)
+    expect(bare.hasSuffix("\"message\":\"Failed\",\"error.message\":\"gone\"}"), bare)
+}
+
+// The times of an output template are in UTC, or in the zone given (#5840).
+@test
+fn anOutputTemplatesTimesAreInItsZone() throws {
+    let summer = LogEvent(level: .Info, template: "Hi", timestamp: at(1_720_000_000))
+    let paris = try TimeZone.posix("CET-1CEST,M3.5.0,M10.5.0/3")
+    for (pattern, utc, there) in [
+        ("{Timestamp:HH:mm:ss zzz}", "09:46:40 +00:00", "11:46:40 +02:00"),
+        ("{Timestamp}", "2024-07-03T09:46:40Z", "2024-07-03T11:46:40+02:00"),
+        ("{Timestamp,-26}|", "2024-07-03T09:46:40Z      |", "2024-07-03T11:46:40+02:00 |"),
+    ] {
+        assertEqual(OutputTemplateFormatter(pattern).format(summer), utc)
+        assertEqual(OutputTemplateFormatter(pattern, zone: paris).format(summer), there)
+    }
+
+    assertEqual(OutputTemplateFormatter("{Timestamp:HH:mm zzz}", zone: paris).format(LogEvent(level: .Info, template: "Hi", timestamp: at(0))), "01:00 +01:00")
+}

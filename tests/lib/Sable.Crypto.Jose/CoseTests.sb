@@ -662,3 +662,57 @@ fn theRfcsMessageWithCriticalityIsVerified() throws {
     let read = try CoseSign.parse(message, understood: [.Text(value: "reserved")])
     try read.verify(with: CoseKey(key.material, keyId: [0x31, 0x31]), algorithms: [.Es256])
 }
+
+// RFC 9052 §3: a label that is twice in a header, protected or not, makes the
+// message malformed: the message's, a signer's or a recipient's.
+@test
+fn aLabelTwiceInAnyHeaderIsRefused() throws {
+    let twice = CborValue.Map(entries: [CborEntry(key: .integer(4), value: .Bytes(value: [1])), CborEntry(key: .integer(4), value: .Bytes(value: [2]))])
+    let empty = CborValue.Map(entries: [])
+    fn layer(_ header: CborValue) -> CborValue {
+        return .Array(items: [.Bytes(value: []), header, .Bytes(value: [])])
+    }
+
+    fn message(_ header: CborValue, _ rest: CborValue[]) -> U8[] {
+        var items = [.Bytes(value: []), header]
+        items.append(contentsOf: rest)
+        return try! CborValue.Array(items: items).bytes()
+    }
+
+    expect(try CoseSign.parse(message(empty, [.Null, .Array(items: [layer(empty)])])).signatures.count == 1)
+    expect(try CoseEncrypt.parse(message(empty, [.Bytes(value: []), .Array(items: [layer(empty)])])).recipients.count == 1)
+    expectThrows(JoseError.Malformed(reason: "the unprotected header of a COSE_Mac0 has label 4 twice")) { _ = try CoseMac0.parse(message(twice, [.Null, .Bytes(value: [])])) }
+    expectThrows(JoseError.Malformed(reason: "the unprotected header of a COSE_Signature has label 4 twice")) {
+        _ = try CoseSign.parse(message(empty, [.Null, .Array(items: [layer(twice)])]))
+    }
+
+    expectThrows(JoseError.Malformed(reason: "the unprotected header of a COSE recipient has label 4 twice")) {
+        _ = try CoseEncrypt.parse(message(empty, [.Bytes(value: []), .Array(items: [layer(twice)])]))
+    }
+
+    // Of more than a few labels too.
+    var many: CborEntry[] = []
+    for i in 0..<20 {
+        many.append(CborEntry(key: .Text(value: "\(i)"), value: .Null))
+    }
+
+    expect(try CoseMac0.parse(message(.Map(entries: many), [.Null, .Bytes(value: [])])).unprotectedHeader.entries.count == 20)
+    many.append(CborEntry(key: .Text(value: "7"), value: .Null))
+    expectThrows(JoseError.Malformed(reason: "the unprotected header of a COSE_Mac0 has label \"7\" twice")) {
+        _ = try CoseMac0.parse(message(.Map(entries: many), [.Null, .Bytes(value: [])]))
+    }
+
+    // Nor is one written.
+    guard case .Map(let entries) = twice else {
+        fail("a map")
+    }
+
+    let (key, header) = (CoseKey(.Symmetric(.random(byteCount: 32))), CoseHeader(entries: entries))
+    let pair = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))
+    expectThrows(saying: "the unprotected header of a COSE_Mac0 has label 4 twice") { _ = try CoseMac0.authenticate([1], with: key, algorithm: .Hmac256, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Mac has label 4 twice") { _ = try CoseMac.authenticate([1], for: [(key, .A256Kw)], algorithm: .Hmac256, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Encrypt0 has label 4 twice") { _ = try CoseEncrypt0.encrypt([1], with: key, algorithm: .A256Gcm, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Encrypt has label 4 twice") { _ = try CoseEncrypt.encrypt([1], for: [(key, .A256Kw)], algorithm: .A256Gcm, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Sign1 has label 4 twice") { _ = try CoseSign1.sign([1], with: pair, algorithm: .EdDsa, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Sign has label 4 twice") { _ = try CoseSign.sign([1], with: [(pair, .EdDsa)], unprotectedHeader: header) }
+}

@@ -12,7 +12,7 @@ named below, fetched by hand once, never at build time:
     GraphemeBreakProperty.txt  WordBreakProperty.txt
     SentenceBreakProperty.txt  (from auxiliary/)
     emoji-data.txt  (from emoji/)
-    DerivedBidiClass.txt  (from extracted/)
+    DerivedBidiClass.txt  DerivedNumericValues.txt  (from extracted/)
     BidiBrackets.txt  BidiMirroring.txt  ArabicShaping.txt
     Scripts.txt  ScriptExtensions.txt  PropertyValueAliases.txt
     VerticalOrientation.txt
@@ -79,6 +79,13 @@ The tables:
   Char.titlecased() falls back on the upper case for any other.
 - fullFoldingTable: the case foldings to more than one scalar (status F of
   CaseFolding.txt, 'ß' to "ss"), as the two above: String.caseFolded()'s.
+- numericTable: Numeric_Value (DerivedNumericValues.txt), as runs of scalars
+  whose numbers are alike or count up. A record is the first code point of a
+  run (5), how many it has (2), and the number of the first as a numerator
+  plus one (2), a power of ten (1) and a denominator (2), then what each
+  scalar adds to the numerator of the one before it (1, 0 or 1). A decimal
+  digit's value is its place in its run of category Nd, modulo ten (the
+  script checks), so has no table.
 
 The text tables (Sable.Text):
 
@@ -172,6 +179,7 @@ and NFC from Sable.Text.
 """
 
 import argparse
+import fractions
 import functools
 import os
 import pathlib
@@ -274,6 +282,57 @@ def category_runs(category):
         if not runs or runs[-1][1] != category[c]:
             runs.append((c, category[c]))
     return runs
+
+
+def numeric_values(directory):
+    """The Numeric_Value of each scalar that has one."""
+    values = {}
+    for fields in ucd.data_lines(os.path.join(directory, "DerivedNumericValues.txt")):
+        low, high = ucd.code_range(fields[0])
+        for c in range(low, high + 1):
+            values[c] = fractions.Fraction(fields[3])
+    return values
+
+
+def numeric_table(values, category):
+    """The table of the numbers of 'values', by code point."""
+    start = None
+    for c in range(0x110000):
+        start = (c if start is None else start) if category[c] == "Nd" else None
+        assert start is None or values[c] == (c - start) % 10, hex(c)
+
+    def parts(number):
+        power = 0
+        while number.denominator == 1 and number != 0 and number % 10 == 0:
+            number, power = number / 10, power + 1
+        return number.numerator, power, number.denominator
+
+    # Each run: the first code point, how many, the numerator, the power of
+    # ten, the denominator and the step. A number is tried as itself and with
+    # each lower power of ten, so that 9, 10, 11 are one run.
+    runs, codes, i = [], sorted(values), 0
+    while i < len(codes):
+        best = None
+        numerator, power, denominator = parts(values[codes[i]])
+        for lower in range(power + 1):
+            first, exponent = numerator * 10 ** lower, power - lower
+            if first > 1000:
+                break
+            for step in (0, 1):
+                n = 1
+                while (n < 1000 and i + n < len(codes) and codes[i + n] == codes[i] + n
+                       and values[codes[i + n]] == fractions.Fraction((first + step * n) * 10 ** exponent, denominator)):
+                    n += 1
+                if best is None or n > best[1]:
+                    best = codes[i], n, first, exponent, denominator, step
+        runs.append(best)
+        i += best[1]
+    return table(
+        "numericTable",
+        [digits(c, 5) + digits(n, 2) + digits(first + 1, 2) + digits(exponent, 1) + digits(denominator, 2) + digits(step, 1)
+         for c, n, first, exponent, denominator, step in runs],
+        13, "Numeric_Value (DerivedNumericValues.txt): runs of (first code point, how many, numerator + 1, "
+            "power of ten, denominator, step).")
 
 
 def case_table(name, mapping, special, what):
@@ -953,6 +1012,8 @@ def main(arguments=None):
             scalars = mapping[code] + [0] * (3 - len(mapping[code]))
             records.append(digits(code, 5) + "".join(digits(s, 5) for s in scalars))
         parts.append(table(name, records, 20, what))
+
+    parts.append(numeric_table(numeric_values(directory), category))
 
     header = (
         "module Sable.Core\n\n"

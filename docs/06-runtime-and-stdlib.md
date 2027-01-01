@@ -8711,9 +8711,10 @@ value, so asking for both on one field is an error (S3071), as `skipNone` on a
 field that is no optional is.
 
 A missing optional reads as none; unknown keys are ignored, unless decoding is
-asked to refuse them: `rejectUnknownMembers` — JSON's `ParseOptions`, YAML's
-`YamlOptions`, and an argument of `Toml.decode`, `Cbor.decode`,
-`MessagePack.decode` and `Csv.decode` — throws `SerializeError.UnknownMember`, with the path, for
+asked to refuse them: `rejectUnknownMembers` — of the format's options (JSON's
+`ParseOptions`, `YamlOptions`, `TomlOptions`, `CborOptions`,
+`MessagePackOptions`), which every function that reads takes as `options:`, and
+an argument of `Csv.decode` — throws `SerializeError.UnknownMember`, with the path, for
 the first member of any object in the value that no field read. Of CSV it is a
 column of the header that none of the records read; read one at a time, a
 column that nothing read where the record has something in it. XML has no such

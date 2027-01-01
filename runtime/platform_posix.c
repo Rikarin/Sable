@@ -1936,7 +1936,8 @@ static int64_t sysfs_core(const char *sys, int32_t id) {
 }
 
 // /sys/devices/system/cpu: each online processor's core and package, and its
-// caches; /sys/devices/system/node, which node each is in. A hybrid Intel
+// caches; /sys/devices/system/node, which nodes there are and which each is in,
+// all in node 0 where it has no list of them. A hybrid Intel
 // processor lists its kinds of core in /sys/devices/cpu_core and cpu_atom;
 // an ARM one gives each processor's capacity, 1024 the fastest's. 'sys' is
 // /sys, or a tree made to be read in its place.
@@ -1955,19 +1956,23 @@ static bool sysfs_topology(Topology *topology, const char *sys) {
     int32_t fast_count = sysfs_list(path, &fast);
     snprintf(path, sizeof path, "%s/devices/cpu_atom/cpus", sys);
     int32_t slow_count = sysfs_list(path, &slow);
-    for (int node = 0; nodes != NULL && node < 1024; node++) {
-        snprintf(path, sizeof path, "%s/devices/system/node/node%d/cpulist", sys, node);
+    int32_t *listed;
+    snprintf(path, sizeof path, "%s/devices/system/node/online", sys);
+    int32_t node_count = sysfs_list(path, &listed);
+    for (int32_t n = 0; nodes != NULL && n < node_count; n++) {
+        snprintf(path, sizeof path, "%s/devices/system/node/node%d/cpulist", sys, listed[n]);
         int32_t *in;
         int32_t in_count = sysfs_list(path, &in);
         for (int32_t i = 0; i < count; i++) {
             if (sysfs_has(in, in_count, online[i])) {
-                nodes[i] = node;
+                nodes[i] = listed[n];
             }
         }
 
         free(in);
     }
 
+    free(listed);
     for (int32_t i = 0; i < count; i++) {
         int32_t id = online[i];
         int64_t core = sysfs_core(sys, id);

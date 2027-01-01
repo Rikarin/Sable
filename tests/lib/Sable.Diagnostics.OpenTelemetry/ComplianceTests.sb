@@ -386,19 +386,14 @@ fn theTlsFilesMakeTheConnectionsOptions() {
 
 // ---- Jaeger's remote sampler ----------------------------------------------------
 
-@immutable
-final class TestTime: Sendable {
-    let now: Atomic<Int> = Atomic(0)
-}
-
 fn sample(_ sampler: JaegerRemoteSampler, _ name: String, _ low: U64) -> SamplingDecision {
     return sampler.shouldSample(traceId: TraceId(high: 0, low: low), parent: none, name: name, kind: .Server)
 }
 
 @test
-fn eachOperationIsSampledAsJaegerSays() {
-    let time = TestTime()
-    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+async fn eachOperationIsSampledAsJaegerSays() {
+    let clock = TestClock()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), clock: clock)
     expect(sampler.apply(
         "{\"strategyType\":\"PROBABILISTIC\",\"operationSampling\":{\"defaultSamplingProbability\":0.0,\"defaultLowerBoundTracesPerSecond\":1.0,"
         + "\"perOperationStrategies\":[{\"operation\":\"GET /\",\"probabilisticSampling\":{\"samplingRate\":1.0}},{\"operation\":\"bad\"},{\"operation\":\"none\",\"probabilisticSampling\":null}]}}"
@@ -408,7 +403,7 @@ fn eachOperationIsSampledAsJaegerSays() {
     // The rest: none by the share, one a second by the lower bound.
     expect(sample(sampler, "POST /", 5) == .RecordAndSample)
     expect(sample(sampler, "POST /", 6) == .Drop)
-    time.now.add(1_000_000_000)
+    await clock.advance(by: .nanoseconds(1_000_000_000))
     expect(sample(sampler, "POST /", 7) == .RecordAndSample)
 }
 
@@ -421,15 +416,15 @@ fn lowerBound(_ perSecond: String) -> String {
 // whether the strategy names it or not; and a poll that tells the same
 // bound gives no operation a trace more.
 @test
-fn eachOperationHasItsOwnLowerBound() {
-    let time = TestTime()
-    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+async fn eachOperationHasItsOwnLowerBound() {
+    let clock = TestClock()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), clock: clock)
     expect(sampler.apply(lowerBound("1")))
     expect(sample(sampler, "a", 1) == .RecordAndSample && sample(sampler, "a", 2) == .Drop)
     expect(sample(sampler, "b", 3) == .RecordAndSample && sample(sampler, "b", 4) == .Drop)
     expect(sampler.apply(lowerBound("1.0")))
     expect(sample(sampler, "a", 5) == .Drop && sample(sampler, "c", 6) == .RecordAndSample)
-    time.now.add(1_000_000_000)
+    await clock.advance(by: .nanoseconds(1_000_000_000))
     expect(sample(sampler, "a", 7) == .RecordAndSample && sample(sampler, "a", 8) == .Drop && sample(sampler, "b", 9) == .RecordAndSample)
     expect(sampler.apply(lowerBound("2")))
     expect(sample(sampler, "a", 10) == .RecordAndSample && sample(sampler, "a", 11) == .RecordAndSample && sample(sampler, "a", 12) == .Drop)
@@ -439,21 +434,21 @@ fn eachOperationHasItsOwnLowerBound() {
 // The bound is a least: a trace of the ratio takes a credit of it, as in
 // Jaeger's GuaranteedThroughputProbabilisticSampler (#1640).
 @test
-fn aTraceOfTheRatioCountsForTheLowerBound() {
-    let time = TestTime()
-    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+async fn aTraceOfTheRatioCountsForTheLowerBound() {
+    let clock = TestClock()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), clock: clock)
     expect(sampler.apply(lowerBound("1").replacing("\"samplingRate\":0.0", with: "\"samplingRate\":1.0")))
     expect(sample(sampler, "a", 1) == .RecordAndSample && sample(sampler, "a", 2) == .RecordAndSample)
     expect(sampler.apply(lowerBound("1")))
     expect(sample(sampler, "a", 3) == .Drop && sample(sampler, "b", 4) == .RecordAndSample)
-    time.now.add(1_000_000_000)
+    await clock.advance(by: .nanoseconds(1_000_000_000))
     expect(sample(sampler, "a", 5) == .RecordAndSample && sample(sampler, "a", 6) == .Drop)
 }
 
 // The operations kept are 2000, and the others share one limiter.
 @test
 fn theOperationsWithABoundOfTheirOwnAreLimited() {
-    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { 0 })
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), clock: TestClock())
     expect(sampler.apply(lowerBound("1")))
     var sampled = 0
     for i in 0..<2010 {
@@ -464,12 +459,12 @@ fn theOperationsWithABoundOfTheirOwnAreLimited() {
 }
 
 @test
-fn aRateLimitIsSoManyTracesASecond() {
-    let time = TestTime()
-    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+async fn aRateLimitIsSoManyTracesASecond() {
+    let clock = TestClock()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), clock: clock)
     expect(sampler.apply("{\"strategyType\":\"RATE_LIMITING\",\"rateLimitingSampling\":{\"maxTracesPerSecond\":2}}"))
     expect(sample(sampler, "a", 1) == .RecordAndSample && sample(sampler, "a", 2) == .RecordAndSample && sample(sampler, "a", 3) == .Drop)
-    time.now.add(500_000_000)
+    await clock.advance(by: .nanoseconds(500_000_000))
     expect(sample(sampler, "a", 4) == .RecordAndSample && sample(sampler, "a", 5) == .Drop)
     expect(sampler.apply("{\"strategyType\":\"RATE_LIMITING\",\"rateLimitingSampling\":{\"maxTracesPerSecond\":0}}"))
     expect(sample(sampler, "a", 6) == .Drop)
@@ -515,9 +510,9 @@ fn limit(_ perSecond: Int) -> String => "{\"strategyType\":\"RATE_LIMITING\",\"r
 // A poll that tells the same rate gives no trace more, and one that tells
 // another has the credits there were.
 @test
-fn aRateLimitGoesOnFromPollToPoll() {
-    let time = TestTime()
-    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+async fn aRateLimitGoesOnFromPollToPoll() {
+    let clock = TestClock()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), clock: clock)
     fn taken(_ spans: Int) -> Int {
         var count = 0
         for i in 0..<spans {
@@ -532,16 +527,16 @@ fn aRateLimitGoesOnFromPollToPoll() {
     for _ in 0..<40 {
         expect(sampler.apply(limit(1)))
         all += taken(3)
-        time.now.add(250_000_000)
+        await clock.advance(by: .nanoseconds(250_000_000))
     }
 
     expect(all == 10)
     // Of the 5 now possible there is what one second gave.
     expect(sampler.apply(limit(5)) && taken(9) == 1)
-    time.now.add(400_000_000)
+    await clock.advance(by: .nanoseconds(400_000_000))
     expect(sampler.apply(limit(5)) && taken(9) == 2)
     // And no more than the new most of what is left.
-    time.now.add(10_000_000_000)
+    await clock.advance(by: .nanoseconds(10_000_000_000))
     expect(sampler.apply(limit(2)) && taken(9) == 2)
     expect(sampler.apply(limit(0)) && taken(9) == 0)
     expect(sampler.description == "JaegerRemoteSampler{RateLimitingSampler{0.0}}")
@@ -624,4 +619,25 @@ fn aSamplerSetOverTheVariableLeavesNoneToPoll() {
     expect(options.remoteSampler!.endpoint == "http://localhost:5778/sampling")
     options.sampler = AlwaysOnSampler()
     expect(options.remoteSampler == none)
+}
+
+@test
+async fn jaegersSamplerAsksAgainAfterEachInterval() {
+    let clock = TestClock()
+    let jaeger = FakeHttpHandler()
+    for _ in 0..<3 {
+        jaeger.respond(.ok, text: "{\"strategyType\":\"PROBABILISTIC\",\"probabilisticSampling\":{\"samplingRate\":1.0}}")
+    }
+
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pollingInterval: .seconds(30), pipeline: jaeger, clock: clock)
+    let polling = sampler.start()
+    try! await clock.waitForSleepers(1)
+    expect(jaeger.requests.count == 1)
+    await clock.advance(by: .seconds(29))
+    expect(jaeger.requests.count == 1)
+    await clock.advance(by: .seconds(1))
+    try! await clock.waitForSleepers(1)
+    expect(jaeger.requests.count == 2)
+    polling.cancel()
+    await polling.value
 }

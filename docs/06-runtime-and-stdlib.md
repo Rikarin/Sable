@@ -4615,7 +4615,13 @@ a default. Code that waits or measures takes one, generic over it
 (`fn retry<C: Clock>(clock: C)`), and everything in the library that does
 has an overload that takes a clock beside the one that takes none, which is
 the same code with `MonotonicClock()`: a struct with no fields, specialized
-away. The clocks are the systems', which differ in whether they count while
+away. The clock is `clock: C`, the last of the values and before a closure;
+the overload without it takes everything else. What is made first and set up
+after, as a `Logger` and TLS's options, has `setClock(_:)`. Nothing takes the
+time as a closure or as a moment that stands still. Where the time is a date,
+`C.Instant == UtcDateTime`, and the default is `SystemClock()`. An
+`HttpServer` and an `HttpClientHandler` hand their clock on to the TLS
+options that were given none. The clocks are the systems', which differ in whether they count while
 the machine sleeps:
 
 | Clock | macOS | Linux | Windows | WASI |

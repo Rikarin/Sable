@@ -2022,3 +2022,35 @@ fn aRedirectToAGetDropsTheFieldsOfTheBody(_ status: Int, _ method: String) async
 
     expect(!sent.headers.contains("Content-Length") || method == "POST")
 }
+
+/// TLS goes by the client's clock where it has none, to a proxy as to a
+/// server.
+@test(arguments: [true, false])
+fn theTlsToAProxyGoesByTheClientsClock(_ hasOwn: Bool) async throws {
+    let pki = TestPki()
+    let proxy = listen()
+    let server = Task.spawn {
+        guard let tcp = try? await proxy.accept() else {
+            return false
+        }
+
+        let stream = try? await TlsStream.accept(tcp, options: pki.serverOptions())
+        tcp.close()
+        return stream != none
+    }
+
+    var options = HttpConnectionOptions()
+    options.proxy = HttpProxy(try Url.parse("https://localhost:\(proxy.port)"))
+    var toProxy = TlsClientOptions(trust: pki.clientOptions().trust)
+    if hasOwn {
+        toProxy.setClock(TestClock(at: pki.now))
+    }
+
+    options.proxyTls = toProxy
+    let connections = HttpClientHandler(options: options, clock: TestClock(at: pki.now.adding(.days(36_500))))
+    let error = await expectThrows(HttpError.self) { _ = try await HttpClient(connections).get("http://plain.test/") }
+    expect("\(error:?)".contains("has expired") != hasOwn, "\(error:?)")
+    expect(await server.value == hasOwn)
+    connections.closeConnections()
+    proxy.close()
+}

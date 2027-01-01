@@ -176,13 +176,18 @@ public final class HttpServer: HostedService {
     let app: any HttpServerHandler
     let state: Mutex<ServerState> = Mutex(ServerState())
     let clock: ElapsedClock
+
+    /// The clock of TLS options that have none; none for the system's.
+    let tlsClock: TlsClock?
     let tasks: Mutex<Task<()>[]> = Mutex([])
 
-    /// A server of the app, its timeouts measured on the clock.
+    /// A server of the app, its timeouts measured on the clock, whose time
+    /// its endpoints' TLS goes by too where that is given no clock.
     public init<C: Clock>(options: HttpServerOptions, app: any HttpServerHandler, clock: C) {
         self.options = options
         self.app = app
         self.clock = ElapsedClock(clock)
+        tlsClock = TlsClock.following(clock)
     }
 
     /// A server of the handler, on the monotonic clock.
@@ -255,7 +260,9 @@ public final class HttpServer: HostedService {
         var bound: BoundListener[] = []
         for endpoint in options.endpoints {
             do {
-                bound.append(try await BoundListener.bind(endpoint))
+                var timed = endpoint
+                timed.tlsClock = tlsClock
+                bound.append(try await BoundListener.bind(timed))
             } catch {
                 for listener in bound {
                     await listener.close()
@@ -642,6 +649,7 @@ public final class HttpServer: HostedService {
         if let certificates = endpoint.certificates {
             var tlsOptions = certificates.current
             tlsOptions.applicationProtocols = endpoint.protocols.alpn
+            tlsOptions.clock = tlsOptions.clock ?? tlsClock
             timer.expire(after: options.limits.requestHeadersTimeout)
             do {
                 tls = try await .accept(raw, options: tlsOptions)

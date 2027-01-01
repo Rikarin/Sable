@@ -2363,8 +2363,10 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     TaskGroup, WaitList, LocalExecutor, LocalTaskGroup, AsyncSequence with map,
                     filter, compactMap, flatMap, prefix, dropFirst,
                     drop(while:), enumerated, scan, chained, distinct,
-                    chunked, reduce, first(where:), allSatisfy, count,
-                    min, max, grouped(by:), suffix, collect and zip,
+                    chunks(of:), windows(of:), reduce, forEach,
+                    first(where:), last(where:), single, contains,
+                    allSatisfy, count, min and max (by:, byKey: and using:
+                    too), grouped(by:), suffix, collect and zip,
                     Atomic<T>, AtomicReference<T> (epoch-reclaimed) and
                     OnceCell are Sable.Core's: an Atomic's cell is Core's
                     raw memory)

@@ -293,3 +293,49 @@ fn aSyntaxErrorHasItsPlaceAsAValue() {
     expect(at == Position(offset: 9, line: 2, column: 6))
     expect(reason.contains("line 2, column 6: "))
 }
+
+@test(arguments: [
+    ("Zm9v\\u0059g==", "foob"), ("Zm9vY\\u006dE", "fooba"), ("\\u0051\\/8", "C"),
+])
+fn base64MayHaveAnEscape(_ written: String, _ starts: String) throws {
+    let bytes = (try Json.decode(Blob.self, from: "\"" + written + "\"")).bytes
+    assertEqual(bytes[0], starts.utf8[0])
+    assertEqual(failure(Blob.self, "\"Z\\u0021==\""), "$: 'Z!==' is not base64")
+    assertEqual(failure(Blob.self, "\"Zm 9v\""), "$: 'Zm 9v' is not base64")
+}
+
+/// A key may be written with an escape, and a key twice: the last value of
+/// it counts, in the object that has it twice and in those beside, in and
+/// around it, of few members and of many.
+@test(arguments: [0, 5, 40])
+fn anEscapedOrRepeatedKeyIsTheKeyItSays(_ others: Int) throws {
+    let more = (0..<others).toArray().map({ ",\"x\($0)\":0" }).joined(separator: "")
+    fn read(_ text: String) throws -> Int[] {
+        let root = try JsonDecoder.parse(text)
+        var found: Int[] = []
+        for item in [root, root.field("in"), root.field("after")] {
+            found.append(try item.field("a").decodeInt())
+            found.append(try item.field("é").decodeInt())
+        }
+
+        return found
+    }
+
+    let plain = "{\"a\":1,\"é\":2\(more),\"in\":{\"a\":3,\"é\":4\(more)},\"after\":{\"é\":6\(more),\"a\":5}}"
+    assertEqual(try read(plain), [1, 2, 3, 4, 5, 6])
+    assertEqual(try read(plain.replacing("\"a\"", with: "\"\\u0061\"")), [1, 2, 3, 4, 5, 6])
+    assertEqual(try read("{\"\\u0061\":1,\"\\u00E9\":2\(more),\"in\":{\"a\":0,\"é\":4,\"\\u0061\":3\(more)},\"after\":{\"a\":5\(more),\"\\u00e9\":6}}"), [1, 2, 3, 4, 5, 6])
+    assertEqual(try read("{\"a\":0,\"é\":2\(more),\"in\":{\"a\":3,\"é\":4\(more)},\"after\":{\"é\":0\(more),\"a\":5,\"\\u00e9\":6},\"a\":1}"), [1, 2, 3, 4, 5, 6])
+    // Only the value passed over may have what nothing reads, and only where
+    // its own object has the key twice.
+    expect((try? Json.decode([String: [String: Int]].self, from: "{\"a\":{\"b\":1},\"\\u0061\":{\"b\":2}}", options: ParseOptions(rejectUnknownMembers: true))) != none)
+}
+
+@test
+fn aRepeatedKeyIsFoundBesideWhatLooksLikeOne() throws {
+    let text = " [{\"}\":[\"{\",/* { \" ] */{}],\"a\":{\"\":1,\"\":2}},{\"a\":{\"\":3}/* } */,\"a\":{\"\":[{}],\"b\":{},\"\":4}}]"
+    let root = try JsonDecoder.parse(text, options: relaxed())
+    assertEqual(try root.element(0).field("a").field("").decodeInt(), 2)
+    assertEqual(try root.element(1).field("a").field("").decodeInt(), 4)
+    expect(root.element(0).field("a").field("b").isMissing && !root.element(1).field("a").field("b").isMissing)
+}

@@ -87,23 +87,13 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     /// What every layer that has the directory holds there, each name once.
+    /// Where the first that has the path has something else there, it is
+    /// `.NotADirectory`, as `metadata` says; below a directory, what is no
+    /// directory is passed over. Any other error of a layer but `.NotFound`
+    /// is thrown.
     public fn list(_ path: some PathLike) throws(IoError) -> String[] {
         var all: String[] = []
-        var found = false
-        var failure: IoError? = none
-        for layer in layers {
-            do {
-                all.append(contentsOf: try layer.list(path))
-                found = true
-            } catch {
-                failure = failure ?? error
-            }
-        }
-
-        if !found {
-            throw failure!
-        }
-
+        try eachDirectory(path) { (layer) throws(IoError) in all.append(contentsOf: try layer.list(path)) }
         all.sort()
         var names: String[] = []
         for name in all where names.last != name {
@@ -114,25 +104,13 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     /// What every layer that has the directory holds there, each name once,
-    /// as the first of them that has it says.
+    /// as the first of them that has it says; an error where `list` is one.
     public fn entries(_ path: some PathLike) throws(IoError) -> (name: String, kind: FileKind)[] {
         var kinds: [String: FileKind] = [:]
-        var found = false
-        var failure: IoError? = none
-        for layer in layers {
-            do {
-                for (name, kind) in try layer.entries(path) where kinds[name] == none {
-                    kinds[name] = kind
-                }
-
-                found = true
-            } catch {
-                failure = failure ?? error
+        try eachDirectory(path) { (layer) throws(IoError) in
+            for (name, kind) in try layer.entries(path) where kinds[name] == none {
+                kinds[name] = kind
             }
-        }
-
-        if !found {
-            throw failure!
         }
 
         var all: (name: String, kind: FileKind)[] = []
@@ -142,6 +120,35 @@ public final class CompositeFileSystem: FileSystem {
 
         all.sort(by: { $0.name < $1.name })
         return all
+    }
+
+    // The body given each layer, to list the directory at the path as that
+    // one has it: an error where none has, or the first with something at the
+    // path has no directory there.
+    fn eachDirectory(_ path: some PathLike, _ body: (any FileSystem) throws(IoError) -> Void) throws(IoError) {
+        var found = false
+        var failure: IoError? = none
+        for layer in layers {
+            do {
+                try body(layer)
+                found = true
+            } catch .NotFound(let missing) {
+                failure = failure ?? .NotFound(path: missing)
+            } catch .NotADirectory(let other) {
+                // Of this path, or of one above it, which is as if it had none.
+                if !found && (try? layer.metadata(path)) != none {
+                    throw .NotADirectory(path: other)
+                }
+
+                failure = failure ?? .NotADirectory(path: other)
+            }
+        }
+
+        if let error = failure {
+            if !found {
+                throw error
+            }
+        }
     }
 
     /// Removes the file from the first layer, the only one written.

@@ -453,3 +453,47 @@ fn aFileWhoseNameIsNoTextIsNotLeftOutInSilence(_ isDirectory: Bool, temp: Tempor
     let others = try FileMatcher(include: ["**/*.sb"], exclude: ["a*"])
     assertEqual(try others.files(in: DiskFileSystem(), temp.path), ["b.sb", "c\u{FFFD}.sb"])
 }
+
+// A path is what the first layer that has it says, to `list` and `entries` as
+// to `metadata` (#4819).
+@test
+fn aFileOverADirectoryHidesItFromAList() throws {
+    let file = InMemoryFileSystem(["www": "a file", "x": ""])
+    let directory = InMemoryFileSystem(["www/site.css": "body {}"])
+    let empty = InMemoryFileSystem()
+    for layers in [[file, directory], [empty, file, directory]] as InMemoryFileSystem[][] {
+        let files = CompositeFileSystem(layers.map { $0 as (any FileSystem) })
+        expect(!files.directoryExists("www"))
+        expectIoError("NotADirectory") { _ = try files.list("www") }
+        expectIoError("NotADirectory") { _ = try files.entries("www") }
+        expectIoError("NotFound") { _ = try files.list("none") }
+    }
+
+    // A file below a directory is hidden by it, and one in the place of a
+    // directory above hides nothing: the layer has not the path.
+    let over = CompositeFileSystem([empty, directory, file])
+    expect(try over.list("www") == ["site.css"])
+    expect(try over.entries("www").map { $0.name } == ["site.css"])
+    let deep = CompositeFileSystem([file, InMemoryFileSystem(["www/css/site.css": ""])])
+    expect(deep.directoryExists("www/css"))
+    expect(try deep.list("www/css") == ["site.css"])
+}
+
+// An error other than that the path is not there is not passed over.
+#if !os(windows)
+@test(skip(if: Platform.operatingSystem == .Wasi, "WASI has no permissions"))
+fn aDirectoryThatMayNotBeReadIsAnErrorOfTheList(temp: TemporaryFiles) throws {
+    let closed = temp.path.appending("closed")
+    try Directory.create(closed, permissions: FilePermissions(mode: 0o300))
+    defer {
+        try! File.setPermissions(closed, FilePermissions(mode: 0o700))
+    }
+
+    try skip(if: (try? Directory.list(closed)) != none, "root may read every directory")
+    let below = InMemoryFileSystem()
+    try below.createDirectory(closed, recursive: true)
+    let files = CompositeFileSystem([DiskFileSystem(), below])
+    expectIoError("PermissionDenied") { _ = try files.list(closed) }
+    expectIoError("PermissionDenied") { _ = try files.entries(closed) }
+}
+#endif

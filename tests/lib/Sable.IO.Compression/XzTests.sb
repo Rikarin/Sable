@@ -470,3 +470,56 @@ fn theDecoderTellsTheCheck() throws {
     try decoder.decompress(hex("fd377a585a000002d373d7af0200210110000000a8708e8601000468656c6c6f000000000102030400011905bce8eccb2a139094010000000002595a"), into: &output)
     expect(output.bytes == "hello".utf8Bytes() && decoder.isFinished && decoder.check == none)
 }
+
+/// What an encoder writes, and how much had been allocated at each write.
+struct Counting: BufferWriter {
+    var bytes = ByteBuffer()
+    var writes: (Int, Int)[] = []
+
+    mutating fn write(reserving count: Int, _ fill: (inout U8[], Int) -> Int) {
+        bytes.write(reserving: count, fill)
+        writes.append((bytes.count, Runtime.allocationCount()))
+    }
+
+    mutating fn write(bytes: U8[:]) {
+        self.bytes.write(bytes: bytes)
+        writes.append((self.bytes.count, Runtime.allocationCount()))
+    }
+
+    mutating fn writeU8(_ value: U8) {
+        bytes.writeU8(value)
+        writes.append((bytes.count, Runtime.allocationCount()))
+    }
+
+    unsafe mutating fn write(from source: RawPtr<U8>, byteCount: Int) {
+        unsafe {
+            bytes.write(from: source, byteCount: byteCount)
+        }
+
+        writes.append((bytes.count, Runtime.allocationCount()))
+    }
+}
+
+// Given at once, 64 blocks are written as they are compressed: what is
+// allocated between the first's write and the last's is for the other
+// blocks, and was nothing when all were compressed before any was written.
+@test(arguments: [1, 4])
+fn blocksAreWrittenBeforeTheNextAreCompressed(_ threads: Int) throws {
+    let bytes = sample(0, 64 * 4096 + 100)
+    let encoder = XzEncoder(level: 0, threads: threads, blockSize: 4096)
+    var output = Counting()
+    encoder.compress(bytes, into: &output)
+    // The stream's header in two writes, then each block in one.
+    expect(output.writes.count == 2 + 64)
+    for i in 3..<66 {
+        let isNewBatch = (i - 2) % threads == 0
+        let between = output.writes[i].1 - output.writes[i - 1].1
+        expect(!isNewBatch || between > 4, "write \(i): \(between)")
+    }
+
+    encoder.finish(into: &output)
+    expect((try Xz.decompress(output.bytes.bytes)) == bytes)
+    // The same as in pieces, and whatever the threads.
+    var other = XzEncoder(level: 0, threads: 3, blockSize: 4096)
+    expect(compressEvery(777, &other, bytes, flushing: false) == output.bytes.bytes)
+}

@@ -598,3 +598,144 @@ fn anyManyNodesAreNamed() throws {
 
     expect(read.items[25].anchor == "z" && read.items[26].anchor == "aa" && read.items[701].anchor == "zz" && read.items[702].anchor == "aaa")
 }
+
+// A mapping of that many keys, k0 to the last.
+fn mappingOf(_ count: Int) -> YamlNode {
+    return .mapping((0..<count).map({ YamlEntry(.string("k\($0)"), .int($0)) }).toArray())
+}
+
+// Each key looked up, more often than it takes to have an index.
+fn lookUpAll(_ node: YamlNode, _ count: Int) {
+    for _ in 0..<8 {
+        for i in 0..<count {
+            expect(node["k\(i)"]?.int == i)
+        }
+    }
+
+    expect(node["k\(count)"] == none)
+}
+
+@test
+fn aLongMappingFindsWhatWasChangedDirectly() {
+    let node = mappingOf(50)
+    lookUpAll(node, 50)
+
+    // A key's text, its entries all at once, one, and a value.
+    node.entries[40].key.value = "renamed"
+    expect(node["renamed"]?.int == 40 && node["k40"] == none)
+    node.entries[40].key.value = "k40"
+    lookUpAll(node, 50)
+    node.entries[40].key.value = "k7"
+    node.entries[3].key.value = "k20"
+    expect(node["k7"]?.int == 7 && node["k20"]?.int == 3 && node["k3"] == none)
+    node.entries[40].key.value = "k40"
+    node.entries[3].key.value = "k3"
+    lookUpAll(node, 50)
+    node.entries.swapAt(0, 49)
+    expect(node["k0"]?.int == 0 && node["k49"]?.int == 49)
+    node.entries.append(YamlEntry(.string("k50"), .int(50)))
+    lookUpAll(node, 51)
+    node.entries[5].value = .int(500)
+    expect(node["k5"]?.int == 500)
+    node["k5"] = .int(5)
+    node["k51"] = .int(51)
+    lookUpAll(node, 52)
+    node["k0"] = none
+    expect(node["k0"] == none && node["k49"]?.int == 49 && node.count == 51)
+    node["k0"] = .int(0)
+    lookUpAll(node, 52)
+    node.entries[2].key.kind = .Sequence
+    expect(node["k2"] == none)
+    node.entries = []
+    expect(node["k1"] == none)
+}
+
+/// Two mappings of the same key nodes, a key that is an alias, and one that
+/// is a collection, are each looked up as what they are.
+@test
+fn sharedKeysAndOnesThatAreNoScalarsAreFound() {
+    let one = mappingOf(30)
+    let other = YamlNode.mapping(one.entries.reversed().toArray())
+    for _ in 0..<4 {
+        lookUpAll(one, 30)
+        lookUpAll(other, 30)
+    }
+
+    one.entries[3].key.value = "three"
+    expect(one["three"]?.int == 3 && other["three"]?.int == 3 && one["k3"] == none && other["k3"] == none)
+
+    let named = YamlNode.string("x")
+    let mixed = mappingOf(30)
+    mixed.entries.append(YamlEntry(.aliasOf(named, anchor: "a"), .int(1)))
+    mixed.entries.append(YamlEntry(.sequence([.int(1)]), .int(2)))
+    lookUpAll(mixed, 30)
+    expect(mixed["x"]?.int == 1)
+    named.value = "y"
+    expect(mixed["y"]?.int == 1 && mixed["x"] == none)
+}
+
+/// The same lookups, sets and edits of a mapping and of a list say the same.
+@test
+fn aMappingIsAListOfItsEntries() {
+    forAll { (start: U8, steps: U16[]) in
+        let node = mappingOf(Int(start) % 40)
+        var model = (0..<Int(start) % 40).map({ ("k\($0)", $0) }).toArray()
+        for (n, step) in steps.enumerated() {
+            let key = "k\(Int(step) / 8 % 48)"
+            let at = model.firstIndex(where: { $0.0 == key })
+            match Int(step) % 8 {
+                case 0 => {
+                    node[key] = none
+                    model.removeAll(where: { $0.0 == key })
+                }
+                case 1 => {
+                    node[key] = .int(n)
+                    if let at = at {
+                        model[at].1 = n
+                    } else {
+                        model.append((key, n))
+                    }
+                }
+                case 2 => {
+                    if let at = at, model.firstIndex(where: { $0.0 == "new\(n)" }) == none {
+                        node.entries[at].key.value = "new\(n)"
+                        model[at].0 = "new\(n)"
+                    }
+                }
+                case _ => {
+                    for _ in 0..<5 {
+                        expect(node[key]?.int == at.map({ model[$0].1 }))
+                    }
+                }
+            }
+        }
+
+        assertEqual(node.entries.map({ $0.key.value }).toArray(), model.map({ $0.0 }))
+        for (key, value) in model {
+            expect(node[key]?.int == value)
+        }
+    }
+}
+
+/// What is put in and taken out at the end moves nothing and allocates as an
+/// array does: now and then, not each time.
+@test
+fn insertingAndRemovingAtTheEndMakeNoNewArray() {
+    let sequence = YamlNode.sequence()
+    let mapping = YamlNode.mapping()
+    let item = YamlNode.int(1)
+    let key = YamlNode.string("k")
+    let count = allocations(during: {
+        for _ in 0..<2000 {
+            sequence.insert(item, at: sequence.count)
+            mapping.insert(YamlEntry(key, item), at: mapping.count)
+        }
+
+        for _ in 0..<2000 {
+            sequence.remove(at: sequence.count - 1)
+            mapping.remove(at: mapping.count - 1)
+        }
+    })
+
+    expect(count < 50 && sequence.count == 0 && mapping.count == 0)
+}

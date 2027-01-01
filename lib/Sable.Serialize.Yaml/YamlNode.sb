@@ -23,7 +23,15 @@ import Sable.Text
 /// assert(try! Yaml.print(node) == "name: \"no\"\nports: [80, 443, 8080]\n")
 /// ```
 public final class YamlNode {
-    public var kind: YamlNodeKind
+    public var kind: YamlNodeKind {
+        get => heldKind
+        set {
+            changed()
+            heldKind = newValue
+        }
+    }
+
+    var heldKind: YamlNodeKind
 
     /// The tag written, resolved (`tag:yaml.org,2002:str` for `!!str`); none
     /// where none was.
@@ -34,11 +42,16 @@ public final class YamlNode {
     /// name is chosen when it is written.
     public var anchor: String?
 
-    // Whether an alias may name it with no anchor given.
-    var isAliased: Bool = false
-
     /// A scalar's content.
-    public var value: String
+    public var value: String {
+        get => heldValue
+        set {
+            changed()
+            heldValue = newValue
+        }
+    }
+
+    var heldValue: String
 
     // A plain scalar's text as it is written, where YAML 1.1's schema made
     // another of it: 'on', whose value is 'true'.
@@ -50,6 +63,12 @@ public final class YamlNode {
     /// A sequence's or a mapping's.
     public var collectionStyle: YamlCollectionStyle
 
+    // Whether an alias may name it with no anchor given.
+    var isAliased: Bool = false
+
+    // While it is read: whether it is still open.
+    var isOpen: Bool = false
+
     /// A sequence's elements.
     public var items: YamlNode[] = []
 
@@ -59,8 +78,16 @@ public final class YamlNode {
     /// The node an alias names, which the alias keeps: taken out of the
     /// document where its anchor is, it is still the alias's, and printed
     /// in the alias's place.
+    public var target: YamlNode? {
+        get => heldTarget
+        set {
+            changed()
+            heldTarget = newValue
+        }
+    }
+
     @sideways
-    public var target: YamlNode? = none
+    var heldTarget: YamlNode? = none
 
     /// The comment on the lines before a sequence's element or a mapping's
     /// key (the key has it), without the `# ` of each line; a line written
@@ -88,23 +115,25 @@ public final class YamlNode {
 
     // Which of its document's origins is its own, in a stream that can be
     // edited.
-    var origin: Int = -1
+    var origin: I32 = -1
 
-    // While it is read: whether it is still open, and how many nodes it is,
-    // of how many bytes of scalars and tags, and how deep, with its aliases'
-    // targets in their places.
-    var isOpen: Bool = false
+    // While it is read: how many nodes it is, of how many bytes of scalars
+    // and tags, and how deep, with its aliases' targets in their places.
     var size: Int = 1
     var bytes: Int = 0
-    var height: Int = 0
+    var height: I32 = 0
 
     // Its hash, where it is a collection that was a key, while its document is
     // read; 0 before and after, as it may be changed then.
     var keyHash: U64 = 0
 
+    // A mapping's index, and of a key in one what it has of it.
+    var index: YamlIndex? = none
+    var mark: YamlMark? = none
+
     init(_ kind: YamlNodeKind, value: String = "", style: YamlScalarStyle = .Plain, collectionStyle: YamlCollectionStyle = .Block, tag: String? = none, anchor: String? = none, line: Int = 0, column: Int = 0) {
-        self.kind = kind
-        self.value = value
+        self.heldKind = kind
+        self.heldValue = value
         self.style = style
         self.collectionStyle = collectionStyle
         self.tag = tag
@@ -187,7 +216,7 @@ public final class YamlNode {
     public var resolved: YamlNode {
         get {
             var node = self
-            while let target = node.target {
+            while let target = node.heldTarget {
                 node = target
             }
 
@@ -346,21 +375,80 @@ public final class YamlNode {
         return node
     }
 
+    // It is not the key that an index has it as.
+    fn changed() {
+        if let mark = mark {
+            mark.isStale = true
+            self.mark = none
+        }
+    }
+
+    // Whether the index is made and still right.
+    var isIndexed: Bool {
+        get {
+            guard let index = index else {
+                return false
+            }
+
+            return index.steps < 0 && !index.mark.isStale && entries.sharesElements(with: index.entries)
+        }
+    }
+
     fn indexOf(_ key: String) -> Int {
-        if kind != .Mapping {
+        if heldKind != .Mapping {
             return -1
         }
 
-        var i = 0
-        while i < entries.count {
-            if entries[i].key.keyText == key {
-                return i
-            }
+        if isIndexed {
+            return index!.places[key] ?? -1
+        }
 
+        let count = entries.count
+        var i = 0
+        while i < count && entries[i].key.keyText != key {
             i += 1
         }
 
-        return -1
+        if count > 16 {
+            looked(i < count ? i + 1 : i)
+        }
+
+        return i < count ? i : -1
+    }
+
+    // So many entries looked at: the index is made once they are several
+    // times those there are. One of a key that is an alias or a collection is
+    // not, as that changes with no word to its mark.
+    fn looked(_ steps: Int) {
+        if index == none || index!.steps < 0 {
+            index = YamlIndex()
+        }
+
+        let index = self.index!
+        index.steps += steps
+        if index.steps < entries.count * 4 {
+            return
+        }
+
+        index.steps = 0
+        if !entries.allSatisfy({ $0.key.heldKind == .Scalar && $0.key.heldTarget == none }) {
+            return
+        }
+
+        index.places.reserveCapacity(entries.count)
+        for i in 0..<entries.count {
+            let key = entries[i].key
+            index.places.insert(i, forKey: key.keyText!)
+            if let old = key.mark, old !== index.mark {
+                // Another mapping's: that one has to look again.
+                old.isStale = true
+            }
+
+            key.mark = index.mark
+        }
+
+        index.entries = entries
+        index.steps = -1
     }
 
     /// The value of a mapping's key, by the key's text as it is written — `on`
@@ -385,10 +473,24 @@ public final class YamlNode {
             if let value = newValue {
                 let node = asCollection(.Mapping)
                 let i = node.indexOf(key)
-                if i < 0 {
-                    node.entries.append(YamlEntry(.string(key), value))
-                } else {
+                // The index lets go of the entries while they change, for
+                // that to be in place, and has them again after.
+                let index = node.isIndexed ? node.index : none
+                index?.entries = []
+                if i >= 0 {
                     node.entries[i].value = value
+                } else {
+                    let added = YamlNode.string(key)
+                    if let index = index {
+                        index.places[key] = node.entries.count
+                        added.mark = index.mark
+                    }
+
+                    node.entries.append(YamlEntry(added, value))
+                }
+
+                if let index = index {
+                    index.entries = node.entries
                 }
 
                 return
@@ -419,38 +521,22 @@ public final class YamlNode {
     /// An element put into a sequence at the position, a null as `append`
     /// has it.
     public fn insert(_ item: YamlNode, at index: Int) {
-        let node = asCollection(.Sequence)
-        var all: YamlNode[] = []
-        all.append(contentsOf: node.items[0..<index])
-        all.append(item)
-        all.append(contentsOf: node.items[index..<node.items.count])
-        node.items = all
+        asCollection(.Sequence).items.insert(item, at: index)
     }
 
     /// An entry put into a mapping at the position, a null as a key set on
     /// it has it.
     public fn insert(_ entry: YamlEntry, at index: Int) {
-        let node = asCollection(.Mapping)
-        var all: YamlEntry[] = []
-        all.append(contentsOf: node.entries[0..<index])
-        all.append(entry)
-        all.append(contentsOf: node.entries[index..<node.entries.count])
-        node.entries = all
+        asCollection(.Mapping).entries.insert(entry, at: index)
     }
 
     /// The element or the entry at the position, taken out.
     public fn remove(at index: Int) {
         let node = resolved
         if node.kind == .Mapping {
-            var all: YamlEntry[] = []
-            all.append(contentsOf: node.entries[0..<index])
-            all.append(contentsOf: node.entries[index + 1..<node.entries.count])
-            node.entries = all
+            node.entries.remove(at: index)
         } else {
-            var all: YamlNode[] = []
-            all.append(contentsOf: node.items[0..<index])
-            all.append(contentsOf: node.items[index + 1..<node.items.count])
-            node.items = all
+            node.items.remove(at: index)
         }
     }
 

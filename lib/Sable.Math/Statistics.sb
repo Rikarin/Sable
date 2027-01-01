@@ -86,33 +86,58 @@ fn wideMean<T: Measurable>(_ values: T[:], from origin: T? = none) -> F64 {
     return wideSum(scaled) / (F64(values.count) * scale)
 }
 
+// How two runs of as many values lie about their means: the sums of the
+// deviations' products, of the first with itself, of the second with itself,
+// and of the two. One pass for each mean, and one for the sums.
+fn deviationProducts<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T?, _ y0: T?) -> (xx: F64, yy: F64, xy: F64) {
+    let mx = wideMean(xs, from: x0)
+    let my = wideMean(ys, from: y0)
+    var xx = 0.0
+    var yy = 0.0
+    var xy = 0.0
+    var dxs = 0.0
+    var dys = 0.0
+    for i in 0..<xs.count {
+        let dx = measured(xs[i], x0) - mx
+        let dy = measured(ys[i], y0) - my
+        xx += dx * dx
+        yy += dy * dy
+        xy += dx * dy
+        dxs += dx
+        dys += dy
+    }
+
+    // The deviations sum to zero but for the means' error: take it out.
+    let n = F64(xs.count)
+    return (xx: xx - dxs * dxs / n, yy: yy - dys * dys / n, xy: xy - dxs * dys / n)
+}
+
 fn wideCovariance<T: Measurable>(_ xs: T[:], _ ys: T[:], _ kind: VarianceKind, from x0: T? = none, _ y0: T? = none) -> F64 {
     let n = kind == .Sample ? xs.count - 1 : xs.count
     if xs.count != ys.count || n <= 0 {
         return .nan
     }
 
-    let mx = wideMean(xs, from: x0)
-    let my = wideMean(ys, from: y0)
-    var products = 0.0
-    var dxs = 0.0
-    var dys = 0.0
-    var i = 0
-    while i < xs.count {
-        let dx = measured(xs[i], x0) - mx
-        let dy = measured(ys[i], y0) - my
-        products = products + dx * dy
-        dxs = dxs + dx
-        dys = dys + dy
-        i += 1
-    }
-
-    // The deviations sum to zero but for the means' error: take it out.
-    return (products - dxs * dys / F64(xs.count)) / F64(n)
+    return deviationProducts(xs, ys, from: x0, y0).xy / F64(n)
 }
 
+// As the covariance of the values with themselves, of one mean and one sum.
 fn wideVariance<T: Measurable>(_ values: T[:], _ kind: VarianceKind, from origin: T? = none) -> F64 {
-    return wideCovariance(values, values, kind, from: origin, origin)
+    let n = kind == .Sample ? values.count - 1 : values.count
+    if n <= 0 {
+        return .nan
+    }
+
+    let mean = wideMean(values, from: origin)
+    var squares = 0.0
+    var deviations = 0.0
+    for value in values {
+        let d = measured(value, origin) - mean
+        squares += d * d
+        deviations += d
+    }
+
+    return (squares - deviations * deviations / F64(values.count)) / F64(n)
 }
 
 fn wideCorrelation<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T? = none, _ y0: T? = none) -> F64 {
@@ -120,20 +145,22 @@ fn wideCorrelation<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T? = none, _ 
         return .nan
     }
 
-    let vx = wideVariance(xs, .Population, from: x0)
-    let vy = wideVariance(ys, .Population, from: y0)
-    if !isOrdinary(vx) || !isOrdinary(vy) || !isOrdinary(vx * vy) {
-        // Squares of deviations below about 1e-140, or above 1e140, or the
-        // product of two variances, may leave what an F64 holds. A list
-        // scaled by a power of two correlates as it did.
-        guard let left = scaledToOne(xs, from: x0), let right = scaledToOne(ys, from: y0) else {
-            return .nan
-        }
-
-        return correlationOf(wideCovariance(left, right, .Population), wideVariance(left, .Population), wideVariance(right, .Population))
+    let n = F64(xs.count)
+    let (xx, yy, xy) = deviationProducts(xs, ys, from: x0, y0)
+    let (vx, vy) = (xx / n, yy / n)
+    if isOrdinary(vx) && isOrdinary(vy) && isOrdinary(vx * vy) {
+        return correlationOf(xy / n, vx, vy)
     }
 
-    return correlationOf(wideCovariance(xs, ys, .Population, from: x0, y0), vx, vy)
+    // Squares of deviations below about 1e-140, or above 1e140, or the
+    // product of two variances, may leave what an F64 holds. A list scaled by
+    // a power of two correlates as it did.
+    guard let left = scaledToOne(xs, from: x0), let right = scaledToOne(ys, from: y0) else {
+        return .nan
+    }
+
+    let near = deviationProducts(left, right, from: none, none)
+    return correlationOf(near.xy / n, near.xx / n, near.yy / n)
 }
 
 // The root of the variance. Where the variance leaves what an F64 holds
@@ -205,36 +232,41 @@ fn correlationOf(_ together: F64, _ vx: F64, _ vy: F64) -> F64 {
     return r > 1.0 ? 1.0 : r < -1.0 ? -1.0 : r
 }
 
-// The values in order, or none when a NaN is among them (the one value
+// A copy of the values, or none when a NaN is among them (the one value
 // not equal to itself).
-fn ordered<T: Measurable>(_ values: T[:]) -> T[]? {
-    var sorted = values.toArray()
-    for x in sorted {
+fn numbers<T: Measurable>(_ values: T[:]) -> T[]? {
+    let copy = values.toArray()
+    for x in copy {
         if x != x {
             return none
         }
     }
 
-    sorted.sortUnstable()
-    return sorted
+    return copy
 }
 
-// The type-7 quantile of values already in order, which are not empty.
-fn quantileOfOrdered<T: Measurable>(_ sorted: T[:], _ p: F64) -> F64 {
+// Where a share p of values lies, by the type-7 rule: how many of them are
+// below, and how far on from that one to the next, from 0 to 1; none for a p
+// that is no share. The values are not empty.
+fn place(_ p: F64, among count: Int) -> (below: Int, fraction: F64)? {
     if p.isNaN || p < 0.0 || p > 1.0 {
-        return .nan
+        return none
     }
 
-    let at = p * F64(sorted.count - 1)
+    let at = p * F64(count - 1)
     let below = Int(at.rounded(.Down))
-    if below >= sorted.count - 1 {
-        return sorted[sorted.count - 1].measure
+    if below >= count - 1 {
+        return (below: count - 1, fraction: 0.0)
     }
 
-    let fraction = at - F64(below)
-    let low = sorted[below].measure
-    let high = sorted[below + 1].measure
-    if fraction == 0.0 || low == high {
+    return (below: below, fraction: at - F64(below))
+}
+
+// The value a share of the way from one to the next above it.
+fn between<T: Measurable>(_ lower: T, _ upper: T, _ fraction: F64) -> F64 {
+    let low = lower.measure
+    let high = upper.measure
+    if low == high {
         return low
     }
 
@@ -249,30 +281,45 @@ fn quantileOfOrdered<T: Measurable>(_ sorted: T[:], _ p: F64) -> F64 {
     return low * (1.0 - fraction) + high * fraction
 }
 
-fn wideQuantile<T: Measurable>(_ values: T[:], _ p: F64) -> F64 {
-    if let sorted = ordered(values) {
-        if sorted.isEmpty {
-            return .nan
+// The values that sorting would put at an index and after it, by selecting
+// the one, which takes time in proportion to the count whatever their order,
+// and then the least of those behind it. There is one after it.
+fn neighbors<T: Measurable>(_ values: inout T[], at index: Int) -> (T, T) {
+    values.selectNth(index)
+    var next = values[index + 1]
+    for i in index + 2..<values.count {
+        if values[i] < next {
+            next = values[i]
         }
-
-        return quantileOfOrdered(sorted, p)
     }
 
-    return .nan
+    return (values[index], next)
+}
+
+fn wideQuantile<T: Measurable>(_ values: T[:], _ p: F64) -> F64 {
+    guard var copy = numbers(values), !copy.isEmpty, let (below, fraction) = place(p, among: copy.count) else {
+        return .nan
+    }
+
+    if fraction == 0.0 {
+        copy.selectNth(below)
+        return copy[below].measure
+    }
+
+    let (low, high) = neighbors(&copy, at: below)
+    return between(low, high, fraction)
 }
 
 fn wideQuantiles<T: Measurable>(_ values: T[:], _ ps: F64[:]) -> F64[] {
-    var result: F64[] = []
-    let sorted = ordered(values)
-    for p in ps {
-        if let sorted = sorted {
-            result.append(sorted.isEmpty ? .nan : quantileOfOrdered(sorted, p))
-        } else {
-            result.append(.nan)
+    var sorted = numbers(values) ?? []
+    sorted.sortUnstable()
+    return ps.map({ p in
+        guard !sorted.isEmpty, let (below, fraction) = place(p, among: sorted.count) else {
+            return .nan
         }
-    }
 
-    return result
+        return fraction == 0.0 ? sorted[below].measure : between(sorted[below], sorted[below + 1], fraction)
+    })
 }
 
 // ---- Floats: results in their own type ---------------------------------------
@@ -375,7 +422,8 @@ public fn maximum<T>(_ values: T[:]) -> T where T: FloatingPoint, T: Measurable 
     return greatest
 }
 
-/// The middle value: the mean of the two middle ones for an even count.
+/// The middle value: the mean of the two middle ones for an even count. As
+/// any one quantile, found without sorting, in time in proportion to the count.
 ///
 /// ```sable
 /// assert(median([3.0, 1.0, 2.0]) == 2.0)

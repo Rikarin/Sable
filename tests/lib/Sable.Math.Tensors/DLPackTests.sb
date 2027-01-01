@@ -5,6 +5,7 @@ module DLPackTests
 // would make it, its deleter called once, when the tensor lets go.
 
 import Sable.Interop
+import Sable.Math
 import Sable.Math.Tensors
 import Sable.Testing
 
@@ -239,7 +240,7 @@ fn aReadOnlyStructsElementsAreASliceOfItsMemory() {
     }
 }
 
-fn roundTrip<T: DLPackElement & Equatable>(_ elements: T[:]) -> Bool {
+fn roundTrip<T: DLPackElement & PlainData & Equatable>(_ elements: T[:]) -> Bool {
     let t = Tensor(shape: [elements.count], elements: elements)
     unsafe {
         return Tensor<T>.fromDLPack(t.toDLPack(versioned: false), versioned: false) == t
@@ -374,3 +375,81 @@ fn aDeleterOnThreadsOfCsLeavesNothingOfThem(_ versioned: Bool) throws {
     expect(made < 20, "\(made) states of threads more")
 }
 #endif
+
+// #5856: complex numbers go as the numbers do, and a mask's Bools out as they
+// are and in as a copy.
+@test(arguments: [true, false])
+fn complexNumbersGoBothWays(_ versioned: Bool) {
+    let t = Tensor<Complex<F32>>(shape: [2, 3]) { Complex(F32($0[0]), F32($0[1]) - 0.5) }
+    unsafe {
+        let start = t.elements.withPointer { $0.address }
+        let view = TensorView<Complex<F32>>.fromDLPack(t.toDLPack(versioned: versioned), versioned: versioned)
+        expect(view == t.view && view.contiguousElements!.withPointer { $0.address } == start)
+        expect(Tensor<Complex<F32>>.fromDLPack(t.toDLPack(versioned: versioned), versioned: versioned) == t)
+        let wide = t.map { Complex(F64($0.real), F64($0.imaginary)) }
+        expect(TensorView<Complex<F64>>.fromDLPack(wide.view.transposed().toDLPack(versioned: versioned), versioned: versioned) == wide.view.transposed())
+    }
+
+    expect(Complex<F32>.dlpackCode == 5 && Complex<F32>.dlpackBits == 64 && Complex<F64>.dlpackBits == 128)
+}
+
+@test
+fn aProducersComplexNumbersAreNotCopied() {
+    unsafe {
+        let data = floats(6)
+        let managed = made(data, shape: [3], strides: [1], code: 5)
+        managed.storeBytes(of: U8(64), byteOffset: 21)
+        let count = managed.advanced(by: 64).cast(to: Int.self)
+        do {
+            var t = Tensor<Complex<F32>>.fromDLPack(managed.cast(to: Opaque.self), versioned: false)
+            expect(t.toArray() == [Complex(0, 1), Complex(2, 3), Complex(4, 5)] && count.load() == 0)
+            t[1] = Complex(20, 30)
+            expect(data.load(at: 2) == 20 && data.load(at: 3) == 30)
+        }
+
+        expect(count.load() == 1)
+        managed.deallocate()
+        data.deallocate()
+    }
+}
+
+@test(arguments: [true, false])
+fn aMaskGoesBothWays(_ versioned: Bool) {
+    let mask = Tensor<Bool>(shape: [3, 4]) { ($0[0] + $0[1]) % 3 == 0 }
+    unsafe {
+        expect(Tensor<Bool>.fromDLPack(mask.toDLPack(versioned: versioned), versioned: versioned) == mask)
+        let part = mask[.reversed, .At(1)]
+        expect(Tensor<Bool>.fromDLPack(part.toDLPack(versioned: versioned), versioned: versioned) == part.toTensor())
+    }
+}
+
+@test
+fn anyByteButZeroIsTrueInAMask() {
+    unsafe {
+        let data = RawPtr<U8>.allocate(count: 4)
+        for (i, byte) in ([0, 1, 2, 255] as U8[]).enumerated() {
+            data.initialize(to: byte, at: i)
+        }
+
+        let managed = made(data.cast(to: F32.self), shape: [2, 2], strides: [2, 1], code: 6)
+        managed.storeBytes(of: U8(8), byteOffset: 21)
+        let mask = Tensor.fromDLPack(managed.cast(to: Opaque.self), versioned: false)
+        // A copy, so the struct is done with.
+        expect(managed.advanced(by: 64).cast(to: Int.self).load() == 1)
+        expect(mask.toArray() == [false, true, true, true] && mask.trueCount == 3)
+        managed.deallocate()
+        data.deallocate()
+    }
+}
+
+@test(traps: "a DLPack tensor of type code 1, 8 bits, 1 lanes, not 6, 8, 1")
+fn bytesAreNoMask() {
+    unsafe {
+        _ = Tensor.fromDLPack(Tensor<U8>(shape: [1], elements: [1]).toDLPack())
+    }
+}
+
+@test(traps: "DLPack has no type code for a Complex<BF16>")
+fn complexNumbersOfBfloatsAreNotHandedOut() {
+    _ = Tensor<Complex<BF16>>(shape: [1], repeating: .one).toDLPack()
+}

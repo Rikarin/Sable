@@ -4,7 +4,7 @@ module Sable.Math.Tensors
 // PyTorch, NumPy, JAX, a C program — and taken from them, with nothing
 // copied. The struct is DLManagedTensorVersioned, or the legacy
 // DLManagedTensor where 'versioned' is false; on the CPU, of one of
-// DLPackElement's types.
+// DLPackElement's types, or of Bools, which are copied when taken in.
 //
 // Who owns what:
 //
@@ -77,8 +77,12 @@ struct DLPackLayout {
     let strides: Int[]
 }
 
-/// The layout of the DLTensor at an address, of elements of T, checked.
-unsafe fn dlpackLayout<T: DLPackElement>(_ at: Int, _ type: T.Type) -> DLPackLayout {
+/// DLPack's type code for a Bool of 8 bits: any byte but 0 is true.
+const dlpackBoolCode: U8 = 6
+
+/// The layout of the DLTensor at an address, of elements of T, which have the
+/// type code and the width, checked.
+unsafe fn dlpackLayout<T>(_ at: Int, _ type: T.Type, code wantedCode: U8, bits wantedBits: U8) -> DLPackLayout {
     let tensor = RawPtr<U8>(address: at)
     let data = tensor.load(as: Int.self, byteOffset: 0)
     let device = tensor.load(as: I32.self, byteOffset: 8)
@@ -93,8 +97,8 @@ unsafe fn dlpackLayout<T: DLPackElement>(_ at: Int, _ type: T.Type) -> DLPackLay
         preconditionFailure("a DLPack tensor on device type \(device), not the CPU (1)")
     }
 
-    if code != T.dlpackCode || bits != T.dlpackBits || lanes != 1 {
-        preconditionFailure("a DLPack tensor of type code \(code), \(bits) bits, \(lanes) lanes, not \(T.dlpackCode), \(T.dlpackBits), 1")
+    if code != wantedCode || bits != wantedBits || lanes != 1 {
+        preconditionFailure("a DLPack tensor of type code \(code), \(bits) bits, \(lanes) lanes, not \(wantedCode), \(wantedBits), 1")
     }
 
     if rank < 0 {
@@ -140,7 +144,36 @@ unsafe fn dlpackLayout<T: DLPackElement>(_ at: Int, _ type: T.Type) -> DLPackLay
     return DLPackLayout(start: first + least * stride, count: empty ? 0 : greatest - least + 1, offset: empty ? 0 : -least, shape: shape, strides: strides)
 }
 
-extension TensorView where T: DLPackElement {
+/// A view of a struct's elements, of the type code and the width, which owns the
+/// struct.
+unsafe fn dlpackTaken<T: PlainData>(_ managed: RawPtr<Opaque>, versioned: Bool, code: U8, bits: U8) -> TensorView<T> {
+    let fields = dlpackFields(managed, versioned: versioned)
+    let layout = dlpackLayout(fields.tensor, T.self, code: code, bits: bits)
+    let elements = T[](adopting: RawPtr(address: layout.start), count: layout.count, release: RawPtr(address: fields.deleter), context: managed)
+    return TensorView(storage: elements, offset: layout.offset, shape: layout.shape, strides: layout.strides)
+}
+
+/// A struct of a view's elements, of the type code and the width.
+fn dlpackHanded<T>(_ view: TensorView<T>, versioned: Bool, code: U8, bits: U8) -> RawPtr<Opaque> {
+    unsafe {
+        let storage = view.storage
+        let start = view.count == 0 ? storage.withPointer { $0.address } : storage.withPointer { $0.address + view.offset * MemoryLayout<T>.stride }
+        let cell = RawPtr<T[:]>.allocate(count: 1)
+        cell.initialize(to: storage)
+        let lengths = view.shape
+        let steps = view.strides
+        let made = lengths.withPointer { shapeAt in
+            steps.withPointer { stridesAt in
+                dlpackExport(cell.address, start, lengths.count, shapeAt.address, stridesAt.address, Int(code), Int(bits), versioned)
+            }
+        }
+
+        cell.deallocate()
+        return RawPtr(address: made)
+    }
+}
+
+extension TensorView where T: DLPackElement & PlainData {
     /// A view of a DLPack struct's elements, whatever its strides (negative
     /// ones too), nothing copied: the view owns the struct from now on, and
     /// its deleter is called when the last reference to the elements goes.
@@ -148,34 +181,48 @@ extension TensorView where T: DLPackElement {
     /// tensor or view of this program that the struct was made of. The
     /// struct is taken once: its address is no one's afterwards. Traps for a struct not on the CPU, or not of T's type.
     public unsafe static fn fromDLPack(_ managed: RawPtr<Opaque>, versioned: Bool = true) -> TensorView<T> {
-        let fields = dlpackFields(managed, versioned: versioned)
-        let layout = dlpackLayout(fields.tensor, T.self)
-        let elements = T[](adopting: RawPtr(address: layout.start), count: layout.count, release: RawPtr(address: fields.deleter), context: managed)
-        return TensorView(storage: elements, offset: layout.offset, shape: layout.shape, strides: layout.strides)
+        return dlpackTaken(managed, versioned: versioned, code: T.dlpackCode, bits: T.dlpackBits)
     }
 
     /// The view handed to another library by DLPack, nothing copied: see
     /// `Tensor.toDLPack`.
     public fn toDLPack(versioned: Bool = true) -> RawPtr<Opaque> {
-        unsafe {
-            let start = count == 0 ? storage.withPointer { $0.address } : storage.withPointer { $0.address + offset * MemoryLayout<T>.stride }
-            let cell = RawPtr<T[:]>.allocate(count: 1)
-            cell.initialize(to: storage)
-            let lengths = shape
-            let steps = strides
-            let made = lengths.withPointer { shapeAt in
-                steps.withPointer { stridesAt in
-                    dlpackExport(cell.address, start, lengths.count, shapeAt.address, stridesAt.address, Int(T.dlpackCode), Int(T.dlpackBits), versioned)
-                }
-            }
-
-            cell.deallocate()
-            return RawPtr(address: made)
-        }
+        return dlpackHanded(self, versioned: versioned, code: T.dlpackCode, bits: T.dlpackBits)
     }
 }
 
-extension Tensor where T: DLPackElement {
+extension TensorView where T == Bool {
+    /// The view handed to another library by DLPack, nothing copied: see
+    /// `Tensor.toDLPack`.
+    public fn toDLPack(versioned: Bool = true) -> RawPtr<Opaque> {
+        return dlpackHanded(self, versioned: versioned, code: dlpackBoolCode, bits: 8)
+    }
+}
+
+extension Tensor where T == Bool {
+    /// The tensor handed to another library by DLPack as a mask (NumPy's and
+    /// PyTorch's `bool`), nothing copied, as a tensor of numbers is. The
+    /// consumer owns the struct, and must not write the elements.
+    ///
+    /// ```sable
+    /// let mask = Tensor(shape: [3], elements: [1, -2, 3]).isLess(than: 0)
+    /// unsafe {
+    ///     assert(Tensor<Bool>.fromDLPack(mask.toDLPack()).toArray() == [false, true, false])
+    /// }
+    /// ```
+    public fn toDLPack(versioned: Bool = true) -> RawPtr<Opaque> => self.view.toDLPack(versioned: versioned)
+
+    /// A tensor of the Bools of a DLPack struct, always copied, and the struct's
+    /// deleter called at once: any byte but 0 is true there, and a Bool here is
+    /// 0 or 1. The struct is taken once. Traps for a struct not on the CPU, or
+    /// not of Bools.
+    public unsafe static fn fromDLPack(_ managed: RawPtr<Opaque>, versioned: Bool = true) -> Tensor<Bool> {
+        let bytes: TensorView<U8> = dlpackTaken(managed, versioned: versioned, code: dlpackBoolCode, bits: 8)
+        return bytes.map { $0 != 0 }
+    }
+}
+
+extension Tensor where T: DLPackElement & PlainData {
     /// The tensor handed to another library by DLPack, nothing copied: a
     /// DLManagedTensorVersioned, read-only, or the legacy DLManagedTensor
     /// where 'versioned' is false. The consumer owns the struct and calls
@@ -218,7 +265,7 @@ extension Tensor where T: DLPackElement {
     /// ```
     public unsafe static fn fromDLPack(_ managed: RawPtr<Opaque>, versioned: Bool = true) -> Tensor<T> {
         let fields = dlpackFields(managed, versioned: versioned)
-        let layout = dlpackLayout(fields.tensor, T.self)
+        let layout = dlpackLayout(fields.tensor, T.self, code: T.dlpackCode, bits: T.dlpackBits)
         if !fields.isReadOnly && layout.offset == 0 && layout.count == elementCount(layout.shape) {
             for order in [TensorLayout.RowMajor, TensorLayout.ColumnMajor] {
                 if TensorView<T>(storage: [], offset: 0, shape: layout.shape, strides: layout.strides).isLaid(order) {

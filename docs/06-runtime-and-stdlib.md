@@ -4525,7 +4525,8 @@ A `Tensor` owns its elements and is a value, copied on write.
   so is one from a shared library with a Sable runtime of its own, whose
   deleter is at another address: between two of those, the versioned struct.
   A struct is taken once. Of the CPU and
-  DLPackElement's types (integers, floats, BF16); unsupported, a trap, where
+  DLPackElement's types (integers, floats, BF16, `Complex`), or of Bools, which
+  are copied when taken in, as any byte but 0 is true there; unsupported, a trap, where
   pointers are 32 bits (WASI).
 - `Array2D<T>` and `Array3D<T>` are rectangular arrays of any element, for
   grids rather than arithmetic, .NET's `T[,]` and `T[,,]`: made of a value, the

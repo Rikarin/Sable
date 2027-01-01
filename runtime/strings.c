@@ -1161,10 +1161,6 @@ SableString *sable_string_from_bool(bool value) {
     return make_cstring(value ? "true" : "false");
 }
 
-bool sable_char_is_digit(int32_t c) {
-    return c >= '0' && c <= '9';
-}
-
 void sable_print_char(int32_t scalar) {
     char bytes[5];
     int length = encode(scalar, bytes);

@@ -10,7 +10,8 @@
 # - The compiler's own fuzzers (compiler/fuzz, #692): the parser's round
 #   trips of token soups and of any source, mutated programs through the
 #   whole front end and the passes, differential runs of generated programs,
-#   and the package resolver, the same way, a job a group of targets.
+#   and the package resolver, the same way, a job a group of targets; the
+#   front end for an hour, as it tries a few inputs a second.
 #
 # Steps run under 'shell: bash', which GitHub runs with pipefail, so a
 # failure piped through 'tee' still fails the job.
@@ -22,9 +23,9 @@ on:
   workflow_dispatch:
     inputs:
       sable_fuzz_duration:
-        description: How long 'sable fuzz' runs each @fuzz target (30s, 10m); a job runs a module's, one after another
+        description: How long 'sable fuzz' runs each @fuzz target (30s, 10m); a job runs a module's, one after another; by default ten minutes, and the compiler's front end an hour
         required: false
-        default: "10m"
+        default: ""
 
 permissions:
   contents: read
@@ -158,6 +159,11 @@ jobs:
           # time an input has, and loading them took all of a run's (#934).
           - targets: Main.frontEnd
             options: --dict sable --seeds tests/corpus --seeds tests/programs --seeds tests/negative
+            # An input takes a third of a second, and every one of the corpus
+            # is read before a new one is tried: a part of it a night, and an
+            # hour, so that most of the time goes to new ones (#6818).
+            duration: 60m
+            corpus: 400
           - targets: Main.differential
             options: ""
           - targets: Main.resolver
@@ -198,12 +204,26 @@ jobs:
           key: compiler-fuzz-corpora-${{ matrix.targets }}-${{ github.run_id }}
           restore-keys: compiler-fuzz-corpora-${{ matrix.targets }}-
 
+      # Another part each night, drawn at random; the rest is put back below.
+      - name: Read a part of the corpus
+        if: matrix.corpus
+        env:
+          MOST: ${{ matrix.corpus }}
+        run: |
+          for corpus in compiler/fuzz/target/fuzz/*/corpus; do
+            [ -d "$corpus" ] || continue
+            rest=$(dirname "$corpus")/rest
+            mkdir -p "$rest"
+            find "$corpus" -type f -print0 | shuf -z | tail -z -n "+$((MOST + 1))" | xargs -0 -r mv -t "$rest"
+            echo "$corpus: $(find "$corpus" -type f | wc -l) read, $(find "$rest" -type f | wc -l) left for another night"
+          done
+
       # with-memory.sh says once a minute how much of the machine's memory is
       # in use, so that the log of a job that lost its runner tells why.
       - name: Fuzz
         timeout-minutes: 108
         env:
-          DURATION: ${{ inputs.sable_fuzz_duration || '10m' }}
+          DURATION: ${{ inputs.sable_fuzz_duration || matrix.duration || '10m' }}
           TARGETS: ${{ matrix.targets }}
           OPTIONS: ${{ matrix.options }}
         run: |
@@ -218,6 +238,14 @@ jobs:
             cat compiler/fuzz/target/fuzz/*/summary.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Put the rest of the corpus back
+        if: ${{ always() && matrix.corpus }}
+        run: |
+          for rest in compiler/fuzz/target/fuzz/*/rest; do
+            [ -d "$rest" ] || continue
+            find "$rest" -type f -print0 | xargs -0 -r mv -t "$(dirname "$rest")/corpus"
+          done
 
       - name: Save the corpus
         if: always()

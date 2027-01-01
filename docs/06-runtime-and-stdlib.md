@@ -7454,10 +7454,14 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 
 `Sable.Web` has ASP.NET Core's standard middleware, each a `Middleware` to
 `app.use`, each with its secure defaults written in its options' comment.
-An endpoint (or a group) says what it wants of them by metadata:
-`requireCors`, `requireRateLimiting`, `disableRateLimiting`,
-`withRequestTimeout`, `cacheOutput`, `requireAntiforgery`,
-`disableAntiforgery`. An endpoint that requires authorization, an
+An endpoint or a group says what it wants of them by the same words
+(`EndpointConventions`), and the inner one's stand: `requireCors` and
+`disableCors`, `requireRateLimiting` and `disableRateLimiting`,
+`withRequestTimeout` and `disableRequestTimeout`, `cacheOutput` and
+`disableOutputCache`, `requireAntiforgery` and `disableAntiforgery`,
+`requireAuthorization` and `allowAnonymous`; what describes an operation in the
+OpenAPI document (`withSummary`, `produces` and the others) too. No policy may
+be named "disabled". An endpoint that requires authorization, an
 antiforgery token, a rate limit or a time limit and is reached without the
 middleware that checks it is not run: it is answered 500, and the detail
 names the middleware (`EndpointError.Unchecked`); one that allows anonymous

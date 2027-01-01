@@ -1717,3 +1717,81 @@ fn aLimitsPartitionsNeedNoClock() {
 
     expect(OutputCacheMiddleware(capacity: 10, maximumBodyLength: 100).maximumBodyLength == 100)
 }
+
+/// Every convention said of what is given, each with what undoes it.
+fn held<C: EndpointConventions>(_ of: C, _ holds: Bool) {
+    if holds {
+        of.requireCors("partners").requireRateLimiting("few").withRequestTimeout(.seconds(5)).cacheOutput("short").requireAntiforgery()
+    } else {
+        of.disableCors().disableRateLimiting().disableRequestTimeout().disableOutputCache().disableAntiforgery().allowAnonymous()
+    }
+}
+
+@test
+fn aGroupHasAnEndpointsConventionsAndTheEndpointsOwnWin() throws {
+    let app = WebApplication()
+    let group = app.group("/a")
+    held(group, true)
+    group.get("/group") { () in "x" }
+    held(group.get("/own") { () in "x" }, false)
+    let inner = group.group("/b")
+    held(inner, false)
+    inner.get("/inner") { () in "x" }
+    let keys = ["cors", "rateLimit", "requestTimeout", "outputCache", "antiforgery", "authorization"]
+    let said = (try app.routes()).endpoints.map { endpoint in
+        keys.map { endpoint.metadata[$0] ?? "-" }
+    }
+
+    expect(said[0] == ["partners", "few", "5000", "short", "required", "-"])
+    expect(said[1] == ["disabled", "disabled", "disabled", "disabled", "disabled", "anonymous"])
+    expect(said[2] == said[1])
+}
+
+@test
+fn anEndpointLeavesItsGroupsCorsAndOutputCacheAndTheDefaults() async throws {
+    let app = WebApplication()
+    var policy = CorsPolicy()
+    policy.origins = ["https://app.example"]
+    app.use(try CorsMiddleware(defaultPolicy: policy, policies: ["partners": policy]))
+    let cache = OutputCacheMiddleware(policies: ["short": OutputCachePolicy()], basePolicy: OutputCachePolicy())
+    app.use(cache)
+    let group = app.group("/g").requireCors("partners").cacheOutput("short")
+    group.get("/in") { () in "in" }
+    group.get("/out") { () in "out" }.disableCors().disableOutputCache()
+    app.get("/alone") { () in "alone" }.disableCors().disableOutputCache()
+    let fields = HttpHeaders([HttpField("Origin", "https://app.example")])
+    for (path, holds) in [("/g/in", true), ("/g/out", false), ("/alone", false)] {
+        let before = cache.count
+        let response = await app.handle(HttpServerRequest(.get, path, headers: fields))
+        expect(response.headers.contains("Access-Control-Allow-Origin") == holds, path)
+        expect((cache.count > before) == holds, path)
+        let asked = HttpHeaders([HttpField("Origin", "https://app.example"), HttpField("Access-Control-Request-Method", "GET")])
+        expect((await app.handle(HttpServerRequest(.options, path, headers: asked))).headers.contains("Access-Control-Allow-Origin") == holds, path)
+    }
+}
+
+@test
+fn noPolicyIsNamedDisabled() {
+    expect(expectThrows(CorsError.self) { _ = try CorsMiddleware(policies: ["disabled": CorsPolicy()]) } != none)
+    expectPanic("no output-cache policy is named 'disabled'") {
+        _ = OutputCacheMiddleware(policies: ["disabled": OutputCachePolicy()])
+    }
+
+    expectPanic("no policy is named 'disabled'") {
+        _ = WebApplication().group("/").requireRateLimiting("disabled")
+    }
+}
+
+@test
+fn aGroupDescribesItsEndpointsOperations() throws {
+    let app = WebApplication()
+    let group = app.group("/a").withSummary("A summary").withDescription("All of it").producesProblem(status: .conflict)
+    group.produces(Int.self).produces(status: .accepted).accepts(Int.self)
+    group.post("/b") { () in HttpStatus.noContent }
+    group.post("/c") { () in HttpStatus.noContent }.withSummary("Its own")
+    let paths = (try app.openApiDocument())["paths"]!
+    let first = paths["/a/b"]!["post"]!
+    expect(first["summary"]!.string == "A summary" && first["description"]!.string == "All of it")
+    expect(first["responses"]!.keys.sorted() == ["200", "202", "409"] && first["requestBody"] != none)
+    expect(paths["/a/c"]!["post"]!["summary"]!.string == "Its own")
+}

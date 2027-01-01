@@ -1,5 +1,7 @@
 module Sable.Web
 
+import Sable.Net.Http
+import Sable.Serialize
 import Sable.Time
 
 extension RequestContext {
@@ -23,22 +25,59 @@ extension RequestContext {
 // no other origin is allowed, and without `OutputCacheMiddleware` nothing is
 // kept: neither is an error.
 
-extension Endpoint {
+/// What is said of an endpoint, or of a group's, every one: the same words
+/// for both. What a group says holds for its endpoints, the groups' under it
+/// too, and what an endpoint says itself, or the inner group, stands over
+/// it. ASP.NET Core's `IEndpointConventionBuilder`.
+///
+/// ```sable
+/// let app = WebApplication()
+/// let forms = app.group("/forms").requireAntiforgery().producesProblem(status: .badRequest)
+/// forms.post("/order") { () in "ordered" }
+/// forms.post("/hook") { () in "told" }.disableAntiforgery()
+/// let made = try! app.routes().endpoints
+/// assert(made[0].metadata["antiforgery"] == "required" && made[1].metadata["antiforgery"] == "disabled")
+/// ```
+public protocol EndpointConventions {
+    /// With the metadata.
+    fn with(_ key: String, _ value: String) -> Self
+
+    /// With the closure, run over the operations as a document is made,
+    /// after what the handler's types say, the groups' and those given
+    /// before: ASP.NET Core's `WithOpenApi`. It costs a request nothing.
+    fn withOpenApi(_ body: @escaping @Sendable (inout OpenApiOperation) -> Void) -> Self
+}
+
+/// The metadata of a policy of the name: "disabled" is what says there is to
+/// be none, and no policy's name.
+fn policyName(_ name: String) -> String {
+    precondition(name != "disabled", "no policy is named 'disabled', which says that there is none")
+    return name
+}
+
+extension EndpointConventions {
     /// Answered under the CORS policy of the name (`CorsMiddleware`).
     @discardable
-    public fn requireCors(_ policy: String) -> Endpoint {
-        return with(CorsMiddleware.policyKey, policy)
+    public fn requireCors(_ policy: String) -> Self {
+        return with(CorsMiddleware.policyKey, policyName(policy))
+    }
+
+    /// Answered under no CORS policy, not even the default one: no other
+    /// origin's script reads what it answers.
+    @discardable
+    public fn disableCors() -> Self {
+        return with(CorsMiddleware.policyKey, "disabled")
     }
 
     /// Held to the rate-limiting policy of the name (`RateLimitingMiddleware`).
     @discardable
-    public fn requireRateLimiting(_ policy: String) -> Endpoint {
-        return with(RateLimitingMiddleware.policyKey, policy)
+    public fn requireRateLimiting(_ policy: String) -> Self {
+        return with(RateLimitingMiddleware.policyKey, policyName(policy))
     }
 
     /// Held to no rate limit, not even the global one.
     @discardable
-    public fn disableRateLimiting() -> Endpoint {
+    public fn disableRateLimiting() -> Self {
         return with(RateLimitingMiddleware.policyKey, "disabled")
     }
 
@@ -46,66 +85,113 @@ extension Endpoint {
     /// millisecond or more: the application's routes are an error of a shorter
     /// one (`RouteError.InvalidTimeout`).
     @discardable
-    public fn withRequestTimeout(_ limit: Duration) -> Endpoint {
+    public fn withRequestTimeout(_ limit: Duration) -> Self {
         return with(RequestTimeoutMiddleware.timeoutKey, "\(limit.totalMilliseconds)")
     }
 
     /// Held to no time limit, not even the default one.
     @discardable
-    public fn disableRequestTimeout() -> Endpoint {
+    public fn disableRequestTimeout() -> Self {
         return with(RequestTimeoutMiddleware.timeoutKey, RequestTimeoutMiddleware.disabled)
     }
 
-    /// Its responses kept under the output-cache policy of the name
+    /// The responses kept under the output-cache policy of the name
     /// (`OutputCacheMiddleware`).
     @discardable
-    public fn cacheOutput(_ policy: String = "default") -> Endpoint {
-        return with(OutputCacheMiddleware.policyKey, policy)
+    public fn cacheOutput(_ policy: String = "default") -> Self {
+        return with(OutputCacheMiddleware.policyKey, policyName(policy))
     }
 
-    /// Its unsafe requests checked for an antiforgery token, whatever their
-    /// body (`AntiforgeryMiddleware`).
+    /// The responses not kept, not even under the base policy.
     @discardable
-    public fn requireAntiforgery() -> Endpoint {
+    public fn disableOutputCache() -> Self {
+        return with(OutputCacheMiddleware.policyKey, "disabled")
+    }
+
+    /// Unsafe requests checked for an antiforgery token, whatever their body
+    /// (`AntiforgeryMiddleware`).
+    @discardable
+    public fn requireAntiforgery() -> Self {
         return with(AntiforgeryMiddleware.metadataKey, "required")
     }
 
-    /// Its requests not checked for an antiforgery token: for an API whose
+    /// Requests not checked for an antiforgery token: for an API whose
     /// clients send no cookies.
     @discardable
-    public fn disableAntiforgery() -> Endpoint {
+    public fn disableAntiforgery() -> Self {
         return with(AntiforgeryMiddleware.metadataKey, "disabled")
     }
-}
 
-extension RouteGroup {
-    /// Its endpoints answered under the CORS policy of the name.
+    /// Requests let through whoever makes them, whatever the groups or the
+    /// fallback policy require (`AuthorizationMiddleware`).
     @discardable
-    public fn requireCors(_ policy: String) -> RouteGroup {
-        return with(CorsMiddleware.policyKey, policy)
+    public fn allowAnonymous() -> Self {
+        return with(AuthorizationMiddleware.metadataKey, "anonymous")
     }
 
-    /// Its endpoints held to the rate-limiting policy of the name.
+    /// The operations summed up, in a document.
     @discardable
-    public fn requireRateLimiting(_ policy: String) -> RouteGroup {
-        return with(RateLimitingMiddleware.policyKey, policy)
+    public fn withSummary(_ summary: String) -> Self {
+        return withOpenApi { operation in operation.summary = summary }
     }
 
-    /// Its endpoints answered 504 past the limit.
+    /// The operations described, in a document.
     @discardable
-    public fn withRequestTimeout(_ limit: Duration) -> RouteGroup {
-        return with(RequestTimeoutMiddleware.timeoutKey, "\(limit.totalMilliseconds)")
+    public fn withDescription(_ description: String) -> Self {
+        return withOpenApi { operation in operation.description = description }
     }
 
-    /// Its endpoints' responses kept under the output-cache policy.
+    /// The operations grouped under the tags, in a document.
     @discardable
-    public fn cacheOutput(_ policy: String = "default") -> RouteGroup {
-        return with(OutputCacheMiddleware.policyKey, policy)
+    public fn withTags(_ tags: String[:]) -> Self {
+        let all = tags.toArray()
+        return withOpenApi { operation in operation.tags.append(contentsOf: all) }
     }
 
-    /// Its endpoints' requests not checked for an antiforgery token.
+    /// The operations needing the security scheme of the name met, of the
+    /// scopes (`OpenApiOptions.addSecurityScheme`): with what the groups and
+    /// other calls say they need, all of it. A step that appends to
+    /// `OpenApiOperation.security` (`withOpenApi`) gives an alternative.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.group("/orders").withSecurity("key").get("") { () in "orders" }.withSecurity("oauth", scopes: ["read"])
+    /// let operation = (try! app.openApiDocument())["paths"]!["/orders"]!["get"]!
+    /// assert(operation["security"]!.text() == #"[{"key":[],"oauth":["read"]}]"#)
+    /// ```
     @discardable
-    public fn disableAntiforgery() -> RouteGroup {
-        return with(AntiforgeryMiddleware.metadataKey, "disabled")
+    public fn withSecurity(_ scheme: String, scopes: String[:] = []) -> Self {
+        let needed = scopes.toArray()
+        return withOpenApi { operation in operation.requireSecurity(scheme, scopes: needed) }
+    }
+
+    /// A response of the status, of JSON of the type.
+    @discardable
+    public fn produces<T: Serializable>(_ type: T.Type, status: HttpStatus = .ok, contentType: String = "application/json") -> Self {
+        return withOpenApi { operation in operation.produces(type, status: status, contentType: contentType) }
+    }
+
+    /// A response of the status and no body.
+    @discardable
+    public fn produces(status: HttpStatus) -> Self {
+        return withOpenApi { operation in operation.produces(status: status) }
+    }
+
+    /// A problem's details as a response of the status; of any, without one.
+    @discardable
+    public fn producesProblem(status: HttpStatus? = none) -> Self {
+        return withOpenApi { operation in operation.producesProblem(status: status) }
+    }
+
+    /// A body of the type read, in the media type.
+    @discardable
+    public fn accepts<T: Serializable>(_ type: T.Type, contentType: String = "application/json", isRequired: Bool = true) -> Self {
+        return withOpenApi { operation in operation.accepts(type, contentType: contentType, isRequired: isRequired) }
+    }
+
+    /// Left out of documents.
+    @discardable
+    public fn excludeFromDescription() -> Self {
+        return withOpenApi { operation in operation.isExcluded = true }
     }
 }

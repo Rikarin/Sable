@@ -744,3 +744,60 @@ fn aCoordinateIsOfTheCurvesSize() throws {
         _ = try CoseKey.parse(key(U8[](repeating: 0, count: 32), .Bytes(value: U8[](repeating: 0, count: 32))))
     }
 }
+
+/// The CBOR of a key without some of its labels.
+fn without(_ labels: Int[], _ key: CoseKey) throws -> U8[] {
+    guard case .Map(let entries) = try CborValue.parse(key.bytes) else {
+        fail("a COSE_Key is a map")
+    }
+
+    return try CborValue.Map(entries: entries.filter { !labels.contains($0.key.int ?? 0) }).bytes()
+}
+
+// RFC 9053 §7.1.1 and §7.2: of a private key 'crv' and 'd' must be there, and
+// the public one can be computed.
+@test
+fn aPrivateKeyNeedNotSayItsPublicOne() throws {
+    let own = [
+        Ed25519PrivateKey.generate().anyKey, X25519PrivateKey.generate().anyKey, EcdsaPrivateKey<P256>.generate().anyKey, EcdsaPrivateKey<P384>.generate().anyKey,
+        EcdsaPrivateKey<P521>.generate().anyKey, EcdsaPrivateKey<Secp256k1>.generate().anyKey, EcdsaPrivateKey<BrainpoolP256r1>.generate().anyKey,
+        EcdsaPrivateKey<BrainpoolP384r1>.generate().anyKey, EcdsaPrivateKey<BrainpoolP512r1>.generate().anyKey,
+    ]
+    for i in 0..<own.count {
+        let key = CoseKey(.Private(own[i]), keyId: [1])
+        let bytes = try without([-2, -3], key)
+        assertEqual(try CoseKey.parse(bytes), key)
+        assertEqual(try CoseKey(reading: .parse(bytes)), key)
+        // A public key has to say it, all of it.
+        let missing = i < 2 ? "x" : "y"
+        expectThrows(saying: "a COSE_Key without '\(missing)'") { _ = try CoseKey.parse(without([-2, -3], key.publicKey!)) }
+        if i >= 2 {
+            assertEqual(try CoseKey.parse(without([-3], key)), key)
+            expectThrows(saying: "a COSE_Key without 'x'") { _ = try CoseKey.parse(without([-2], key)) }
+            expectThrows(saying: "a COSE_Key without 'x'") { _ = try CoseKey.parse(without([-2], key.publicKey!)) }
+            expectThrows(saying: "a COSE_Key without 'y'") { _ = try CoseKey.parse(without([-3], key.publicKey!)) }
+        }
+    }
+}
+
+@test
+fn aPrivateKeyThatIsNoneOrAnothersIsRefused() throws {
+    fn key(_ kind: Int, _ curve: Int, _ d: CborValue, _ x: U8[]? = none) -> U8[] {
+        var entries = [CborEntry(key: .integer(1), value: .integer(kind)), CborEntry(key: .integer(-1), value: .integer(curve)), CborEntry(key: .integer(-4), value: d)]
+        if let x {
+            entries.append(CborEntry(key: .integer(-2), value: .Bytes(value: x)))
+        }
+
+        return try! CborValue.Map(entries: entries).bytes()
+    }
+
+    for (kind, curve) in [(1, 6), (1, 4), (2, 1)] {
+        expectThrows { _ = try CoseKey.parse(key(kind, curve, .Bytes(value: [1, 2]))) }
+        expectThrows(saying: "a COSE_Key without 'd'") { _ = try CoseKey.parse(key(kind, curve, .Text(value: "1"))) }
+    }
+
+    // Zero is no scalar of a curve's.
+    expectThrows { _ = try CoseKey.parse(key(2, 1, .Bytes(value: U8[](repeating: 0, count: 32)))) }
+    let other = EcdsaPrivateKey<P256>.generate().publicKey.bytes[1..<33].toArray()
+    expectThrows(saying: "a COSE_Key whose 'x' is not that of its 'd'") { _ = try CoseKey.parse(key(2, 1, .Bytes(value: U8[](repeating: 1, count: 32)), other)) }
+}

@@ -9,7 +9,8 @@ import Sable.Text
 /// one algorithm it is for, as CBOR — what a WebAuthn authenticator gives
 /// as a passkey's public key. OKP (Ed25519, X25519), EC2 (P-256, P-384,
 /// P-521, points compressed or not), RSA, AKP (ML-DSA, ML-KEM and SLH-DSA)
-/// and symmetric keys are read.
+/// and symmetric keys are read. A private OKP or EC2 key need not say its
+/// public one (RFC 9053 §7.1.1, §7.2), which is then computed.
 ///
 /// ```sable
 /// let key = CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), keyId: [1], algorithm: .Es256)
@@ -188,7 +189,16 @@ public struct CoseKey: Sendable {
                 case _ => throw .Unsupported(reason: "a COSE_Key of an OKP curve the library does not have")
             }
 
-            members = [("kty", "OKP"), ("crv", curve), ("x", Base64Url.encode(try CoseKey.bytes(map, -2, "x")))]
+            var x: U8[] = []
+            if map[-2] == none && map[-4] != none {
+                x = try CoseKey.publicBytes(of: secret(-4)) { (d) throws(CryptoError) in
+                    curve == "X25519" ? try X25519PrivateKey(d).publicKey.bytes : try Ed25519PrivateKey(seed: d).publicKey.bytes
+                }
+            } else {
+                x = try CoseKey.bytes(map, -2, "x")
+            }
+
+            members = [("kty", "OKP"), ("crv", curve), ("x", Base64Url.encode(x))]
         } else if kind == 2 {
             let curve: NamedCurve = match map[-1]?.int ?? 0 {
                 case 1   => .P256
@@ -201,22 +211,7 @@ public struct CoseKey: Sendable {
                 case _   => throw .Unsupported(reason: "a COSE_Key of an EC2 curve the library does not have")
             }
 
-            var point: U8[] = []
-            let x = try CoseKey.coordinate(map, -2, "x", curve)
-            match map[-3] ?? CborValue.Null {
-                case .Bytes(_) => {
-                    let y = try CoseKey.coordinate(map, -3, "y", curve)
-                    point = [4]
-                    point.append(contentsOf: x)
-                    point.append(contentsOf: y)
-                }
-                case .Bool(let odd) => {
-                    point = [odd ? 3 : 2]
-                    point.append(contentsOf: x)
-                }
-                default => throw .Malformed(reason: "a COSE_Key without 'y'")
-            }
-
+            let point = map[-3] == none && map[-4] != none ? try CoseKey.point(map, curve, of: secret(-4)) : try CoseKey.point(map, curve)
             guard let publicKey = try? PublicKey(curve: curve, point: point) else {
                 throw .Malformed(reason: "a COSE_Key whose point is not one of \(curve)")
             }
@@ -337,6 +332,59 @@ public struct CoseKey: Sendable {
         }
 
         return bytes
+    }
+
+    /// The point an EC2 key says, 'y' as it is or as its sign.
+    static fn point(_ map: CoseHeader, _ curve: NamedCurve) throws(JoseError) -> U8[] {
+        var point: U8[] = [4]
+        match map[-3] ?? CborValue.Null {
+            case .Bytes(_) => {
+                point.append(contentsOf: try CoseKey.coordinate(map, -2, "x", curve))
+                point.append(contentsOf: try CoseKey.coordinate(map, -3, "y", curve))
+            }
+            case .Bool(let odd) => {
+                point[0] = odd ? 3 : 2
+                point.append(contentsOf: try CoseKey.coordinate(map, -2, "x", curve))
+            }
+            default => throw .Malformed(reason: "a COSE_Key without 'y'")
+        }
+
+        return point
+    }
+
+    /// The point of a private EC2 key that does not say 'y', whose 'x', if
+    /// it says that, must be the point's.
+    static fn point(_ map: CoseHeader, _ curve: NamedCurve, of secret: U8[]?) throws(JoseError) -> U8[] {
+        let point = try CoseKey.publicBytes(of: secret) { (d) throws(CryptoError) in
+            return match curve {
+                case .P256            => try EcdsaPrivateKey<P256>(d).publicKey.bytes
+                case .P384            => try EcdsaPrivateKey<P384>(d).publicKey.bytes
+                case .P521            => try EcdsaPrivateKey<P521>(d).publicKey.bytes
+                case .Secp256k1       => try EcdsaPrivateKey<Secp256k1>(d).publicKey.bytes
+                case .BrainpoolP256r1 => try EcdsaPrivateKey<BrainpoolP256r1>(d).publicKey.bytes
+                case .BrainpoolP384r1 => try EcdsaPrivateKey<BrainpoolP384r1>(d).publicKey.bytes
+                case .BrainpoolP512r1 => try EcdsaPrivateKey<BrainpoolP512r1>(d).publicKey.bytes
+            }
+        }
+
+        if map[-2] != none && (try CoseKey.coordinate(map, -2, "x", curve)) != point[1...curve.byteCount].toArray() {
+            throw .Malformed(reason: "a COSE_Key whose 'x' is not that of its 'd'")
+        }
+
+        return point
+    }
+
+    /// The public key's bytes, made of the secret 'd', which is zeroed.
+    static fn publicBytes(of secret: U8[]?, _ make: (U8[:]) throws(CryptoError) -> U8[]) throws(JoseError) -> U8[] {
+        guard let secret else {
+            throw .Malformed(reason: "a COSE_Key without 'd'")
+        }
+
+        do {
+            return try zeroing(secret, make)
+        } catch {
+            throw .Malformed(reason: "a COSE_Key whose 'd' is no private key: \(error.description())")
+        }
     }
 
     /// A coordinate of a point, which is of the curve's size, zeros before it

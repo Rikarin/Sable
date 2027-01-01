@@ -67,7 +67,8 @@ public struct MediaTypes {
     }
 }
 
-/// How static files are served: ASP.NET Core's `StaticFileOptions`,
+/// How static files are served, by `StaticFileMiddleware` and by
+/// `StaticAssets`: ASP.NET Core's `StaticFileOptions`,
 /// `DefaultFilesOptions` and `DirectoryBrowserOptions` in one.
 ///
 /// Secure defaults: a file of an extension of no known media type is not
@@ -105,11 +106,13 @@ public struct StaticFileOptions: Sendable {
     /// Media types by extension (no '.'), over the known ones.
     public var contentTypes: Dictionary<String, String> = Dictionary()
 
-    /// `Cache-Control` of every file; none for none.
+    /// `Cache-Control` of every file; none for none, and for an asset at its
+    /// own path `no-cache`. One at its fingerprinted path has its own always.
     public var cacheControl: CacheControl? = none
 
     /// Whether a file's ".br" or ".gz" beside it is served in its place to
-    /// a client that takes the coding.
+    /// a client that takes the coding; of assets, whether they are compressed
+    /// and served so.
     public var precompressed: Bool = true
 
     public init() { }
@@ -584,11 +587,8 @@ public final class StaticFileMiddleware: Middleware {
             // A directory's path ends in '/', so that its files' relative
             // links resolve in it.
             if !request.path.hasSuffix("/") {
-                var headers = HttpHeaders()
-                headers.add("Location", localUrl(request.path + "/", request.query))
-                headers.add("Content-Length", "0")
                 if (options.defaultFiles.contains { (try? self.files.metadata(pathInside(path, $0)))?.isFile ?? false }) || options.directoryBrowsing {
-                    return HttpResponse(.movedPermanently, headers: headers)
+                    return directoryRedirect(request)
                 }
 
                 return try await next.run(context)
@@ -712,21 +712,40 @@ public final class StaticFileMiddleware: Middleware {
     /// The directory's files as an HTML page; hidden ones left out unless
     /// they are served.
     fn listing(_ request: HttpServerRequest, _ path: String) throws -> HttpResponse {
-        let title = Html.escape(request.path)
-        var page = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of \(title)</title></head><body><h1>Index of \(title)</h1><ul>\n"
+        var entries: (String, Bool)[] = []
         for name in try files.list(path) {
             if !options.serveHiddenFiles && name.hasPrefix(".") {
                 continue
             }
 
-            let isDirectory = (try? files.metadata(pathInside(path, name)))?.isDirectory ?? false
-            let end = isDirectory ? "/" : ""
-            page += "<li><a href=\"\(PercentEncoding.encode(name, .Component))\(end)\">\(Html.escape(name))\(end)</a></li>\n"
+            entries.append((name, (try? files.metadata(pathInside(path, name)))?.isDirectory ?? false))
         }
 
-        page += "</ul></body></html>\n"
-        return typed(HttpResponse(.ok, body: HttpBody(text: page, contentType: "text/html; charset=utf-8")))
+        return listingPage(request, entries)
     }
+}
+
+/// The page that lists a directory's entries, each a name and whether it is
+/// a directory itself.
+fn listingPage(_ request: HttpServerRequest, _ entries: (String, Bool)[]) -> HttpResponse {
+    let title = Html.escape(request.path)
+    var page = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of \(title)</title></head><body><h1>Index of \(title)</h1><ul>\n"
+    for (name, isDirectory) in entries {
+        let end = isDirectory ? "/" : ""
+        page += "<li><a href=\"\(PercentEncoding.encode(name, .Component))\(end)\">\(Html.escape(name))\(end)</a></li>\n"
+    }
+
+    page += "</ul></body></html>\n"
+    return typed(HttpResponse(.ok, body: HttpBody(text: page, contentType: "text/html; charset=utf-8")))
+}
+
+/// The answer to a directory's path without the '/' its files' relative
+/// links resolve by: the path with it.
+fn directoryRedirect(_ request: HttpServerRequest) -> HttpResponse {
+    var headers = HttpHeaders()
+    headers.add("Location", localUrl(request.path + "/", request.query))
+    headers.add("Content-Length", "0")
+    return HttpResponse(.movedPermanently, headers: headers)
 }
 
 /// One of `StaticAssets`: a file, its fingerprint, and its bytes as
@@ -779,8 +798,10 @@ public final class StaticAsset: Sendable {
 /// by its strong `ETag`). Text assets are compressed once, with Brotli and
 /// gzip, and served so to a client that takes them.
 ///
-/// The same rules of which files are served hold as for
-/// `StaticFileMiddleware`: no hidden names, no unknown media types. The
+/// They take the options `StaticFileMiddleware` does, and the same rules of
+/// which files are served hold: no hidden names, no unknown media types. A
+/// directory's path serves its default file, or the list of its assets where
+/// `directoryBrowsing` is set, as the assets were when they were made. The
 /// ".br" or ".gz" of an asset beside it is left out, as each is compressed
 /// anew.
 ///
@@ -794,16 +815,27 @@ public final class StaticAsset: Sendable {
 /// let response = await app.handle(HttpServerRequest(.get, url))
 /// assert(response.status == .ok && response.headers["Cache-Control"] == "max-age=31536000, immutable")
 /// assert((await app.handle(HttpServerRequest(.get, "/css/site.css"))).headers["Cache-Control"] == "no-cache")
+/// var options = StaticFileOptions()
+/// options.requestPath = "/static"
+/// assert(try! StaticAssets.scan(files, root: "wwwroot", options: options).url("css/site.css")!.hasPrefix("/static/css/"))
 /// ```
 @immutable
 public final class StaticAssets: Middleware {
-    /// The path the assets are under in URLs, "" for the top.
-    public let requestPath: String
+    public let options: StaticFileOptions
     let byPath: Dictionary<String, StaticAsset>
     let byFingerprinted: Dictionary<String, StaticAsset>
 
-    init(_ requestPath: String, _ assets: StaticAsset[]) {
-        self.requestPath = requestPath
+    /// The directories that have assets, by their paths, "" for the root:
+    /// the names in each, and whether each is a directory.
+    let directories: Dictionary<String, (String, Bool)[]>
+
+    /// The `Cache-Control` of the assets' own paths.
+    let cacheControl: String
+
+    init(_ options: StaticFileOptions, _ assets: StaticAsset[]) {
+        self.options = options
+        cacheControl = options.cacheControl.map({ "\($0)" }) ?? "no-cache"
+        directories = StaticAssets.directories(of: assets)
         var plain = Dictionary<String, StaticAsset>()
         var printed = Dictionary<String, StaticAsset>()
         for asset in assets {
@@ -815,11 +847,33 @@ public final class StaticAssets: Middleware {
         byFingerprinted = printed
     }
 
+    /// What each directory on the assets' paths has, in the order of the
+    /// names.
+    static fn directories(of assets: StaticAsset[]) -> Dictionary<String, (String, Bool)[]> {
+        var all: Dictionary<String, (String, Bool)[]> = Dictionary()
+        for asset in assets {
+            var path = ""
+            let names = asset.path.split('/')
+            for (i, each) in names.enumerated() {
+                let name = each.toString()
+                if !(all[path]?.contains(where: { $0.0 == name }) ?? false) {
+                    all[path, default: []].append((name, i < names.count - 1))
+                }
+
+                path = path.isEmpty ? name : path + "/" + name
+            }
+        }
+
+        for path in all.keys.toArray() {
+            all[path]!.sort { a, b in a.0 < b.0 }
+        }
+
+        return all
+    }
+
     /// The assets of the files under the root, read and fingerprinted now;
     /// an empty root is the current directory.
-    public static fn scan(
-        _ files: any FileSystem, root: some PathLike, requestPath: String = "", options: StaticFileOptions = StaticFileOptions()
-    ) throws(IoError) -> StaticAssets {
+    public static fn scan(_ files: any FileSystem, root: some PathLike, options: StaticFileOptions = StaticFileOptions()) throws(IoError) -> StaticAssets {
         var found: StaticAsset[] = []
         var pending = [""]
         let base = rootText(root)
@@ -848,7 +902,7 @@ public final class StaticAssets: Middleware {
                 let print = StaticAssets.fingerprint(bytes)
                 var brotli: U8[]? = none
                 var gzip: U8[]? = none
-                if compression.compresses(media) && bytes.count >= compression.minimumLength {
+                if options.precompressed && compression.compresses(media) && bytes.count >= compression.minimumLength {
                     let br = Brotli.compress(bytes, quality: 11)
                     if br.count < bytes.count {
                         brotli = br
@@ -864,7 +918,7 @@ public final class StaticAssets: Middleware {
             }
         }
 
-        return StaticAssets(requestPath, found)
+        return StaticAssets(options, found)
     }
 
     /// The media type a file of the name is served with; none where it is not.
@@ -874,9 +928,10 @@ public final class StaticAssets: Middleware {
 
     /// Whether the file is the ".br" or ".gz" of an asset beside it, and so
     /// no asset itself: "site.css.gz" is where there is a "site.css", and
-    /// "data.tar.gz" is not where there is no "data.tar".
+    /// "data.tar.gz" is not where there is no "data.tar". None is where assets
+    /// are not compressed.
     static fn isCompressedCopy(_ files: any FileSystem, _ path: String, _ name: String, _ options: StaticFileOptions) -> Bool {
-        if !name.hasSuffix(".br") && !name.hasSuffix(".gz") {
+        if !options.precompressed || !name.hasSuffix(".br") && !name.hasSuffix(".gz") {
             return false
         }
 
@@ -890,8 +945,8 @@ public final class StaticAssets: Middleware {
     }
 
     /// The machine's files under the root.
-    public static fn scan(root: some PathLike, requestPath: String = "", options: StaticFileOptions = StaticFileOptions()) throws(IoError) -> StaticAssets {
-        return try .scan(DiskFileSystem(), root: root, requestPath: requestPath, options: options)
+    public static fn scan(root: some PathLike, options: StaticFileOptions = StaticFileOptions()) throws(IoError) -> StaticAssets {
+        return try .scan(DiskFileSystem(), root: root, options: options)
     }
 
     /// Ten base-36 digits of the bytes' SHA-256.
@@ -924,7 +979,7 @@ public final class StaticAssets: Middleware {
             return none
         }
 
-        let base = requestPath.hasSuffix("/") ? requestPath : requestPath + "/"
+        let base = options.requestPath.hasSuffix("/") ? options.requestPath : options.requestPath + "/"
         var names: String[] = []
         for name in found.fingerprintedPath.split('/') {
             names.append(PercentEncoding.encode(name.toString(), .Component))
@@ -938,27 +993,50 @@ public final class StaticAssets: Middleware {
 
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
         let request = context.request
-        // A path that ends in '/' is a directory's.
-        if request.method != .get && request.method != .head || request.path.hasSuffix("/") {
+        if request.method != .get && request.method != .head {
             return try await next.run(context)
         }
 
-        guard let rest = underPrefix(request.path, requestPath), let segments = fileSegments(rest, hidden: true) else {
+        guard let rest = underPrefix(request.path, options.requestPath), let segments = fileSegments(rest, hidden: true) else {
             return try await next.run(context)
         }
 
         let key = segments.joined(separator: "/")
-        var immutable = true
-        var found = byFingerprinted[key]
-        if found == none {
-            immutable = false
-            found = byPath[key]
+        // A path that ends in '/' is a directory's.
+        if !request.path.hasSuffix("/") {
+            if let asset = byFingerprinted[key] {
+                return serve(request, asset, "max-age=31536000, immutable")
+            }
+
+            if let asset = byPath[key] {
+                return serve(request, asset, cacheControl)
+            }
         }
 
-        guard let asset = found else {
+        guard let entries = directories[key] else {
             return try await next.run(context)
         }
 
+        let start = options.defaultFiles.first(where: { name in
+            entries.contains(where: { $0.0 == name && !$0.1 })
+        })
+
+        if start == none && !options.directoryBrowsing {
+            return try await next.run(context)
+        }
+
+        if !request.path.hasSuffix("/") {
+            return directoryRedirect(request)
+        }
+
+        guard let name = start else {
+            return listingPage(request, entries)
+        }
+
+        return serve(request, byPath[key.isEmpty ? name : key + "/" + name]!, cacheControl)
+    }
+
+    fn serve(_ request: HttpServerRequest, _ asset: StaticAsset, _ cacheControl: String) -> HttpResponse {
         var offered: String[] = []
         if asset.brotli != none {
             offered.append("br")
@@ -977,7 +1055,7 @@ public final class StaticAssets: Middleware {
 
         let file = FileRepresentation(
             bytes: bytes, contentType: asset.contentType, etag: "\"\(asset.fingerprint)\(coding == none ? "" : "-" + coding!)\"", lastModified: none,
-            cacheControl: immutable ? "max-age=31536000, immutable" : "no-cache", encoding: coding, varies: !offered.isEmpty)
+            cacheControl: cacheControl, encoding: coding, varies: !offered.isEmpty)
         return FileResponder.respond(request, file)
     }
 }

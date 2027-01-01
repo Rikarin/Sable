@@ -59,6 +59,7 @@ EXCEPTIONS = [
     ("*", r'"CANCELLED"', "gRPC's status code"),
     ("*", r"\bH3_REQUEST_CANCELLED\b", "HTTP/3's error code (RFC 9114)"),
     ("*", r"\bWSANOTINITIALISED\b", "Windows Sockets' error code"),
+    ("*", r"\bMITRE\b", "the organization that keeps the list of CVEs"),
     ("*", r"\bCoral_Harbour\b", "a time zone's name"),
     ("compiler/* docs/* tests/compiler/*", r"[\w./]+\.cs\b", "files of the compiler in C#, which only git's history has, by the names they had"),
 
@@ -130,6 +131,7 @@ INSIDE = {
     "centre": "center",
     "counsellor": "counselor",
     "cheque": "check",
+    "chequer": "checker",
     "defence": "defense",
     "draught": "draft",
     "encyclopaedi": "encyclopedi",
@@ -152,8 +154,12 @@ INSIDE = {
     "woollen": "woolen",
 }
 
+# Right as they are, though what INSIDE has is in them.
+RIGHT = {"exchequer", "exchequers"}
+
 # Words of their own, not found inside others.
 WHOLE = {
+    "aeroplane": "airplane", "aeroplanes": "airplanes",
     "ageing": "aging",
     "amongst": "among",
     "anticlockwise": "counterclockwise",
@@ -167,6 +173,7 @@ WHOLE = {
     "fibre": "fiber", "fibres": "fibers",
     "fulfil": "fulfill", "fulfils": "fulfills", "fulfilment": "fulfillment",
     "furore": "furor",
+    "gaol": "jail", "gaols": "jails", "gaoler": "jailer", "gaolers": "jailers",
     "instalment": "installment", "instalments": "installments",
     "instil": "instill", "instils": "instills",
     "kerb": "curb", "kerbs": "curbs",
@@ -175,10 +182,12 @@ WHOLE = {
     "litre": "liter", "litres": "liters", "millilitre": "milliliter", "millilitres": "milliliters",
     "maths": "math",
     "meagre": "meager",
+    "mitre": "miter", "mitres": "miters", "mitred": "mitered", "mitring": "mitering",
     "moveable": "movable", "unmoveable": "unmovable",
     "ochre": "ocher",
     "orientated": "oriented",
     "programme": "program", "programmes": "programs",
+    "respelt": "respelled",
     "sabre": "saber",
     "sceptre": "scepter",
     "skilful": "skillful", "skilfully": "skillfully", "unskilful": "unskillful",
@@ -226,7 +235,7 @@ WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 def respelled_word(word):
     """The word in US spelling, or none where it is."""
     lower = word.lower()
-    made = WHOLE.get(lower)
+    made = lower if lower in RIGHT else WHOLE.get(lower)
     if made is None:
         made = INSIDE_IN.sub(lambda m: INSIDE[m[0]], lower)
         made = ISE_IN.sub(r"\1iz", made)

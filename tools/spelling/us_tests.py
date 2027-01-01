@@ -29,13 +29,15 @@ class USSpelling(unittest.TestCase):
             ("SIMDVectorised", "SIMDVectorized"), ("unspecialised", "unspecialized"), ("Initialisers", "Initializers"), ("greyLevel", "grayLevel"),
             ("Devirtualise.sb", "Devirtualize.sb"), ("millimetres", "millimeters"), ("fulfil", "fulfill"), ("misspelt", "misspelled"), ("5 per cent", "5 percent"),
             ("tunnelled, modelling, labeller", "tunneled, modeling, labeler"), ("centred on the centre", "centered on the center"), ("analysed", "analyzed"), ("colourise", "colorize"),
+            ("chequerboard, isChequered, cheques", "checkerboard, isCheckered, checks"), ("mitred mitres, lineMitre", "mitered miters, lineMiter"),
+            ("respelt", "respelled"), ("the gaoler's gaol", "the jailer's jail"), ("Aeroplane", "Airplane"),
         ]:
             self.assertEqual(in_us(british), american)
 
     def test_a_word_that_is_right_stays(self):
         for word in ["precise", "raised", "exercise", "promise", "advertised", "otherwise", "likewise", "noise", "surprised", "madvise", "four", "hour", "contour",
                      "cancellation", "cancellable", "controlled", "installed", "called", "enrolled", "fulfilled", "analyses", "towards", "dialogue",
-                     "sameTree", "unmetRequirement", "genres", "programmer", "programmed", "realIsEqual", "unitIsEven", "kerberos", "spelter", "discs", "emphasis"]:
+                     "sameTree", "unmetRequirement", "genres", "programmer", "programmed", "realIsEqual", "unitIsEven", "kerberos", "spelter", "discs", "emphasis", "exchequer", "Exchequers", "the MITRE list"]:
             self.assertEqual(in_us(word), word)
         for word in """advertise advise appraise apprise arise bruise chastise chemise circumcise clockwise comprise compromise concise cruise demise
                        despise devise disguise elementwise enterprise excise exercise expertise franchise guise improvise incise liaise merchandise

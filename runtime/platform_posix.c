@@ -1266,6 +1266,76 @@ static int64_t processor_time(bool children) {
         + ((int64_t)usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) * 1000;
 }
 
+#if defined(__linux__)
+// A counter of each thread the process has, and of every thread one of them
+// starts from then on (inherit): none where the system gives none.
+typedef struct ThreadCounters {
+    int *files;
+    int count;
+    bool asked;
+} ThreadCounters;
+
+static void count_threads(ThreadCounters *counters, uint64_t what) {
+    counters->asked = true;
+    // All the threads first: one started by a thread that is counted
+    // already is counted with it.
+    long *ids = NULL;
+    int found = 0, capacity = 0;
+    DIR *threads = opendir("/proc/self/task");
+    struct dirent *entry;
+    while (threads != NULL && (entry = readdir(threads)) != NULL) {
+        long id = strtol(entry->d_name, NULL, 10);
+        if (id <= 0) {
+            continue;
+        }
+
+        if (found == capacity) {
+            capacity = capacity == 0 ? 64 : capacity * 2;
+            long *grown = realloc(ids, (size_t)capacity * sizeof *grown);
+            if (grown == NULL) {
+                break;
+            }
+
+            ids = grown;
+        }
+
+        ids[found++] = id;
+    }
+
+    if (threads != NULL) {
+        closedir(threads);
+    }
+
+    long own = 0;
+    long *asked = found > 0 ? ids : &own;
+    found = found > 0 ? found : 1;
+    counters->files = malloc((size_t)found * sizeof *counters->files);
+    struct perf_event_attr attributes;
+    memset(&attributes, 0, sizeof attributes);
+    attributes.type = PERF_TYPE_HARDWARE;
+    attributes.size = sizeof attributes;
+    attributes.config = what;
+    attributes.exclude_kernel = 1;
+    attributes.exclude_hv = 1;
+    attributes.inherit = 1;
+    for (int i = 0; counters->files != NULL && i < found; i++) {
+        int file = (int)syscall(SYS_perf_event_open, &attributes, asked[i], -1, -1, PERF_FLAG_FD_CLOEXEC);
+        if (file >= 0) {
+            counters->files[counters->count++] = file;
+        } else if (errno != ESRCH) { // not one that has ended
+            // A part of the threads would be taken for all of them.
+            while (counters->count > 0) {
+                close(counters->files[--counters->count]);
+            }
+
+            break;
+        }
+    }
+
+    free(ids);
+}
+#endif
+
 // macOS counts for every process, and says so to the process itself. Linux
 // counts what is asked for, from then on, with perf_event_open: user mode
 // only, which perf_event_paranoid allows up to 2 (a container, or a virtual
@@ -1280,22 +1350,23 @@ static int64_t hardware_counter(bool cycles) {
     int64_t count = (int64_t)(cycles ? usage.ri_cycles : usage.ri_instructions);
     return count > 0 ? count : -1;
 #elif defined(__linux__)
-    static int counters[2] = { -2, -2 };
-    int *counter = &counters[cycles];
-    if (*counter == -2) {
-        struct perf_event_attr attributes;
-        memset(&attributes, 0, sizeof attributes);
-        attributes.type = PERF_TYPE_HARDWARE;
-        attributes.size = sizeof attributes;
-        attributes.config = cycles ? PERF_COUNT_HW_CPU_CYCLES : PERF_COUNT_HW_INSTRUCTIONS;
-        attributes.exclude_kernel = 1;
-        attributes.exclude_hv = 1;
-        attributes.inherit = 1;
-        *counter = (int)syscall(SYS_perf_event_open, &attributes, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+    static ThreadCounters all[2];
+    ThreadCounters *counters = &all[cycles];
+    if (!counters->asked) {
+        count_threads(counters, cycles ? PERF_COUNT_HW_CPU_CYCLES : PERF_COUNT_HW_INSTRUCTIONS);
     }
 
-    uint64_t count;
-    return *counter >= 0 && read(*counter, &count, sizeof count) == sizeof count ? (int64_t)count : -1;
+    int64_t total = counters->count > 0 ? 0 : -1;
+    for (int i = 0; i < counters->count; i++) {
+        uint64_t count;
+        if (read(counters->files[i], &count, sizeof count) != sizeof count) {
+            return -1;
+        }
+
+        total += (int64_t)count;
+    }
+
+    return total;
 #else
     (void)cycles;
     return -1;

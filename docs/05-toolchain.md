@@ -947,7 +947,7 @@ has the API):
    and its line says how long the samples are (#4178).
 5. *Memory.* A run with allocations, bytes, retains and releases counted.
 6. *Counters* (`--counters`): a run with the processor's instructions and
-   cycles read either side. macOS gives them to any process, of itself; Linux
+   cycles read either side, of every thread of the process, a pool's too. macOS gives them to any process, of itself; Linux
    through `perf_event_open`, where `perf_event_paranoid` is 2 or less and the
    machine has them — a container or a CI's virtual machine seldom has;
    Windows gives cycles alone without privileges; WASI none, nor processor

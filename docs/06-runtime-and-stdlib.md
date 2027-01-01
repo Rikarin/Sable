@@ -7423,6 +7423,8 @@ the usage of the command it was made in and a pointer to that one's
   `ProgressTarget`: `standardError()` is the terminal's (a Windows
   console's escape sequences turned on), or `hidden`, which writes
   nothing, outside a terminal, with `TERM=dumb` or in CI.
+  A group draws no more lines than the target has rows, the running bars
+  first, then `... and 17 more`.
   A control character in a label or a message is drawn as a space.
   A finished bar moves no more. One dropped before it is finished is erased,
   in a group too, and one left on standard error by an exit, a panic

@@ -432,3 +432,86 @@ fn windowsSaysWhereTheUsersFoldersAre() {
         expect(FilePath(Runtime.systemText(15)) == FilePath(roaming))
     }
 }
+
+// One variable is asked of the system, whatever form its name and value have:
+// what the two forms of `variable` and the two dictionaries give is the same
+// (#4825).
+@test(skip(if: Runtime.executablePath().isEmpty || Platform.os == "wasi", "no program to run again: the interpreter, or WASI"))
+fn aVariableIsTheSameByTextAndByBytes() async throws {
+    let (plain, strange, replaced) = ("SABLE_TEST_PLAIN", "SABLE_TEST_STRANGE", "SABLE_TEST_REPLACED")
+    // A byte that is no UTF-8, or Windows' half of a surrogate pair.
+    let odd = Platform.os == "windows" ? OsString(bytes: [0x61, 0xED, 0xA0, 0x80]) : OsString(bytes: [0x61, 0xFF])
+    if Environment.variable(plain) != none {
+        assertEqual(Environment.variable(OsString(plain)), OsString("grüße"))
+        assertEqual(Environment.variable(OsString(strange)), odd)
+        assertEqual(Environment.osVariables()[OsString(strange)], odd)
+        assertEqual(Environment.variable(OsString(replaced)), OsString("\u{FFFD}"))
+        assertEqual(Environment.variable(OsString(plain.lowercased())) != none, Platform.os == "windows")
+        assertEqual(Environment.variable(OsString(strange.lowercased())) != none, Platform.os == "windows")
+        assertEqual(Environment.variable(OsString("SABLE_TEST_NONE")), none)
+        assertEqual(Environment.variable(OsString("\(plain)\u{0}")), none)
+        return
+    }
+
+    let done = try await Command(Runtime.executablePath())
+        .arguments(["--run-test", "EnvironmentTests.aVariableIsTheSameByTextAndByBytes"])
+        .environment(plain, "grüße")
+        .environment(strange, odd)
+        .environment(replaced, "\u{FFFD}")
+        .output()
+    expect(done.succeeded, done.errors)
+}
+
+#if !os(windows) && !os(wasi)
+@extern("c", "execve")
+unsafe fn replaceProgram(_ path: Int, _ arguments: Int, _ environment: Int) -> I32
+
+// This program run in the place of this one, with the arguments and the
+// environment; it returns only where that fails.
+fn replace(_ arguments: String[], _ environment: String[]) {
+    var text: U8[] = []
+    var places: Int[] = []
+    for list in [arguments, environment] {
+        for one in list {
+            places.append(text.count)
+            text.append(contentsOf: one.utf8)
+            text.append(0)
+        }
+
+        places.append(-1)
+    }
+
+    text.withPointer { bytes in
+        // An address each, and 0 after the last, as C has an array of texts.
+        let addresses = places.map { $0 < 0 ? 0 : bytes.address + $0 }
+        addresses.withPointer { at in
+            unsafe {
+                _ = replaceProgram(bytes.address, at.address, at.address + (arguments.count + 1) * 8)
+            }
+        }
+    }
+}
+
+// Linux lets a program have a name twice. The first is its value, as it is to
+// C's getenv.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn theFirstOfANameGivenTwiceIsItsValue() async throws {
+    let name = "SABLE_TEST_TWICE"
+    let me = ["--run-test", "EnvironmentTests.theFirstOfANameGivenTwiceIsItsValue"]
+    if let value = Environment.variable(name) {
+        if value == "start" {
+            replace([Runtime.executablePath(), me[0], me[1]], ["\(name)=first", "A=1", "\(name)=second"])
+            fail("the program was not replaced")
+        }
+
+        assertEqual(value, "first")
+        assertEqual(Environment.variable(OsString(name)), OsString("first"))
+        assertEqual(Environment.variables()[name], "first")
+        assertEqual(Environment.osVariables()[OsString(name)], OsString("first"))
+        return
+    }
+
+    let done = try await Command(Runtime.executablePath()).arguments(me).environment(name, "start").output()
+    expect(done.succeeded, done.errors)
+}
+#endif

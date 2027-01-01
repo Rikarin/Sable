@@ -16,29 +16,41 @@ public struct Environment {
     /// The value of an environment variable as the system has it, text or
     /// not: Rust's `var_os`.
     public static fn variable(_ name: OsString) -> OsString? {
-        // Windows' names are the same whatever their case.
-        #if os(windows)
-        let wanted = OsString("\(name)".lowercased())
-        for (other, value) in Environment.osVariables() {
-            if OsString("\(other)".lowercased()) == wanted {
-                return value
-            }
+        if name.bytes.contains(0) {
+            return none
         }
 
-        return none
+        guard let value = Runtime.environment(name.systemString) else {
+            return none
+        }
+
+        // What is not text has this in the place of it: such a value is rare
+        // and is taken from all of them, as the system has them.
+        if value.contains('\u{FFFD}') {
+            var found: OsString? = none
+            Environment.forEach { other, bytes in
+                if found == none && Environment.isSame(other, name) {
+                    found = bytes.toOsString()
+                }
+            }
+
+            return found ?? OsString(value)
+        }
+
+        return OsString(value)
+    }
+
+    // Windows' names are the same whatever their case.
+    static fn isSame(_ one: OsStr, _ other: OsString) -> Bool {
+        #if os(windows)
+        return one.toOsString() == other || "\(one)".lowercased() == "\(other)".lowercased()
         #else
-        return Environment.osVariables()[name]
+        return one.toOsString() == other
         #endif
     }
 
-    /// Every environment variable as the system has it, by name.
-    ///
-    /// ```sable
-    /// let all = Environment.osVariables()
-    /// assert(all.count >= Environment.variables().count)
-    /// ```
-    public static fn osVariables() -> Dictionary<OsString, OsString> {
-        var all = Dictionary<OsString, OsString>()
+    // Each variable with its value, as the system has them.
+    static fn forEach(_ body: (OsStr, OsStr) -> ()) {
         let bytes = Runtime.environmentBytes()
         var start = 0
         while let end = bytes[start...].firstIndex(of: 0) {
@@ -46,17 +58,35 @@ public struct Environment {
             // Windows has variables whose names start with '=', one a drive.
             if let (name, value) = entry.split(once: 0x3D) {
                 if !name.isEmpty {
-                    all[name.toOsString()] = value.toOsString()
+                    body(name, value)
                 }
             }
 
             start += end + 1
         }
+    }
+
+    /// Every environment variable as the system has it, by name. Of a name
+    /// given twice, which Linux allows, the first is the one there is, as it
+    /// is to `variable`.
+    ///
+    /// ```sable
+    /// let all = Environment.osVariables()
+    /// assert(all.count >= Environment.variables().count)
+    /// ```
+    public static fn osVariables() -> Dictionary<OsString, OsString> {
+        var all = Dictionary<OsString, OsString>()
+        Environment.forEach { name, value in
+            let name = name.toOsString()
+            if all[name] == none {
+                all[name] = value.toOsString()
+            }
+        }
 
         return all
     }
 
-    /// Every environment variable, by name.
+    /// Every environment variable, by name; the first of a name given twice.
     ///
     /// ```sable
     /// let all = Environment.variables()
@@ -67,7 +97,7 @@ public struct Environment {
         for entry in Runtime.environmentEntries() {
             if let equals = entry.firstIndex(of: '=') {
                 let name = entry[..<equals].toString()
-                if !name.isEmpty {
+                if !name.isEmpty && all[name] == none {
                     all[name] = entry[entry.index(after: equals)...].toString()
                 }
             }

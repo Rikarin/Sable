@@ -289,7 +289,7 @@ fn withNoResolverAStylesheetReadsNothing() throws {
         let main = "\(directory.path.appending("main.xsl"))"
         let error = expectThrows(XsltError.self) { _ = try XslTransform(body, uri: main) }
         expect(error?.reason.hasPrefix("xsl:\(instruction): ") == true && error?.reason.hasSuffix("s.xml" + why) == true)
-        expectThrows(XsltError("xsl:\(instruction): s.xml cannot be read")) { _ = try XslTransform(body, resolver: { (_) in none }) }
+        expectThrows(XsltError("xsl:\(instruction): there is no s.xml")) { _ = try XslTransform(body, resolver: { (_) in none }) }
         let trusting = try XslTransform(body, uri: main, resolver: XslTransform.files)
         expect(try trusting.transform(try! Xml.parse("<a/>")) == "module")
     }
@@ -1226,4 +1226,41 @@ fn aNameThereIsNoneOfIsAnErrorOfTheStylesheet(_ body: String, _ top: String, _ r
 fn aNameThatIsThereIsFound(_ body: String) throws {
     let top = "<xsl:template name='t'><xsl:param name='p' select='1'/><xsl:value-of select='$p'/></xsl:template><xsl:attribute-set name='s' use-attribute-sets='t'/><xsl:attribute-set name='t'/>"
     expect(try run(sheet("\(top)<xsl:output method='text'/><xsl:template match='/'>\(body)</xsl:template><xsl:variable name='late' select='1'/>"), "<d/>") == "1")
+}
+
+// ---- What a resolver says (#5309) ----------------------------------------
+
+@test(arguments: ["import", "include"])
+fn whatIsWrongWithAModuleIsSaid(_ instruction: String) throws {
+    let main = { (href: String) in try! Xml.parse(xslOpen + "<xsl:\(instruction) href='\(href)'/></xsl:stylesheet>") }
+    let resolver: (String) throws -> XmlDocument? = { uri in
+        uri == "none.xsl" ? none : try Xml.parse("<x>\n  <y></x>")
+    }
+
+    let wrong = expectThrows(XmlError.self) { _ = try resolver("bad.xsl") }!
+    expect(wrong.line == 2)
+    expectThrows(XsltError("xsl:\(instruction): bad.xsl: \(wrong.description())")) { _ = try XslTransform(main("bad.xsl"), resolver: resolver) }
+    expectThrows(XsltError("xsl:\(instruction): there is no none.xsl")) { _ = try XslTransform(main("none.xsl"), resolver: resolver) }
+
+    // And so of files.
+    let directory = try Temp.directory()
+    try File.write(directory.path.appending("bad.xsl"), "<x>\n  <y></x>")
+    let base = "\(directory.path.appending("main.xsl"))"
+    let bad = expectThrows(XsltError.self) { _ = try XslTransform(main("bad.xsl"), uri: base, resolver: XslTransform.files) }
+    expect(bad!.reason.hasSuffix("bad.xsl: \(wrong.description())"))
+    let missing = expectThrows(XsltError.self) { _ = try XslTransform(main("none.xsl"), uri: base, resolver: XslTransform.files) }
+    expect(missing!.reason.hasPrefix("xsl:\(instruction): there is no ") && missing!.reason.hasSuffix("none.xsl"))
+}
+
+@test
+fn aDocumentThatCannotBeUsedIsNotOneThatIsMissing() throws {
+    let resolver: (String) throws -> XmlDocument? = { uri in
+        uri == "none.xml" ? none : try Xml.parse("<x>")
+    }
+
+    let asked = { (name: String) in sheet("<xsl:output method='text'/><xsl:template match='/'>[<xsl:value-of select=\"document('\(name)')\"/>]</xsl:template>") }
+    expect(try XslTransform(try Xml.parse(asked("none.xml")), resolver: resolver).transform(try Xml.parse("<d/>")) == "[]")
+    let wrong = expectThrows(XmlError.self) { _ = try resolver("bad.xml") }!
+    let error = expectThrows(XsltError.self) { _ = try XslTransform(try Xml.parse(asked("bad.xml")), resolver: resolver).transform(try Xml.parse("<d/>")) }
+    expect(error!.reason == "xsl:value-of: document(): bad.xml: \(wrong.description())")
 }

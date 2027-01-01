@@ -20,14 +20,32 @@ public struct JsonLines {
     /// Each value as compact JSON, each on a line of its own.
     public static fn encode<T: Serializable>(_ values: T[:]) throws(SerializeError) -> String {
         let encoder = JsonEncoder(options: compact(), reusing: takeThreadScratch())
+        try writeLines(values, encoder)
+        let text = encoder.text()
+        keepThreadScratch(encoder.writer.takeBytes())
+        return text
+    }
+
+    /// The same as its UTF-8.
+    ///
+    /// ```sable
+    /// let bytes = try! JsonLines.encodeBytes([[1], [2, 3]])
+    /// assert(bytes.count == 10)
+    /// assert(try! JsonLines.decode(Int[].self, fromBytes: bytes) == [[1], [2, 3]])
+    /// ```
+    public static fn encodeBytes<T: Serializable>(_ values: T[:]) throws(SerializeError) -> U8[] {
+        let encoder = JsonEncoder(options: compact(), reusing: takeThreadScratch())
+        try writeLines(values, encoder)
+        let bytes = encoder.bytes()
+        keepThreadScratch(encoder.writer.takeBytes())
+        return bytes
+    }
+
+    static fn writeLines<T: Serializable>(_ values: T[:], _ encoder: JsonEncoder) throws(SerializeError) {
         for value in values {
             try value.encode(to: encoder)
             encoder.writer.endLine()
         }
-
-        let text = encoder.text()
-        keepThreadScratch(encoder.writer.takeBytes())
-        return text
     }
 
     /// The value of each line that is not blank; a value that is not of
@@ -47,18 +65,19 @@ public struct JsonLines {
     /// }
     /// ```
     public static fn decode<T: Serializable>(_ type: T.Type, from text: String, options: ParseOptions = strict()) throws(JsonStreamError) -> T[] {
-        var values: T[] = []
         var bytes: U8[] = []
         bytes.append(utf8: text)
+        return try decode(type, fromBytes: bytes, options: options)
+    }
+
+    /// The same of the lines the bytes are, as UTF-8.
+    public static fn decode<T: Serializable>(_ type: T.Type, fromBytes bytes: U8[:], options: ParseOptions = strict()) throws(JsonStreamError) -> T[] {
+        var values: T[] = []
         let input = JsonInput([], comments: false)
         var start = 0
         var line = 0
         while start < bytes.count {
-            var end = start
-            while end < bytes.count && bytes[end] != 0x0A {
-                end += 1
-            }
-
+            let end = jsonLineEnd(bytes, start) ?? bytes.count
             line += 1
             if let value = try jsonLine(T.self, bytes, start, end, line, 0, options, input) {
                 values.append(value)
@@ -68,6 +87,33 @@ public struct JsonLines {
         }
 
         return values
+    }
+
+    /// What each line of the text that is not blank is, one after another: its
+    /// value, or why it has none, which ends nothing. What reads a log whose
+    /// last line was cut short, where `decode` gives no line of it.
+    ///
+    /// ```sable
+    /// var sum = 0
+    /// var bad: String[] = []
+    /// for result in JsonLines.results(of: Int.self, from: "1\n\"two\"\n3\n[4") {
+    ///     match result {
+    ///         case .Value(_, let value) => sum += value
+    ///         case .Failed(let line, let error) => bad.append("\(line): \(error.description())")
+    ///     }
+    /// }
+    /// assert(sum == 4 && bad[0] == "2: line 2: $: expected an integer, found a string")
+    /// assert(bad[1] == "4: line 4, column 3: the text ends where ',' or ']' was expected")
+    /// ```
+    public static fn results<T: Serializable>(of type: T.Type, from text: String, options: ParseOptions = strict()) -> JsonLineResults<T> {
+        var bytes: U8[] = []
+        bytes.append(utf8: text)
+        return JsonLineResults(bytes: bytes, options: options)
+    }
+
+    /// The same of the lines the bytes are, as UTF-8.
+    public static fn results<T: Serializable>(of type: T.Type, fromBytes bytes: U8[:], options: ParseOptions = strict()) -> JsonLineResults<T> {
+        return JsonLineResults(bytes: bytes, options: options)
     }
 
     /// The value of each line of what the source reads, decoded as the
@@ -98,22 +144,57 @@ public struct JsonLines {
         return JsonLinesSequence(source: source, options: options)
     }
 
-    /// The value written to the writer as a line of compact JSON.
-    public static fn write<T: Serializable, W: AsyncWriter>(_ value: T, to writer: W) async throws(JsonStreamError) {
-        var bytes: U8[] = []
-        do {
-            bytes = try Json.encodeBytes(value)
-        } catch {
-            throw .Value(at: "the value", error: error)
-        }
+    /// The same of a Reader, which is read on from where it is: what
+    /// `for try` goes through.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// var file = MemoryStream()
+    /// for i in 1...3 {
+    ///     try! JsonLines.write(i, to: &file)
+    /// }
+    /// var sum = 0
+    /// for value in try! JsonLines.values(of: Int.self, reading: MemoryStream(file.bytes)).toArray() {
+    ///     sum += value
+    /// }
+    /// assert(file.bytes.count == 6 && sum == 6)
+    /// ```
+    public static fn values<T: Serializable, R: Reader>(of type: T.Type, reading source: R, options: ParseOptions = strict()) -> JsonLinesReaderSequence<T, R> {
+        return JsonLinesReaderSequence(source: source, options: options)
+    }
 
-        bytes.append(0x0A)
+    /// The value written to the writer as a line of compact JSON.
+    public static fn write<T: Serializable, W: Writer>(_ value: T, to writer: inout W) throws(JsonStreamError) {
+        let bytes = try lineToWrite(value)
+        do {
+            try writer.write(bytes)
+        } catch {
+            throw .Write(error: error)
+        }
+    }
+
+    /// The same to an AsyncWriter, the task suspended while it waits.
+    public static fn write<T: Serializable, W: AsyncWriter>(_ value: T, to writer: W) async throws(JsonStreamError) {
+        let bytes = try lineToWrite(value)
         do {
             try await writer.write(bytes)
         } catch {
             throw .Write(error: error)
         }
     }
+
+    static fn lineToWrite<T: Serializable>(_ value: T) throws(JsonStreamError) -> U8[] {
+        var bytes = try Json.bytesToWrite(value, compact())
+        bytes.append(0x0A)
+        return bytes
+    }
+}
+
+// Where the line feed is that ends the line there, if one does.
+@inline(always)
+fn jsonLineEnd(_ bytes: U8[:], _ from: Int) -> Int? {
+    return bytes[from..<bytes.count].firstIndex(of: 0x0A).map { from + $0 }
 }
 
 // The value of the line from one offset up to the line feed at the other,
@@ -133,13 +214,12 @@ fn jsonLine<T: Serializable>(_ type: T.Type, _ bytes: U8[:], _ from: Int, _ to: 
         end -= 1
     }
 
-    var blank = true
-    for i in start..<end {
-        let b = bytes[i]
-        blank = blank && (b == 0x20 || b == 0x09 || b == 0x0D)
+    var first = start
+    while first < end && (bytes[first] == 0x20 || bytes[first] == 0x09 || bytes[first] == 0x0D) {
+        first += 1
     }
 
-    if blank {
+    if first == end {
         return none
     }
 

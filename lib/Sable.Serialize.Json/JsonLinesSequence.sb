@@ -30,6 +30,137 @@ public struct JsonLinesIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
     public alias Failure = JsonStreamError
 
     let source: R
+    var lines: JsonLineBuffer
+
+    init(source: R, options: ParseOptions) {
+        self.source = source
+        lines = JsonLineBuffer(options: options)
+    }
+
+    /// The next line's value, reading as much as that takes; none at the end.
+    ///
+    /// After the error of a line, that it is not JSON or its value not of the
+    /// type, the next call goes on with the line after it, which
+    /// `for try await`, ended by the error, cannot. A failure of the source,
+    /// and a line longer than `ParseOptions.maxTokenBytes` whose end has not
+    /// come, are thrown again by each call.
+    ///
+    /// ```sable
+    /// // The values there are, and how many lines have none.
+    /// fn read<R: AsyncReader>(_ source: R) async throws(JsonStreamError) -> (Int[], Int) {
+    ///     var iterator = JsonLines.values(of: Int.self, reading: source).makeAsyncIterator()
+    ///     var all: Int[] = []
+    ///     var bad = 0
+    ///     while true {
+    ///         do {
+    ///             guard let value = try await iterator.next() else {
+    ///                 return (all, bad)
+    ///             }
+    ///             all.append(value)
+    ///         } catch .Value(_, _) {
+    ///             bad += 1
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    public mutating fn next() async throws(JsonStreamError) -> T? {
+        while true {
+            if let value = try lines.next(T.self) {
+                return value
+            }
+
+            if lines.ended {
+                return none
+            }
+
+            lines.makeRoom()
+            if !(try await jsonReadMore(source, &lines.buffer)) {
+                lines.ended = true
+            }
+        }
+    }
+}
+
+/// The values of JSON Lines read from a Reader, as `JsonLines.values` gives
+/// them: a Sequence, each value decoded as its line ends.
+///
+/// The lines of a file, or of another reader whose copies read on from one
+/// place, are gone through once, as `LineSequence` says.
+public struct JsonLinesReaderSequence<T: Serializable, R: Reader>: Sequence {
+    public alias Element = T
+    public alias Failure = JsonStreamError
+
+    let source: R
+    let options: ParseOptions
+
+    init(source: R, options: ParseOptions) {
+        self.source = source
+        self.options = options
+    }
+
+    /// An iterator at the source's first line.
+    public fn makeIterator() -> JsonLinesReaderIterator<T, R> {
+        return JsonLinesReaderIterator(source: source, options: options)
+    }
+}
+
+/// Goes through JSON Lines as they are read from a Reader: the bytes of the
+/// line it is in held, those of the lines before it let go.
+public struct JsonLinesReaderIterator<T: Serializable, R: Reader>: Iterator {
+    public alias Element = T
+    public alias Failure = JsonStreamError
+
+    var source: R
+    var lines: JsonLineBuffer
+
+    init(source: R, options: ParseOptions) {
+        self.source = source
+        lines = JsonLineBuffer(options: options)
+    }
+
+    /// The next line's value, reading as much as that takes; none at the end.
+    /// After the error of a line the next call goes on with the line after it,
+    /// as `JsonLinesIterator.next` does.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    /// import Sable.Text
+    ///
+    /// var lines = JsonLines.values(of: Int.self, reading: MemoryStream("1\n[\n3\n".utf8.toArray())).makeIterator()
+    /// assert(try! lines.next() == 1)
+    /// assert((try? lines.next()) == none)
+    /// assert(try! lines.next() == 3)
+    /// ```
+    public mutating fn next() throws(JsonStreamError) -> T? {
+        while true {
+            if let value = try lines.next(T.self) {
+                return value
+            }
+
+            if lines.ended {
+                return none
+            }
+
+            lines.makeRoom()
+            let had = lines.buffer.count
+            lines.buffer.append(repeating: 0, count: 65536)
+            var got = 0
+            do {
+                got = try source.read(into: &lines.buffer[had..<had + 65536])
+            } catch {
+                lines.buffer.removeLast(65536)
+                throw .Read(error: error)
+            }
+
+            lines.buffer.removeLast(65536 - got)
+            lines.ended = got == 0
+        }
+    }
+}
+
+// The lines of a source, of which the bytes there are are held from the line
+// it is in on.
+struct JsonLineBuffer {
     let options: ParseOptions
     var buffer: U8[] = []
 
@@ -41,57 +172,48 @@ public struct JsonLinesIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
     var scanned = 0
     var line = 0
 
-    // How many bytes the lines had that are no longer in the buffer.
+    // How many bytes the lines had that are no longer in the buffer; and
+    // whether the last of the source's are in it.
     var dropped = 0
     var ended = false
 
-    init(source: R, options: ParseOptions) {
-        self.source = source
+    init(options: ParseOptions) {
         self.options = options
     }
 
-    /// The next line's value, reading as much as that takes; none at the end.
-    public mutating fn next() async throws(JsonStreamError) -> T? {
-        while true {
-            while scanned < buffer.count {
-                if buffer[scanned] != 0x0A {
-                    scanned += 1
-                    continue
-                }
-
-                let from = start
-                let end = scanned
-                scanned += 1
-                start = scanned
-                line += 1
-                try checkLength(from, end, line)
-                if let value = try jsonLine(T.self, buffer, from, end, line, dropped, options, input) {
-                    return value
-                }
+    // The value of the next line that is whole, and not blank; none where no
+    // more is.
+    mutating fn next<T: Serializable>(_ type: T.Type) throws(JsonStreamError) -> T? {
+        while let end = jsonLineEnd(buffer, scanned) {
+            let from = start
+            scanned = end + 1
+            start = scanned
+            line += 1
+            try checkLength(from, end, line)
+            if let value = try jsonLine(T.self, buffer, from, end, line, dropped, options, input) {
+                return value
             }
+        }
 
-            try checkLength(start, buffer.count, line + 1)
-            if ended {
-                if start < buffer.count {
-                    let from = start
-                    start = buffer.count
-                    line += 1
-                    return try jsonLine(T.self, buffer, from, buffer.count, line, dropped, options, input)
-                }
+        scanned = buffer.count
+        try checkLength(start, scanned, line + 1)
+        if !ended || start == scanned {
+            return none
+        }
 
-                return none
-            }
+        let from = start
+        start = scanned
+        line += 1
+        return try jsonLine(T.self, buffer, from, start, line, dropped, options, input)
+    }
 
-            if start > 0 {
-                dropped += start
-                jsonDropFront(&buffer, start)
-                scanned -= start
-                start = 0
-            }
-
-            if !(try await jsonReadMore(source, &buffer)) {
-                ended = true
-            }
+    // Lets the lines before the one it is in go.
+    mutating fn makeRoom() {
+        if start > 0 {
+            dropped += start
+            jsonDropFront(&buffer, start)
+            scanned -= start
+            start = 0
         }
     }
 

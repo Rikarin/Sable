@@ -54,88 +54,172 @@ public struct OtlpJson {
     /// assert(json == "{\"partialSuccess\":{\"rejectedSpans\":\"2\",\"errorMessage\":\"too late\"}}")
     /// ```
     public static fn transcode(_ protobuf: U8[], _ message: String) -> String {
+        let messages = OtlpJson.messages
+        guard let at = messages.firstIndex(where: { $0.name == message }) else {
+            return "{}"
+        }
+
         var reader = ProtoReader(protobuf)
-        return (try? OtlpJson.message(&reader, message)) ?? "{}"
+        var writer = JsonWriter(reusing: U8[](capacity: protobuf.count * 3))
+        do {
+            try OtlpJson.message(&reader, &writer, messages, at)
+        } catch {
+            return "{}"
+        }
+
+        return writer.toString()
+    }
+
+    // Every message a request or an answer may hold, those its fields are of
+    // by their places here, which are looked up once, not as each is written.
+    static let messages: OtlpJsonMessage[] = OtlpJson.linked()
+
+    static fn linked() -> OtlpJsonMessage[] {
+        var names: String[] = []
+        for signal in ["Trace", "Metrics", "Logs"] {
+            names.append("Export\(signal)ServiceRequest")
+            names.append("Export\(signal)ServiceResponse")
+        }
+
+        // Each that is found adds those it holds.
+        var all: OtlpJsonMessage[] = []
+        while all.count < names.count {
+            let name = names[all.count]
+            var fields: OtlpJsonMember[] = []
+            for field in OtlpJson.fields(name) {
+                var kind = OtlpJsonKind.named(field.type)
+                if kind == none {
+                    let at = names.firstIndex(of: field.type) ?? names.count
+                    if at == names.count {
+                        names.append(field.type)
+                    }
+
+                    kind = .Message(at)
+                }
+
+                fields.append(OtlpJsonMember { number: field.number, name: field.name, kind: kind!, repeated: field.repeated })
+            }
+
+            all.append(OtlpJsonMessage(name, fields))
+        }
+
+        return all
     }
 
     // The message's fields in the order its type declares them, each a
     // value or, repeated, an array. The reader is of the message alone, and
-    // knows how deep it is.
-    static fn message(_ reader: inout ProtoReader, _ type: String) throws(ProtoError) -> String {
-        let fields = OtlpJson.fields(type)
-        var found: (String[])[] = []
-        for _ in fields {
-            found.append([])
-        }
-
-        while let tag = try reader.next() {
-            var at = -1
-            for (i, field) in fields.enumerated() {
-                if field.number == tag.field {
-                    at = i
-                }
-            }
-
-            if at < 0 {
-                try reader.skip()
-                continue
-            }
-
-            found[at].append(try OtlpJson.value(&reader, fields[at].type))
-        }
-
-        var w = JsonWriter()
+    // knows how deep it is. Fields that come in that order, as `Otlp` writes
+    // them, are written as they are read; any other are looked for one by one.
+    static fn message(_ reader: inout ProtoReader, _ w: inout JsonWriter, _ messages: OtlpJsonMessage[], _ type: Int) throws(ProtoError) {
         w.writeBeginObject()
-        for (i, field) in fields.enumerated() {
-            let values = found[i]
-            if values.isEmpty {
-                continue
-            }
-
-            w.writeKey(field.name)
-            if field.repeated {
-                w.writeBeginArray()
-                for value in values {
-                    w.writeRaw(value)
-                }
-
-                w.writeEndArray()
-            } else {
-                w.writeRaw(values[values.count - 1])
+        if try OtlpJson.isInOrder(reader, messages, type) {
+            try OtlpJson.write(&reader, &w, messages, type, only: none)
+        } else {
+            for at in 0..<messages[type].fields.count {
+                var again = reader
+                try OtlpJson.write(&again, &w, messages, type, only: at)
             }
         }
 
         w.writeEndObject()
-        return w.toString()
     }
 
-    // One value of the type, as JSON.
-    static fn value(_ reader: inout ProtoReader, _ type: String) throws(ProtoError) -> String {
-        var w = JsonWriter()
-        match type {
-            case "string"   => w.writeString(try reader.readString())
-            case "bool"     => w.writeBool(try reader.readBool())
-            case "int32"    => w.writeInt(Int(try reader.readInt32()))
-            case "uint32"   => w.writeInt(Int(try reader.readUInt32()))
-            case "sint32"   => w.writeInt(Int(try reader.readSInt32()))
-            case "fixed32"  => w.writeInt(Int(try reader.readFixed32()))
-            case "int64"    => w.writeString("\(try reader.readInt64())")
-            case "fixed64"  => w.writeString("\(try reader.readFixed64())")
-            case "sfixed64" => w.writeString("\(try reader.readSFixed64())")
-            case "double"   => OtlpJson.double(&w, try reader.readDouble())
-            case "id"       => w.writeString(OtlpJson.hex(try reader.readBytes()))
-            case "bytes"    => w.writeBase64(try reader.readBytes())
-            case "fixed64s" => {
-                var packed = ProtoReader(try reader.readBytes())
+    // Whether the fields come in the order declared, and no more than once
+    // where they do not repeat.
+    static fn isInOrder(_ given: ProtoReader, _ messages: OtlpJsonMessage[], _ type: Int) throws(ProtoError) -> Bool {
+        var reader = given
+        var last = -1
+        while let tag = try reader.next() {
+            try reader.skip()
+            let at = messages[type].place(of: tag.field)
+            if at < 0 {
+                continue
+            }
+
+            if at < last || (at == last && !messages[type].fields[at].repeated) {
+                return false
+            }
+
+            last = at
+        }
+
+        return true
+    }
+
+    // The fields as they come, or those of one place alone: of one that does
+    // not repeat, the last.
+    static fn write(_ reader: inout ProtoReader, _ w: inout JsonWriter, _ messages: OtlpJsonMessage[], _ type: Int, only: Int?) throws(ProtoError) {
+        var open = -1
+        var latest: ProtoReader? = none
+        while let tag = try reader.next() {
+            let at = messages[type].place(of: tag.field)
+            if at < 0 || (only ?? at) != at {
+                try reader.skip()
+                continue
+            }
+
+            let repeated = messages[type].fields[at].repeated
+            if only != none && !repeated {
+                latest = reader
+                try reader.skip()
+                continue
+            }
+
+            if at != open {
+                if open >= 0 && messages[type].fields[open].repeated {
+                    w.writeEndArray()
+                }
+
+                open = at
+                w.writeKey(messages[type].fields[at].name)
+                if repeated {
+                    w.writeBeginArray()
+                }
+            }
+
+            try OtlpJson.value(&reader, &w, messages, messages[type].fields[at].kind)
+        }
+
+        if open >= 0 && messages[type].fields[open].repeated {
+            w.writeEndArray()
+        }
+
+        if var value = latest, let at = only {
+            w.writeKey(messages[type].fields[at].name)
+            try OtlpJson.value(&value, &w, messages, messages[type].fields[at].kind)
+        }
+    }
+
+    // One value of the kind, as JSON.
+    static fn value(_ reader: inout ProtoReader, _ w: inout JsonWriter, _ messages: OtlpJsonMessage[], _ kind: OtlpJsonKind) throws(ProtoError) {
+        match kind {
+            case .Message(let type) => {
+                var inner = try reader.readMessage()
+                try OtlpJson.message(&inner, &w, messages, type)
+            }
+            case .Text          => w.writeString(try reader.readString())
+            case .Boolean       => w.writeBool(try reader.readBool())
+            case .Int32         => w.writeInt(Int(try reader.readInt32()))
+            case .UInt32        => w.writeInt(Int(try reader.readUInt32()))
+            case .SInt32        => w.writeInt(Int(try reader.readSInt32()))
+            case .Fixed32       => w.writeInt(Int(try reader.readFixed32()))
+            case .Int64         => OtlpJson.quoted(&w, try reader.readInt64())
+            case .SignedFixed64 => OtlpJson.quoted(&w, try reader.readSFixed64())
+            case .Fixed64       => OtlpJson.quoted(&w, try reader.readFixed64())
+            case .Double        => OtlpJson.double(&w, try reader.readDouble())
+            case .Id            => try OtlpJson.id(&reader, &w)
+            case .Bytes         => w.writeBase64(try reader.readBytes())
+            case .PackedFixed64s => {
+                var packed = try reader.readPacked()
                 w.writeBeginArray()
                 while !packed.isAtEnd {
-                    w.writeString("\(try packed.readRawFixed64())")
+                    OtlpJson.quoted(&w, try packed.readRawFixed64())
                 }
 
                 w.writeEndArray()
             }
-            case "doubles" => {
-                var packed = ProtoReader(try reader.readBytes())
+            case .PackedDoubles => {
+                var packed = try reader.readPacked()
                 w.writeBeginArray()
                 while !packed.isAtEnd {
                     OtlpJson.double(&w, .fromBits(try packed.readRawFixed64()))
@@ -143,22 +227,65 @@ public struct OtlpJson {
 
                 w.writeEndArray()
             }
-            case "uint64s" => {
-                var packed = ProtoReader(try reader.readBytes())
+            case .PackedUInt64s => {
+                var packed = try reader.readPacked()
                 w.writeBeginArray()
                 while !packed.isAtEnd {
-                    w.writeString("\(try packed.readRawVarint())")
+                    OtlpJson.quoted(&w, try packed.readRawVarint())
                 }
 
                 w.writeEndArray()
             }
-            default => {
-                var inner = try reader.readMessage()
-                return try OtlpJson.message(&inner, type)
+        }
+    }
+
+    // A 64-bit integer, which JSON has as a string.
+    static fn quoted(_ w: inout JsonWriter, _ value: Int) {
+        OtlpJson.quoted(&w, value < 0 ? 0 &- U64.truncating(value) : U64(value), isNegative: value < 0)
+    }
+
+    static fn quoted(_ w: inout JsonWriter, _ value: U64, isNegative: Bool = false) {
+        var text = U8[20](repeating: 0x2D)
+        var at = 20
+        var left = value
+        while left > 0 || at == 20 {
+            at -= 1
+            text[at] = 0x30 + U8(left % 10)
+            left /= 10
+        }
+
+        // The least Int has 19 digits: there is room for its sign.
+        if isNegative {
+            at -= 1
+            text[at] = 0x2D
+        }
+
+        w.writeString(utf8: text[at..<20])
+    }
+
+    // A trace's or a span's id, 16 bytes or 8, in hex; bytes of another
+    // length likewise.
+    static fn id(_ reader: inout ProtoReader, _ w: inout JsonWriter) throws(ProtoError) {
+        var bytes = reader
+        var packed = try reader.readPacked()
+        let count = reader.offset - packed.offset
+        if count != 8 && count != 16 {
+            w.writeString(Hex.encode(try bytes.readBytes()))
+            return
+        }
+
+        let digits = "0123456789abcdef".utf8
+        var text = U8[32](repeating: 0)
+        for part in 0..<count / 8 {
+            let word = try packed.readRawFixed64()
+            for i in 0..<8 {
+                let byte = Int((word >> U64(i * 8)) & 0xFF)
+                text[part * 16 + i * 2] = digits[byte >> 4]
+                text[part * 16 + i * 2 + 1] = digits[byte & 15]
             }
         }
 
-        return w.toString()
+        w.writeString(utf8: text[0..<count * 2])
     }
 
     // A double; NaN and the infinities, which JSON has no numbers for, as
@@ -171,17 +298,6 @@ public struct OtlpJson {
         } else {
             try! w.writeFloat(value)
         }
-    }
-
-    static fn hex(_ bytes: U8[]) -> String {
-        let digits: U8[] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
-        var text: U8[] = []
-        for b in bytes {
-            text.append(digits[Int(b >> 4)])
-            text.append(digits[Int(b & 15)])
-        }
-
-        return .fromUtf8Lossy(text)
     }
 
     // Each message's fields: its number, its JSON name, its type (a scalar's
@@ -311,4 +427,76 @@ struct OtlpJsonField {
         self.type = type
         self.repeated = repeated
     }
+}
+
+// What a field's values are: a scalar, by how protobuf writes it, or a
+// message, by its place among them.
+union OtlpJsonKind {
+    Text
+    Boolean
+    Int32
+    UInt32
+    SInt32
+    Fixed32
+    Int64
+    Fixed64
+    SignedFixed64
+    Double
+    Id
+    Bytes
+    PackedFixed64s
+    PackedDoubles
+    PackedUInt64s
+    Message(Int)
+
+    // The scalar 'OtlpJson.fields' names so: none for a message.
+    static fn named(_ name: String) -> OtlpJsonKind? {
+        return match name {
+            case "string"   => .Text
+            case "bool"     => .Boolean
+            case "int32"    => .Int32
+            case "uint32"   => .UInt32
+            case "sint32"   => .SInt32
+            case "fixed32"  => .Fixed32
+            case "int64"    => .Int64
+            case "fixed64"  => .Fixed64
+            case "sfixed64" => .SignedFixed64
+            case "double"   => .Double
+            case "id"       => .Id
+            case "bytes"    => .Bytes
+            case "fixed64s" => .PackedFixed64s
+            case "doubles"  => .PackedDoubles
+            case "uint64s"  => .PackedUInt64s
+            default         => none
+        }
+    }
+}
+
+// A field of a message, its type looked up.
+struct OtlpJsonMember: Sendable {
+    let number: Int
+    let name: String
+    let kind: OtlpJsonKind
+    let repeated: Bool
+}
+
+// A message's fields, and where each is by its number.
+struct OtlpJsonMessage: Sendable {
+    let name: String
+    let fields: OtlpJsonMember[]
+    let places: Int[]
+
+    init(_ name: String, _ fields: OtlpJsonMember[]) {
+        var places = Int[](repeating: -1, count: (fields.map { $0.number }.max() ?? 0) + 1)
+        for (i, field) in fields.enumerated() {
+            places[field.number] = i
+        }
+
+        self.name = name
+        self.fields = fields
+        self.places = places
+    }
+
+    // The place of the field of the number: -1 for one the type has not.
+    fn place(of number: Int) -> Int => number < places.count ? places[number] : -1
 }

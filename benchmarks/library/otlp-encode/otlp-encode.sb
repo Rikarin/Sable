@@ -1,0 +1,41 @@
+module OtlpEncode
+
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Testing
+
+// A batch of 512 spans of 6 attributes each, an event and a parent, as the
+// thread that ends the last of them encodes it for a collector: as OTLP's
+// protobuf, and as OTLP/JSON (#5686). No port: no language's own library has
+// OTLP.
+
+fn batch() -> SpanRecord[] {
+    var spans: SpanRecord[] = []
+    for i in 0..<512 {
+        let context = SpanContext(traceId: TraceId(high: 0x4bf9_2f35_77b3_4da6, low: U64(i / 4 + 1)), spanId: SpanId(value: U64(i + 1)))
+        let start = 1_700_000_000_000_000_000 + i * 1000
+        spans.append(SpanRecord {
+            name: "GET /orders/{id}", context: context, parentSpanId: i % 4 == 0 ? none : SpanId(value: U64(i)), kind: .Server, tracer: "web",
+            tracerVersion: "1.0", startTime: start, endTime: start + 250_000, attributes: [
+                KeyValue("http.request.method", "GET"), KeyValue("url.path", "/orders/\(i)"), KeyValue("http.response.status_code", 200),
+                KeyValue("http.route", "/orders/{id}"), KeyValue("cached", i % 2 == 0), KeyValue("ratio", F64(i) / 8.0),
+            ], events: [SpanEvent(name: "read", time: start + 100, attributes: [KeyValue("rows", i)])], status: i % 16 == 0 ? .Error("late") : .Unset,
+            duration: 250_000,
+        })
+    }
+
+    return spans
+}
+
+let spans: SpanRecord[] = batch()
+let resource: Resource = Resource([KeyValue("service.name", "orders"), KeyValue("host.name", "h-1")])
+
+@bench
+fn protobuf(_ b: Bencher) {
+    b.check(b.iterate { "\(Otlp.traces(spans, resource: resource).count)" })
+}
+
+@bench
+fn json(_ b: Bencher) {
+    b.check(b.iterate { "\(OtlpJson.traces(spans, resource: resource).utf8Count)" })
+}

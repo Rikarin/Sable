@@ -220,3 +220,61 @@ fn messagesNestedDeeperThanTheReadersLimitAreAnEmptyObject() {
         expect(OtlpJson.transcode(nestedArrays(depth), "AnyValue") == "{}", "\(depth) deep")
     }
 }
+
+// A LogRecord's fields, each written by 'parts' in the order given.
+fn log(_ parts: ((inout ProtoWriter) -> Void)[]) -> String {
+    var w = ProtoWriter()
+    for part in parts {
+        part(&w)
+    }
+
+    return OtlpJson.transcode(w.bytes, "LogRecord")
+}
+
+@test
+fn theFieldsOfAMessageAreWrittenInTheOrderItDeclaresWhateverOrderTheyComeIn() {
+    fn attribute(_ key: String) -> (inout ProtoWriter) -> Void {
+        return { w in
+            w.beginLengthDelimited(6)
+            w.writeString(1, key)
+            w.endLengthDelimited()
+        }
+    }
+
+    let expected = "{\"timeUnixNano\":\"1\",\"severityText\":\"INFO\",\"attributes\":[{\"key\":\"a\"},{\"key\":\"b\"}]}"
+    let time: (inout ProtoWriter) -> Void = { w in w.writeFixed64(1, 1) }
+    let text: (inout ProtoWriter) -> Void = { w in w.writeString(3, "INFO") }
+    let unknown: (inout ProtoWriter) -> Void = { w in w.writeString(99, "later") }
+    expect(log([time, text, attribute("a"), unknown, attribute("b")]) == expected)
+    // Not in order, and the repeated ones apart.
+    expect(log([attribute("a"), text, attribute("b"), unknown, time]) == expected)
+    // Of a field that does not repeat, the last is the value.
+    expect(log([{ w in w.writeFixed64(1, 7) }, { w in w.writeString(3, "old") }, text, attribute("a"), attribute("b"), time]) == expected)
+    expect(log([]) == "{}")
+}
+
+@test
+fn aNumberOfSixtyFourBitsAndAnIdAreWrittenWhole() {
+    var w = ProtoWriter()
+    for n in [0, 9, 10, -1, Int.min, Int.max] {
+        w.beginLengthDelimited(1)
+        w.writeInt64(3, n)
+        w.endLengthDelimited()
+    }
+
+    expect(OtlpJson.transcode(w.bytes, "ArrayValue") == "{\"values\":[{\"intValue\":\"0\"},{\"intValue\":\"9\"},{\"intValue\":\"10\"},"
+        + "{\"intValue\":\"-1\"},{\"intValue\":\"-9223372036854775808\"},{\"intValue\":\"9223372036854775807\"}]}")
+    var exemplar = ProtoWriter()
+    exemplar.writeFixed64(2, .max)
+    exemplar.writeBytes(4, [0x00, 0x1F, 0xA0, 0xFF])
+    exemplar.writeBytes(5, [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10])
+    expect(OtlpJson.transcode(exemplar.bytes, "Exemplar") == "{\"timeUnixNano\":\"18446744073709551615\",\"spanId\":\"001fa0ff\","
+        + "\"traceId\":\"0123456789abcdeffedcba9876543210\"}")
+}
+
+@test
+fn bytesThatAreNotAMessageAndATypeThereIsNotAreEmpty() {
+    expect(OtlpJson.transcode([0xFF], "LogRecord") == "{}")
+    expect(OtlpJson.transcode([0x1A, 0x05, 0x41], "LogRecord") == "{}")
+    expect(OtlpJson.transcode([0x08, 0x01], "NoSuchMessage") == "{}")
+}

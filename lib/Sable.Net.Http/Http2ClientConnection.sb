@@ -84,6 +84,10 @@ struct Http2State {
     /// The last stream the server will answer, once it sent GOAWAY.
     var goawayLastStream: Int? = none
 
+    /// Why the server ends the connection, where its GOAWAY has an error's code:
+    /// what the streams it took fail with once the connection is gone.
+    var goawayReason: HttpError? = none
+
     /// Whether the pool let go of it, its lifetime over: it starts no
     /// stream, and closes once its last has ended.
     var retired: Bool = false
@@ -411,10 +415,17 @@ final class Http2ClientConnection {
         fail(.Io(.Canceled))
     }
 
+    /// The connection over: each stream fails with the error, or with what the
+    /// server said of it, where the error is but that the transport ended.
     fn fail(_ error: HttpError) {
-        let (streams, watcher) = state.withLock { all in
+        let (streams, watcher, why) = state.withLock { (all: inout Http2State) in
+            var why = error
+            if let reason = all.goawayReason, case .Io(let io) = error, io != .Canceled {
+                why = reason
+            }
+
             if all.failure == none {
-                all.failure = error
+                all.failure = why
             }
 
             let live = all.streams
@@ -424,7 +435,7 @@ final class Http2ClientConnection {
             all.watcher = none
             all.wake()
             all.giveRoom()
-            return (live, watcher)
+            return (live, watcher, why)
         }
 
         watcher?.cancel()
@@ -432,11 +443,23 @@ final class Http2ClientConnection {
         for (_, stream) in streams {
             // One the server had ended has all that came of it.
             if !stream.isAnswered {
-                stream.events.channel.close(error: error)
+                stream.events.channel.close(error: why)
             }
         }
 
         transport.close()
+    }
+
+    /// Whether the connection ended, under what streams it had, by what the
+    /// server's GOAWAY of the code says.
+    fn wasEnded(with code: Http2ErrorCode) -> Bool {
+        return state.withLock { all in
+            if all.failure != none, case .Some(.Protocol(let given, _)) = all.goawayReason {
+                return given == code
+            }
+
+            return false
+        }
     }
 
     /// The frames' bytes written, once no other task writes.
@@ -1545,8 +1568,14 @@ final class Http2ClientConnection {
 
     fn received(goaway frame: Http2Frame) async {
         let last = Http2Frame.uint32(frame.payload, 0) & 0x7FFFFFFF
+        let code = frame.errorCode
+        let said = peerText(frame.payload[8...])
         let refused = state.withLock { all in
             all.goawayLastStream = last
+            if code != .noError {
+                all.goawayReason = .Protocol(code, said.isEmpty ? "the server ended the connection" : "the server ended the connection: \(said)")
+            }
+
             var gone: StreamState[] = []
             for (id, stream) in all.streams {
                 if id > last {
@@ -1564,8 +1593,15 @@ final class Http2ClientConnection {
             return gone
         }
 
+        var why = "the server ended the connection before the stream"
+        if code != .noError {
+            why += " (\(code)\(said.isEmpty ? "" : ": " + said))"
+        } else if !said.isEmpty {
+            why += " (\(said))"
+        }
+
         for stream in refused {
-            discard(stream.events, .Protocol(.refusedStream, "the server ended the connection before the stream"))
+            discard(stream.events, .Protocol(.refusedStream, why))
         }
     }
 

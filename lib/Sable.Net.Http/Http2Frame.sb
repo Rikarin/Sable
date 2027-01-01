@@ -399,8 +399,12 @@ public struct Http2Settings: Sendable {
 /// ```
 public final class Http2FrameReader {
     let source: any AsyncReader
+
+    /// What was read and not taken, from `start` to `end`; the rest is room,
+    /// cleared once.
     var buffer: U8[] = []
     var start: Int = 0
+    var end: Int = 0
 
     /// The largest payload taken: this end's SETTINGS_MAX_FRAME_SIZE.
     public var maxFrameSize: Int = 16384
@@ -416,43 +420,37 @@ public final class Http2FrameReader {
     /// So many bytes, at least, in the buffer: false if the stream ended
     /// before any of them came. Read into the buffer's own room: what was
     /// taken is let go of where it is, and what is kept moved to the
-    /// start, in place.
+    /// start, in place. The room is made a read at a time, whatever the
+    /// frame's head says is to come.
     fn fill(_ count: Int) async throws(HttpError) -> Bool {
-        while buffer.count - start < count {
-            if start == buffer.count {
-                buffer.removeAll(keepingCapacity: true)
-                start = 0
-            } else if start > 0 {
-                let kept = buffer.count - start
-                for i in 0..<kept {
+        while end - start < count {
+            if start > 0 {
+                for i in 0..<end - start {
                     buffer[i] = buffer[start + i]
                 }
 
-                buffer.removeLast(start)
+                end -= start
                 start = 0
             }
 
-            let at = buffer.count
-            // As much as a read took before (64 KiB): read less, and more of
-            // what a peer sent before a GOAWAY is left unread at the close,
-            // which then resets the connection and can lose the GOAWAY.
-            var room = count - at
-            if room < 65536 {
-                room = 65536
+            // No less than 64 KiB: read less, and more of what a peer sent
+            // before a GOAWAY is left unread at the close, which then resets
+            // the connection and can lose the GOAWAY.
+            let room = 65536
+            if buffer.count < end + room {
+                buffer.append(repeating: 0, count: end + room - buffer.count)
             }
 
-            buffer.append(repeating: 0, count: room)
             var got = 0
             do {
-                got = try await source.read(into: &buffer[at..<at + room])
+                got = try await source.read(into: &buffer[end..<end + room])
             } catch {
-                buffer.removeLast(room)
                 throw .of(error)
             }
 
-            buffer.removeLast(room - got)
+            end += got
             if got == 0 {
-                if buffer.isEmpty {
+                if end == 0 {
                     return false
                 }
 
@@ -490,7 +488,7 @@ public final class Http2FrameReader {
         let type = Http2FrameType(code: Int(buffer[start + 3]))
         let flags = Int(buffer[start + 4])
         let streamId = Http2Frame.uint32(buffer, start + 5) & 0x7FFFFFFF
-        if buffer.count - start < 9 + length {
+        if end - start < 9 + length {
             onPartial?(type)
         }
 

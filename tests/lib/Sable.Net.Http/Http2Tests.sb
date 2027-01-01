@@ -2756,3 +2756,53 @@ fn aFrameThatMayNotBeEndsTheConnectionOverHttp2(_ what: String, _ code: Http2Err
     connections.closeConnections()
     listener.close()
 }
+
+/// Bytes read at most so many at a time, and how large a slice they were asked
+/// for into.
+final class InPieces: AsyncReader {
+    let bytes: U8[]
+    let most: Int
+    var at: Int = 0
+    var widest: Int = 0
+
+    init(_ bytes: U8[], most: Int) {
+        self.bytes = bytes
+        self.most = most
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        var room = U8[](repeating: 0, count: count)
+        let got = try await read(into: &room[0...])
+        return room[0..<got].toArray()
+    }
+
+    fn read(into slice: inout U8[:]) async throws(IoError) -> Int {
+        widest = slice.count > widest ? slice.count : widest
+        var count = bytes.count - at < slice.count ? bytes.count - at : slice.count
+        count = count < most ? count : most
+        slice[0..<count] = bytes[at..<at + count]
+        at += count
+        return count
+    }
+}
+
+// The room for a frame is made a read at a time, not for all of it again for
+// each piece that comes.
+@test
+fn aLargeFrameInPiecesIsReadInRoomOfABoundedSize() async throws {
+    let payload = (0..<3_000_000).map { U8($0 % 251) }
+    let small = Http2Frame.windowUpdate(1, 5)
+    let source = InPieces(frames([small, Http2Frame(.data, streamId: 1, payload: payload), small, small]), most: 10_007)
+    let reader = Http2FrameReader(source)
+    reader.maxFrameSize = 1 << 23
+    expect(try await reader.next() == small)
+    expect((try await reader.next())?.payload == payload)
+    expect(try await reader.next() == small)
+    expect(try await reader.next() == small)
+    expect(try await reader.next() == none)
+    expect(source.widest == 65536, "\(source.widest)")
+
+    // One byte at a time, and cut off.
+    let cut = Http2FrameReader(InPieces(small.encoded()[0..<11].toArray(), most: 1))
+    await expectThrows(saying: "PROTOCOL_ERROR: the connection ended within a frame") { _ = try await cut.next() }
+}

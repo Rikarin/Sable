@@ -324,6 +324,7 @@ struct TlsRecords: Sendable {
                 throw .Failed(.unexpectedMessage, reason: "a change_cipher_spec that is not one")
             }
 
+            try checkNoMessageIsBegun("a change_cipher_spec")
             try countIdle()
             return
         }
@@ -374,6 +375,12 @@ struct TlsRecords: Sendable {
         }
 
         if type == .ApplicationData {
+            if !isTls12 && !handshakeBytes.isEmpty {
+                data.removeLast(data.count - start)
+                received = data
+                try checkNoMessageIsBegun("application data")
+            }
+
             let isEmpty = data.count == start
             received = data
             if isEmpty {
@@ -389,6 +396,15 @@ struct TlsRecords: Sendable {
         data.removeLast(data.count - start)
         received = data
         try readContent(type, content)
+    }
+
+    /// A record of another type is none the other end may send between two of
+    /// one handshake message (RFC 8446 §5.1): every whole one has been taken
+    /// when a record is read, so that what is left is the start of one.
+    fn checkNoMessageIsBegun(_ what: String) throws(TlsError) {
+        if !handshakeBytes.isEmpty {
+            throw .Failed(.unexpectedMessage, reason: "\(what) in the middle of a handshake message")
+        }
     }
 
     /// TLS 1.2's change_cipher_spec (RFC 5246 §7.1): the records read from
@@ -429,6 +445,13 @@ struct TlsRecords: Sendable {
         }
 
         let alert = TlsAlert(code: Int(content[1]))
+        // TLS 1.3 has none that the connection goes on after there; one that
+        // ends it is thrown as the other end's wherever it comes.
+        let hasWarnings = suite == none ? mayBeTls12 : isTls12
+        if !hasWarnings && alert.isClosure {
+            try checkNoMessageIsBegun("an alert")
+        }
+
         if alert == .closeNotify && isConnected {
             isPeerClosed = true
             return
@@ -444,7 +467,6 @@ struct TlsRecords: Sendable {
         // (RFC 6066 §3). TLS 1.3 has none, whatever an alert's level says,
         // but for user_canceled, which a close_notify is to follow (RFC 8446
         // §6.1). A few in a row are passed over.
-        let hasWarnings = suite == none ? mayBeTls12 : isTls12
         if hasWarnings ? content[0] == 1 && alert != .closeNotify : alert == .userCanceled {
             try countIdle()
             return
@@ -482,6 +504,12 @@ struct TlsRecords: Sendable {
         try body.finish()
         if requested > 1 {
             throw .Failed(.illegalParameter, reason: "a KeyUpdate of \(requested)")
+        }
+
+        // What follows it is of its key's record, and would be read as the
+        // next key's (RFC 8446 §5.1).
+        if !handshakeBytes.isEmpty {
+            throw .Failed(.unexpectedMessage, reason: "a handshake message across a change of keys")
         }
 
         usePeerKey(TlsKeySchedule.nextTrafficSecret(suite!, peerSecret!))

@@ -213,11 +213,19 @@ fn whatIsNotTlsIsRefusedAtItsFirstBytes(_ text: String, _ alert: TlsAlert) {
     }
 }
 
-/// So many KeyUpdates that ask for one back.
-fn updates(_ count: Int) -> U8[] {
+/// A KeyUpdate that asks for one back.
+let update: U8[] = [24, 0, 0, 1, 1]
+
+/// So many records of a KeyUpdate that asks for one back, each under the key
+/// the one before it changes to.
+fn updates(_ count: Int, from first: SymmetricKey) throws -> U8[] {
+    let suite = TlsCipherSuite.Aes128GcmSha256
+    var secret = first
     var bytes: U8[] = []
     for _ in 0..<count {
-        bytes.append(contentsOf: [24, 0, 0, 1, 1])
+        var writer = TlsRecordCipher(suite, trafficSecret: secret)
+        bytes.append(contentsOf: try writer.seal(update, type: .Handshake))
+        secret = TlsKeySchedule.nextTrafficSecret(suite, secret)
     }
 
     return bytes
@@ -225,11 +233,10 @@ fn updates(_ count: Int) -> U8[] {
 
 @test(arguments: [true, false])
 fn aFloodOfKeyUpdatesEndsTheConnection(toServer: Bool) throws {
-    // One record held 3,200 of them, each of which had keys made for both
-    // directions and an answer five times its length kept to be sent.
-    for (count, isTaken) in [(32, true), (33, false), (3200, false)] {
+    // Each has keys made for both directions, and an answer.
+    for (count, isTaken) in [(32, true), (33, false), (100, false)] {
         var ends = try Connected()
-        let record = toServer ? try ends.asClient.seal(updates(count), type: .Handshake) : try ends.asServer.seal(updates(count), type: .Handshake)
+        let record = try updates(count, from: toServer ? ends.clientSecret : ends.serverSecret)
         let error = catching { () throws(TlsError) in
             if toServer {
                 try ends.server.receive(record)
@@ -263,7 +270,7 @@ fn keyUpdatesAreAnsweredAndDataBetweenThemLetsMoreCome() throws {
     var (own, theirs) = (ends.clientSecret, ends.serverSecret)
     var reader = TlsRecordCipher(suite, trafficSecret: theirs)
     for i in 0..<100 {
-        try ends.server.receive(try ends.asClient.seal(updates(1), type: .Handshake))
+        try ends.server.receive(try ends.asClient.seal(update, type: .Handshake))
         own = TlsKeySchedule.nextTrafficSecret(suite, own)
         ends.asClient = TlsRecordCipher(suite, trafficSecret: own)
         // Each answered under the keys it is the last of.
@@ -636,8 +643,8 @@ fn aKeyUpdateAfterTheCloseIsNotAnswered() throws {
     ends.server.close()
     expect(ends.client.takeOutgoing().count == 24 && ends.server.takeOutgoing().count == 24)
     for i in 0..<2 {
-        try ends.server.receive(try ends.asClient.seal(updates(1), type: .Handshake))
-        try ends.client.receive(try ends.asServer.seal(updates(1), type: .Handshake))
+        try ends.server.receive(try ends.asClient.seal(update, type: .Handshake))
+        try ends.client.receive(try ends.asServer.seal(update, type: .Handshake))
         expect(ends.client.takeOutgoing().isEmpty && ends.server.takeOutgoing().isEmpty, "\(i)")
         let own = i == 0 ? TlsKeySchedule.nextTrafficSecret(suite, ends.clientSecret) : TlsKeySchedule.nextTrafficSecret(suite, TlsKeySchedule.nextTrafficSecret(suite, ends.clientSecret))
         let theirs = i == 0 ? TlsKeySchedule.nextTrafficSecret(suite, ends.serverSecret) : TlsKeySchedule.nextTrafficSecret(suite, TlsKeySchedule.nextTrafficSecret(suite, ends.serverSecret))
@@ -677,4 +684,84 @@ fn aRenegotiationOfTls12AfterTheCloseIsNotAnswered() throws {
     expect(server.takeOutgoing().isEmpty)
     try server.receive(try writer.seal([5], type: 23))
     expect(server.takeReceived() == [5])
+}
+
+/// No handshake message spans two keys, and no record of another type comes
+/// between two of one message (RFC 8446 §5.1).
+@test(arguments: [true, false])
+fn aKeyUpdateEndsItsRecord(toServer: Bool) throws {
+    for more in [[24, 0, 0, 1], [24, 0], [24, 0, 0, 1, 0]] as U8[][] {
+        var ends = try Connected()
+        let record = joined([24, 0, 0, 1, 1], more)
+        let error = catching { () throws(TlsError) in
+            if toServer {
+                try ends.server.receive(try ends.asClient.seal(record, type: .Handshake))
+            } else {
+                try ends.client.receive(try ends.asServer.seal(record, type: .Handshake))
+            }
+        }
+
+        expect(error?.alert == .unexpectedMessage, "\(more): \(error:?)")
+        // The alert alone: no answer.
+        expect((toServer ? ends.server.takeOutgoing() : ends.client.takeOutgoing()).count == 24)
+    }
+}
+
+@test(arguments: [true, false])
+fn noRecordComesInTheMiddleOfAHandshakeMessage(toServer: Bool) throws {
+    // Application data, of some bytes and of none, and alerts that let the
+    // connection go on or close it; then the peer's own error, which is told.
+    let cases = [
+        (TlsContentType.ApplicationData, "mid".utf8Bytes(), TlsAlert.unexpectedMessage),
+        (.ApplicationData, [], .unexpectedMessage),
+        (.Alert, [1, 90], .unexpectedMessage),
+        (.Alert, [1, 0], .unexpectedMessage),
+        (.Alert, [2, 80], .internalError),
+    ] as (TlsContentType, U8[], TlsAlert)[]
+    for (type, content, alert) in cases {
+        var ends = try Connected()
+        var records = toServer ? try ends.asClient.seal([7], type: .ApplicationData) : try ends.asServer.seal([7], type: .ApplicationData)
+        for (each, bytes) in [(TlsContentType.Handshake, [24, 0, 0]), (type, content)] as (TlsContentType, U8[])[] {
+            records.append(contentsOf: toServer ? try ends.asClient.seal(bytes, type: each) : try ends.asServer.seal(bytes, type: each))
+        }
+
+        let error = catching { () throws(TlsError) in
+            if toServer {
+                try ends.server.receive(records)
+            } else {
+                try ends.client.receive(records)
+            }
+        }
+
+        expect(error?.alert == alert, "\(content): \(error:?)")
+        // What came before is had, and nothing of the middle.
+        expect((toServer ? ends.server.takeReceived() : ends.client.takeReceived()) == [7], "\(content)")
+        expect(!ends.server.isPeerClosed && !ends.client.isPeerClosed)
+    }
+
+    // The message in two records, with none between, is taken.
+    var ends = try Connected()
+    try ends.server.receive(try ends.asClient.seal([24, 0, 0], type: .Handshake))
+    try ends.server.receive(try ends.asClient.seal([1, 0], type: .Handshake))
+    expect(ends.server.takeOutgoing().isEmpty)
+}
+
+/// A change_cipher_spec is passed over between two messages of the
+/// handshake, and not in the middle of one.
+@test
+fn noChangeCipherSpecComesInTheMiddleOfAHello() throws {
+    var client = TlsClientConnection(host: "localhost", options: testPki().clientOptions())
+    let hello = client.takeOutgoing()
+    let spec: U8[] = [20, 3, 3, 0, 1, 1]
+    let half = (hello.count - 5) / 2
+    var split = [22, 3, 1, U8(half >> 8), U8(half & 0xFF)]
+    split.append(contentsOf: hello[5..<5 + half])
+    let rest = hello.count - 5 - half
+    var tail = [22, 3, 1, U8(rest >> 8), U8(rest & 0xFF)]
+    tail.append(contentsOf: hello[5 + half..<hello.count])
+    var server = TlsServerConnection(options: testPki().serverOptions())
+    try server.receive(joined(joined(spec, split), tail))
+    expect(server.version == .Tls13)
+    server = TlsServerConnection(options: testPki().serverOptions())
+    expect(catching { () throws(TlsError) in try server.receive(joined(joined(split, spec), tail)) }?.alert == .unexpectedMessage)
 }

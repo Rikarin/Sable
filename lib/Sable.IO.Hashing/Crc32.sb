@@ -1,9 +1,9 @@
 module Sable.IO.Hashing
 
 /// A 32-bit cyclic redundancy check: IEEE 802.3's by default, the checksum of
-/// gzip, zip and PNG, or Castagnoli's (CRC-32C). Eight bytes a step by
-/// tables, and where the processor multiplies without carries (x86-64's
-/// PCLMULQDQ, AArch64's PMULL) sixty-four, folded.
+/// gzip, zip and PNG, Castagnoli's (CRC-32C), or bzip2's. Eight bytes a step
+/// by tables, and where the processor multiplies without carries (x86-64's
+/// PCLMULQDQ, AArch64's PMULL) sixty-four, folded, of the first two.
 ///
 /// ```sable
 /// import Sable.Text
@@ -17,7 +17,8 @@ module Sable.IO.Hashing
 /// assert(crc.hashBytes() == [0x26, 0x39, 0xF4, 0xCB])
 /// ```
 public struct Crc32: NonCryptographicHash {
-    var state: U32
+    /// The register, in the low half, or the high of one not reflected.
+    var state: U64
     let kind: Int
 
     /// Which CRC-32 it is.
@@ -31,15 +32,59 @@ public struct Crc32: NonCryptographicHash {
     /// The polynomial's, with nothing given yet.
     public init(_ polynomial: Crc32Polynomial) {
         self.polynomial = polynomial
-        kind = polynomial == .Ieee ? crc32Kind : crc32cKind
-        state = 0xFFFF_FFFF
+        kind = Crc32.kind(polynomial)
+        state = Crc32.register(0, polynomial)
+    }
+
+    /// Going on after bytes whose CRC is known: zlib's `crc32(crc, ...)`, for
+    /// a file that grows, whose CRC was kept.
+    ///
+    /// ```sable
+    /// let kept = Crc32.hash([1, 2, 3])
+    /// var crc = Crc32(continuing: kept)
+    /// crc.update([4, 5])
+    /// assert(crc.value == Crc32.hash([1, 2, 3, 4, 5]))
+    /// ```
+    public init(continuing value: U32, polynomial: Crc32Polynomial = .Ieee) {
+        self.polynomial = polynomial
+        kind = Crc32.kind(polynomial)
+        state = Crc32.register(value, polynomial)
+    }
+
+    static fn kind(_ polynomial: Crc32Polynomial) -> Int {
+        return match polynomial {
+            case .Ieee       => crc32Kind
+            case .Castagnoli => crc32cKind
+            case .Bzip2      => crc32Bzip2Kind
+        }
+    }
+
+    /// The register after bytes of a CRC.
+    static fn register(_ value: U32, _ polynomial: Crc32Polynomial) -> U64 {
+        let register = (~value) unchecked as U64
+        return polynomial == .Bzip2 ? register << 32 : register
     }
 
     /// Four bytes.
     public static var hashByteCount: Int => 4
 
     /// The CRC of every byte given so far.
-    public var value: U32 => ~state
+    public var value: U32 => ~((polynomial == .Bzip2 ? state >> 32 : state) unchecked as U32)
+
+    /// The CRC of the bytes given so far and then of others, whose own CRC by
+    /// the same polynomial is 'next' and which are 'count': what several tasks
+    /// hashed is joined by it. zlib's `crc32_combine`; its time grows with
+    /// the count's digits alone.
+    ///
+    /// ```sable
+    /// var first = Crc32()
+    /// first.update([1, 2, 3])
+    /// assert(first.combined(with: Crc32.hash([4, 5]), count: 2) == Crc32.hash([1, 2, 3, 4, 5]))
+    /// ```
+    public fn combined(with next: U32, count: Int) -> U32 {
+        let moved = crcMoved(kind, polynomial == .Bzip2 ? U64(value) << 32 : U64(value), over: count)
+        return ((polynomial == .Bzip2 ? moved >> 32 : moved) unchecked as U32) ^ next
+    }
 
     /// The CRC of the bytes, at once.
     public static fn hash(_ bytes: U8[:], polynomial: Crc32Polynomial = .Ieee) -> U32 {
@@ -50,27 +95,30 @@ public struct Crc32: NonCryptographicHash {
 
     public mutating fn update(_ bytes: U8[:]) {
         let kind = self.kind
-        let before = state unchecked as U64
-        let after = bytes.withPointer { start in
+        let before = state
+        state = bytes.withPointer { start in
             unsafe {
                 return crcAdvance(kind, before, start.address, bytes.count)
             }
         }
-
-        state = after unchecked as U32
     }
 
     /// The bytes at an address, after those already given: for the library's
     /// codecs, which work in memory of their own.
     package unsafe mutating fn update(at address: Int, count: Int) {
-        state = crcAdvance(kind, state unchecked as U64, address, count) unchecked as U32
+        state = crcAdvance(kind, state, address, count)
     }
 
     public mutating fn reset() {
-        state = 0xFFFF_FFFF
+        state = Crc32.register(0, polynomial)
     }
 
     /// The CRC as four bytes, the least significant first, as gzip and zip
-    /// store it.
-    public fn hashBytes() -> U8[] => value.littleEndianBytes()
+    /// store it; `.Bzip2`'s the most significant first, as bzip2 does.
+    public fn hashBytes() -> U8[] => polynomial == .Bzip2 ? value.bigEndianBytes() : value.littleEndianBytes()
+
+    public fn hashBytes(into bytes: inout U8[:]) {
+        requireHashRoom(Crc32.hashByteCount, bytes.count)
+        bytes.writeU32(value, at: 0, endian: polynomial == .Bzip2 ? .Big : .Little)
+    }
 }

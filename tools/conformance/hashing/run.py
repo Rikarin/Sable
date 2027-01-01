@@ -10,7 +10,7 @@ library at once and in pieces; those with a secret of their own are skipped,
 as the library, like .NET's, takes a seed alone. The CRCs and Adler-32 are
 held, over the same buffer at each length to 4160 and some longer, to a CRC
 computed here a bit at a time from the catalog's parameters (Greg Cook's
-CRC RevEng catalog: CRC-32/ISO-HDLC, CRC-32/ISCSI, CRC-64/ECMA-182 as .NET
+CRC RevEng catalog: CRC-32/ISO-HDLC, CRC-32/ISCSI, CRC-32/BZIP2, CRC-64/ECMA-182 as .NET
 has it, CRC-64/NVME, CRC-64/XZ), each first checked against its check value; and to
 Python's zlib for CRC-32 and Adler-32."""
 
@@ -28,6 +28,7 @@ M64 = (1 << 64) - 1
 CRCS = {
     "crc32": (0x04C11DB7, 32, True, 0xFFFFFFFF, 0xFFFFFFFF, 0xCBF43926),
     "crc32c": (0x1EDC6F41, 32, True, 0xFFFFFFFF, 0xFFFFFFFF, 0xE3069283),
+    "crc32bzip2": (0x04C11DB7, 32, False, 0xFFFFFFFF, 0xFFFFFFFF, 0xFC891918),
     "crc64": (0x42F0E1EBA9EA3693, 64, False, 0, 0, 0x6C40DF5F0B497347),
     "crc64nvme": (0xAD93D23594C93659, 64, True, M64, M64, 0xAE8B14860A799888),
     "crc64xz": (0x42F0E1EBA9EA3693, 64, True, M64, M64, 0x995DC9BBDF1939FA),

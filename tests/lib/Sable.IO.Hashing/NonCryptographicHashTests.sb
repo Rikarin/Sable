@@ -110,3 +110,97 @@ fn anAsyncReaderIsHashedToItsEnd() async throws {
     try await hash.update(reading: AsyncTrickle(bytes[3...].toArray()))
     expect(hash.value == XxHash64.hash(bytes))
 }
+
+/// Hashes in a task of its own, from a copy of what was given.
+fn later<H: NonCryptographicHash>(_ hash: H, _ bytes: U8[]) -> Task<U8[]> {
+    return Task.spawn {
+        var copy = hash
+        copy.update(bytes)
+        return copy.hashBytes()
+    }
+}
+
+@test
+fn aHashIsGivenToATask() async {
+    var hash = Crc32()
+    hash.update(utf8: "1234")
+    expect(await later(hash, "56789".utf8Bytes()).value == [0x26, 0x39, 0xF4, 0xCB])
+    expect(await later(XxHash3(), "123456789".utf8Bytes()).value == XxHash3.hashBytes(utf8: "123456789"))
+}
+
+/// 'hashBytes(into:)' after the bytes, in the middle of a longer array.
+fn written<H: NonCryptographicHash>(_ function: H.Type, _ bytes: U8[:]) -> U8[] {
+    var hash = H()
+    hash.update(bytes)
+    var room = U8[](repeating: 0xA5, count: H.hashByteCount + 5)
+    hash.hashBytes(into: &room[2...])
+    return room
+}
+
+fn expectWritten<H: NonCryptographicHash>(_ function: H.Type) {
+    let bytes = sanityBuffer(300)
+    var expected: U8[] = [0xA5, 0xA5]
+    expected.append(contentsOf: H.hashBytes(bytes))
+    expected.append(contentsOf: [0xA5, 0xA5, 0xA5])
+    expect(written(H.self, bytes) == expected)
+    expect(H.hashBytes(utf8: "\u{E9}a") == H.hashBytes([0xC3, 0xA9, 0x61]))
+}
+
+/// One with nothing of its own but what a hash must have: the sum of its bytes.
+struct Sum: NonCryptographicHash {
+    var sum: U8 = 0
+
+    init() { }
+
+    static var hashByteCount: Int => 1
+
+    mutating fn update(_ bytes: U8[:]) {
+        for byte in bytes {
+            sum = sum &+ byte
+        }
+    }
+
+    mutating fn reset() {
+        sum = 0
+    }
+
+    fn hashBytes() -> U8[] => [sum]
+}
+
+@test
+fn aHashIsWrittenIntoBytesGiven() {
+    expectWritten(Crc32.self)
+    expectWritten(Crc64.self)
+    expectWritten(Adler32.self)
+    expectWritten(XxHash32.self)
+    expectWritten(XxHash64.self)
+    expectWritten(XxHash3.self)
+    expectWritten(XxHash128.self)
+    expectWritten(Sum.self)
+}
+
+@test
+fn writingAHashIntoBytesAllocatesNothing() {
+    var room = U8[](repeating: 0, count: 16)
+    let crc = Crc32()
+    let wide = Crc64()
+    let adler = Adler32()
+    let quick = XxHash3()
+    let wider = XxHash128()
+    let made = allocations(during: {
+        crc.hashBytes(into: &room[0...])
+        wide.hashBytes(into: &room[0...])
+        adler.hashBytes(into: &room[0...])
+        quick.hashBytes(into: &room[0...])
+        wider.hashBytes(into: &room[0...])
+    })
+
+    expect(made == 0, "\(made) allocations")
+    expect(room == XxHash128.hashBytes([]))
+}
+
+@test
+fn anAsyncReaderIsHashedAtOnce() async throws {
+    let bytes = sanityBuffer(300)
+    expect(try await Adler32.hashBytes(reading: AsyncTrickle(bytes)) == Adler32.hashBytes(bytes))
+}

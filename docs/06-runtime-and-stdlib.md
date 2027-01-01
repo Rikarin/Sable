@@ -1923,7 +1923,7 @@ Sable.IO.Compression Deflate Zlib Gzip Zstd Brotli Lz4 Snappy Bzip2 Lzma
                     decompressed; Lz4Block, LZ4's blocks with no frame, and
                     PDF's and TIFF's Lzw and RunLength, all at once
 Sable.IO.Hashing    the non-cryptographic hashes, System.IO.Hashing's: Crc32
-                    (IEEE 802.3 and Castagnoli), Crc64 (ECMA-182, NVMe and xz),
+                    (IEEE 802.3, Castagnoli, bzip2), Crc64 (ECMA-182, NVMe and xz),
                     Adler32, XxHash32, XxHash64, XxHash3 and XxHash128, at
                     once and as they come (NonCryptographicHash; below)
 Sable.IO.Archives   ZipArchive (random access by the central directory,
@@ -3879,12 +3879,17 @@ busy machine, Sable's over .NET's; "before" is the same without these):
 changes and spread keys, none of them for what an adversary chooses (that is
 Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
 `update(_:)`, `reset()`, `hashBytes()` in its format's byte order, as .NET's
-`GetCurrentHash` writes it — with its result as a number, `value`, and a static
-`hash(_:)` of bytes at once; a copy goes on from where it was made.
+`GetCurrentHash` writes it, or `hashBytes(into:)` memory of the caller's — with
+its result as a number, `value`, and a static
+`hash(_:)` of bytes at once; a copy goes on from where it was made, in another
+task too. The protocol's static `hashBytes` takes bytes, a text or a reader, a
+task's too. A CRC or an Adler-32 goes on from a value that was kept
+(`init(continuing:)`), and those of two parts are joined into the whole's by
+`combined(with:count:)`, as zlib's `crc32_combine` does.
 
 | | | bytes |
 |:--|:--|:--|
-| `Crc32` | `.Ieee` (gzip, zip, PNG; the default) or `.Castagnoli` (CRC-32C) | little-endian |
+| `Crc32` | `.Ieee` (gzip, zip, PNG; the default), `.Castagnoli` (CRC-32C) or `.Bzip2` | little-endian, `.Bzip2` big-endian |
 | `Crc64` | `.Ecma182` (.NET's `Crc64`; the default), `.Nvme` or `.Xz` (CRC-64/XZ, the check of xz's files) | big-endian |
 | `Adler32` | zlib's | big-endian |
 | `XxHash32`, `XxHash64` | a seed | big-endian |
@@ -3899,7 +3904,7 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   Barrett reduction (two products more). Where the polynomial has CRC
   instructions (AArch64's CRC-32 and CRC-32C, SSE4.2's CRC-32C), they do the
   sixteen and what is short of sixty-four instead; tables eight bytes a step
-  do what is short of sixteen of the others.
+  do what is short of sixteen of the others, and all of bzip2's.
   Elsewhere, and under `SABLE_PORTABLE=1`, the same tables alone; the
   interpreter folds as the processor it runs on can, and code run while
   compiling as one that has none of these instructions (#2272).

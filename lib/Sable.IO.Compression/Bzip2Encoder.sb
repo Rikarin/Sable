@@ -1,5 +1,7 @@
 module Sable.IO.Compression
 
+import Sable.IO.Hashing
+
 /// Bytes compressed to bzip2 as they come: in blocks of 100 to 900 KB, by
 /// the level. A flush ends the stream there and begins another, which every
 /// bzip2 reader reads on with, as it does pbzip2's.
@@ -26,7 +28,7 @@ public final class Bzip2Encoder: Compressor {
     /// The run not yet in the block: its byte (or -1) and length.
     var runByte: Int
     var runLength: Int
-    var blockCrc: U32
+    var blockCrc: Crc32
     var streamCrc: U32
     var inStream: Bool
     var hasBegun: Bool
@@ -49,7 +51,7 @@ public final class Bzip2Encoder: Compressor {
         bits = BzWriter(room.address)
         runByte = -1
         runLength = 0
-        blockCrc = 0xFFFF_FFFF
+        blockCrc = Crc32(.Bzip2)
         streamCrc = 0
         inStream = false
         hasBegun = false
@@ -70,11 +72,11 @@ public final class Bzip2Encoder: Compressor {
             unsafe {
                 var at = start.address
                 let end = at &+ source.count
+                // Where the bytes not in the block's CRC yet start.
+                var from = at
                 while at < end {
-                    // As many bytes as fill no more than the block, with the
-                    // CRC of what they are.
+                    // As many bytes as fill no more than the block.
                     let byte = load8(at)
-                    blockCrc = blockCrc << 8 ^ load32(bzip2CrcTable &+ 4 &* ((blockCrc >> 24 ^ (byte unchecked as U32)) unchecked as Int))
                     if byte == runByte && runLength < 255 {
                         runLength = runLength &+ 1
                     } else {
@@ -89,9 +91,13 @@ public final class Bzip2Encoder: Compressor {
                     at = at &+ 1
                     if count >= most {
                         self.endRun()
+                        blockCrc.update(at: from, count: at &- from)
+                        from = at
                         self.writeBlock(into: &output)
                     }
                 }
+
+                blockCrc.update(at: from, count: end &- from)
             }
         }
     }
@@ -141,10 +147,10 @@ public final class Bzip2Encoder: Compressor {
             return
         }
 
-        let crc = ~blockCrc
+        let crc = blockCrc.value
         writer.write(block.address, count, crc: crc, into: &bits)
         streamCrc = (streamCrc << 1 | streamCrc >> 31) ^ crc
-        blockCrc = 0xFFFF_FFFF
+        blockCrc.reset()
         count = 0
         self.drain(into: &output)
     }

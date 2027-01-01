@@ -9,6 +9,7 @@ module RuntimeLockTests
 // scheduler's.
 
 import Sable.Concurrency
+import Sable.Interop
 import Sable.Testing
 
 @immutable
@@ -229,4 +230,67 @@ fn blocksOfSlabsWhoseThreadsHaveEndedAreFreedOnOthersAndMadeAgain() {
     assertEqual(live.load(), 0)
     let after = MemoryStatistics.current()
     assertEqual(after.liveObjects, before.liveObjects)
+}
+
+// What compiled code calls where a global made on first use is not made yet
+// (threads.c), here with a global of the test's own: the word that says so,
+// and what makes it, which stops at a gate. The threads that come meanwhile
+// sleep, and are all woken; a lost wake is a test that never ends (#2012).
+@extern("c", "sable_global_once")
+unsafe fn globalOnce(_ token: RawPtr<Int>, _ initializer: CFunction<() -> Void>)
+
+let globalRuns: Atomic<Int> = Atomic(0)
+let globalStarted: AutoResetEvent = AutoResetEvent()
+let globalGate: AutoResetEvent = AutoResetEvent()
+
+@test(arguments: [1, 2, 7, 0])
+fn threadsThatWaitForAGlobalGoOnOnceItIsMade(_ count: Int) {
+    let waiting = count == 0 ? manyThreads() : count
+    let wrong = Atomic(0)
+    for _ in 0..<20 {
+        unsafe {
+            let token = RawPtr<Int>.allocate(count: 1)
+            token.initialize(to: 0)
+            let before = globalRuns.load()
+            let make = {
+                unsafe {
+                    globalOnce(token, cFunction {
+                        globalStarted.set()
+                        globalGate.wait()
+                        globalRuns.add(1, ordering: .Relaxed)
+                    })
+                }
+            }
+
+            let maker = Thread.spawn { make() }
+            globalStarted.wait()
+            let coming = CountdownLatch(waiting)
+            let others = (0..<waiting).map { _ in
+                Thread.spawn {
+                    coming.countDown()
+                    make()
+                    // What made it is seen by who waited for it.
+                    if globalRuns.load(ordering: .Relaxed) != before + 1 {
+                        wrong.add(1)
+                    }
+                }
+            }
+
+            coming.wait()
+            assertEqual(globalRuns.load(), before)
+            globalGate.set()
+            maker.join()
+            for other in others {
+                other.join()
+            }
+
+            // Made: the word says so, and nothing makes it again.
+            assertEqual(token.load(), 1)
+            make()
+            assertEqual(globalRuns.load(), before + 1)
+            token.deallocate()
+        }
+    }
+
+    assertEqual(wrong.load(), 0)
 }

@@ -367,6 +367,34 @@ typedef struct GlobalMaking {
 
 static _Thread_local GlobalMaking *globals_making;
 
+// Where threads sleep until a global that another is making is made: one
+// place for them all, as few programs ever have a thread wait here. A token
+// that stops naming its maker does so under the lock, and a sleeper looks at
+// it under the lock, so none goes to sleep after the wake meant for it.
+// Compiled code reads the token without the lock: what it reads the release
+// here orders.
+static PlatformMutex globals_made_lock = MUTEX_INITIALIZER;
+static PlatformCondition globals_made = CONDITION_INITIALIZER;
+
+// The global made (1), or to be made anew (0), by the thread that was making
+// it; those asleep look again.
+static void global_settle(int64_t *token, int64_t state) {
+    mutex_lock(&globals_made_lock);
+    __atomic_store_n(token, state, __ATOMIC_RELEASE);
+    condition_broadcast(&globals_made);
+    mutex_unlock(&globals_made_lock);
+}
+
+// Sleeps while the thread named is making the global.
+static void global_await(int64_t *token, int64_t maker) {
+    mutex_lock(&globals_made_lock);
+    while (__atomic_load_n(token, __ATOMIC_RELAXED) == maker) {
+        condition_wait(&globals_made, &globals_made_lock, -1);
+    }
+
+    mutex_unlock(&globals_made_lock);
+}
+
 __attribute__((noinline)) void sable_global_once(int64_t *token, void (*initializer)(void)) {
     int64_t self = (int64_t)(intptr_t)current_thread();
     for (int spins = 0;;) {
@@ -376,7 +404,7 @@ __attribute__((noinline)) void sable_global_once(int64_t *token, void (*initiali
             globals_making = &making;
             initializer();
             globals_making = making.outer;
-            __atomic_store_n(token, 1, __ATOMIC_RELEASE);
+            global_settle(token, 1);
             return;
         }
 
@@ -388,8 +416,9 @@ __attribute__((noinline)) void sable_global_once(int64_t *token, void (*initiali
             sable_trap("a global's initial value needs the global itself");
         }
 
+        // Most are made in less time than a sleep and its wake take.
         if (++spins > 64) {
-            thread_yield();
+            global_await(token, seen);
             spins = 0;
         } else {
             spin_pause();
@@ -403,7 +432,7 @@ static void globals_unmake(GlobalMaking *outer) {
     while (globals_making != outer) {
         GlobalMaking *making = globals_making;
         globals_making = making->outer;
-        __atomic_store_n(making->token, 0, __ATOMIC_RELEASE);
+        global_settle(making->token, 0);
     }
 }
 

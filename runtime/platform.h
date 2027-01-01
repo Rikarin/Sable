@@ -277,16 +277,24 @@ void sable_time_sleep(int64_t nanoseconds);
 // for work on a condition. A mutex and a condition are the system's own:
 // pthread's here (and on WASI with threads), a slim reader/writer lock and
 // a condition variable on Windows, and on WASI, with its one thread, a flag
-// each. Each is set up once, by its init, before any thread uses it.
+// each. Each is set up once, before any thread uses it: by its init, or, a
+// static one, by its initializer. One waited on until a time of the clock
+// needs the init, which chooses the clock.
 #ifdef _WIN32
 typedef SRWLOCK PlatformMutex;
 typedef CONDITION_VARIABLE PlatformCondition;
+#define MUTEX_INITIALIZER SRWLOCK_INIT
+#define CONDITION_INITIALIZER CONDITION_VARIABLE_INIT
 #elif defined(__wasi__) && !SABLE_WASI_THREADS
 typedef struct { int held; } PlatformMutex;
 typedef struct { int signaled; } PlatformCondition;
+#define MUTEX_INITIALIZER { 0 }
+#define CONDITION_INITIALIZER { 0 }
 #else
 typedef pthread_mutex_t PlatformMutex;
 typedef pthread_cond_t PlatformCondition;
+#define MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#define CONDITION_INITIALIZER PTHREAD_COND_INITIALIZER
 #endif
 
 static void mutex_init(PlatformMutex *mutex);

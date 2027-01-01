@@ -5746,9 +5746,11 @@ provider.withScope { scope in
   change what was added, as a test does: `remove`, then an `add…`, puts
   anything in place of what was there. `build` runs the same checks on what
   the registrations say they are made from, checks that the type registered
-  for a service is one, and `ServiceError.Invalid` has all that is wrong; `buildAsync` also makes what is waited for. A closure's
-  own dependencies are known only `from:` what it says, else as it runs, so
-  `resolve` throws a `ServiceError` here.
+  for a service is one, and `ServiceError.Invalid` has all that is wrong, each
+  thing once; `buildAsync` also makes what is waited for. A singleton that is
+  `eager` is made as the provider is built, and an error if it cannot be. A
+  closure's own dependencies are known only `from:` what it says, else as it
+  runs, so `resolve` throws a `ServiceError` here.
 - **Keys.** A service is known by its `Type` and, for a keyed one, a key:
   any Hashable, Sendable value, kept as an `(any Hashable & Sendable)?`, so
   `key: "hot"`, `key: 8080` and `key: Region.West` are three keys, a literal

@@ -32,11 +32,21 @@ let xpathAttributeSlot: Int = -(1 << 30)
 /// document.root.remove(at: 0)
 /// assert(comment.value == "one")
 /// for node in try! document.select("//@*") {
-///     _ = node.parent!.element!.removeAttribute(node.name)
+///     node.parent!.element!.removeAttribute(node.name)
 /// }
 /// assert(document.root.attributes.isEmpty)
 /// ```
-public struct XPathNode {
+///
+/// Two nodes are equal where they are the same node of the same tree, found
+/// in whatever way: so a `Set` has each once.
+///
+/// ```sable
+/// let document = try! Xml.parse("<a><b k='1'/><b k='1'/></a>")
+/// let all = try! document.select("//b")
+/// assert(all[1] == (try! document.select("/a/b[2]")[0]) && all[0] != all[1])
+/// assert(all.contains(XPathNode(document.root.elements[0])))
+/// ```
+public struct XPathNode: Equatable, Hashable {
     public let kind: XPathNodeKind
 
     // An element's self; an attribute's or a namespace's element; a text's,
@@ -234,26 +244,35 @@ public struct XPathNode {
         }
     }
 
-    // The namespaces in scope where an element is, `xml` among them, a
-    // default namespace of "" left out.
-    fn namespaces() -> XPathNode[] {
-        var all: XPathNode[] = []
-        if kind != .Element {
+    /// The namespaces in scope where an element is, each named by its prefix
+    /// and its value the namespace: the nearest declared first, `xml` among
+    /// them, and a default namespace of "" left out. None for other nodes.
+    ///
+    /// ```sable
+    /// let root = try! Xml.parse("<a xmlns='urn:a' xmlns:p='urn:p'><p:b/></a>").root
+    /// let bound = XPathNode(root.elements[0]).namespaces
+    /// assert(bound.map({ "\($0.name)=\($0.value)" }).contains("p=urn:p"))
+    /// ```
+    public var namespaces: XPathNode[] {
+        get {
+            var all: XPathNode[] = []
+            if kind != .Element {
+                return all
+            }
+
+            var bound = holder!.namespacesInScope()
+            if !bound.contains(where: { $0.0 == "xml" }) {
+                bound.append(("xml", xmlNamespaceXml))
+            }
+
+            for i in 0..<bound.count {
+                var path = self.path
+                path.append(xpathNamespaceSlot + i)
+                all.append(at(.Namespace, holder, path, bound[i].0, bound[i].1))
+            }
+
             return all
         }
-
-        var bound = holder!.namespacesInScope()
-        if !bound.contains(where: { $0.0 == "xml" }) {
-            bound.append(("xml", xmlNamespaceXml))
-        }
-
-        for i in 0..<bound.count {
-            var path = self.path
-            path.append(xpathNamespaceSlot + i)
-            all.append(at(.Namespace, holder, path, bound[i].0, bound[i].1))
-        }
-
-        return all
     }
 
     // ---- Order -----------------------------------------------------------
@@ -278,8 +297,19 @@ public struct XPathNode {
     }
 
     /// Whether the two are the same node.
-    public fn isSame(as other: XPathNode) -> Bool {
-        return kind == other.kind && path == other.path && sameTree(other)
+    public operator == (lhs: XPathNode, rhs: XPathNode) -> Bool {
+        return lhs.kind == rhs.kind && lhs.path == rhs.path && lhs.sameTree(rhs)
+    }
+
+    /// Hashes which node it is, not what it holds.
+    public fn hash(into hasher: inout Hasher) {
+        if let document = document {
+            hasher.combine(ObjectIdentity(document))
+        } else if let top = top {
+            hasher.combine(ObjectIdentity(top))
+        }
+
+        hasher.combine(path)
     }
 
     // Whether this one comes before the other in their tree: its path is

@@ -805,3 +805,118 @@ fn theFarCornersOfAnEndlessFrustumAreInfinitelyFar() {
     straight.bottom = sides.bottom
     expect(straight.corners[4] == Vector3(-1, -1, -infinity))
 }
+
+// Boxes whose corners' sum, or their difference, is past F32's range, or near
+// its other end; each component of its own kind.
+let boxesAtTheEnds = [
+    BoundingBox(Vector3(repeating: 2e38), Vector3(repeating: 3e38)),
+    BoundingBox(Vector3(repeating: -3.4e38), Vector3(repeating: -3.3e38)),
+    BoundingBox(Vector3(repeating: -3e38), Vector3(repeating: 3e38)),
+    BoundingBox(Vector3(repeating: -F32.greatestFiniteMagnitude), Vector3(repeating: .greatestFiniteMagnitude)),
+    BoundingBox(Vector3(-3e38, 2e38, -1), Vector3(1e38, 3.1e38, 2)),
+    BoundingBox(Vector3(3e38, 1e-45, 3e-45), Vector3(3.4e38, 1e-45, 7e-45)),
+    BoundingBox(Vector3(repeating: 1e-45), Vector3(repeating: 3e-45)),
+    BoundingBox(Vector3(-4e-45, 1e-39, -1e-38), Vector3(4e-45, 3e-39, 2e-38)),
+]
+
+// #6789: the middle and how far the faces are from it, as F64 has them, in
+// which the sum and the difference of two F32s are not rounded so that it
+// would show; but for a rounding of each half of a subnormal corner.
+@test
+fn aBoxOfAnySizeHasItsMiddle() {
+    for box in boxesAtTheEnds {
+        for i in 0..<3 {
+            let (low, high) = (F64(box.minimum[i]), F64(box.maximum[i]))
+            let (middle, half) = ((low + high) / 2, (high - low) / 2)
+            if low.abs().minimum(high.abs()) > 2.4e-38 {
+                expect(box.center[i] == F32(middle), "the middle of \(box)")
+                expect(box.extent[i] == F32(half), "the extent of \(box)")
+            } else {
+                // Two roundings of half F32's least number, and their sum's.
+                expect((F64(box.center[i]) - middle).abs() <= 1e-7 * middle.abs() + 1.5e-45, "the middle of \(box)")
+                expect((F64(box.extent[i]) - half).abs() <= 1e-7 * half + 1.5e-45, "the extent of \(box)")
+            }
+        }
+
+        expect(box.center.isFinite && box.extent.isFinite)
+    }
+
+    expect(BoundingBox(Vector3(repeating: 2e38), Vector3(repeating: 3e38)).center == Vector3(repeating: 2.5e38))
+    // A size of its own in each axis, which no other's changes.
+    let long = BoundingBox(Vector3(1, 2, 3e38), Vector3(2, 4, 3.2e38))
+    expect(long.center == Vector3(1.5, 3, 3.1e38))
+}
+
+@test
+fn aBoxOfAnySizeIsOnItsSideOfAPlane() {
+    let normals = [Vector3.unitX, -Vector3.unitX, .unitY, -Vector3.unitZ, Vector3(1, 1, 1).normalized(), Vector3(0.6, -0.8, 0), Vector3(-1, 2, -2).normalized()]
+    var sides = [0, 0, 0]
+    for box in boxesAtTheEnds {
+        let size = F64(box.minimum.abs().max(box.maximum.abs()).maxComponent)
+        if size < 1e-38 {
+            // A product with a part of a unit normal is rounded to so few bits
+            // that the side is not its.
+            continue
+        }
+
+        for normal in normals {
+            for part in [-2, -1.1, -0.9, -0.3, 0, 0.2, 0.95, 1.05, 1.9] {
+                // By the corners, each in F64.
+                let d = F32(part * size)
+                let distances = box.corners.map { Vector3D($0).dot(Vector3D(normal)) + F64(d) }
+                let side = box.side(of: Plane(normal, d))
+                let (least, most) = (distances.min()!, distances.max()!)
+                if !d.isFinite || least.abs() < 1e-6 * size || most.abs() < 1e-6 * size {
+                    continue
+                }
+
+                let expected: PlaneIntersectionType = least > 0 ? .Front : most < 0 ? .Back : .Intersecting
+                sides[least > 0 ? 0 : most < 0 ? 1 : 2] += 1
+                expect(side == expected, "\(box), \(normal) and \(d): \(side), not \(expected)")
+            }
+        }
+    }
+
+    expect(sides.allSatisfy { $0 > 40 }, "\(sides)")
+    // One that touches is across.
+    let box = boxesAtTheEnds[0]
+    assertEqual(box.side(of: Plane(.unitX, -3e38)), .Intersecting)
+    assertEqual(box.side(of: Plane(.unitX, -2e38)), .Intersecting)
+    assertEqual(boxesAtTheEnds[3].side(of: Plane(.unitY, .greatestFiniteMagnitude)), .Intersecting)
+}
+
+// Wherever it is moved to within F32's range.
+@test
+fn aBoxOfAnySizeIsMoved() {
+    var compared = 0
+    let moves = [Matrix4x4.identity, Matrix4x4(translation: Vector3(1e38, -1e38, 0)), Matrix4x4(scale: Vector3(0.5, -0.25, 1)),
+        Matrix4x4(rotationX: 2) * Matrix4x4(scale: Vector3(repeating: 0.125)), Matrix4x4(scale: Vector3(repeating: 0.5)) * Matrix4x4(rotationZ: 0.5)]
+    for box in boxesAtTheEnds {
+        for matrix in moves {
+            // The box of the corners, each moved in F64.
+            var least = Vector3D(repeating: .infinity)
+            var most = Vector3D(repeating: -F64.infinity)
+            for corner in box.corners {
+                let moved = Vector3D(matrix.row1.xyz) * F64(corner.x) + Vector3D(matrix.row2.xyz) * F64(corner.y)
+                    + Vector3D(matrix.row3.xyz) * F64(corner.z) + Vector3D(matrix.row4.xyz)
+                least = least.min(moved)
+                most = most.max(moved)
+            }
+
+            if !least.toF32.isFinite || !most.toF32.isFinite {
+                continue
+            }
+
+            compared += 1
+            let moved = box.transformed(by: matrix)
+            for i in 0..<3 {
+                let size = least[i].abs().maximum(most[i].abs())
+                for (got, want) in [(moved.minimum[i], least[i]), (moved.maximum[i], most[i])] {
+                    expect((F64(got) - want).abs() <= 1e-6 * size + 1e-44, "\(box) by \(matrix): \(got), not \(want)")
+                }
+            }
+        }
+    }
+
+    expect(compared >= 30, "\(compared)")
+}

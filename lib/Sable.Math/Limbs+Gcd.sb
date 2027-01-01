@@ -1,0 +1,317 @@
+module Sable.Math
+
+// The greatest common divisor of two runs of limbs, and a number's inverse
+// modulo another, by Lehmer's algorithm: many steps of Euclid's are worked out
+// on the two numbers' top 128 bits alone, and then applied to all of their
+// limbs in one pass, in place. Where the top bits do not settle a step, as
+// where one number is much the shorter, it is a division.
+//
+// Both numbers, the multiples of an inverse and the quotient of such a
+// division are parts of one run, as the division's are (Limbs.sb): a call
+// allocates as often for long numbers as for short ones.
+
+/// Steps of Euclid's algorithm on x and y, x at least y, as the numbers they
+/// leave: x is 'xOfX · x - yOfX · y' and y is 'yOfY · y - xOfY · x', or both
+/// negated after an odd count of steps.
+struct LehmerSteps {
+    var xOfX: U64
+    var yOfX: U64
+    var xOfY: U64
+    var yOfY: U64
+    var isEven: Bool
+
+    /// The steps that the top 128 bits of the 'count' limbs at x, whose top
+    /// one is not zero, and the same bits of those at y, settle: every quotient
+    /// is the whole numbers' by Collins' condition (Jebelean, "A Double-Digit
+    /// Lehmer-Euclid Algorithm", 1995, section 4.2), which also keeps the
+    /// multiples below 2⁶⁴. None are settled where yOfX is 0.
+    static fn settled(_ work: U64[], _ x: Int, _ y: Int, _ count: Int) -> LehmerSteps {
+        let up = work[x + count - 1].leadingZeroCount
+        var a1 = topBits(work, x, count, up)
+        var a2 = topBits(work, y, count, up)
+        // Three multiples in a row of each number, of the steps before a1, of
+        // a1 and of a2, without their signs, which alternate.
+        var (u0, u1, u2) = (0 as U128, 1 as U128, 0 as U128)
+        var (v0, v1, v2) = (0 as U128, 0 as U128, 1 as U128)
+        var isEven = false
+        while a2 >= v2 && a1 &- a2 >= v1 &+ v2 {
+            // Most quotients are 1, 2 or 3, sooner found by taking a2 away.
+            var rest = a1 &- a2
+            var u3 = u1 &+ u2
+            var v3 = v1 &+ v2
+            if rest >= a2 {
+                rest = rest &- a2
+                u3 = u3 &+ u2
+                v3 = v3 &+ v2
+                if rest >= a2 {
+                    rest = rest &- a2
+                    u3 = u3 &+ u2
+                    v3 = v3 &+ v2
+                    if rest >= a2 {
+                        let more = rest / a2
+                        rest = rest &- more &* a2
+                        u3 = u3 &+ more &* u2
+                        v3 = v3 &+ more &* v2
+                    }
+                }
+            }
+
+            a1 = a2
+            a2 = rest
+            u0 = u1
+            u1 = u2
+            u2 = u3
+            v0 = v1
+            v1 = v2
+            v2 = v3
+            isEven = !isEven
+        }
+
+        return LehmerSteps { xOfX: u0 unchecked as U64, yOfX: v0 unchecked as U64, xOfY: u1 unchecked as U64, yOfY: v1 unchecked as U64, isEven: isEven }
+    }
+
+    /// The 'count' limbs at x and at y replaced by what the steps leave of
+    /// them, in one pass.
+    fn apply(_ work: inout U64[], _ x: Int, _ y: Int, _ count: Int) {
+        // a becomes 'aOfA · a - bOfA · b', the new x, and b 'bOfB · b -
+        // aOfB · a', the new y. After an odd count of steps a is y's place:
+        // the two have changed places.
+        let (a, b) = isEven ? (x, y) : (y, x)
+        let (aOfA, bOfA) = isEven ? (xOfX, yOfX) : (yOfX, xOfX)
+        let (aOfB, bOfB) = isEven ? (xOfY, yOfY) : (yOfY, xOfY)
+        var (more, less) = (0 as U64, 0 as U64)
+        var (moreOfB, lessOfB) = (0 as U64, 0 as U64)
+        var (borrow, borrowOfB) = (0 as U64, 0 as U64)
+        for i in 0..<count {
+            let first = U128(work[a + i])
+            let second = U128(work[b + i])
+            let p = first &* U128(aOfA) &+ U128(more)
+            let q = second &* U128(bOfA) &+ U128(less)
+            more = (p >> 64) unchecked as U64
+            less = (q >> 64) unchecked as U64
+            let d = U128(p unchecked as U64) &- U128(q unchecked as U64) &- U128(borrow)
+            borrow = (d >> 127) unchecked as U64
+            work[a + i] = d unchecked as U64
+            let r = second &* U128(bOfB) &+ U128(moreOfB)
+            let s = first &* U128(aOfB) &+ U128(lessOfB)
+            moreOfB = (r >> 64) unchecked as U64
+            lessOfB = (s >> 64) unchecked as U64
+            let e = U128(r unchecked as U64) &- U128(s unchecked as U64) &- U128(borrowOfB)
+            borrowOfB = (e >> 127) unchecked as U64
+            work[b + i] = e unchecked as U64
+        }
+    }
+
+    /// Whether x and y have changed places once the steps are applied.
+    var swaps: Bool => !isEven
+
+    /// The magnitudes of 'count' limbs at s and t, by which x and y are
+    /// multiples of the number being inverted, after the steps: their signs
+    /// alternate as the steps' do, so that what the steps take away of x and y
+    /// is added of them. They keep their places, as the steps' results do not.
+    fn add(_ work: inout U64[], _ s: Int, _ t: Int, _ count: Int) {
+        var (carry, carryOfT) = (0 as U128, 0 as U128)
+        for i in 0..<count {
+            let first = U128(work[s + i])
+            let second = U128(work[t + i])
+            // Each sum of two products and a carry may be past 128 bits, so the
+            // low and high halves are added apart.
+            let p = first &* U128(xOfX)
+            let q = second &* U128(yOfX)
+            let low = (p & 18446744073709551615) &+ (q & 18446744073709551615) &+ (carry & 18446744073709551615)
+            carry = (p >> 64) &+ (q >> 64) &+ (carry >> 64) &+ (low >> 64)
+            work[s + i] = low unchecked as U64
+            let r = first &* U128(xOfY)
+            let u = second &* U128(yOfY)
+            let lowOfT = (r & 18446744073709551615) &+ (u & 18446744073709551615) &+ (carryOfT & 18446744073709551615)
+            carryOfT = (r >> 64) &+ (u >> 64) &+ (carryOfT >> 64) &+ (lowOfT >> 64)
+            work[t + i] = lowOfT unchecked as U64
+        }
+    }
+}
+
+/// The top 128 of the 'count' limbs at x moved up by 'up' bits, which go out
+/// of the top: zeros come in below a number of less.
+fn topBits(_ work: U64[], _ x: Int, _ count: Int, _ up: Int) -> U128 {
+    var bits = U128(work[x + count - 1]) << 64
+    if count > 1 {
+        bits = bits | U128(work[x + count - 2])
+    }
+
+    if up == 0 {
+        return bits
+    }
+
+    bits = bits << U128(up)
+    return count > 2 ? bits | U128(work[x + count - 3] >> U64(64 - up)) : bits
+}
+
+/// The greatest common divisor of two numbers, neither zero.
+fn gcdLimbs(_ a: U64[:], _ b: U64[:]) -> U64[] {
+    let aIsLarger = compareLimbs(a, b) >= 0
+    var larger = trimmed(aIsLarger ? a : b)
+    var smaller = trimmed(aIsLarger ? b : a)
+    var quotientAndRemainder: U64[] = []
+    if larger.count > smaller.count + 1 {
+        // The first step between numbers of different lengths is a division
+        // of its own, by the faster way where they are long.
+        let found = divRemInto(larger, smaller, &quotientAndRemainder)
+        if found.remainderCount == 0 {
+            return smaller.toArray()
+        }
+
+        larger = smaller
+        smaller = quotientAndRemainder.slice(from: found.remainder, to: found.remainder + found.remainderCount)
+    }
+
+    // The two, each with a limb of room, and a quotient.
+    let n = larger.count
+    var work = U64[](repeating: 0, count: 3 * n + 3)
+    writeShifted(&work, 0, larger, 0)
+    writeShifted(&work, n + 1, smaller, 0)
+    var (x, y) = (0, n + 1)
+    var count = n
+    while true {
+        count = significantAt(work, x, count)
+        let yCount = significantAt(work, y, count)
+        if yCount == 0 {
+            return work.slice(from: x, to: x + count).toArray()
+        }
+
+        if count <= 2 {
+            let divisor = gcd(limbsAt(work, x, count), limbsAt(work, y, yCount))
+            return [divisor unchecked as U64, (divisor >> 64) unchecked as U64]
+        }
+
+        let steps = LehmerSteps.settled(work, x, y, count)
+        if steps.yOfX == 0 {
+            remainderAt(&work, x, count, y, yCount, 2 * n + 2)
+            (x, y) = (y, x)
+            continue
+        }
+
+        steps.apply(&work, x, y, count)
+        if steps.swaps {
+            (x, y) = (y, x)
+        }
+    }
+}
+
+/// The inverse of a number modulo another, which is more than it: none where
+/// the two have a common factor. Neither is zero.
+fn inverseLimbs(_ a: U64[:], modulo modulus: U64[:]) -> U64[]? {
+    let n = trimmed(modulus).count
+    // x and y, as gcdLimbs has them; s and t, of which the modulus gives
+    // x ≡ ±s · a and y ≡ ±t · a; and a quotient.
+    var work = U64[](repeating: 0, count: 5 * n + 7)
+    writeShifted(&work, 0, trimmed(modulus), 0)
+    writeShifted(&work, n + 1, trimmed(a), 0)
+    var (x, y) = (0, n + 1)
+    var (s, t) = (2 * n + 2, 3 * n + 4)
+    let quotient = 4 * n + 6
+    work[t] = 1
+    var tIsNegative = false
+    var count = n
+    // How many limbs t, the greater of the two, may take.
+    var length = 1
+    while true {
+        count = significantAt(work, x, count)
+        let yCount = significantAt(work, y, count)
+        if yCount == 0 {
+            break
+        }
+
+        let steps = LehmerSteps.settled(work, x, y, count)
+        if steps.yOfX == 0 {
+            remainderAt(&work, x, count, y, yCount, quotient)
+            (x, y) = (y, x)
+            // t and s + quotient · t, one after the other.
+            let digits = significantAt(work, quotient, count - yCount + 1)
+            multiplyAddAt(&work, s, t, length, quotient, digits)
+            (s, t) = (t, s)
+            tIsNegative = !tIsNegative
+            length = significantAt(work, t, length + digits + 1 < n + 2 ? length + digits + 1 : n + 2)
+            continue
+        }
+
+        steps.apply(&work, x, y, count)
+        // One limb more, for what is carried out of the top.
+        steps.add(&work, s, t, length + 1)
+        length = significantAt(work, t, length + 1)
+        if steps.swaps {
+            (x, y) = (y, x)
+            tIsNegative = !tIsNegative
+        }
+    }
+
+    if count != 1 || work[x] != 1 {
+        return none
+    }
+
+    // s has the other sign than t.
+    let inverse = work.slice(from: s, to: s + n).toArray()
+    return tIsNegative ? inverse : subLimbs(modulus, inverse)
+}
+
+/// The number of one or two limbs at x.
+fn limbsAt(_ work: U64[], _ x: Int, _ count: Int) -> U128 {
+    return count > 1 ? U128(work[x + 1]) << 64 | U128(work[x]) : U128(work[x])
+}
+
+/// The remainder of the 'count' limbs at x by the 'yCount' at y, whose top one
+/// is not zero, in x's place; and the quotient's count - yCount + 1 limbs at q.
+/// Each number has a limb of zeros above it.
+fn remainderAt(_ work: inout U64[], _ x: Int, _ count: Int, _ y: Int, _ yCount: Int, _ q: Int) {
+    if yCount == 1 {
+        copyAt(&work, q, count, x, count)
+        clearAt(&work, x, count)
+        work[x] = divideSmallAt(&work, q, count, work[y])
+        return
+    }
+
+    // Both moved up until the divisor's top bit is set, and back again.
+    let up = work[y + yCount - 1].leadingZeroCount
+    shiftUpAt(&work, x, count + 1, up)
+    shiftUpAt(&work, y, yCount, up)
+    knuthAt(&work, q, x, y, yCount, count - yCount + 1)
+    shiftRightAt(&work, x, yCount, up)
+    shiftRightAt(&work, y, yCount, up)
+}
+
+/// work[x..<x + count] moved up by 'bits' (under 64) in place: what goes out
+/// of the top is zeros.
+fn shiftUpAt(_ work: inout U64[], _ x: Int, _ count: Int, _ bits: Int) {
+    if bits == 0 {
+        return
+    }
+
+    let up = U64(bits)
+    var carry: U64 = 0
+    for i in x..<x + count {
+        let limb = work[i]
+        work[i] = limb << up | carry
+        carry = limb >> (64 - up)
+    }
+}
+
+/// work[r...] += work[a..<a + aCount] · work[b..<b + bCount], a sum that the
+/// limbs at r have room for.
+fn multiplyAddAt(_ work: inout U64[], _ r: Int, _ a: Int, _ aCount: Int, _ b: Int, _ bCount: Int) {
+    for j in 0..<bCount {
+        let factor = U128(work[b + j])
+        var carry: U64 = 0
+        for i in 0..<aCount {
+            let sum = U128(work[a + i]) &* factor &+ U128(work[r + i + j]) &+ U128(carry)
+            work[r + i + j] = sum unchecked as U64
+            carry = (sum >> 64) unchecked as U64
+        }
+
+        var k = r + aCount + j
+        while carry != 0 {
+            let (sum, carried) = work[k].overflowingAdd(carry)
+            work[k] = sum
+            carry = carried ? 1 : 0
+            k += 1
+        }
+    }
+}

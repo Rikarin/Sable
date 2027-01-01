@@ -1805,8 +1805,8 @@ Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     BigInt (an I64 inline, limbs past it; schoolbook,
                     Karatsuba and Toom-3 products, Burnikel–Ziegler
                     division, text in any radix by halves; pow, powMod,
-                    gcd, isqrt, modInverse, log, two's-complement bits,
-                    bytes into a buffer),
+                    isqrt, gcd and modInverse by Lehmer's steps, log,
+                    two's-complement bits, bytes into a buffer),
                     statistics generic over every number type (mean,
                     median, mode, quantiles, variance, covariance,
                     correlation, histogram; compensated and two-pass;

@@ -405,3 +405,50 @@ fn aViewWithNoElementsHasThemContiguous() {
     let t = Tensor(shape: [2, 4], repeating: 1)
     expect(t[.All, .range(1..<2)].contiguousElements == none && t[.range(1..<2)].contiguousElements != none)
 }
+
+// #5855: an error of a closure goes on to who called, and what was lent is
+// whole again, the elements written before it changed.
+@derive(Debug, Equatable)
+struct Refused: Error {
+    let value: Int
+}
+
+fn checked(_ value: Int) throws(Refused) -> Int {
+    if value == 3 {
+        throw Refused(value: value)
+    }
+
+    return value * 10
+}
+
+@test
+fn aClosureThatThrowsStopsAMap() {
+    let t = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
+    expectThrows(Refused(value: 3)) { _ = try t.map { try checked($0) } }
+    expectThrows(Refused(value: 3)) { _ = try t.view.transposed().map { try checked($0) } }
+    expectThrows(Refused(value: 3)) { _ = try t.zip(t) { x, _ in try checked(x) } }
+    expectThrows(Refused(value: 3)) { _ = try t.view.zip(t.view) { x, _ in try checked(x) } }
+    let grid = Array2D(rows: 2, columns: 2, elements: [1, 2, 3, 4])
+    expectThrows(Refused(value: 3)) { _ = try grid.map { try checked($0) } }
+    expect((try? t[.At(0)].map { try checked($0) })?.toArray() == [10, 20])
+}
+
+@test
+fn aTensorIsWholeAfterABodyThatThrows() {
+    var t = Tensor(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
+    expectThrows(Refused(value: 3)) {
+        try t.withMutableView([.At(0)]) { (row: inout MutableTensorView<Int>) throws(Refused) in
+            try row.update { try checked($0) }
+        }
+    }
+
+    expect(t.shape == [2, 3] && t.toArray() == [10, 20, 3, 4, 5, 6])
+    var numbers = [7, 3, 9]
+    expectThrows(Refused(value: 3)) {
+        try numbers.withTensorView(shape: [3]) { (view: inout MutableTensorView<Int>) throws(Refused) in
+            try view.update { try checked($0) }
+        }
+    }
+
+    expect(numbers == [70, 3, 9])
+}

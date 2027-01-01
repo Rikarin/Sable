@@ -4314,8 +4314,9 @@ nothing an iteration, and a V-cycle allocates nothing. On several, what each
 loop that is shared out needs is allocated: an object for each run of rows
 handed out (at a `grain` of 0 at most four a thread and four more) and about
 eight besides, all small and given back as the loop ends. A
-conjugate-gradient iteration has one such loop, its product; a color of a
-multicolor sweep also makes its new values apart before it stores them.
+conjugate-gradient iteration has one such loop, its product, and a multicolor
+sweep one for each color, whose threads store the new values where the
+solution is.
 
 The direct factorizations keep the analysis of a pattern apart from the
 arithmetic, so that one pattern is factored many times. `SparseCholesky` is

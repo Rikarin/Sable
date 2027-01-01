@@ -171,22 +171,55 @@ public final class Relaxation: Preconditioning {
         }
     }
 
-    // Each color's rows relaxed at once: a color's rows read only other
-    // colors', so Jacobi's update of them, which parallelUpdate makes, is
-    // Gauss–Seidel's, and one after another in place is too.
+    // Each color's rows relaxed in place, on one thread or on several: a
+    // color's rows read only other colors', so their order is no matter.
     fn sweepColors(_ right: F64[:], _ x: inout F64[:], _ degree: Int, _ grain: Int) {
-        let a = matrix
+        // Taken out once, as `sweep` takes them.
+        let rowStart = matrix.rowStart
+        let columnIndex = matrix.columnIndex
+        let value = matrix.value
         let inverse = inverseDiagonal
         let w = weight
         for c in 0..<colorCount {
             let rows = colorRows[colorStart[c]..<colorStart[c + 1]]
             if degree == 1 || rows.count < SparseMatrix<F64>.parallelThreshold {
-                for i in rows {
-                    x[i] = relaxed(a, inverse, w, i, right, x)
-                }
+                relaxRows(rows, rowStart, columnIndex, value, inverse, w, right, &x)
             } else {
-                x.parallelUpdate(at: rows, degree: degree, grain: grain > 0 ? grain : 256) { i, old in relaxed(a, inverse, w, i, right, old) }
+                x.withMutablePointer { start in
+                    parallelForChunks(0..<rows.count, degree: degree, grain: grain > 0 ? grain : 256) { taken in
+                        relaxRows(rows, taken, rowStart, columnIndex, value, inverse, w, right, start)
+                    }
+                }
             }
+        }
+    }
+}
+
+// The rows of one color, in place.
+fn relaxRows(_ rows: Int[:], _ rowStart: Int[:], _ columnIndex: Int[:], _ value: F64[:], _ inverseDiagonal: F64[:], _ weight: F64, _ right: F64[:], _ x: inout F64[:]) {
+    for i in rows {
+        relaxRow(rowStart, columnIndex, value, inverseDiagonal, weight, i, right, &x)
+    }
+}
+
+// Some of the rows of one color, where x is, while other threads relax the
+// rest: none reads a place that another writes, as no two rows of a color
+// share an entry. `x` has a number for each row, and so for each column.
+fn relaxRows(_ rows: Int[:], _ taken: Range<Int>, _ rowStart: Int[:], _ columnIndex: Int[:], _ value: F64[:], _ inverseDiagonal: F64[:], _ weight: F64, _ right: F64[:], _ x: RawPtr<F64>) {
+    for k in taken {
+        let i = rows[k]
+        let inverse = inverseDiagonal[i]
+        if inverse == 0 {
+            continue
+        }
+
+        var sum = right[i]
+        unsafe {
+            for index in rowStart[i]..<rowStart[i + 1] {
+                sum = sum - value[index] * x.load(at: columnIndex[index])
+            }
+
+            x.store(x.load(at: i) + weight * sum * inverse, at: i)
         }
     }
 }
@@ -222,21 +255,6 @@ fn relaxRow(_ rowStart: Int[:], _ columnIndex: Int[:], _ value: F64[:], _ invers
     }
 
     x[i] = x[i] + weight * sum * inverse
-}
-
-// Row i's new value from x, which this update does not change.
-fn relaxed(_ matrix: SparseMatrix<F64>, _ inverseDiagonal: F64[:], _ weight: F64, _ i: Int, _ right: F64[:], _ x: F64[:]) -> F64 {
-    let inverse = inverseDiagonal[i]
-    if inverse == 0 {
-        return x[i]
-    }
-
-    var sum = right[i]
-    for index in matrix.rowStart[i]..<matrix.rowStart[i + 1] {
-        sum = sum - matrix.value[index] * x[matrix.columnIndex[index]]
-    }
-
-    return x[i] + weight * sum * inverse
 }
 
 struct Coloring {

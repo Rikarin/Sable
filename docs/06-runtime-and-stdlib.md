@@ -4492,6 +4492,13 @@ A `Tensor` owns its elements and is a value, copied on write.
   temporary of `t + bias` in `(t + bias) * 0.5`. That, summed along an axis of
   a 256 x 256 x 16 F32 tensor, takes 0.95 ms and 4.25 MB against .NET's 1.21
   ms and 4.25 MB over TensorPrimitives, and 2.09 ms with its Tensor<T>.
+- **Comparisons and masks.** `isLess(than:)`, `isLessOrEqual(to:)`,
+  `isGreater(than:)`, `isGreaterOrEqual(to:)` and `isEqual(to:)` take a tensor,
+  broadcast, or a number, and give a `Tensor<Bool>`. That has a `SIMDMask`'s
+  names: `anyTrue`, `allTrue`, `trueCount`, `~`, `&`, `|` and `^`, and
+  `Tensor.select(mask, a, b)` is NumPy's `where`. `min(_:)` and `max(_:)` of two
+  tensors pass a NaN over, as the reductions do, and `clamped(to:)` is a
+  number's.
 - **Layouts.** A result is column-major where its operands of its shape are
   (a broadcast one does not count), and arithmetic with a number keeps the
   tensor's layout; `transposed()` is the same elements in the other layout,

@@ -116,6 +116,48 @@ fn shapes{''.join(str(x) for x in sa)}And{''.join(str(x) for x in sb)}DoNotBroad
 }}
 """)
 
+# ---- Comparisons and masks -----------------------------------------------------
+# Of two broadcast together, and of a tensor and a number.
+compared = [("isLess(than:", np.less), ("isLessOrEqual(to:", np.less_equal), ("isGreater(than:", np.greater),
+            ("isGreaterOrEqual(to:", np.greater_equal), ("isEqual(to:", np.equal), ("min(", np.minimum), ("max(", np.maximum)]
+for n, (sa, sb) in enumerate([((3, 1), (1, 4)), ((2, 3), (3,)), ((3,), (2, 1, 3)), ((0, 3), (1, 3))]):
+    a = arange(sa)
+    b = arange(sb, 1)
+    lines = []
+    for call, function in compared:
+        space, two = (" ", "2") if ":" in call else ("", "Tensor(shape: [], elements: [2])")
+        result = function(a, b)
+        lines.append(f"    expectTensor(a.{call}{space}b), {shape_text(result.shape)}, {elements_text(result)})")
+        result = function(a, 2)
+        lines.append(f"    expectTensor(a.{call}{space}{two}), {shape_text(result.shape)}, {elements_text(result)})")
+    emit(f"""@test
+fn comparing{n}() {{
+    let a = arange({shape_text(sa)})
+    let b = arange({shape_text(sb)}, from: 1)
+{chr(10).join(lines)}
+}}
+""")
+
+a = arange((2, 3))
+low = a < 4
+odd = arange((3,)) % 2 == 1
+emit(f"""@test
+fn masks() {{
+    let t = arange([2, 3])
+    let low = t.isLess(than: 4)
+    let odd = Tensor(shape: [3], elements: {elements_text(odd)})
+    expectTensor(low & odd, {shape_text((low & odd).shape)}, {elements_text(low & odd)})
+    expectTensor(low | odd, {shape_text((low | odd).shape)}, {elements_text(low | odd)})
+    expectTensor(low ^ odd, {shape_text((low ^ odd).shape)}, {elements_text(low ^ odd)})
+    expectTensor(~low, {shape_text((~low).shape)}, {elements_text(~low)})
+    expect(low.trueCount == {np.count_nonzero(low)} && low.anyTrue == {elements_text(low.any())[1:-1]} && low.allTrue == {elements_text(low.all())[1:-1]})
+    expectTensor(.select(low, t, -t), {shape_text(np.where(low, a, -a).shape)}, {elements_text(np.where(low, a, -a))})
+    expectTensor(.select(odd, t, 9), {shape_text(np.where(odd, a, 9).shape)}, {elements_text(np.where(odd, a, 9))})
+    expectTensor(.select(low, 9, arange([3], from: 20)), {shape_text(np.where(low, 9, arange((3,), 20)).shape)}, {elements_text(np.where(low, 9, arange((3,), 20)))})
+    expectTensor(t.clamped(to: 1...3), {shape_text(a.shape)}, {elements_text(np.clip(a, 1, 3))})
+}}
+""")
+
 # ---- Basic indexing ------------------------------------------------------------
 base = arange((2, 3, 4))
 indices = [

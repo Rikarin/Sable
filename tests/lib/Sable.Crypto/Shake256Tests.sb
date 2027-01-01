@@ -66,3 +66,75 @@ fn textIsHashedAsItsUtf8Bytes() {
     expect(shake.finalize(count: 9) == Shake256.hash(utf8: "abc", count: 9))
     expect(shake.finalize(count: 0).count == 0)
 }
+
+// At once, up to a block's output has no state of its own.
+@test
+fn outputAtOnceIsWhatAStateGives() {
+    for length in [0, 1, 135, 136, 137] {
+        var shake = Shake256()
+        shake.update(message(length))
+        for count in [0, 1, 135, 136, 137] {
+            expect(Shake256.hash(message(length), count: count) == shake.finalize(count: count), "\(count) bytes of \(length)")
+        }
+    }
+}
+
+/// The output in pieces of each length is the output at once.
+fn readsInPieces(_ reader: OutputReader, block: Int) {
+    var start = reader
+    let whole = start.read(count: 2000)
+    for count in [0, 1, block - 1, block, block + 1] {
+        var pieces = reader
+        var at = 0
+        var turns = 0
+        while at + count <= 2000 && turns < 40 {
+            var piece = U8[](repeating: 0xA5, count: count + 2)
+            pieces.read(into: &piece[1..<count + 1])
+            expect(piece[1..<count + 1] == whole[at..<at + count], "\(count) bytes after \(at)")
+            expect(piece[0] == 0xA5 && piece[count + 1] == 0xA5)
+            at += count
+            turns += 1
+        }
+    }
+}
+
+@test
+fn outputIsReadIntoBytesGiven() {
+    var shake128 = Shake128()
+    shake128.update(message(300))
+    readsInPieces(shake128.reader(), block: 168)
+    var shake256 = Shake256()
+    shake256.update(message(300))
+    readsInPieces(shake256.reader(), block: 136)
+    readsInPieces(Kmac128(key: SymmetricKey(message(32))).reader(), block: 168)
+    readsInPieces(Kmac256(key: SymmetricKey(message(32))).reader(), block: 136)
+    var blake3 = Blake3()
+    blake3.update(message(3000))
+    readsInPieces(blake3.reader(), block: 64)
+}
+
+@test
+fn outputIsFinalizedIntoBytesGiven() {
+    var shake = Shake256()
+    shake.update(message(300))
+    var output = U8[](repeating: 1, count: 202)
+    shake.finalize(into: &output[1..<201])
+    expect(output[1..<201] == shake.finalize(count: 200)[0...] && output[0] == 1 && output[201] == 1)
+    shake.finalize(into: &output[..<0])
+    expect(output[0] == 1)
+}
+
+@test
+fn outputReadIntoBytesGivenAllocatesNothing() {
+    var reader = Shake128().reader()
+    var tree = Blake3().reader()
+    var piece = U8[](repeating: 0, count: 500)
+    let before = Runtime.allocationCount()
+    for _ in 0..<20 {
+        reader.read(into: &piece[0...])
+        tree.read(into: &piece[0...])
+    }
+
+    let made = Runtime.allocationCount() - before
+    expect(made == 0)
+}

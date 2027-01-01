@@ -182,9 +182,11 @@ public struct Lzw {
 /// ```
 public struct LzwTable {
     // A code of the table is a string the output has already: where it
-    // starts (the first 4096) and its length (the next), as GIF's decoder
-    // holds it (`lzwRun`).
-    var entries: U32[]
+    // starts, and in the low 12 bits its length, which is less than 4096 as
+    // each is at most a byte longer than the longest before it. An output
+    // may be of 4 GiB and more, and a table that is full is never cleared
+    // unless a code says so, so a start needs more than 32 bits.
+    var entries: Int[]
 
     /// A table, allocated when first used.
     public init() {
@@ -212,8 +214,8 @@ struct LzwState {
 // fit in the output is cut short and ends it, with 'clip', also true; without
 // it, the code is given back, its string's length in 'pending', and false.
 fn lzwDecode(_ data: U8[:], _ output: inout U8[:], _ table: inout LzwTable, _ state: inout LzwState, earlyChange: Bool, clip: Bool) throws(CompressionError) -> Bool {
-    if table.entries.count < 8192 {
-        table.entries = U32[](repeating: 0, count: 8192)
+    if table.entries.count < 4096 {
+        table.entries = Int[](repeating: 0, count: 4096)
     }
 
     let early = earlyChange ? 1 : 0
@@ -261,11 +263,14 @@ fn lzwDecode(_ data: U8[:], _ output: inout U8[:], _ table: inout LzwTable, _ st
         }
 
         var length = 1
+        var start = 0
         if code >= 256 {
             if previousLength == 0 {
                 throw .Corrupt("LZW code \(code) before any entry")
             } else if code < next {
-                length = Int(table.entries[4096 &+ code])
+                let entry = table.entries[code]
+                start = entry >> 12
+                length = entry & 0xFFF
             } else if code == next && next < 4096 {
                 length = previousLength &+ 1
             } else {
@@ -284,7 +289,7 @@ fn lzwDecode(_ data: U8[:], _ output: inout U8[:], _ table: inout LzwTable, _ st
             output[made] = U8(code)
         } else if code < next {
             let n = length < count &- made ? length : count &- made
-            lzwCopy(&output, Int(table.entries[code]), made, n)
+            lzwCopy(&output, start, made, n)
         } else {
             let n = previousLength < count &- made ? previousLength : count &- made
             lzwCopy(&output, previousStart, made, n)
@@ -294,8 +299,7 @@ fn lzwDecode(_ data: U8[:], _ output: inout U8[:], _ table: inout LzwTable, _ st
         }
 
         if previousLength > 0 && next < 4096 {
-            table.entries[next] = U32(previousStart)
-            table.entries[4096 &+ next] = U32(previousLength &+ 1)
+            table.entries[next] = previousStart << 12 | (previousLength &+ 1)
             next &+= 1
         }
 

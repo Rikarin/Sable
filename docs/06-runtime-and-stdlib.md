@@ -7119,8 +7119,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   that names nothing, an attribute where it says nothing, are errors, never
   left out.
   `ActionResult<T>` is a value or another result; a value is written in
-  the first of the formats (`ResponseFormat`: JSON, XML) the request's
-  `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415. A
+  the one of the formats (`ResponseFormat`: JSON, XML) that the request's
+  `Accept` gives the greatest weight (`Negotiation.best`), the first of those
+  alike, or as `@produces` says, else 406; `@consumes` is 415. A
   `@produces` of a media type no format writes is an error of the build, and
   one a convention says of `mapActions` (`ControllerError.UnknownFormat`);
   so is a `@consumes` of a type the action does not read (a value is read of

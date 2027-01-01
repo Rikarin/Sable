@@ -2096,3 +2096,29 @@ fn aMessageThatEndsWithinADeflateBlockIsRefused(_ payload: U8[], asItComes: Bool
     let close = try await output.reader.read(upTo: 4096)
     expect(close[0] == 0x88 && close[2..<4] == [0x03, 0xEF])
 }
+
+/// RFC 6455 §7.4: a code no close frame may carry is refused before anything
+/// is sent, and the WebSocket goes on.
+@test(arguments: [0, 999, 1004, 1006, 1015, 1016, 2999, 5000, 65536, -1])
+fn aCodeThatMayNotBeSentIsRefused(_ code: Int) async throws {
+    let output = Pipe()
+    let socket = WebSocket.over(Pipe().reader, writer: output.writer, WebSocket.agree(HttpHeaders()))
+    let why = "the request cannot be sent: a close frame may not carry the code \(code)"
+    await expectThrows(saying: why) { try await socket.close(WebSocketCloseStatus(code: code)) }
+    await expectThrows(saying: why) { try await socket.finishSending(WebSocketCloseStatus(code: code)) }
+    expect(!socket.isClosed)
+    try await socket.send(text: "a")
+    try await socket.finishSending(.noStatus)
+    expect(try await output.reader.read(upTo: 100) == [0x81, 1, 97, 0x88, 0])
+}
+
+@test(arguments: [
+    (WebSocketCloseStatus.serviceRestart, 1012, "1012 service restart"), (.tryAgainLater, 1013, "1013 try again later"), (.badGateway, 1014, "1014 bad gateway"),
+])
+fn theRegisteredCodesAreNamedAndSent(_ status: WebSocketCloseStatus, _ code: Int, _ name: String) async throws {
+    expect(status.code == code && "\(status)" == name)
+    let output = Pipe()
+    let socket = WebSocket.over(Pipe().reader, writer: output.writer, WebSocket.agree(HttpHeaders()))
+    try await socket.finishSending(status)
+    expect(try await output.reader.read(upTo: 100) == [0x88, 2, 0x03, U8(code - 768)])
+}

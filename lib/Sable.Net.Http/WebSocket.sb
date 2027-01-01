@@ -39,6 +39,17 @@ public struct WebSocketCloseStatus: Formattable, Sendable {
     public static var mandatoryExtension: WebSocketCloseStatus => WebSocketCloseStatus(code: 1010)
     public static var internalError: WebSocketCloseStatus => WebSocketCloseStatus(code: 1011)
 
+    /// The server restarts: a client may connect again, after a while of its
+    /// own.
+    public static var serviceRestart: WebSocketCloseStatus => WebSocketCloseStatus(code: 1012)
+
+    /// The server has too much to do: a client may connect to another
+    /// address, or to this one once its user asks.
+    public static var tryAgainLater: WebSocketCloseStatus => WebSocketCloseStatus(code: 1013)
+
+    /// The server is a gateway, and what is behind it answered wrongly.
+    public static var badGateway: WebSocketCloseStatus => WebSocketCloseStatus(code: 1014)
+
     public fn format(_ spec: FormatSpec) -> String {
         let name = match code {
             case 1000 => "normal closure"
@@ -52,6 +63,9 @@ public struct WebSocketCloseStatus: Formattable, Sendable {
             case 1009 => "message too big"
             case 1010 => "mandatory extension"
             case 1011 => "internal error"
+            case 1012 => "service restart"
+            case 1013 => "try again later"
+            case 1014 => "bad gateway"
             default   => ""
         }
 
@@ -1142,7 +1156,8 @@ public final class WebSocket {
     /// may be called after this, where nobody reads or no longer than so.
     /// It waits for a message being sent, and for the other end to take it,
     /// as a send does; canceled then, the WebSocket is broken. A second call,
-    /// or one once the other end has closed, sends nothing.
+    /// or one once the other end has closed, sends nothing. A status no close
+    /// frame may carry throws `InvalidRequest`, as `close` does.
     ///
     /// ```sable
     /// /// Asks everything, and then reads the answers.
@@ -1161,6 +1176,7 @@ public final class WebSocket {
     /// }
     /// ```
     public fn finishSending(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "") async throws(HttpError) {
+        try WebSocket.checkSendable(status)
         if isEnded && !closeSent {
             throw over()
         }
@@ -1202,12 +1218,18 @@ public final class WebSocket {
     /// error, without the close where the other end did not take even that.
     /// A reason is sent up to 123 bytes of UTF-8, which is what a close frame
     /// has room for: a longer one is cut after the last character that fits.
+    ///
+    /// The status is one a close frame may carry (RFC 6455 §7.4): 1000 to
+    /// 1003, 1007 to 1014 or 3000 to 4999, or `noStatus`, which sends a close
+    /// without one. Any other throws `InvalidRequest`, and the WebSocket is as
+    /// it was.
     public fn close(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "", timeout: Duration = .seconds(10)) async throws(HttpError) {
         try await close(status, reason: reason, timeout: timeout, clock: MonotonicClock())
     }
 
     /// The WebSocket closed, its timeout measured on the clock.
     public fn close<C: Clock>(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "", timeout: Duration = .seconds(10), clock: C) async throws(HttpError) {
+        try WebSocket.checkSendable(status)
         let isOwn = beginClose()
         let isSent = Atomic(!isOwn)
         await within(timeout, clock) { socket in
@@ -1311,7 +1333,7 @@ public final class WebSocket {
         }
 
         var payload: U8[] = []
-        if status != .noStatus && status != .abnormalClosure {
+        if status != .noStatus {
             payload.append(U8(status.code >> 8))
             payload.append(U8(status.code & 0xFF))
             // A control frame has 125 bytes at most, and what of the reason
@@ -2233,8 +2255,16 @@ public final class WebSocket {
     /// Whether a close frame may carry the code (RFC 6455 §7.4): those the
     /// RFC and IANA's registry define, and 3000 to 4999, which are others'
     /// to define; never 1004, 1005, 1006 or 1015, which are not sent.
-    static fn mayBeReceived(_ code: Int) -> Bool {
+    static fn mayBeSent(_ code: Int) -> Bool {
         return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+    }
+
+    /// Throws for a status that neither goes in a close frame nor is said by
+    /// one without a code.
+    static fn checkSendable(_ status: WebSocketCloseStatus) throws(HttpError) {
+        if status != .noStatus && !WebSocket.mayBeSent(status.code) {
+            throw .InvalidRequest("a close frame may not carry the code \(status.code)")
+        }
     }
 
     fn receivedClose(_ payload: U8[:]) async throws(HttpError) {
@@ -2245,7 +2275,7 @@ public final class WebSocket {
 
         if payload.count >= 2 {
             let code = Int(payload[0]) << 8 | Int(payload[1])
-            if !WebSocket.mayBeReceived(code) {
+            if !WebSocket.mayBeSent(code) {
                 throw await failing(.protocolError, "a close frame of code \(code)")
             }
 

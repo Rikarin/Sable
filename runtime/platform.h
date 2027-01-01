@@ -1569,6 +1569,25 @@ static void terminal_watch(void);
 enum { TERMINAL_ENDED = -1, TERMINAL_NOTHING = -2 };
 static int terminal_read(int64_t milliseconds);
 
+// Standard input waited for by a thread, which another can end: NULL where
+// there is none to wait for.
+typedef struct InputWait InputWait;
+static InputWait *input_wait_open(void);
+// Waits until something may have been typed or the input ended, within so many
+// milliseconds (however long for less than none), or the wait was ended. False
+// for the time passed; what came may be nothing terminal_read gives.
+static bool input_wait(InputWait *wait, int64_t milliseconds);
+// Before input_read on the thread that waits: false where it was ended. On
+// Windows the read itself waits, and is ended too; then it gives -1.
+static bool input_wait_begin(InputWait *wait);
+static void input_wait_end(InputWait *wait);
+// The wait ended, called by any thread; and whether it was.
+static void input_wait_stop(InputWait *wait);
+static bool input_wait_stopped(const InputWait *wait);
+static void input_wait_close(InputWait *wait);
+// Whether input_read would give something, or the input's end, at once.
+static bool input_is_ready(void);
+
 // A pseudoterminal: a terminal whose other end is this program's, which
 // types at it and reads what is written to it. NULL where there is none.
 typedef struct Pty Pty;

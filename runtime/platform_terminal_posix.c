@@ -442,6 +442,85 @@ static int terminal_read(int64_t milliseconds) {
     return byte_within(STDIN_FILENO, milliseconds);
 }
 
+// ---- Waiting for input -------------------------------------------------------
+
+// Stopped by a byte in a pipe of its own.
+struct InputWait {
+    int stop[2];
+    bool stopped;
+};
+
+static InputWait *input_wait_open(void) {
+    InputWait *wait = calloc(1, sizeof *wait);
+    if (wait == NULL) {
+        sable_trap("out of memory");
+    }
+
+    // (Under the spawn lock, so that no child is started with it.)
+    pthread_mutex_lock(&spawn_lock);
+    bool made = make_pipe(wait->stop);
+    pthread_mutex_unlock(&spawn_lock);
+    if (!made) {
+        free(wait);
+        return NULL;
+    }
+
+    return wait;
+}
+
+static bool input_wait(InputWait *wait, int64_t milliseconds) {
+    int64_t until = milliseconds < 0 ? 0 : sable_time_monotonic() + milliseconds * 1000000;
+    for (;;) {
+        int64_t left = -1;
+        if (milliseconds >= 0) {
+            left = (until - sable_time_monotonic() + 999999) / 1000000;
+            left = left < 0 ? 0 : left > 1000000000 ? 1000000000 : left;
+        }
+
+        struct pollfd ready[2] = { { .fd = STDIN_FILENO, .events = POLLIN }, { .fd = wait == NULL ? -1 : wait->stop[0], .events = POLLIN } };
+        int count = poll(ready, 2, (int)left);
+        if (count > 0 || (count < 0 && errno != EINTR)) {
+            return true;
+        }
+
+        if (count == 0 && left == 0) {
+            return false;
+        }
+    }
+}
+
+static bool input_wait_begin(InputWait *wait) {
+    input_wait(wait, -1);
+    return !input_wait_stopped(wait);
+}
+
+static void input_wait_end(InputWait *wait) {
+    (void)wait;
+}
+
+static void input_wait_stop(InputWait *wait) {
+    __atomic_store_n(&wait->stopped, true, __ATOMIC_SEQ_CST);
+    char byte = 0;
+    ssize_t written;
+    do {
+        written = write(wait->stop[1], &byte, 1);
+    } while (written < 0 && errno == EINTR);
+}
+
+static bool input_wait_stopped(const InputWait *wait) {
+    return __atomic_load_n(&wait->stopped, __ATOMIC_SEQ_CST);
+}
+
+static void input_wait_close(InputWait *wait) {
+    close(wait->stop[0]);
+    close(wait->stop[1]);
+    free(wait);
+}
+
+static bool input_is_ready(void) {
+    return input_wait(NULL, 0);
+}
+
 // ---- Pseudoterminals -------------------------------------------------------
 
 // The program's side is kept open too, so that what another program wrote to

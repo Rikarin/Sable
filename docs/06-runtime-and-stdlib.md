@@ -1902,8 +1902,9 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     Stdio.Pipe), Fifo (mkfifo; below), Console (whether a
                     stream is a terminal, size, Style TerminalColor
                     ColorSupport, cursor, clear, alternate screen,
-                    withRawMode, readLine(echo:), readKey KeyEvent Key
-                    KeyModifiers; below)
+                    withRawMode, readLine(echo:), readKey, and nextLine
+                    nextKey keyEvents for a task that waits; KeyEvent Key
+                    KeyModifiers KeyEventKind; below)
 Sable.IO.Ipc        LocalListener LocalStream (a Unix domain socket, or a
                     Windows named pipe, by name; LocalAccess, peer
                     credentials, Windows' messages), SharedMemory
@@ -4847,6 +4848,17 @@ comes again or is let go are the event's `kind`. `KeyEvent.parse` reads what
   `Console.readLine(echo: false)`: raw mode for as long as it is read, with
   Backspace, Ctrl+U and Ctrl+D as a terminal has them, and Ctrl+C still the
   program's interrupt. From a file or a pipe it is `readLine()`.
+- **A task that waits for a key or a line** (`Console.nextKey`, `keyEvents`,
+  `nextLine`) is suspended, its worker free, until the runtime's event for the
+  wait is told (`sable_input_watch`): by a thread of the wait's own, in `poll`
+  beside a pipe that ends it on macOS and Linux, and on Windows in
+  `WaitForMultipleObjects` for a key and in the read itself for a line, which
+  `CancelSynchronousIo` ends for a pipe and a control character for a console:
+  the console goes on with a read that was canceled, and gives its line to
+  nobody. No thread is started for what is there already.
+  A task canceled ends its wait; what was read of a line stays in the runtime's
+  buffer for the next one, `readLine` or `nextLine`. `readKey` and `readLine`
+  hold the thread that calls them, for a program with no tasks.
 - **Raw mode** leaves output as it was (a line feed still starts a line) and
   the interrupt's keys signals unless asked for as keys.
 - **Undone however the program ends.** The runtime notes the mode it found,

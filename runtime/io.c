@@ -66,11 +66,16 @@ static FileError *file_error_cleared(void);
 // process (#1130). A line and bytes are read through this one buffer, so
 // neither loses what the other read ahead; its lock is the runtime's own,
 // which nothing at exit takes.
+// What was read and not taken is from 'at' to 'end': as much as a line that
+// is being waited for has (standard_input_gather).
 static struct {
     PlatformMutex lock;
     int64_t at;
     int64_t end;
-    char bytes[4096];
+    int64_t room;
+    char *bytes;
+    int over; // a read while a line was waited for gave the end (1) or failed (2): not yet said
+    FileError failure;
 } standard_input;
 
 static void standard_input_start(void) {
@@ -114,20 +119,90 @@ static void standard_output_start(void) {
 #endif
 }
 
+// What the last read gave that was no bytes, said once: 0 or -1, as
+// input_read says it.
+static int64_t standard_input_over(FileError *error) {
+    int over = standard_input.over;
+    standard_input.over = 0;
+    if (over == 1) {
+        return 0;
+    }
+
+    *error = standard_input.failure;
+    return -1;
+}
+
+// Room for more after what is held, which is from the start.
+static void standard_input_grow(void) {
+    if (standard_input.room - standard_input.end >= 2048) {
+        return;
+    }
+
+    standard_input.room = standard_input.room == 0 ? 4096 : standard_input.room * 2;
+    standard_input.bytes = realloc(standard_input.bytes, (size_t)standard_input.room);
+    if (standard_input.bytes == NULL) {
+        sable_trap("out of memory");
+    }
+}
+
 // The next byte of standard input, -1 at its end, or -2 on a failure; the
 // lock held.
 static int standard_input_byte(FileError *error) {
     if (standard_input.at == standard_input.end) {
-        int64_t got = standard_input_more(standard_input.bytes, (int64_t)sizeof standard_input.bytes, error);
+        if (standard_input.over != 0) {
+            return standard_input_over(error) == 0 ? -1 : -2;
+        }
+
+        standard_input.at = standard_input.end = 0;
+        standard_input_grow();
+        int64_t got = standard_input_more(standard_input.bytes, standard_input.room, error);
         if (got <= 0) {
             return got == 0 ? -1 : -2;
         }
 
-        standard_input.at = 0;
         standard_input.end = got;
     }
 
     return (unsigned char)standard_input.bytes[standard_input.at++];
+}
+
+// Whole lines, or the input's end, read ahead for the next line asked for, so
+// that reading it waits for nothing; the lock held. Waited for where there is
+// a wait, which may be ended; else only what is there is read. Whether the
+// next line is there.
+static bool standard_input_gather(InputWait *wait) {
+    int64_t looked = standard_input.at;
+    while (standard_input.over == 0 && (looked == standard_input.end || memchr(standard_input.bytes + looked, '\n', (size_t)(standard_input.end - looked)) == NULL)) {
+        int64_t held = standard_input.end - standard_input.at;
+        if (held > 0) {
+            memmove(standard_input.bytes, standard_input.bytes + standard_input.at, (size_t)held);
+        }
+
+        standard_input.at = 0;
+        standard_input.end = looked = held;
+        standard_input_grow();
+        if (wait == NULL ? !input_is_ready() : !input_wait_begin(wait)) {
+            return false;
+        }
+
+        FileError error = { 0 };
+        int64_t got = standard_input_more(standard_input.bytes + held, standard_input.room - held, &error);
+        if (wait != NULL) {
+            input_wait_end(wait);
+            if (got < 0 && input_wait_stopped(wait)) {
+                return false;
+            }
+        }
+
+        if (got > 0) {
+            standard_input.end += got;
+        } else {
+            standard_input.over = got == 0 ? 1 : 2;
+            standard_input.failure = error;
+        }
+    }
+
+    return true;
 }
 
 // Up to 'most' bytes of standard input into 'into', as soon as there are
@@ -140,6 +215,8 @@ static int64_t standard_input_read(char *into, int64_t most, FileError *error) {
         got = got < most ? got : most;
         memcpy(into, standard_input.bytes + standard_input.at, (size_t)got);
         standard_input.at += got;
+    } else if (standard_input.over != 0) {
+        got = standard_input_over(error);
     } else {
         got = standard_input_more(into, most, error);
     }

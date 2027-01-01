@@ -1746,6 +1746,48 @@ static int terminal_read(int64_t milliseconds) {
     return TERMINAL_ENDED;
 }
 
+// Input is not waited for beside anything else: it is read where it is asked
+// for.
+struct InputWait {
+    int unused;
+};
+
+static InputWait *input_wait_open(void) {
+    return NULL;
+}
+
+static bool input_wait(InputWait *wait, int64_t milliseconds) {
+    (void)wait;
+    (void)milliseconds;
+    return true;
+}
+
+static bool input_wait_begin(InputWait *wait) {
+    (void)wait;
+    return true;
+}
+
+static void input_wait_end(InputWait *wait) {
+    (void)wait;
+}
+
+static void input_wait_stop(InputWait *wait) {
+    (void)wait;
+}
+
+static bool input_wait_stopped(const InputWait *wait) {
+    (void)wait;
+    return false;
+}
+
+static void input_wait_close(InputWait *wait) {
+    (void)wait;
+}
+
+static bool input_is_ready(void) {
+    return true;
+}
+
 // Nor has it pseudoterminals.
 struct Pty {
     int unused;

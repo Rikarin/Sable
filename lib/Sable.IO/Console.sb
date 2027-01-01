@@ -84,41 +84,53 @@ public struct Console {
         }
 
         return try Console.withRawMode { () throws(IoError) in
-            var typed = ""
+            var line = HiddenLine()
             while true {
-                var key = KeyEvent(.Enter)
+                var key: KeyEvent? = none
                 do {
                     key = try Console.readKey()
-                } catch .UnexpectedEof {
-                    return typed.isEmpty ? none : typed
+                } catch .UnexpectedEof { }
+
+                if line.ends(with: key) {
+                    return line.text
                 }
+            }
+        }
+    }
 
-                if case .Enter = key.key {
-                    // As the terminal would have written it, wherever it is.
-                    if Console.isOutputTerminal {
-                        Console.write("\n")
-                    } else if Console.isErrorTerminal {
-                        Console.writeError("\n")
-                    }
-
-                    return typed
-                }
-
-                if case .Backspace = key.key {
-                    typed = String(typed.dropLast(1))
-                } else if case .Tab = key.key {
-                    typed += "\t"
-                } else if let c = key.character {
-                    if (key.modifiers & ~.Shift) == .None && key.kind != .Release {
-                        typed += .fromChar(c)
-                    } else if key.modifiers == .Control && c == 'u' {
-                        typed = ""
-                    } else if key.modifiers == .Control && c == 'd' && typed.isEmpty {
-                        return none
+    /// The next line of input, as `readLine()` gives it, the task suspended
+    /// while it is waited for and its thread free for others; not shown as it
+    /// is typed where 'echo' is false. A task canceled meanwhile throws
+    /// Canceled, and what had come of the line is there for the next that is
+    /// asked for, but what was typed of it at a Windows console. (`readLine`
+    /// holds the thread, and no cancellation ends it.)
+    ///
+    /// ```sable
+    /// fn ask(_ question: String) async throws(IoError) -> String? {
+    ///     Console.write(question)
+    ///     return try await Console.nextLine()
+    /// }
+    /// ```
+    public static async fn nextLine(echo: Bool = true) throws(IoError) -> String? {
+        if !echo && Console.isInputTerminal {
+            return try await Console.withRawMode { () async throws(IoError) in
+                var line = HiddenLine()
+                while true {
+                    if line.ends(with: try await Console.nextKey()) {
+                        return line.text
                     }
                 }
             }
         }
+
+        while !hasInputLine() {
+            let isWaitedFor = try await Console.waitForInput(lines: true, -1)
+            if !isWaitedFor {
+                break
+            }
+        }
+
+        return try Console.readLine()
     }
 
     /// Every line left in the input; throws where reading fails before its
@@ -305,7 +317,7 @@ public struct Console {
         }
 
         return try Console.keys.withLock { (pending: inout U8[]) throws(IoError) in
-            return try Console.inRawMode(Console.rawMode == 0 ? 1 : Console.rawMode) { () throws(IoError) in
+            return try Console.inRawMode(0) { () throws(IoError) in
                 Runtime.write("\u{1B}[6n")
                 let until = Runtime.monotonicNanoseconds() + 1_000_000_000
                 var got: U8[] = []
@@ -547,6 +559,10 @@ public struct Console {
 
     static var rawMode: Int => Console.mode.load()
 
+    // The modes asked for and not let go of yet, by who asked, the last of them
+    // the terminal's: whichever of them ends first, the others keep theirs.
+    static let modes: Mutex<(id: Int, mode: Int)[]> = Mutex([])
+
     /// Whether standard input's terminal is in raw mode (`withRawMode`).
     public static var isRawMode: Bool => Console.rawMode != 0
 
@@ -610,22 +626,34 @@ public struct Console {
         }
     }
 
-    // The mode it was in; -1 where there is no terminal to put in it.
+    // The terminal put in the mode, or for 0 in raw mode if it is not: whose
+    // turn it is, for 'leave'; -1 where there is no terminal to put in it.
     static fn enter(_ mode: Int) -> Int {
-        Runtime.fileFlushStandard(1)
-        let before = Runtime.terminalMode(mode)
-        if before >= 0 {
-            Console.mode.store(mode)
-        }
+        return Console.modes.withLock { (held: inout (id: Int, mode: Int)[]) in
+            Runtime.fileFlushStandard(1)
+            let wanted = mode != 0 ? mode : Console.rawMode == 0 ? 1 : Console.rawMode
+            if Runtime.terminalMode(wanted) < 0 {
+                return -1
+            }
 
-        return before
+            let id = (held.last?.id ?? 0) + 1
+            held.append((id: id, mode: wanted))
+            Console.mode.store(wanted)
+            return id
+        }
     }
 
-    static fn leave(_ before: Int) {
-        if before >= 0 {
+    static fn leave(_ id: Int) {
+        if id < 0 {
+            return
+        }
+
+        Console.modes.withLock { (held: inout (id: Int, mode: Int)[]) in
+            held.removeAll { $0.id == id }
             Runtime.fileFlushStandard(1)
-            _ = Runtime.terminalMode(before)
-            Console.mode.store(before)
+            let now = held.last?.mode ?? 0
+            _ = Runtime.terminalMode(now)
+            Console.mode.store(now)
         }
     }
 
@@ -634,9 +662,10 @@ public struct Console {
     /// is read whole, as one key; an escape with nothing after it within
     /// 50 ms is the Escape key. .NET's `ReadKey(intercept: true)`.
     /// Throws Unsupported where standard input is no terminal, and
-    /// UnexpectedEof once it will give no more. One task at a time reads.
+    /// UnexpectedEof once it will give no more. One task at a time reads; the
+    /// thread is held meanwhile, where `nextKey` suspends the task.
     public static fn readKey() throws(IoError) -> KeyEvent {
-        guard let key = try Console.nextKey(within: -1) else {
+        guard let key = try Console.key(within: -1) else {
             throw .TimedOut
         }
 
@@ -654,8 +683,65 @@ public struct Console {
     /// ```
     public static fn readKey(timeout: Duration) throws(IoError) -> KeyEvent? {
         let milliseconds = timeout.totalMilliseconds
-        return try Console.nextKey(within: milliseconds < 0 ? 0 : milliseconds)
+        return try Console.key(within: milliseconds < 0 ? 0 : milliseconds)
     }
+
+    /// The next key typed, as `readKey()` gives it, the task suspended while
+    /// it is waited for and its thread free for others; none once the input
+    /// gives no more. A task canceled meanwhile throws Canceled, the terminal
+    /// as it was, and no key is lost. Throws Unsupported where standard input
+    /// is no terminal.
+    ///
+    /// ```sable
+    /// fn confirmed() async throws(IoError) -> Bool {
+    ///     Console.write("delete? [y/n] ")
+    ///     return try await Console.nextKey()?.character == 'y'
+    /// }
+    /// ```
+    public static async fn nextKey() throws(IoError) -> KeyEvent? {
+        try Console.checkForKeys()
+        let id = Console.enter(0)
+        defer {
+            Console.leave(id)
+        }
+
+        var isLate = false
+        while true {
+            match Console.keyThere(isLate: isLate) {
+                case .Key(let key) => return key
+                case .Ended        => return none
+                case .Nothing => {
+                    isLate = false
+                    try await Console.waitForInput(lines: false, -1)
+                }
+                case .Part => {
+                    // More of a sequence, soon, or it is what came.
+                    try await Console.waitForInput(lines: false, 50)
+                    isLate = !waitInput(0)
+                }
+            }
+        }
+    }
+
+    /// The keys as they are typed, until the input gives no more: each waited
+    /// for as `nextKey()` does. Between two of them the terminal is as it was,
+    /// so gone through in raw mode, for what is typed meanwhile not to be
+    /// shown.
+    ///
+    /// ```sable
+    /// fn untilEscape(_ pressed: (KeyEvent) -> ()) async throws(IoError) {
+    ///     try await Console.withRawMode { () async throws(IoError) in
+    ///         for try await key in Console.keyEvents {
+    ///             if key.key == .Escape {
+    ///                 return
+    ///             }
+    ///
+    ///             pressed(key)
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    public static var keyEvents: ConsoleKeys => ConsoleKeys()
 
     /// Whether a key has been typed and waits to be read: `readKey` would
     /// not wait. .NET's `KeyAvailable`.
@@ -670,7 +756,7 @@ public struct Console {
                     return true
                 }
 
-                return Console.inRawMode(Console.rawMode == 0 ? 1 : Console.rawMode) {
+                return Console.inRawMode(0) {
                     let byte = Runtime.terminalRead(0)
                     if byte >= 0 {
                         pending.append(U8(byte))
@@ -682,57 +768,120 @@ public struct Console {
         }
     }
 
-    // The next key within so many milliseconds, or however long for less
-    // than none.
-    static fn nextKey(within milliseconds: Int) throws(IoError) -> KeyEvent? {
+    static fn checkForKeys() throws(IoError) {
         if !Console.isInputTerminal {
             throw .Unsupported(what: "reading keys from standard input that is not a terminal")
+        }
+    }
+
+    // The next key within so many milliseconds, or however long for less
+    // than none. The keys' lock is held for no wait, so that another can ask
+    // whether there is one.
+    static fn key(within milliseconds: Int) throws(IoError) -> KeyEvent? {
+        try Console.checkForKeys()
+        let id = Console.enter(0)
+        defer {
+            Console.leave(id)
         }
 
         // A time that never comes is waited for as none is.
         let until = Runtime.monotonicNanoseconds().saturatingAdd(milliseconds.saturatingMul(1_000_000))
         let isForever = milliseconds < 0 || until == .max
-        return try Console.keys.withLock { (pending: inout U8[]) throws(IoError) in
-            return try Console.inRawMode(Console.rawMode == 0 ? 1 : Console.rawMode) { () throws(IoError) in
-                while true {
-                    if !pending.isEmpty {
-                        if let (key, length) = KeyEvent.decodeOne(pending, 0, complete: false) {
-                            pending = pending[length...].toArray()
-                            return key
-                        }
-
-                        // More of a sequence, soon, or it is what came.
-                        let byte = Runtime.terminalRead(50)
-                        if byte >= 0 {
-                            KeyEvent.append(U8(byte), to: &pending)
-                        } else if let (key, length) = KeyEvent.decodeOne(pending, 0, complete: true) {
-                            pending = pending[length...].toArray()
-                            return key
-                        }
-
-                        continue
-                    }
-
-                    var left = -1
-                    if !isForever {
-                        left = (until - Runtime.monotonicNanoseconds() + 999_999) / 1_000_000
-                        if left < 0 {
-                            left = 0
-                        }
-                    }
-
-                    let byte = Runtime.terminalRead(left)
-                    if byte == -2 {
+        var isLate = false
+        while true {
+            match Console.keyThere(isLate: isLate) {
+                case .Key(let key) => return key
+                case .Ended        => throw .UnexpectedEof
+                case .Nothing => {
+                    isLate = false
+                    let left = isForever ? -1 : (until - Runtime.monotonicNanoseconds() + 999_999) / 1_000_000
+                    if !isForever && left <= 0 {
                         return none
                     }
 
-                    if byte == -1 {
-                        throw .UnexpectedEof
-                    }
-
-                    pending.append(U8(byte))
+                    _ = waitInput(left)
                 }
+                // More of a sequence, soon, or it is what came.
+                case .Part => isLate = !waitInput(50)
             }
         }
     }
+
+    // The key that is there, waiting for nothing: where more of it may come,
+    // what came of it, if it is late.
+    static fn keyThere(isLate: Bool) -> KeyThere {
+        return Console.keys.withLock { (pending: inout U8[]) in
+            while true {
+                if !pending.isEmpty, let (key, length) = KeyEvent.decodeOne(pending, 0, complete: false) {
+                    pending = pending[length...].toArray()
+                    return .Key(key)
+                }
+
+                let byte = Runtime.terminalRead(0)
+                if byte >= 0 {
+                    KeyEvent.append(U8(byte), to: &pending)
+                    continue
+                }
+
+                if pending.isEmpty {
+                    return byte == -1 ? .Ended : .Nothing
+                }
+
+                if isLate || byte == -1, let (key, length) = KeyEvent.decodeOne(pending, 0, complete: true) {
+                    pending = pending[length...].toArray()
+                    return .Key(key)
+                }
+
+                return .Part
+            }
+        }
+    }
+
+    // Waits, the task suspended, until a line of input is there ('lines'), or
+    // something may have been typed within so many milliseconds, however long
+    // for less than none. False where no thread can wait for it (WASI).
+    @discardable
+    static async fn waitForInput(lines: Bool, _ milliseconds: Int) throws(IoError) -> Bool {
+        if Task.isCanceled {
+            throw .Canceled
+        }
+
+        let watch = watchInput(lines, milliseconds)
+        if watch == 0 {
+            return false
+        }
+
+        await Runtime.waitForSocket(inputWatchSource(watch), writable: false)
+        closeInputWatch(watch)
+        if Task.isCanceled {
+            throw .Canceled
+        }
+
+        return true
+    }
 }
+
+// What is there of the keys typed (Console.keyThere): a part of one is of a
+// sequence whose rest may come.
+union KeyThere {
+    Key(KeyEvent)
+    Part
+    Nothing
+    Ended
+}
+
+// The runtime's (runtime/terminal.c): standard input waited for by a thread.
+@builtin("input_watch")
+fn watchInput(_ lines: Bool, _ milliseconds: Int) -> Int
+
+@builtin("input_watch_source")
+fn inputWatchSource(_ watch: Int) -> Int
+
+@builtin("input_watch_close")
+fn closeInputWatch(_ watch: Int)
+
+@builtin("input_has_line")
+fn hasInputLine() -> Bool
+
+@builtin("input_wait")
+fn waitInput(_ milliseconds: Int) -> Bool

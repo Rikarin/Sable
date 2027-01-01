@@ -404,3 +404,38 @@ fn aTicketTooLongToOfferIsNotOffered(_ count: Int) throws {
     try exchange(&client, &server)
     expect(client.isHandshakeComplete && !client.isResumed)
 }
+
+/// A server's ticket of 20,000 bytes, as one that seals much in it gives:
+/// the hello that offers it is longer than a record, goes in two, and the
+/// session is resumed.
+@test
+fn aTicketLongerThanARecordIsOfferedInTwoAndResumed() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let options = serverOptions(pki)
+    let now = options.time!
+    let psk = U8[](repeating: 3, count: 32)
+    // What a ticket of the server's seals, its context as long as it takes:
+    // the suite, the seconds it was issued at and is good for, the key,
+    // age_add, no early data, no protocol, the context and no certificate.
+    var plain: U8[] = [0x13, 0x01, 0, 0, 0, 0]
+    let issued = now.secondsSinceEpoch
+    plain.append(contentsOf: [U8(issued >> 24 & 0xFF), U8(issued >> 16 & 0xFF), U8(issued >> 8 & 0xFF), U8(issued & 0xFF), 0, 0, 0, 60, 32])
+    plain.append(contentsOf: psk)
+    plain.append(contentsOf: [0, 0, 0, 0, 0, 0])
+    let context = 20_000 - 28 - plain.count - 5
+    plain.append(contentsOf: [U8(context >> 8), U8(context & 0xFF)])
+    plain.append(repeating: 9, count: context)
+    plain.append(contentsOf: [0, 0, 0])
+    let ticket = try AesGcm(key: options.ticketKey!).seal(plain).combined
+    expect(ticket.count == 20_000)
+    let cache = TlsSessionCache()
+    cache.add(TlsSession(ticket: ticket, resumptionKey: SymmetricKey(psk), cipherSuite: .Aes128GcmSha256, received: now, lifetime: .seconds(60), ageAdd: 0, peerCertificates: [pki.leaf]), host: "localhost")
+    var client = TlsClientConnection(host: "localhost", options: clientOptions(pki, cache))
+    var server = TlsServerConnection(options: options)
+    let hello = client.takeOutgoing()
+    // A full record first, and the rest in another.
+    expect(hello[0..<5] == [22, 3, 1, 0x40, 0] && hello[5 + 16384] == 22, "\(hello[0..<5])")
+    try server.receive(hello)
+    try exchange(&client, &server)
+    expect(client.isHandshakeComplete && client.isResumed && server.isResumed)
+}

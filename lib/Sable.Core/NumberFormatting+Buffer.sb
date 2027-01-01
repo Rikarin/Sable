@@ -73,26 +73,8 @@ fn appendLaidOut(
     let markerCount = marker.utf8Count
     let fractionCount = places > 0 ? places + 1 : 0
     let size = radix == 10 ? 3 : 4
-    let marks = spec.separator == none ? 0 : 1
-    var digits = digitCount(whole, radix)
-    if spec.zeroPadded {
-        let room = spec.width - signCount - markerCount - fractionCount - tailBytes
-        // The fewest digits that, grouped, fill the room.
-        while digits + marks * ((digits - 1) / size) < room {
-            digits += 1
-        }
-    }
-
-    let groups = marks * ((digits - 1) / size)
-    let missing = spec.width - signCount - markerCount - digits - groups - fractionCount - tailBytes
-    var before = 0
-    var after = 0
-    if missing > 0 {
-        let side = spec.alignment == .Automatic ? .Right : spec.alignment
-        before = side == .Right ? missing : side == .Center ? missing / 2 : 0
-        after = missing - before
-    }
-
+    let layout = NumberLayout(signCount + markerCount, digitCount(whole, radix), fractionCount + tailBytes, size, spec)
+    let (digits, groups, before, after) = (layout.digits, layout.marks, layout.before, layout.after)
     let fillCode = spec.fill.codePoint
     let fillBytes = utf8Length(fillCode)
     let markCode = (spec.separator ?? ' ').codePoint
@@ -139,7 +121,7 @@ fn appendLaidOut(
     let letters: U8 = upper ? 55 : 87
     i = 0
     while i < digits {
-        if marks > 0 && i > 0 && i % size == 0 {
+        if groups > 0 && i > 0 && i % size == 0 {
             at -= markBytes
             storeScalar(markCode, at: at, in: &buffer)
         }
@@ -180,6 +162,66 @@ fn appendLaidOut(
     buffer.count += tailBytes
     i = 0
     while i < after {
+        buffer.append(codePoint: fillCode)
+        i += 1
+    }
+}
+
+/// An integer whose digits in the spec's radix are written from 'mark' to the
+/// buffer's end already, laid out as 'laidOut' lays it: each digit moved up to
+/// where it goes, from the last, and what is before, between and after them
+/// written around them. Nothing but the buffer is used, however many digits
+/// there are: what Sable.Math's BigInt writes itself with.
+package fn layOutDigits(from mark: Int, negative: Bool, _ spec: FormatSpec, in buffer: inout StringWriter) {
+    let (radix, marker) = radixOf(spec)
+    let sign = signByte(negative, spec)
+    let lead = (sign == 0 ? 0 : 1) + marker.utf8Count
+    let size = radix == 10 ? 3 : 4
+    let whole = buffer.count - mark
+    let layout = NumberLayout(lead, whole, 0, size, spec)
+    if layout.digits == whole && layout.marks == 0 && lead + layout.before + layout.after == 0 {
+        return
+    }
+
+    let fillCode = spec.fill.codePoint
+    let markCode = (spec.separator ?? ' ').codePoint
+    let markBytes = utf8Length(markCode)
+    let first = mark + layout.before * utf8Length(fillCode) + lead
+    let end = first + layout.digits + layout.marks * markBytes
+    buffer.makeRoom(end - buffer.count + layout.after * utf8Length(fillCode))
+    buffer.count = end
+    // The digits from the last, then the zeros before them; 'left' until the
+    // next separator.
+    var at = end
+    var left = layout.marks > 0 ? size : layout.digits + 1
+    var i = 0
+    while i < layout.digits {
+        if left == 0 {
+            at -= markBytes
+            storeScalar(markCode, at: at, in: &buffer)
+            left = size
+        }
+
+        at -= 1
+        i += 1
+        left -= 1
+        buffer.buffer.store(byte: i <= whole ? buffer.byte(at: mark + whole - i) : 0x30, at: at)
+    }
+
+    at -= marker.utf8Count
+    buffer.buffer.store(utf8: marker, from: 0, to: marker.utf8Count, at: at)
+    if sign != 0 {
+        buffer.buffer.store(byte: sign, at: at - 1)
+    }
+
+    i = 0
+    while i < layout.before {
+        storeScalar(fillCode, at: mark + i * utf8Length(fillCode), in: &buffer)
+        i += 1
+    }
+
+    i = 0
+    while i < layout.after {
         buffer.append(codePoint: fillCode)
         i += 1
     }
@@ -227,21 +269,9 @@ fn formatInteger(_ magnitude: U128, _ negative: Bool, _ spec: FormatSpec, into b
         return
     }
 
-    var radix = 10
-    var marker = ""
-    if kind == .Hex || kind == .UpperHex {
-        radix = 16
-        marker = "0x"
-    } else if kind == .Octal {
-        radix = 8
-        marker = "0o"
-    } else if kind == .Binary {
-        radix = 2
-        marker = "0b"
-    }
-
+    let (radix, marker) = radixOf(spec)
     let mark = buffer.count
-    appendLaidOut(&buffer, mark, signByte(negative, spec), spec.alternate ? marker : "", small, radix, kind == .UpperHex, 0, 0, 0, 0, spec)
+    appendLaidOut(&buffer, mark, signByte(negative, spec), marker, small, radix, kind == .UpperHex, 0, 0, 0, 0, spec)
 }
 
 /// A float under the spec, as formatFloat writes it, from 'mark' on: fixed

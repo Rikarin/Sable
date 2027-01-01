@@ -55,10 +55,10 @@ public struct Otlp {
     }
 
     /// The metrics as an ExportMetricsServiceRequest: cumulative from
-    /// 'start' (nanoseconds since 1970), or deltas, as the temporality
-    /// says; the metrics given are what was collected, or what changed, to
-    /// match.
-    public static fn metrics(_ metrics: MetricData[:], resource: Resource, start: Int, temporality: MetricTemporality = .Cumulative) -> U8[] {
+    /// 'start' (nanoseconds since 1970), or deltas from 'since' ('start',
+    /// unless given), as the temporality says of each kind; the metrics
+    /// given are what was collected, or what changed, to match.
+    public static fn metrics(_ metrics: MetricData[:], resource: Resource, start: Int, since: Int? = none, temporality: MetricTemporality = .Cumulative) -> U8[] {
         var w = ProtoWriter()
         w.beginLengthDelimited(1)
         Otlp.resource(&w, 1, resource)
@@ -74,7 +74,8 @@ public struct Otlp {
             Otlp.scope(&w, metric.meter, metric.meterVersion)
             for each in metrics {
                 if each.meter == metric.meter && each.meterVersion == metric.meterVersion {
-                    Otlp.metric(&w, each, start, temporality)
+                    let isDelta = temporality.isDelta(each.kind)
+                    Otlp.metric(&w, each, isDelta ? since ?? start : start, isDelta)
                 }
             }
 
@@ -313,7 +314,7 @@ public struct Otlp {
 
     // ---- Metrics -------------------------------------------------------------
 
-    static fn metric(_ w: inout ProtoWriter, _ metric: MetricData, _ start: Int, _ temporality: MetricTemporality) {
+    static fn metric(_ w: inout ProtoWriter, _ metric: MetricData, _ start: Int, _ isDelta: Bool) {
         w.beginLengthDelimited(2)
         w.writeString(1, metric.name)
         if !metric.description.isEmpty {
@@ -329,8 +330,6 @@ public struct Otlp {
         let isHistogram = kind == .Histogram
         let isExponential = isHistogram && !metric.points.isEmpty && Otlp.isExponential(metric.points[0].value)
         let monotonic = kind == .Counter || kind == .ObservableCounter
-        let upDown = kind == .UpDownCounter || kind == .ObservableUpDownCounter
-        let chosen = upDown ? .Cumulative : temporality
         let field = isGauge ? 5 : (isExponential ? 10 : (isHistogram ? 9 : 7))
         w.beginLengthDelimited(field)
         for point in metric.points {
@@ -346,7 +345,8 @@ public struct Otlp {
         }
 
         if !isGauge {
-            w.writeEnum(2, chosen.number)
+            // OTLP's AggregationTemporality.
+            w.writeEnum(2, isDelta ? 1 : 2)
             if !isHistogram {
                 w.writeBool(3, monotonic)
             }

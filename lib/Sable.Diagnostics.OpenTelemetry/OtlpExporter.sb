@@ -147,13 +147,13 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink, AsyncDis
         self.maxLogBatchSize = maxLogBatchSize < 1 ? 1 : maxLogBatchSize
         self.logLimits = logLimits
         start = Runtime.wallClockNanoseconds()
-        deltas = MetricDeltas(start: start)
+        deltas = MetricDeltas(temporality, start: start)
         let queues = (0..<3).map { _ in Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize) }.toArray()
         let counts = OtlpCounts()
         let client = HttpClient(RetryHandler(pipeline, within: timeout, clock: clock, random: random, policy: retry), timeout: timeout, clock: clock)
         let calls = OtlpGrpcCalls(
             grpc ? [self.tracesEndpoint, self.metricsEndpoint, self.logsEndpoint] : [], pipeline,
-            GrpcCallOptions(timeout: timeout, metadata: headers, compressed: compression == .Gzip), timeout, grpcRetry,
+            GrpcCallOptions(timeout: timeout, metadata: OtlpExporter.identified(headers), compressed: compression == .Gzip), timeout, grpcRetry,
             clock: ElapsedClock(clock), random: random
         )
         let ended = Oneshot<Bool>()
@@ -357,11 +357,11 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink, AsyncDis
 
     public fn export(_ metrics: MetricData[]) {
         var data = MetricPoints.merged(MetricView.apply(views, to: metrics))
-        var from = start
-        if temporality == .Delta {
+        var since: Int? = none
+        if temporality != .Cumulative {
             let changed = deltas.deltas(data)
             data = changed.0
-            from = changed.1
+            since = changed.1
         }
 
         var points = 0
@@ -370,7 +370,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink, AsyncDis
         }
 
         if points > 0 {
-            enqueue(1, Otlp.metrics(data, resource: resource, start: from, temporality: temporality), points)
+            enqueue(1, Otlp.metrics(data, resource: resource, start: start, since: since, temporality: temporality), points)
         }
     }
 
@@ -586,12 +586,24 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink, AsyncDis
         return endpoint.hasSuffix("/") ? endpoint.slice(from: 0, to: endpoint.count - 1) : endpoint
     }
 
+    // The headers with the 'User-Agent' OTLP asks an exporter for, unless
+    // they have one.
+    static fn identified(_ headers: HttpHeaders) -> HttpHeaders {
+        if headers.contains("User-Agent") {
+            return headers
+        }
+
+        var all = headers
+        all.set("User-Agent", "OTel-OTLP-Exporter-Sable/" + OpenTelemetry.version)
+        return all
+    }
+
     // The request sent, and what came of it.
     static fn deliver(
         _ client: HttpClient, _ url: String, _ body: U8[], _ items: Int, _ headers: HttpHeaders, _ compression: OtlpCompression,
         _ exportProtocol: OtlpProtocol
     ) async -> OtlpAnswer {
-        var fields = headers
+        var fields = OtlpExporter.identified(headers)
         var bytes = body
         if compression == .Gzip {
             bytes = Gzip.compress(body)

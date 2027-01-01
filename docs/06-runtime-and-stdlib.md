@@ -2692,7 +2692,7 @@ Sable.Diagnostics.OpenTelemetry
                     protobuf or JSON of spans, metrics and logs, gzip,
                     headers, retries, a queue for each signal; a span and
                     metric exporter and a log sink), Otlp and OtlpJson (the messages), OtlpProtocol,
-                    MetricView, MetricTemporality (cumulative or delta),
+                    MetricView, MetricTemporality (cumulative, delta, low memory),
                     OtlpCompression, OpenTelemetryProblem (a setting passed
                     over, or what a collector did not take and why, told to
                     `onProblem`: SelfLog or standard error, once a minute
@@ -5111,7 +5111,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   written again. Its retries are OTLP/gRPC's (unavailable, aborted, ...,
   and resourceExhausted where a `google.rpc.RetryInfo` says when), its
   waits, as over HTTP, drawn from half of 1, 2, 4 s to all of it, the
-  headers its metadata, gzip its messages'. Each signal may have its own
+  headers its metadata, gzip its messages'. Over each the `User-Agent` is
+  `OTel-OTLP-Exporter-Sable/<version>`, unless the headers have one. Each signal may have its own
   endpoint (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...), and the connections
   their own authority and client certificate
   (`OTEL_EXPORTER_OTLP_CERTIFICATE`, `_CLIENT_CERTIFICATE`, `_CLIENT_KEY`);
@@ -5121,7 +5122,14 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   trace context, an `event.name` field as the event's name, and as many
   attributes as `LogRecordLimits` keep.
 - **Metrics** go cumulative, or as deltas of counters and histograms
-  (`MetricTemporality.Delta`; up-down counters stay cumulative). A
+  (`MetricTemporality.Delta`; up-down counters stay cumulative), or as
+  deltas of those that are recorded and cumulative where a callback gives
+  the sum (`.LowMemory`): `cumulative`, `delta` and `lowmemory` in
+  `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`. A histogram made with
+  no buckets, and given none by a view, counts in
+  `OpenTelemetryOptions.histogramBuckets`
+  (`OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION`), and else in
+  OpenTelemetry's default bounds. A
   `MetricView` chooses instruments by name (`*` any text, `?` one
   character), meter, kind and unit, and renames, describes or drops them, or
   keeps only some attributes (merging the points that become one); its buckets apply to histograms made after it.
@@ -5250,7 +5258,7 @@ parts; "No" is not done, and "—" does not apply.
 | Metrics | Counter, UpDownCounter, Histogram, Gauge, and the observable three | Yes |
 | Metrics | Explicit-bucket and exponential histograms | Yes |
 | Metrics | Views: by name with wildcards, meter, kind and unit; rename, description, attribute keys, buckets, drop | Yes |
-| Metrics | Cumulative and delta temporality | Yes |
+| Metrics | Cumulative, delta and low-memory temporality; a default histogram aggregation | Yes |
 | Metrics | Cardinality limit (2000, then `otel.metric.overflow`) | Yes |
 | Metrics | Exemplars: AlwaysOn, AlwaysOff, TraceBased filters; bucket-aligned reservoir | Yes |
 | Metrics | Exemplars: a simple fixed-size reservoir of more than one (`setExemplarReservoirSize`) | Yes |
@@ -5264,7 +5272,7 @@ parts; "No" is not done, and "—" does not apply.
 | Resource | Cloud detectors that ask a metadata service (EC2, Azure VMs, Compute Engine, GKE) | Yes |
 | OTLP | HTTP/protobuf, HTTP/JSON | Yes |
 | OTLP | gRPC | Yes |
-| OTLP | Headers, gzip, timeout, retry with backoff, partial success | Yes |
+| OTLP | Headers, `User-Agent`, gzip, timeout, retry with backoff, partial success | Yes |
 | OTLP | Per-signal endpoints (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...) | Yes |
 | OTLP | Per-signal headers, protocol, compression and timeout (`OTEL_EXPORTER_OTLP_TRACES_HEADERS`, ...) | Yes |
 | OTLP | TLS: the collector's authority and a client certificate (`OTEL_EXPORTER_OTLP_CERTIFICATE`, ...) | Yes |

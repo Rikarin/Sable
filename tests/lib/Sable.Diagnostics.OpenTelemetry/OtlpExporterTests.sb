@@ -11,6 +11,7 @@ import Sable.Diagnostics.OpenTelemetry
 import Sable.IO.Compression
 import Sable.Net
 import Sable.Net.Http
+import Sable.Serialize.Json
 import Sable.Serialize.Protobuf
 import Sable.Testing
 import Sable.Time
@@ -608,4 +609,49 @@ fn aPointNoLongerCollectedIsForgotten() async throws {
     ])
     expect(sent.map { $0.0 } == [[3, 5], [1], [2, 7], [0, 2]], "\(sent)")
     expect(sent[0].1 == [2] && sent[2].1 == [3] && sent[3].1 == [1], "\(sent)")
+}
+
+// What is recorded goes as deltas and what a callback gives as it gives it,
+// each from its own start.
+@test
+fn lowMemoryHasDeltasOfWhatIsRecordedAlone() async throws {
+    fn made(_ kind: InstrumentKind, _ value: Int, _ time: Int) -> MetricData {
+        return MetricData {
+            meter: "m", meterVersion: "", name: kind.name, unit: "", description: "", kind: kind, isInteger: true,
+            points: [MetricPoint { attributes: [], value: .IntegerSum(value) }], time: time,
+        }
+    }
+
+    let kinds = [InstrumentKind.Counter, .ObservableCounter, .UpDownCounter]
+    let rounds = [kinds.map { made($0, 5, Int.max - 9) }, kinds.map { made($0, 7, Int.max - 1) }]
+    expect(try await sums(.LowMemory, [], rounds) == [["5", "5", "5"], ["2", "7", "7"]])
+    expect(try await sums(.Delta, [], rounds) == [["5", "5", "5"], ["2", "2", "7"]])
+    expect(try await sums(.Cumulative, [], rounds) == [["5", "5", "5"], ["7", "7", "7"]])
+
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: Resource([]), temporality: .LowMemory, pipeline: fake)
+    for round in rounds {
+        exporter.export(round)
+    }
+
+    await exporter.shutdown()
+    let last = (try JsonValue.parse(try await fake.requests[1].body!.text()))["resourceMetrics"]![0]!["scopeMetrics"]![0]!["metrics"]!
+    expect((0..<3).map { last[$0]!["sum"]!["aggregationTemporality"]!.int! } == [1, 2, 2])
+    let starts = (0..<3).map { last[$0]!["sum"]!["dataPoints"]![0]!["startTimeUnixNano"]!.string! }.toArray()
+    expect(starts[0] == "\(Int.max - 9)" && starts[1] != starts[0] && starts[2] == starts[1])
+}
+
+@test(arguments: [OtlpProtocol.HttpProtobuf, .HttpJson])
+fn aRequestSaysWhichExporterItIsOf(_ exportProtocol: OtlpProtocol) async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    for (headers, agent) in [
+        (HttpHeaders(), "OTel-OTLP-Exporter-Sable/" + OpenTelemetry.version), (HttpHeaders([HttpField("user-agent", "shop/1")]), "shop/1"),
+    ] {
+        let exporter = OtlpExporter(headers: headers, exportProtocol: exportProtocol, resource: Resource([]), pipeline: fake)
+        exporter.write(LogRecord(level: .Info, name: "", message: "m", fields: []))
+        await exporter.shutdown()
+        expect(fake.requests.last!.headers["User-Agent"] == agent)
+    }
 }

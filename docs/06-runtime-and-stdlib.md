@@ -2319,7 +2319,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     CurrentValueSubject; dataflow blocks — BufferBlock,
                     TransformBlock, TransformManyBlock, ActionBlock,
                     BatchBlock, BroadcastBlock, JoinBlock — linked with
-                    predicates and limits, bounded (a send waits: the
+                    predicates and limits, unlinked, bounded (a send waits: the
                     producer's backpressure), parallel in order or not,
                     completion and faults passed along the links, and a
                     faulted target faulting what feeds it; ObjectPool

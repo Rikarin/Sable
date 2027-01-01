@@ -24,15 +24,21 @@ final class RegexBudget {
     }
 }
 
-// A choice to go back to is three numbers on the stack: the instruction
+// A choice to go back to is two numbers on the stack: the instruction
 // and the position to try from; or, when the first is negative, a slot to
-// put back, -slot - 1, and what it held.
+// put back, -slot - 1, and what it held. One stack serves every run of an
+// engine: a body's run works above what is there, and leaves nothing but the
+// slots to put back.
 
 final class RegexBacktracker {
     let program: RegexProgram
     let width: Int
     let budget: RegexBudget
     var slots: Int[]
+    var stack: Int[] = []
+
+    /// Where a match may start; none where it may anywhere.
+    let starts: RegexStarts?
     var text: String = ""
     var start: Int = 0
     var end: Int = 0
@@ -42,6 +48,8 @@ final class RegexBacktracker {
         self.budget = budget
         width = program.slotCount + program.registers
         slots = filled(-1, width)
+        let starts = RegexStarts(program)
+        self.starts = starts.useful ? starts : none
     }
 
     /// The leftmost-first match in the text from 'start' to 'end' that
@@ -60,6 +68,12 @@ final class RegexBacktracker {
         self.end = end
         budget.steps = 0
         budget.exceeded = false
+        // A run that fails puts every slot back.
+        for k in 0..<width {
+            slots[k] = -1
+        }
+
+        stack.removeAll(keepingCapacity: true)
         var at = from
         while at <= end {
             if leading.utf8Count > 0 && !anchored {
@@ -68,19 +82,16 @@ final class RegexBacktracker {
                 if at < 0 {
                     return false
                 }
+            } else if !anchored, let first = starts {
+                at = first.next(text, start, at, end)
+                if at >= end {
+                    return false
+                }
             }
 
-            var k = 0
-            while k < width {
-                slots[k] = -1
-                k += 1
-            }
-
-            if run(regexAnchoredStart, at, requiredEnd) >= 0 {
-                k = 0
-                while k < program.slotCount {
+            if run(regexAnchoredStart, at, requiredEnd, &stack) >= 0 {
+                for k in 0..<program.slotCount {
                     found[k] = slots[k]
-                    k += 1
                 }
 
                 return true
@@ -105,9 +116,11 @@ final class RegexBacktracker {
     }
 
     /// Runs the program from the instruction at the position: where the
-    /// match (or the body, up to its opSubMatch) ends, or -1.
-    fn run(_ entry: Int, _ position: Int, _ requiredEnd: Int) -> Int {
-        var stack: Int[] = []
+    /// match (or the body, up to its opSubMatch) ends, or -1. Where it fails,
+    /// the slots and the stack are as they were; where it does not, the stack
+    /// has its choices and the slots it changed above what was there.
+    fn run(_ entry: Int, _ position: Int, _ requiredEnd: Int, _ stack: inout Int[]) -> Int {
+        let bottom = stack.count
         var pc = entry
         var at = position
         while true {
@@ -174,7 +187,7 @@ final class RegexBacktracker {
                     pc = program.ys[pc]
                 }
             } else if op == opLookAround {
-                let saved = slots
+                let height = stack.count
                 let behind = (program.zs[pc] & 1) != 0
                 let negated = (program.zs[pc] & 2) != 0
                 var holds = false
@@ -186,7 +199,7 @@ final class RegexBacktracker {
                     var k = at
                     var back = 0
                     while true {
-                        if back >= least && run(program.xs[pc], k, at) >= 0 {
+                        if back >= least && run(program.xs[pc], k, at, &stack) >= 0 {
                             holds = true
                             break
                         }
@@ -199,7 +212,7 @@ final class RegexBacktracker {
                         back += 1
                     }
                 } else {
-                    holds = run(program.xs[pc], at, -1) >= 0
+                    holds = run(program.xs[pc], at, -1, &stack) >= 0
                 }
 
                 if budget.exceeded {
@@ -207,29 +220,35 @@ final class RegexBacktracker {
                 }
 
                 if negated {
-                    slots = saved
+                    // What the body matched is no part of the match.
+                    while stack.count > height {
+                        let value = stack.removeLast()
+                        let first = stack.removeLast()
+                        if first < 0 {
+                            slots[-first - 1] = value
+                        }
+                    }
+
                     holds = !holds
                 }
 
                 if holds {
-                    keep(saved, &stack)
+                    settle(height, &stack)
                     pc = program.ys[pc]
                 } else {
-                    slots = saved
                     failed = true
                 }
             } else if op == opAtomic {
-                let saved = slots
-                let bodyEnd = run(program.xs[pc], at, -1)
+                let height = stack.count
+                let bodyEnd = run(program.xs[pc], at, -1, &stack)
                 if budget.exceeded {
                     return -1
                 }
 
                 if bodyEnd < 0 {
-                    slots = saved
                     failed = true
                 } else {
-                    keep(saved, &stack)
+                    settle(height, &stack)
                     at = bodyEnd
                     pc = program.ys[pc]
                 }
@@ -240,7 +259,7 @@ final class RegexBacktracker {
             if failed {
                 // Back to the last choice, putting back the slots changed since.
                 var resumed = false
-                while !stack.isEmpty {
+                while stack.count > bottom {
                     let value = stack.removeLast()
                     let first = stack.removeLast()
                     if first < 0 {
@@ -260,17 +279,35 @@ final class RegexBacktracker {
         }
     }
 
-    /// Records, to be put back on backtracking, the slots a body that
-    /// matched changed from what they were.
-    fn keep(_ saved: Int[], _ stack: inout Int[]) {
-        var k = 0
-        while k < width {
-            if slots[k] != saved[k] {
-                stack.append(-k - 1)
-                stack.append(saved[k])
+    /// Leaves on the stack, of what a body that matched put there from the
+    /// height on, what each slot it changed held before it, once; none of its
+    /// choices, which are not gone back to.
+    fn settle(_ height: Int, _ stack: inout Int[]) {
+        var kept = height
+        var i = height
+        while i < stack.count {
+            let first = stack[i]
+            let value = stack[i + 1]
+            i += 2
+            if first >= 0 {
+                continue
             }
 
-            k += 1
+            // The oldest is what the slot held.
+            var k = height
+            while k < kept && stack[k] != first {
+                k += 2
+            }
+
+            if k == kept {
+                stack[kept] = first
+                stack[kept + 1] = value
+                kept += 2
+            }
+        }
+
+        while stack.count > kept {
+            stack.removeLast()
         }
     }
 

@@ -102,8 +102,12 @@ public struct Color: Sendable {
     /// ```
     public static fn oklch(_ lightness: F32, _ chroma: F32, _ hue: F32, _ alpha: F32 = 1) -> Color {
         let radians = degrees(hue) * F32.pi / 180
-        let a = chroma * F32.cos(radians)
-        let b = chroma * F32.sin(radians)
+        return oklab(lightness, chroma * F32.cos(radians), chroma * F32.sin(radians), alpha)
+    }
+
+    /// The color of OKLab's lightness and its two axes, from green to red
+    /// and from blue to yellow, clamped to sRGB.
+    static fn oklab(_ lightness: F32, _ a: F32, _ b: F32, _ alpha: F32) -> Color {
         let l1 = lightness + 0.3963377774 * a + 0.2158037573 * b
         let m1 = lightness - 0.1055613458 * a - 0.0638541728 * b
         let s1 = lightness - 0.0894841775 * a - 1.2914855480 * b
@@ -116,9 +120,23 @@ public struct Color: Sendable {
         return .linear(clamp(r), clamp(g), clamp(bl), alpha)
     }
 
+    /// The color of a hue in degrees with so much white and black mixed in,
+    /// each from 0 to 1, and a gray of their proportions where they are more
+    /// than 1 together.
+    static fn hwb(_ hue: F32, _ white: F32, _ black: F32, _ alpha: F32) -> Color {
+        let sum = white + black
+        if sum >= 1 {
+            let gray = white / sum
+            return Color(r: gray, g: gray, b: gray, a: alpha)
+        }
+
+        return fromChroma(hue, 1 - sum, white, alpha)
+    }
+
     /// The color CSS writes so, or none: `#rgb`, `#rgba`, `#rrggbb` or
     /// `#rrggbbaa` in hexadecimal; `rgb()` or `hsl()`, or `rgba()` or
-    /// `hsla()`, which are the same; `transparent`; or one of CSS's named
+    /// `hsla()`, which are the same; `hwb()`, `oklab()` or `oklch()`, clamped
+    /// to sRGB where they are outside it; `transparent`; or one of CSS's named
     /// colors. Names and units are of any case, in ASCII, and CSS's white
     /// space around the color is allowed.
     ///
@@ -126,17 +144,20 @@ public struct Color: Sendable {
     /// three with a comma between each two, and a comma and the alpha or
     /// not, `rgb()`'s then all numbers or all percentages and the last two
     /// of `hsl()` percentages; or three with no commas, and a `/` and the
-    /// alpha or not, each a number or a percentage. `rgb()`'s are to 255 or
-    /// 100%, the alpha to 1 or 100%, and a hue is a number of degrees or an
-    /// angle in `deg`, `grad`, `rad` or `turn`. With no commas, any of them
-    /// may be `none`, which is 0. As in all of CSS, white space is needed only where
-    /// two would be read as one: `rgb(1-2-3)` is `rgb(1 -2 -3)`.
+    /// alpha or not, each a number or a percentage, which is the one form of
+    /// `hwb()`, `oklab()` and `oklch()`. `rgb()`'s are to 255 or 100%, the
+    /// alpha and an OK lightness to 1 or 100%, an OK chroma or axis of 0.4 is
+    /// 100%, and a hue is a number of degrees or an angle in `deg`, `grad`,
+    /// `rad` or `turn`. With no commas, any of them may be `none`, which is
+    /// 0. As in all of CSS, white space is needed only where two would be
+    /// read as one: `rgb(1-2-3)` is `rgb(1 -2 -3)`.
     ///
     /// ```sable
     /// assert(Color.parse("#3366ff80")!.a == F32(0x80) / 255)
     /// assert(Color.parse("CornflowerBlue")! == .rgb(hex: 0x6495ED))
     /// assert(Color.parse(" rgb(255, 0, 0) ")! == .red && Color.parse("rgba(0 0 255 / 50%)")! == Color.blue.withAlpha(0.5))
     /// assert(Color.parse("rgb(100%, 50%, 0%)")!.rgba8 == Rgba8(r: 255, g: 128, b: 0) && Color.parse("hsl(120, 100%, 25%)")!.rgba8 == Rgba8(r: 0, g: 128, b: 0))
+    /// assert(Color.parse("oklch(0.7 0.1 30)")! == Color.oklch(0.7, 0.1, 30) && Color.parse("hwb(120 20% 40%)")!.hex == "#339933")
     /// assert(Color.parse("#12345") == none && Color.parse("nocolor") == none && Color.parse("rgb(1, 2)") == none)
     /// ```
     public static fn parse(_ text: String) -> Color? {
@@ -171,7 +192,7 @@ public struct Color: Sendable {
         return named(trimmed ? .fromUtf8Lossy(bytes) : text)
     }
 
-    /// `rgb()`, `rgba()`, `hsl()` or `hsla()`, the closing parenthesis last.
+    /// A color function, the closing parenthesis last.
     static fn parseFunction(_ bytes: U8[]) -> Color? {
         var paren = 0
         while paren < bytes.count && bytes[paren] != 0x28 {
@@ -183,9 +204,13 @@ public struct Color: Sendable {
         }
 
         let name = String.fromUtf8Lossy(bytes[0..<paren]).asciiLowercased()
-        let hsl = name == "hsl" || name == "hsla"
-        if !hsl && name != "rgb" && name != "rgba" {
-            return none
+        // Which of the arguments is a hue, -1 for none.
+        let hue: Int
+        match name {
+            case "rgb", "rgba", "oklab" => hue = -1
+            case "hsl", "hsla", "hwb"   => hue = 0
+            case "oklch"                => hue = 2
+            case _                      => return none
         }
 
         var values = F32[4](repeating: 0)
@@ -223,26 +248,48 @@ public struct Color: Sendable {
             }
         }
 
-        if count < 3 || units[3] == .Angle || units[1] == .Angle || units[2] == .Angle {
+        if count < 3 {
             return none
         }
 
-        // The form with commas, which is the older one, has no `none`.
-        if commas && units.contains(where: { $0 == .Missing }) {
-            return none
-        }
-
-        if hsl {
-            if units[0] == .Percent || commas && (units[1] != .Percent || units[2] != .Percent) {
+        // An angle is a hue's alone, and a hue is no percentage.
+        for k in 0..<4 {
+            if units[k] == (k == hue ? .Percent : .Angle) {
                 return none
             }
-        } else if units[0] == .Angle || commas && (units[1] != units[0] || units[2] != units[0]) {
-            return none
         }
 
-        let alpha = count == 4 ? clamp(units[3] == .Percent ? values[3] / 100 : values[3]) : 1
-        if hsl {
-            return .hsl(values[0], clamp(values[1] / 100), clamp(values[2] / 100), alpha)
+        if commas {
+            // The form with commas, which is the older one, has no `none`,
+            // and the newer functions have no such form.
+            if units.contains(where: { $0 == .Missing }) {
+                return none
+            }
+
+            match name {
+                case "rgb", "rgba" => {
+                    if units[1] != units[0] || units[2] != units[0] {
+                        return none
+                    }
+                }
+                case "hsl", "hsla" => {
+                    if units[1] != .Percent || units[2] != .Percent {
+                        return none
+                    }
+                }
+                case _ => return none
+            }
+        }
+
+        // A value of a percentage of `whole`, or of itself.
+        fn part(_ k: Int, _ whole: F32) -> F32 => units[k] == .Percent ? values[k] / 100 * whole : values[k]
+        let alpha = count == 4 ? clamp(part(3, 1)) : 1
+        match name {
+            case "hsl", "hsla" => return .hsl(values[0], clamp(values[1] / 100), clamp(values[2] / 100), alpha)
+            case "hwb"         => return .hwb(values[0], clamp(values[1] / 100), clamp(values[2] / 100), alpha)
+            case "oklab"       => return .oklab(clamp(part(0, 1)), part(1, 0.4), part(2, 0.4), alpha)
+            case "oklch"       => return .oklch(clamp(part(0, 1)), part(1, 0.4).maximum(0), values[2], alpha)
+            case _             => { }
         }
 
         var c = F32[3](repeating: 0)

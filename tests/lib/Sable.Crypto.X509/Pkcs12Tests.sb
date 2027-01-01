@@ -359,3 +359,66 @@ fn aPemThatBreaksOffIsRefused() {
     expectThrows(CertificateError.self) { _ = try Certificate.parse(pem: broken) }
     expectThrows(CertificateError.Malformed(reason: "no X509 CRL in the PEM")) { _ = try CertificateRevocationList.parse(pem: whole) }
 }
+
+// A bag with the name of a key, its localKeyId, of one of the library's own.
+fn named(_ bag: U8[:], _ keyId: U8[:]) -> U8[] {
+    return write { (writer) throws(AsnError) in
+        var reader = AsnReader(bag, rules: .Der)
+        var parts = try reader.readSequence()
+        try writer.beginSequence()
+        try writer.writeEncoded(try parts.readEncoded())
+        try writer.writeEncoded(try parts.readEncoded())
+        try writer.beginSetOf()
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier("1.2.840.113549.1.9.21")
+        try writer.beginSetOf()
+        try writer.writeOctetString(keyId)
+        try writer.endSetOf()
+        try writer.endSequence()
+        try writer.endSetOf()
+        try writer.endSequence()
+    }
+}
+
+fn certificateBag(_ certificate: Certificate) -> U8[] {
+    return bag("1.2.840.113549.1.12.10.1.3", write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier("1.2.840.113549.1.9.22.1")
+        try writer.beginExplicit(.context(0))
+        try writer.writeOctetString(certificate.der)
+        try writer.endExplicit()
+        try writer.endSequence()
+    })
+}
+
+// What a file says of whose key it is chooses between certificates of the
+// key alone.
+@test
+fn theCertificateIsOfTheKeyWhateverTheNamesSay() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let stranger = Ed25519PrivateKey.generate().anyKey
+    let other = try CertificateBuilder(subject: DistinguishedName(commonName: "Other")).selfSigned(with: stranger)
+    let own = try CertificateBuilder(subject: DistinguishedName(commonName: "Own")).selfSigned(with: key)
+    let renewed = try CertificateBuilder(subject: DistinguishedName(commonName: "Renewed")).selfSigned(with: key)
+    fn read(_ certificates: (Certificate, U8[]?)[]) throws -> Pkcs12 {
+        var items = [named(keyBag(key), [1])]
+        for (certificate, keyId) in certificates {
+            items.append(keyId.map({ named(certificateBag(certificate), $0) }) ?? certificateBag(certificate))
+        }
+
+        return try .parse(der: pfx([dataInfo(bags(items))]), password: "")
+    }
+
+    // All of one name, the name of another's, and none.
+    for (first, second) in [([1], [1]), ([1], [2]), ([1], none), (none, none)] as (U8[]?, U8[]?)[] {
+        let file = try read([(other, first), (own, second)])
+        expect(file.certificate == own && file.chain == [other], "\(first:?) \(second:?)")
+    }
+
+    expect(try read([(own, [2]), (renewed, [1])]).certificate == renewed)
+    expect(try read([(own, [1]), (renewed, [1])]).certificate == own)
+    expect(try read([(own, none), (renewed, [2])]).certificate == own)
+    // None of the key's.
+    let without = try read([(other, [1])])
+    expect(without.certificate == none && without.chain == [other])
+}

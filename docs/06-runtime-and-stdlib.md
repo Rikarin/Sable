@@ -3304,8 +3304,8 @@ bound.
   hybrid, the moves between them with redundant frames, and packets lost,
   concealed by pitch or noise. `OggOpusFile(parsing:)` reads Ogg pages
   (RFC 3533, each CRC checked, and none missing by their numbers) and OpusHead (RFC 7845), and decodes at
-  48 kHz less the pre-skip, cut at the last granule position, at the output
-  gain; one or two channels, the first logical stream. RFC 6716's twelve
+  48 kHz less the pre-skip, cut at the last granule position, counted from
+  where the positions begin, at the output gain; one or two channels, the first logical stream. RFC 6716's twelve
   test vectors (tools/conformance/audio) decode with every packet's final
   range the encoder's, in stereo and in mono, and pass `opus_compare`
   against RFC 8251's outputs; SILK alone matches them exactly. Nothing is

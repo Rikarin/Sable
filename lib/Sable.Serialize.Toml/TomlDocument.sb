@@ -21,6 +21,10 @@ public struct TomlDocument {
     var sections: TomlNode[]
     let maximumDepth: Int
 
+    // Its line break: the first it had when it was read, whatever has been
+    // taken out since.
+    var newline: String = "\n"
+
     /// A document of nothing.
     public init() {
         self.bytes = []
@@ -36,6 +40,9 @@ public struct TomlDocument {
         self.root = parser.root
         self.sections = parser.sections
         self.maximumDepth = maximumDepth
+        if let at = bytes.firstIndex(of: 0x0A), at > 0 && bytes[at - 1] == 0x0D {
+            newline = "\r\n"
+        }
     }
 
     /// The document the text is, nested no deeper than that.
@@ -126,30 +133,171 @@ public struct TomlDocument {
 
     // ---- Changing ------------------------------------------------------------
 
-    // The text between the two replaced, and read again.
-    mutating fn splice(_ start: Int, _ end: Int, _ text: String, _ path: String[]) throws(SerializeError) {
-        var changed: U8[] = []
-        changed.append(contentsOf: bytes[0..<start])
-        changed.append(utf8: text)
-        changed.append(contentsOf: bytes[end..<bytes.count])
+    // The edits one after another, each on what those before it made; as
+    // many at once as do not depend on one another. Throws with nothing
+    // changed.
+    mutating fn run(_ edits: TomlEdit[]) throws(SerializeError) {
+        let before = self
         do {
-            self = try TomlDocument(changed, maximumDepth)
+            var left = edits.reversed().toArray()
+            var limit = Int.max
+            while !left.isEmpty {
+                let plan = try self.plan(&left, limit)
+                if let fault = make(plan) {
+                    if plan.edits.count == 1 {
+                        throw fault
+                    }
+
+                    // They are in each other's way, or one is wrong: fewer at
+                    // once, down to one alone.
+                    left.append(contentsOf: plan.edits.reversed())
+                    limit = plan.edits.count / 2
+                } else if limit < left.count {
+                    limit *= 2
+                } else {
+                    limit = Int.max
+                }
+            }
         } catch {
-            throw fault(path, "cannot be changed so: " + error.description())
+            self = before
+            throw error
         }
     }
 
-    // The document's line break: its first.
-    var newline: String {
-        get {
-            for i in 0..<bytes.count {
-                if bytes[i] == 0x0A {
-                    return i > 0 && bytes[i - 1] == 0x0D ? "\r\n" : "\n"
+    // The next of the edits left, the last of the array first, as many as
+    // can be found in the document as it is; one at least.
+    fn plan(_ left: inout TomlEdit[], _ limit: Int) throws(SerializeError) -> TomlPlan {
+        var plan = TomlPlan()
+        while plan.edits.count < limit, let next = left.last {
+            do {
+                match try step(next, &plan) {
+                    case .Waits => return plan
+                    case .Splices(let splices) => {
+                        left.removeLast()
+                        plan.add(next, splices)
+                    }
+                    case .Edits(let edits) => {
+                        left.removeLast()
+                        left.append(contentsOf: edits.reversed())
+                    }
                 }
+            } catch {
+                // One before it may be wrong too, and is the one to say.
+                if plan.edits.isEmpty {
+                    throw error
+                }
+
+                return plan
+            }
+        }
+
+        return plan
+    }
+
+    // The plan's text written and read, or why it cannot be, of its last
+    // edit, with nothing changed.
+    mutating fn make(_ plan: TomlPlan) -> SerializeError? {
+        guard let last = plan.edits.last else {
+            return none
+        }
+
+        guard let splices = plan.ordered() else {
+            return fault(last.path, "cannot be changed so")
+        }
+
+        if splices.isEmpty {
+            return none
+        }
+
+        var changed: U8[] = []
+        var from = 0
+        for splice in splices {
+            changed.append(contentsOf: bytes[from..<splice.start])
+            changed.append(utf8: splice.text)
+            from = splice.end
+        }
+
+        changed.append(contentsOf: bytes[from..<bytes.count])
+        do {
+            var made = try TomlDocument(changed, maximumDepth)
+            made.newline = newline
+            if let wrong = misplaced(plan, made) {
+                return wrong
             }
 
-            return "\n"
+            self = made
+            return none
+        } catch {
+            return fault(last.path, "cannot be changed so: " + error.description())
         }
+    }
+
+    // What the edits were to put where it is not in the document made.
+    fn misplaced(_ plan: TomlPlan, _ made: TomlDocument) -> SerializeError? {
+        var added: [String: Int] = [:]
+        for edit in plan.edits {
+            match edit {
+                case .Set(let path, _) => {
+                    if made.find(path) == none {
+                        return fault(path, "cannot be set there")
+                    }
+                }
+                case .Append(let path, _) => {
+                    added[tomlPath(path), default: find(path)?.parts.count ?? 0] += 1
+                }
+                case _ => { }
+            }
+        }
+
+        if added.isEmpty {
+            return none
+        }
+
+        for edit in plan.edits {
+            if case .Append(let path, _) = edit, made.find(path)?.parts.count != added[tomlPath(path)] {
+                return fault(path, "cannot be added to there")
+            }
+        }
+
+        return none
+    }
+
+    // What the edit is, in the document as it is.
+    fn step(_ edit: TomlEdit, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
+        return match edit {
+            case .Set(let path, let value)       => try setting(path, value, &plan)
+            case .Append(let path, let value)    => try appending(path, value, &plan)
+            case .Remove(let path)               => try removing(path, &plan)
+            case .Comment(let path, let comment) => try commenting(path, comment, &plan)
+            case .Keep(let path) => !plan.edits.isEmpty
+                ? .Waits
+                : .Edits(edits: find(path) == none ? [.Set(path: path, value: .Table(table: TomlTable()))] : [])
+        }
+    }
+
+    /// Makes the changes that the closure asks for, in their order, each as
+    /// the method of the document of that name; all of them, or none where it
+    /// throws.
+    ///
+    /// `set` and the others write the text anew and read it, all of it, each
+    /// time. These do so once for all the changes that do not depend on one
+    /// before: of a value under a table that one before made, or of an item
+    /// of an array that one before put something into or took something out
+    /// of. So many values of a new table are best set as the table.
+    ///
+    /// ```sable
+    /// var document = try! TomlDocument.parse("[package]\nname = 'a' # short\n")
+    /// try! document.edit { edits in
+    ///     edits.set(["package", "name"], .Text(value: "b"))
+    ///     edits.set(["package", "version"], .Text(value: "1.0"))
+    ///     edits.append(["package", "authors"], .Text(value: "ann"))
+    /// }
+    /// assert(document.text() == "[package]\nname = \"b\" # short\nversion = \"1.0\"\nauthors = [\"ann\"]\n")
+    /// ```
+    public mutating fn edit(_ body: (inout TomlEdits) throws(SerializeError) -> Void) throws(SerializeError) {
+        var edits = TomlEdits()
+        try body(&edits)
+        try run(edits.all)
     }
 
     /// Makes the value that, in place of the one there or, where there is
@@ -174,6 +322,10 @@ public struct TomlDocument {
     /// assert(document.text() == "# The server.\n[server]\nhost = 'a' # here\nport = 2\n")
     /// ```
     public mutating fn set(_ path: String[], _ value: TomlValue) throws(SerializeError) {
+        try run([.Set(path: path, value: value)])
+    }
+
+    fn setting(_ path: String[], _ value: TomlValue, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
         if path.isEmpty {
             throw fault(path, "the document itself cannot be set")
         }
@@ -182,62 +334,66 @@ public struct TomlDocument {
             throw fault(path, reason)
         }
 
-        let before = self
-        do {
-            if let node = find(path) {
-                if node.start >= 0 {
-                    try splice(node.start, node.end, tomlInline(value), path)
-                } else if let table = value.table, node.isTable {
-                    try merge(path, node, table)
-                } else if find(path[0..<(path.count - 1)].toArray())!.isTableArray {
-                    throw fault(path, "is a table under its own header: set its values, or take it out and add another")
-                } else {
-                    try remove(path)
-                    try insert(path, value)
-                }
-            } else {
-                try insert(path, value)
-            }
-
-            if find(path) == none {
-                throw fault(path, "cannot be set there")
-            }
-        } catch {
-            self = before
-            throw error
+        if !plan.isFree(path, TomlTouch.value) {
+            return .Waits
         }
+
+        guard let node = find(path) else {
+            return try insert(path, value, &plan)
+        }
+
+        if node.start >= 0 {
+            plan.touch(path, path.count, TomlTouch.value)
+            return .Splices(splices: [TomlSplice(start: node.start, end: node.end, text: tomlInline(value))])
+        }
+
+        if let table = value.table, node.isTable {
+            return .Edits(edits: merge(path, node, table))
+        }
+
+        if find(path[0..<(path.count - 1)].toArray())!.isTableArray {
+            throw fault(path, "is a table under its own header: set its values, or take it out and add another")
+        }
+
+        return .Edits(edits: [.Remove(path: path), .Set(path: path, value: value)])
     }
 
     // The table written into the lines there are of the one there. What is
     // new is written before what is gone is taken out, so that a table that
     // has none left has a place still.
-    mutating fn merge(_ path: String[], _ node: TomlNode, _ table: TomlTable) throws(SerializeError) {
+    fn merge(_ path: String[], _ node: TomlNode, _ table: TomlTable) -> TomlEdit[] {
+        var edits: TomlEdit[] = []
         var below = path
         below.append("")
         for entry in table.entries {
-            if let old = node.child(entry.key) {
-                if old.value == entry.value {
-                    continue
-                }
+            if let old = node.part(entry.key), old.value == entry.value {
+                continue
             }
 
             below[path.count] = entry.key
-            try self.set(below, entry.value)
+            edits.append(.Set(path: below, value: entry.value))
         }
 
         for key in node.keys {
             if table[key] == none {
                 below[path.count] = key
-                try remove(below)
+                edits.append(.Remove(path: below))
             }
         }
 
-        if find(path) == none {
-            try insert(path, .Table(table: TomlTable()))
+        // One of no header goes with the last of its values.
+        if node.headerStart < 0 {
+            edits.append(.Keep(path: path))
         }
+
+        return edits
     }
 
-    mutating fn insert(_ path: String[], _ value: TomlValue) throws(SerializeError) {
+    fn insert(_ path: String[], _ value: TomlValue, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
+        if plan.isHollow {
+            return .Waits
+        }
+
         let nodes = chain(path)
         let parent = nodes[nodes.count - 1]
         if !parent.isTable {
@@ -267,47 +423,50 @@ public struct TomlDocument {
             }
         }
 
+        plan.touch(path, nodes.count, TomlTouch.place)
         let rest = path[(nodes.count - 1)...].toArray()
         if section.state == .Inline {
             dotted.append(contentsOf: rest)
-            try insertInline(section, dotted, value, path)
-            return
+            return .Splices(splices: [insertItem(section, tomlPath(dotted) + " = " + tomlInline(value), " ")])
         }
 
         let table = value.table
         if parent.state == .Dotted || parent.state != .Implicit && rest.count == 1 && table == none {
             dotted.append(contentsOf: rest)
-            try insertStatement(section, dotted, value, path)
-            return
+            return .Splices(splices: [insertStatement(section, dotted, value, plan)])
         }
 
         let at = element?.bodyEnd ?? bytes.count
+        let stack = element == none ? at * 4 + 1 : -1
         if let table = table {
             names.append(contentsOf: rest)
             var body: U8[] = []
             body.append(utf8: "[" + tomlPath(names) + "]" + newline)
             writeTomlTable(&body, table, names, newline)
-            try insertSection(asciiText(body, 0), at, path)
-            return
+            return .Splices(splices: [insertSection(asciiText(body, 0), at, stack, plan)])
         }
 
         names.append(contentsOf: rest[0..<(rest.count - 1)])
         let entry = TomlText.key(rest[rest.count - 1]) + " = " + tomlInline(value)
-        try insertSection("[" + tomlPath(names) + "]" + newline + entry + newline, at, path)
+        return .Splices(splices: [insertSection("[" + tomlPath(names) + "]" + newline + entry + newline, at, stack, plan)])
     }
 
     // A new section, a blank line before it, and after it if more follows.
-    mutating fn insertSection(_ text: String, _ at: Int, _ path: String[]) throws(SerializeError) {
+    fn insertSection(_ text: String, _ at: Int, _ stack: Int, _ plan: TomlPlan) -> TomlSplice {
+        let isFollowed = at < bytes.count && bytes[at] != 0x0A && bytes[at] != 0x0D
         var all = text
-        if at > 0 && !(at == 3 && lineStart(at) == 3) {
+        if stack >= 0 && plan.stacks[stack] != none {
+            // After another: the blank line after that is the one before this.
+            all = (isFollowed ? "" : newline) + all
+        } else if at > 0 && !(at == 3 && lineStart(at) == 3) {
             all = (startsLine(at) ? "" : newline) + (endsBlank(at) ? "" : newline) + all
         }
 
-        if at < bytes.count && bytes[at] != 0x0A && bytes[at] != 0x0D {
+        if isFollowed {
             all += newline
         }
 
-        try splice(at, at, all, path)
+        return TomlSplice(start: at, end: at, text: all, stack: stack)
     }
 
     // Whether the line before the position is blank.
@@ -330,9 +489,10 @@ public struct TomlDocument {
     }
 
     // 'key = value' after the last line of the section, indented as that is.
-    mutating fn insertStatement(_ section: TomlNode, _ keys: String[], _ value: TomlValue, _ path: String[]) throws(SerializeError) {
+    fn insertStatement(_ section: TomlNode, _ keys: String[], _ value: TomlValue, _ plan: TomlPlan) -> TomlSplice {
         var at = section.bodyEnd
         var after = ""
+        let stack = at < 0 ? -1 : at * 4
         if at < 0 {
             // The document's own, the first: before the first header, and
             // its comments.
@@ -349,8 +509,8 @@ public struct TomlDocument {
             indent = asciiText(bytes[lineStart(line)..<line].toArray(), 0)
         }
 
-        let before = startsLine(at) ? "" : newline
-        try splice(at, at, before + indent + tomlPath(keys) + " = " + tomlInline(value) + newline + after, path)
+        let before = startsLine(at) || plan.stacks[stack] != none ? "" : newline
+        return TomlSplice(start: at, end: at, text: before + indent + tomlPath(keys) + " = " + tomlInline(value) + newline + after, stack: stack)
     }
 
     fn startsLine(_ at: Int) -> Bool {
@@ -389,32 +549,24 @@ public struct TomlDocument {
         return start
     }
 
-    mutating fn insertInline(_ node: TomlNode, _ keys: String[], _ value: TomlValue, _ path: String[]) throws(SerializeError) {
-        try insertItem(node, tomlPath(keys) + " = " + tomlInline(value), " ", path)
-    }
-
     // The item after the last of an array or an inline table, of which one
     // written over several lines stays so; 'space' is what is inside the
     // brackets of one of that item alone.
-    mutating fn insertItem(_ node: TomlNode, _ item: String, _ space: String, _ path: String[]) throws(SerializeError) {
+    fn insertItem(_ node: TomlNode, _ item: String, _ space: String) -> TomlSplice {
         let close = node.end - 1
         let line = lineStart(close)
         if node.itemCount == 0 {
             if line <= node.start {
-                try splice(node.start + 1, close, space + item + space, path)
-            } else {
-                // Its lines may have comments, which stay above the item.
-                let indent = indentation(line)
-                try splice(line, line, indent + "    " + item + newline, path)
+                return TomlSplice(start: node.start + 1, end: close, text: space + item + space)
             }
 
-            return
+            // Its lines may have comments, which stay above the item.
+            return TomlSplice(start: line, end: line, text: indentation(line) + "    " + item + newline)
         }
 
         let last = node.itemEnd(node.itemCount - 1)
         if line <= last {
-            try splice(last, last, ", " + item, path)
-            return
+            return TomlSplice(start: last, end: last, text: ", " + item, stack: last * 4 + 2)
         }
 
         // The bracket has a line of its own: the item has one before it, as
@@ -422,12 +574,14 @@ public struct TomlDocument {
         let comma = gap(node, node.itemCount - 1).0
         let added = indentation(lineStart(node.itemStart(node.itemCount - 1))) + item
         if comma < 0 {
-            try splice(last, line, "," + asciiText(bytes[last..<line].toArray(), 0) + added + newline, path)
-        } else if comma < line {
-            try splice(line, line, added + "," + newline, path)
-        } else {
-            try splice(comma + 1, comma + 1, " " + item, path)
+            return TomlSplice(start: last, end: line, text: "," + asciiText(bytes[last..<line].toArray(), 0) + added + newline)
         }
+
+        if comma < line {
+            return TomlSplice(start: line, end: line, text: added + "," + newline, stack: line * 4 + 2)
+        }
+
+        return TomlSplice(start: comma + 1, end: comma + 1, text: " " + item)
     }
 
     // The spaces the line that starts there begins with.
@@ -446,18 +600,24 @@ public struct TomlDocument {
     /// is none: an array of tables under [[headers]], when the value is a
     /// table. An array written over several lines stays so.
     public mutating fn append(_ path: String[], _ value: TomlValue) throws(SerializeError) {
+        try run([.Append(path: path, value: value)])
+    }
+
+    fn appending(_ path: String[], _ value: TomlValue, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
         if let reason = tomlFault(value)?.reason {
             throw fault(path, reason)
         }
 
+        if !plan.isFree(path, TomlTouch.items) {
+            return .Waits
+        }
+
         guard let node = find(path) else {
             if let table = value.table {
-                try appendTable(path, table)
-            } else {
-                try self.set(path, .Array(items: [value]))
+                return plan.isHollow ? .Waits : .Splices(splices: [appendTable(path, table, &plan)])
             }
 
-            return
+            return .Edits(edits: [.Set(path: path, value: .Array(items: [value]))])
         }
 
         if !node.isArray {
@@ -469,17 +629,14 @@ public struct TomlDocument {
                 throw fault(path, "is an array of tables, and the value is \(value.kindName)")
             }
 
-            try appendTable(path, table)
-        } else {
-            try insertItem(node, tomlInline(value), "", path)
+            return .Splices(splices: [appendTable(path, table, &plan)])
         }
+
+        plan.touch(path, path.count, TomlTouch.items)
+        return .Splices(splices: [insertItem(node, tomlInline(value), "")])
     }
 
-    mutating fn appendTable(_ path: String[], _ table: TomlTable) throws(SerializeError) {
-        if path.isEmpty {
-            throw fault(path, "the document itself is not an array")
-        }
-
+    fn appendTable(_ path: String[], _ table: TomlTable, _ plan: inout TomlPlan) -> TomlSplice {
         // The header has no indexes: a table in an array is in its last.
         let nodes = chain(path)
         var names: String[] = []
@@ -495,26 +652,25 @@ public struct TomlDocument {
             }
         }
 
+        var at = bytes.count
+        var stack = element == none ? at * 4 + 1 : -1
         if nodes.count == path.count + 1 {
             let elements = nodes[path.count]
-            element = elements.node(elements.parts.count - 1)
-        }
+            at = extent(elements.node(elements.parts.count - 1))
+            stack = at * 4 + 3
+            plan.touch(path, path.count, TomlTouch.items)
+        } else {
+            if let element = element {
+                at = extent(element)
+            }
 
-        var at = bytes.count
-        if let element = element {
-            at = extent(element)
+            plan.touch(path, nodes.count, TomlTouch.place)
         }
 
         var body: U8[] = []
         body.append(utf8: "[[" + tomlPath(names) + "]]" + newline)
         writeTomlTable(&body, table, names, newline)
-        let before = self
-        let count = find(path)?.parts?.count ?? 0
-        try insertSection(asciiText(body, 0), at, path)
-        if find(path)?.parts?.count != count + 1 {
-            self = before
-            throw fault(path, "cannot be added to there")
-        }
+        return insertSection(asciiText(body, 0), at, stack, plan)
     }
 
     // The end of the last line of the table and all the tables in it.
@@ -535,13 +691,23 @@ public struct TomlDocument {
     /// of it. False when nothing is there.
     @discardable
     public mutating fn remove(_ path: String[]) throws(SerializeError) -> Bool {
+        let isThere = find(path) != none
+        try run([.Remove(path: path)])
+        return isThere
+    }
+
+    fn removing(_ path: String[], _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
         if path.isEmpty {
             throw fault(path, "the document itself cannot be taken out")
         }
 
+        if !plan.isFree(path, TomlTouch.place) {
+            return .Waits
+        }
+
         let nodes = chain(path)
         if nodes.count != path.count + 1 {
-            return false
+            return .Splices(splices: [])
         }
 
         // The innermost array or inline table on the way holds items.
@@ -550,6 +716,18 @@ public struct TomlDocument {
             if nodes[i].start >= 0 {
                 holder = nodes[i]
             }
+        }
+
+        // An item's going moves the indexes of those after it.
+        let table = nodes[path.count - 1]
+        if holder != none || table.isArray {
+            if !plan.edits.isEmpty {
+                return .Waits
+            }
+
+            plan.isFull = true
+        } else if table.headerStart < 0 && table.origin != .Root {
+            plan.isHollow = true
         }
 
         var cuts: (Int, Int)[] = []
@@ -562,20 +740,21 @@ public struct TomlDocument {
         }
 
         cuts.sort(by: { $0.0 < $1.0 })
-        var kept: U8[] = []
+        var splices: TomlSplice[] = []
         var from = 0
         for (start, end) in cuts {
-            if start > from {
-                kept.append(contentsOf: bytes[from..<start])
-            }
+            if end > from {
+                let begins = start > from ? start : from
+                if end > begins {
+                    splices.append(TomlSplice(start: begins, end: end, text: ""))
+                }
 
-            from = end > from ? end : from
+                from = end
+            }
         }
 
-        kept.append(contentsOf: bytes[from..<bytes.count])
-        let end = bytes.count
-        try splice(0, end, asciiText(kept, 0), path)
-        return true
+        plan.touch(path, path.count, TomlTouch.place)
+        return .Splices(splices: splices)
     }
 
     // Where the items the value is written as start: its own, or each of
@@ -797,6 +976,14 @@ public struct TomlDocument {
     /// assert(document.comment(["a"])! == "one\n")
     /// ```
     public mutating fn setComment(_ path: String[], _ comment: String?) throws(SerializeError) {
+        try run([.Comment(path: path, comment: comment)])
+    }
+
+    fn commenting(_ path: String[], _ comment: String?, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
+        if !plan.isFree(path, TomlTouch.comment) {
+            return .Waits
+        }
+
         guard let (start, end) = comments(path) else {
             throw fault(path, "has no line of its own to put a comment above")
         }
@@ -815,6 +1002,7 @@ public struct TomlDocument {
             }
         }
 
-        try splice(start, end, text, path)
+        plan.touch(path, path.count, TomlTouch.comment)
+        return .Splices(splices: [TomlSplice(start: start, end: end, text: text)])
     }
 }

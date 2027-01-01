@@ -471,3 +471,174 @@ fn everySectionOfALongArrayIsTakenOut() {
     let many = "# one\n[[a]]\nx = 1\n".repeated(3000)
     assertEqual(removing("y = 1\n\n" + many + "\n# b\n[b]\n" + many.replacing("[[a]]", with: "[[c]]"), ["a"]), "y = 1\n\n# b\n[b]\n" + many.replacing("[[a]]", with: "[[c]]"))
 }
+
+// The edit, one of each kind there is.
+fn change(_ edits: inout TomlEdits, _ kind: Int, _ path: String[], _ value: TomlValue) {
+    match kind {
+        case 0 => edits.remove(path)
+        case 1 => edits.append(path, value)
+        case 2 => edits.setComment(path, "about \(path.count)")
+        case _ => edits.set(path, value)
+    }
+}
+
+// The path of each value in the value, which is at that one, its own first.
+fn paths(_ value: TomlValue, at path: String[] = []) -> String[][] {
+    var found = [path]
+    var below = path
+    below.append("")
+    for entry in value.table?.entries ?? [] {
+        below[path.count] = entry.key
+        found.append(contentsOf: paths(entry.value, at: below))
+    }
+
+    for (i, item) in (value.items ?? []).enumerated() {
+        below[path.count] = "\(i)"
+        found.append(contentsOf: paths(item, at: below))
+    }
+
+    return found
+}
+
+/// Edits made at once make what they do one after the other, or are refused
+/// for the same reason with nothing changed.
+@test
+fn editsAtOnceAreEditsInOrder() throws {
+    let texts = [
+        manifest,
+        "a.b = 1\na.c = [1, 2]\n[d]\ne = { f = 1, g.h = 2 }\n[[i]]\nj = 1\n[[i]]\n[i.k]\nl = 1\n[m.n]\no = 1",
+        "",
+        "x = 1",
+        "a.b = 1\na.c = 2\nb = 3\nc.d = 4\nd = { a = 1, b.c = 2, b.d = 3 }\n",
+        "a = [1, 2, { b = 3 }, 4, 5]\nc.a = 1\nb = [\n  1,\n  2, # two\n  3, 4,\n  5\n]\n[[c.b]]\na = 1\n[[c.b]]\na = 2\n[[c.b]]\na = 3\n",
+        "a = [\n  1, # one\n  2 # two\n]\nc = [\n  1,\n]\n# d\n[d]\n  e = 1\n[[i]]\n\n# k\n[k]\n",
+        "\u{FEFF}[a]\r\nb = {}\r\n\r\n[[i]]\r\n[c]",
+    ]
+    let edit = Gen({ choices in
+        (choices.below(7), choices.below(1000), choices.below(6), choices.below(4))
+    })
+
+    forAll(Gen.element(of: texts), edit.array(count: 1...24), cases: 1200) { text, steps in
+        // One by one; most that are refused are left out after.
+        var one = try TomlDocument.parse(text)
+        var kept: (Int, String[], TomlValue)[] = []
+        var fault = ""
+        let all = paths(.Table(table: one.table()))
+        for (i, (kind, which, twist, shape)) in steps.enumerated() {
+            // A place there is, or a new one in it or beside it.
+            var path = all[which % all.count]
+            if twist == 0 || path.isEmpty {
+                path.append("new\(which % 3)")
+            } else if twist == 1 {
+                path[path.count - 1] = "new"
+            }
+
+            let value = shape == 0 ? table("v = \(i)\nt.u = 1") : shape == 1 ? table("") : .Integer(value: i)
+            do {
+                try one.edit { edits in change(&edits, kind, path, value) }
+                kept.append((kind, path, value))
+            } catch {
+                if i == 7 {
+                    fault = error.description()
+                    kept.append((kind, path, value))
+                    break
+                }
+            }
+        }
+
+        var atOnce = try TomlDocument.parse(text)
+        do {
+            try atOnce.edit { edits in
+                for (kind, path, value) in kept {
+                    change(&edits, kind, path, value)
+                }
+            }
+
+            assertEqual(atOnce.text(), one.text())
+            assertEqual(fault, "")
+        } catch {
+            assertEqual(error.description(), fault)
+            assertEqual(atOnce.text(), text)
+        }
+    }
+}
+
+/// Many edits read the text a few times, not once each: twice as many
+/// allocate about twice as much.
+@test(arguments: [0, 1, 2, 3, 4, 5])
+fn manyEditsReadTheTextAFewTimes(_ kind: Int) throws {
+    fn cost(_ n: Int) throws -> Int {
+        var document = TomlDocument()
+        try document.edit { edits in
+            edits.set(["list"], .Array(items: [.Integer(value: 0)]))
+            for i in 0..<n {
+                edits.set(["t", "k\(i)"], .Integer(value: i))
+            }
+        }
+
+        let before = document
+        let count = allocations(during: {
+            try! document.edit { edits in
+                for i in 0..<n {
+                    match kind {
+                        case 0 => edits.set(["t", "k\(i)"], .Integer(value: -i))
+                        case 1 => edits.set(["t", "new\(i)"], .Integer(value: i))
+                        case 2 => edits.remove(["t", "k\(i)"])
+                        case 3 => edits.append(["list"], .Integer(value: i))
+                        case 4 => edits.append(["tables"], table("x = \(i)"))
+                        case _ => edits.setComment(["t", "k\(i)"], "number \(i)")
+                    }
+                }
+            }
+        })
+
+        expect(document.text() != before.text())
+        return count
+    }
+
+    let few = try cost(100)
+    let many = try cost(400)
+    expect(many < few * 5)
+}
+
+@test
+fn editsAreAllOrNone() throws {
+    var document = try TomlDocument.parse("a = 1 # one\n")
+    expectThrows(saying: "$.a: is an integer, not a table") {
+        try document.edit { edits in
+            edits.set(["a"], .Integer(value: 2))
+            edits.set(["c"], .Integer(value: 3))
+            edits.set(["a", "b"], .Integer(value: 4))
+        }
+    }
+
+    assertEqual(document.text(), "a = 1 # one\n")
+    try document.edit { _ in }
+    assertEqual(document.text(), "a = 1 # one\n")
+    expectThrows(SerializeError.self) {
+        try document.edit { (edits: inout TomlEdits) throws(SerializeError) in
+            edits.remove(["a"])
+            throw .InvalidValue(path: "$", reason: "no more")
+        }
+    }
+
+    assertEqual(document.text(), "a = 1 # one\n")
+}
+
+/// An edit that depends on one before is made on what that left.
+@test(arguments: [
+    // The dotted table goes with its last value, and an array's indexes move.
+    ("a.b = 1\nc = 1\n", ["a", "b"], ["a", "d"], "c = 1\n\n[a]\nd = 9\n"),
+    ("a = [1, 2, 3, 4]\n", ["a", "0"], ["a", "1"], "a = [2, 9, 4]\n"),
+    ("[[a]]\nb = 1\n[[a]]\nb = 2\n[[a]]\nb = 3\n", ["a", "0"], ["a", "1", "b"], "[[a]]\nb = 2\n[[a]]\nb = 9\n"),
+    ("[a]\r\n[b]", ["a"], ["c"], "c = 9\r\n\r\n[b]"),
+])
+fn anEditSeesThoseBefore(_ text: String, _ gone: String[], _ path: String[], _ after: String) throws {
+    var document = try TomlDocument.parse(text)
+    try document.edit { edits in
+        edits.remove(gone)
+        edits.set(path, .Integer(value: 9))
+    }
+
+    assertEqual(document.text(), after)
+}

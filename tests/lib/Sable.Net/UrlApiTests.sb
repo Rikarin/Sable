@@ -310,7 +310,7 @@ fn aUrlIsParsedFromPartOfAText() throws {
 
 @test
 fn hostsAreEqualToThemselves() {
-    let hosts: Host[] = [.Domain("a"), .Ipv4(1), .Ipv6([0, 0, 0, 0, 0, 0, 0, 1]), .Opaque("o"), .Empty]
+    let hosts: Host[] = [.Domain("a"), .Address(IpAddress(v4: 1)), .Address(.v6Loopback), .Opaque("o"), .Empty]
     var seen: Int[] = []
     for host in hosts {
         seen.append(host.hashValue)
@@ -322,12 +322,12 @@ fn hostsAreEqualToThemselves() {
 
 @test
 fn hostsAreWrittenAsInAUrl() {
-    assertEqual(Host.Ipv6([0, 0, 0, 0, 0, 0, 0, 1]).description(), "[::1]")
-    assertEqual(Host.Ipv6([1, 0, 0, 2, 0, 0, 0, 3]).description(), "[1:0:0:2::3]")
-    assertEqual(Host.Ipv6([1, 2, 3, 4, 5, 6, 7, 8]).description(), "[1:2:3:4:5:6:7:8]")
-    assertEqual(Host.Empty.description(), "")
+    assertEqual(Host.Address(.v6Loopback).toString(), "[::1]")
+    assertEqual(Host.Address(IpAddress(high: 0x1_0000_0000_0002, low: 3)).toString(), "[1:0:0:2::3]")
+    assertEqual(Host.Address(IpAddress(high: 0x1_0002_0003_0004, low: 0x5_0006_0007_0008)).toString(), "[1:2:3:4:5:6:7:8]")
+    assertEqual(Host.Empty.toString(), "")
     assertEqual(Host.parse("op aque", special: false), none)
-    assertEqual(Host.parse("op%20aque", special: false)!.description(), "op%20aque")
+    assertEqual(Host.parse("op%20aque", special: false)!.toString(), "op%20aque")
 }
 
 @test(arguments: [
@@ -485,4 +485,49 @@ fn aHostIsMadeEmptyOnlyWithNothingBesideIt() throws {
 
     url = try Url.parse("../y", relativeTo: Url.parse("foo:///x/z"))
     expect(url.host == .Empty && url.href == "foo:///y")
+}
+
+// #4951: a host is its text wherever it is written, and its debug text says
+// what kind it is.
+@test(arguments: [
+    (Host.Domain("example.com"), "example.com", "Host.Domain(\"example.com\")"), (.Opaque("a%20b"), "a%20b", "Host.Opaque(\"a%20b\")"), (.Empty, "", "Host.Empty"),
+    (.Address(IpAddress(255, 255, 255, 255)), "255.255.255.255", "Host.Address(255.255.255.255)"),
+    (.Address(IpAddress(high: 0, low: 0xFFFF_0102_0304)), "[::ffff:102:304]", "Host.Address(::ffff:1.2.3.4)"),
+    (.Address(IpAddress(high: 0xFE80 << 48, low: 1, scope: 4)), "[fe80::1]", "Host.Address(fe80::1%4)"),
+])
+fn aHostIsItsText(_ host: Host, _ text: String, _ debug: String) {
+    expect("\(host)" == text && host.toString() == text && "\(host:>20)" == text.paddedStart(toWidth: 20))
+    expect("\(host:?)" == debug)
+}
+
+// #4950: an IPv4 address is read where it is written, with a name's allocations
+// at most.
+@test(arguments: ["http://192.168.10.254/", "http://0x7f.1/", "http://0300.0250.1/", "http://3232235777./"])
+fn aUrlOfAnIpv4AddressAllocatesNoMoreThanOneOfAName(_ text: String) {
+    _ = Url.canParse("http://example.com/")
+    let ofName = allocations(during: {
+        _ = Url.canParse("http://example.com/")
+    })
+    let ofAddress = allocations(during: {
+        _ = Url.canParse(text)
+    })
+    expect(ofAddress <= ofName)
+    expect((try? Url.parse(text))?.host?.ipAddress?.isV4 == true)
+}
+
+@test(arguments: [
+    ("0x", "0.0.0.0"), ("0X1F.0XFF", "31.0.0.255"), ("1.2.3.4.", "1.2.3.4"), ("1.2.65535", "1.2.255.255"), ("1.16777215", "1.255.255.255"), ("4294967295", "255.255.255.255"),
+    ("00", "0.0.0.0"), ("0377.0377.0177777", "255.255.255.255"), ("%31.2.3.4", "1.2.3.4"), ("\u{FF11}.1", "1.0.0.1"), ("1.2.3.4x", "1.2.3.4x"), (".", "."), ("a.", "a."), ("..", ".."),
+    ("1.2.0x1g", "1.2.0x1g"), ("1.X", "1.x"),
+])
+fn aHostInPlainTextIsReadAsTheStandardHasIt(_ text: String, _ written: String) {
+    expect(Host.parse(text, special: true)?.toString() == written)
+}
+
+@test(arguments: [
+    "1.2.3.4.5", "1.2.3.256", "256.1", "1.2.65536", "1.16777216", "4294967296", "99999999999999999999999", "08", "a.08", "1..2", "1.2.3.4..1", ".1", "a.1", "1.2.3.0x1g.0", "%2E1",
+    "[::1%251]", "[::1%1]", "[fe80::1%eth0]", "[]", "[", "[::1", "[::1]x", "[1:2:3:4:5:6:7:8:9]", "[1:2:3:4:5:6:7:8::]", "[::1.2.3]", "[::01.2.3.4]",
+])
+fn aHostThatIsNoneIsRefused(_ text: String) {
+    expect(Host.parse(text, special: true) == none)
 }

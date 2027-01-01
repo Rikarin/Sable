@@ -8,45 +8,26 @@ import Sable.Text
 /// of one which is not special, as "foo:///x". An empty host is `Empty`
 /// whatever the URL.
 ///
+/// Its text is the host as a URL writes it: an IPv6 address in brackets, in
+/// hexadecimal to its end (an `IpAddress` writes a mapped one's last numbers
+/// as IPv4's), and without a scope, which a URL has no place for.
+///
 /// ```sable
-/// assert(Host.parse("EXAMPLE.com", special: true)!.description() == "example.com")
-/// assert(Host.parse("0x7f.1", special: true)!.description() == "127.0.0.1")
-/// assert(Host.parse("[::FFFF:1.2.3.4]", special: true)!.description() == "[::ffff:102:304]")
+/// assert("\(Host.parse("EXAMPLE.com", special: true)!)" == "example.com")
+/// assert("\(Host.parse("0x7f.1", special: true)!)" == "127.0.0.1")
+/// assert("\(Host.parse("[::FFFF:1.2.3.4]", special: true)!)" == "[::ffff:102:304]")
 /// assert(Host.parse("exa mple", special: true) == none)
 /// assert(Host.parse("", special: false) == .Empty && Host.parse("", special: true) == none)
 /// ```
-@derive(Equatable, Debug)
+@derive(Equatable, Hashable, Debug)
 public union Host {
     Domain(String)
-    Ipv4(Int)
 
-    /// The eight 16-bit pieces.
-    Ipv6(Int[])
+    /// An IPv4 or IPv6 address; `Host.address` makes one of an address with a
+    /// scope, which it drops.
+    Address(IpAddress)
     Opaque(String)
     Empty
-
-    /// The host as a URL writes it: an IPv6 address in brackets and
-    /// compressed, an IPv4 one dotted.
-    public fn description() -> String {
-        return match self {
-            case .Domain(let name)  => name
-            case .Ipv4(let address) => IpAddress(v4: address unchecked as U32).toString()
-            case .Ipv6(_)           => Host.bracketed(ipAddress!)
-            case .Opaque(let name)  => name
-            case .Empty             => ""
-        }
-    }
-
-    // A v4-mapped address is written as any other, unlike an IpAddress.
-    static fn bracketed(_ ip: IpAddress) -> String {
-        unsafe {
-            var writer = StringWriter.allocate(capacity: ip.textRoom + 2)
-            writer.append(byte: 0x5B)
-            appendIpv6(ip.high, ip.low, to: &writer)
-            writer.append(byte: 0x5D)
-            return writer.finish()
-        }
-    }
 
     // ---- Parsing ---------------------------------------------------------------
 
@@ -58,11 +39,11 @@ public union Host {
 
     /// The host the text's bytes from one offset up to another write.
     static fn parse(_ text: String, from start: Int, to end: Int, special: Bool) -> Host? {
+        let bytes = text.utf8
         if special && start < end {
-            // A name in plain ASCII, the usual host; its last label is no
-            // number, nor then is the name an address, unless it starts with a digit.
+            // A name in plain ASCII, the usual host, and an IPv4 address: read
+            // where they are written. Nothing else needs more than that.
             let notPlain = Host.notPlainDomain
-            let bytes = text.utf8
             var last = start
             var upper = false
             var i = start
@@ -77,48 +58,37 @@ public union Host {
                 upper = upper || byte &- 0x41 < 26
             }
 
-            if i == end && last < end && bytes[last] &- 0x30 >= 10 {
+            if i == end {
+                // No number starts with another character than a digit.
+                if (last == end || bytes[last] &- 0x30 < 10) && Host.endsInNumber(text, start, end) {
+                    return Host.parseIpv4(text, start, end).map { .Address($0) }
+                }
+
                 let name = textOf(text, start, end)
                 return .Domain(upper ? name.asciiLowercased() : name)
             }
         }
 
-        let input = textOf(text, start, end)
-        let codes = input.unicodeScalarValues()
-        if !codes.isEmpty && codes[0] == 0x5B {
-            if codes[codes.count - 1] != 0x5D {
+        if start < end && bytes[start] == 0x5B {
+            // No scope: a '%' in it is no part of an address.
+            guard end - start >= 2, bytes[end - 1] == 0x5D, let address = try? IpAddress.parseV6(text, start + 1, end - 1, scope: 0) else {
                 return none
             }
 
-            var inner: Int[] = []
-            var i = 1
-            while i < codes.count - 1 {
-                inner.append(codes[i])
-                i += 1
-            }
-
-            if let pieces = Host.parseIpv6(inner) {
-                return .Ipv6(pieces)
-            }
-
-            return none
+            return .Address(address)
         }
 
+        let input = textOf(text, start, end)
         if !special {
-            return codes.isEmpty ? .Empty : Host.parseOpaque(codes)
+            return input.isEmpty ? .Empty : Host.parseOpaque(input.unicodeScalarValues())
         }
 
-        let domain = PercentEncoding.decodeText(input)
-        guard let ascii = Host.domainToAscii(domain) else {
+        guard let ascii = Host.domainToAscii(PercentEncoding.decodeText(input)) else {
             return none
         }
 
-        if Host.endsInNumber(ascii) {
-            if let address = Host.parseIpv4(ascii) {
-                return .Ipv4(address)
-            }
-
-            return none
+        if Host.endsInNumber(ascii, 0, ascii.utf8Count) {
+            return Host.parseIpv4(ascii, 0, ascii.utf8Count).map { .Address($0) }
         }
 
         return .Domain(ascii)
@@ -184,60 +154,43 @@ public union Host {
         return result
     }
 
-    static fn endsInNumber(_ text: String) -> Bool {
-        var parts = text.split('.')
-        if parts[parts.count - 1].isEmpty {
-            if parts.count == 1 {
-                return false
-            }
-
-            parts.removeLast()
+    // Whether the domain, which is ASCII, is to be read as an IPv4 address: its
+    // last label, one '.' after it aside, is a number, if of digits it cannot
+    // have ("08").
+    static fn endsInNumber(_ text: String, _ start: Int, _ end: Int) -> Bool {
+        let bytes = text.utf8
+        let stop = end > start && bytes[end - 1] == 0x2E ? end - 1 : end
+        var first = stop
+        var isDigits = true
+        while first > start && bytes[first - 1] != 0x2E {
+            first -= 1
+            isDigits = isDigits && bytes[first] &- 0x30 < 10
         }
 
-        let last = parts[parts.count - 1]
-        if !last.isEmpty {
-            var digits = true
-            for c in last {
-                if c < '0' || c > '9' {
-                    digits = false
-                }
-            }
-
-            if digits {
-                return true
-            }
-        }
-
-        return Host.parseIpv4Number(last) >= 0
+        return first < stop && (isDigits || Host.parseIpv4Number(text, first, stop) >= 0)
     }
 
     // An IPv4 part, decimal, octal (a leading 0) or hexadecimal (0x): -1
     // when it is not one, a value past 2^32 kept as 2^32 + 1.
-    static fn parseIpv4Number(_ text: String) -> Int {
-        if text.isEmpty {
+    static fn parseIpv4Number(_ text: String, _ start: Int, _ end: Int) -> Int {
+        if start == end {
             return -1
         }
 
-        let codes = text.unicodeScalarValues()
+        let bytes = text.utf8
         var radix = 10
-        var start = 0
-        if codes.count >= 2 && codes[0] == 0x30 && (codes[1] == 0x78 || codes[1] == 0x58) {
-            radix = 16
-            start = 2
-        } else if codes.count >= 2 && codes[0] == 0x30 {
-            radix = 8
-            start = 1
-        }
-
-        if start == codes.count {
-            return 0
+        var i = start
+        if end - start >= 2 && bytes[start] == 0x30 {
+            let isHex = (bytes[start + 1] | 0x20) == 0x78
+            radix = isHex ? 16 : 8
+            i += isHex ? 2 : 1
         }
 
         var value = 0
-        var i = start
-        while i < codes.count {
-            let digit = hexValueOf(codes[i])
-            if digit < 0 || digit >= radix {
+        while i < end {
+            // 255 where it is no digit at all.
+            let digit = Int(hexDigitValue(bytes[i]))
+            if digit >= radix {
                 return -1
             }
 
@@ -252,217 +205,93 @@ public union Host {
         return value
     }
 
-    static fn parseIpv4(_ text: String) -> Int? {
-        var parts = text.split('.')
-        if parts[parts.count - 1].isEmpty && parts.count > 1 {
-            parts.removeLast()
-        }
+    // The address of one to four numbers, one '.' after them passed over: the
+    // last is all the bytes that those before it leave.
+    static fn parseIpv4(_ text: String, _ start: Int, _ end: Int) -> IpAddress? {
+        let bytes = text.utf8
+        let stop = end > start && bytes[end - 1] == 0x2E ? end - 1 : end
+        var address = 0
+        var from = start
+        for left in 0..<4 {
+            var to = from
+            while to < stop && bytes[to] != 0x2E {
+                to += 1
+            }
 
-        if parts.count > 4 {
-            return none
-        }
-
-        var numbers: Int[] = []
-        for part in parts {
-            let n = Host.parseIpv4Number(part)
-            if n < 0 {
+            let number = Host.parseIpv4Number(text, from, to)
+            if number < 0 {
                 return none
             }
 
-            numbers.append(n)
-        }
+            if to == stop {
+                let bits = 32 - 8 * left
+                return number >> bits == 0 ? IpAddress(v4: (address << bits | number) unchecked as U32) : none
+            }
 
-        var i = 0
-        while i < numbers.count - 1 {
-            if numbers[i] > 255 {
+            if number > 255 {
                 return none
             }
 
-            i += 1
+            address = address << 8 | number
+            from = to + 1
         }
 
-        let last = numbers[numbers.count - 1]
-        var limit = 1
-        var k = 0
-        while k < 5 - numbers.count {
-            limit = limit * 256
-            k += 1
-        }
-
-        if last >= limit {
-            return none
-        }
-
-        var address = last
-        i = 0
-        while i < numbers.count - 1 {
-            var weight = 1
-            var w = 0
-            while w < 3 - i {
-                weight = weight * 256
-                w += 1
-            }
-
-            address += numbers[i] * weight
-            i += 1
-        }
-
-        return address
-    }
-
-    static fn parseIpv6(_ input: Int[:]) -> Int[]? {
-        var address = [0, 0, 0, 0, 0, 0, 0, 0]
-        var pieceIndex = 0
-        var compress = -1
-        var p = 0
-        if codeAt(input, p) == 0x3A {
-            if codeAt(input, p + 1) != 0x3A {
-                return none
-            }
-
-            p += 2
-            pieceIndex += 1
-            compress = pieceIndex
-        }
-
-        while codeAt(input, p) != -1 {
-            if pieceIndex == 8 {
-                return none
-            }
-
-            if codeAt(input, p) == 0x3A {
-                if compress != -1 {
-                    return none
-                }
-
-                p += 1
-                pieceIndex += 1
-                compress = pieceIndex
-                continue
-            }
-
-            var value = 0
-            var length = 0
-            while length < 4 && hexValueOf(codeAt(input, p)) >= 0 {
-                value = value * 16 + hexValueOf(codeAt(input, p))
-                p += 1
-                length += 1
-            }
-
-            if codeAt(input, p) == 0x2E {
-                if length == 0 {
-                    return none
-                }
-
-                p -= length
-                if pieceIndex > 6 {
-                    return none
-                }
-
-                var numbersSeen = 0
-                while codeAt(input, p) != -1 {
-                    var ipv4Piece = -1
-                    if numbersSeen > 0 {
-                        if codeAt(input, p) == 0x2E && numbersSeen < 4 {
-                            p += 1
-                        } else {
-                            return none
-                        }
-                    }
-
-                    if codeAt(input, p) < 0x30 || codeAt(input, p) > 0x39 {
-                        return none
-                    }
-
-                    while codeAt(input, p) >= 0x30 && codeAt(input, p) <= 0x39 {
-                        let number = codeAt(input, p) - 0x30
-                        if ipv4Piece == -1 {
-                            ipv4Piece = number
-                        } else if ipv4Piece == 0 {
-                            return none
-                        } else {
-                            ipv4Piece = ipv4Piece * 10 + number
-                        }
-
-                        if ipv4Piece > 255 {
-                            return none
-                        }
-
-                        p += 1
-                    }
-
-                    address[pieceIndex] = address[pieceIndex] * 256 + ipv4Piece
-                    numbersSeen += 1
-                    if numbersSeen == 2 || numbersSeen == 4 {
-                        pieceIndex += 1
-                    }
-                }
-
-                if numbersSeen != 4 {
-                    return none
-                }
-
-                break
-            } else if codeAt(input, p) == 0x3A {
-                p += 1
-                if codeAt(input, p) == -1 {
-                    return none
-                }
-            } else if codeAt(input, p) != -1 {
-                return none
-            }
-
-            address[pieceIndex] = value
-            pieceIndex += 1
-        }
-
-        if compress != -1 {
-            var swaps = pieceIndex - compress
-            pieceIndex = 7
-            while pieceIndex != 0 && swaps > 0 {
-                let other = compress + swaps - 1
-                let held = address[pieceIndex]
-                address[pieceIndex] = address[other]
-                address[other] = held
-                pieceIndex -= 1
-                swaps -= 1
-            }
-        } else if pieceIndex != 8 {
-            return none
-        }
-
-        return address
+        return none
     }
 }
 
-// The code point at the position, or -1 past the end: the parsers' c.
-fn codeAt(_ input: Int[:], _ i: Int) -> Int {
-    return i >= 0 && i < input.count ? input[i] : -1
-}
+extension Host: Formattable {
+    /// The host as a URL writes it; for `:?` its debug text.
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded(spec.kind == .Debug ? debugDescription() : toString())
+    }
 
-extension Host: Hashable {
-    /// Its kind and what it holds, as '==' compares them.
-    public fn hash(into hasher: inout Hasher) {
+    /// The host as a URL writes it.
+    public fn toString() -> String {
         match self {
-            case .Domain(let name) => {
-                hasher.combine(0)
-                hasher.combine(name)
-            }
-            case .Ipv4(let address) => {
-                hasher.combine(1)
-                hasher.combine(address)
-            }
-            case .Ipv6(let pieces) => {
-                hasher.combine(2)
-                for piece in pieces {
-                    hasher.combine(piece)
+            case .Domain(let name) => return name
+            case .Opaque(let name) => return name
+            case .Empty            => return ""
+            case .Address(let ip)  => {
+                if ip.isV4 {
+                    return ip.toString()
+                }
+
+                unsafe {
+                    var writer = StringWriter.allocate(capacity: textRoom)
+                    append(to: &writer)
+                    return writer.finish()
                 }
             }
-            case .Opaque(let name) => {
-                hasher.combine(3)
-                hasher.combine(name)
+        }
+    }
+
+    // Room enough for its text, and that of a name exactly.
+    var textRoom: Int => match self {
+        case .Domain(let name) => name.utf8Count
+        case .Opaque(let name) => name.utf8Count
+        case .Address(let ip)  => ip.isV4 ? ip.textRoom : ip.textRoom + 2
+        case .Empty            => 0
+    }
+
+    // As 'toString' has it, at the writer's end.
+    fn append(to writer: inout StringWriter) {
+        match self {
+            case .Domain(let name) => writer.append(utf8: name, from: 0, to: name.utf8Count)
+            case .Opaque(let name) => writer.append(utf8: name, from: 0, to: name.utf8Count)
+            case .Empty            => { }
+            case .Address(let ip)  => {
+                if ip.isV4 {
+                    appendIpv4(ip.low, to: &writer)
+                    return
+                }
+
+                // A mapped address is written as any other, unlike an
+                // IpAddress.
+                writer.append(byte: 0x5B)
+                appendIpv6(ip.high, ip.low, to: &writer)
+                writer.append(byte: 0x5D)
             }
-            case .Empty => hasher.combine(4)
         }
     }
 }

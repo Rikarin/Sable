@@ -1154,10 +1154,12 @@ SableArray *sable_env_all(void) {
 // A text about the system (0 the host's name, 1 the user's, 2 the home
 // directory, 3 the temporary one, 4 the OS version, 5 the user's locale, 6
 // its time zone as a POSIX TZ rule, 7 its time zone's Windows id, 8 the
-// user's region, 9 to 16 a folder of the user's, known_folder's 0 to 7):
+// user's region, 9 to 16 a folder of the user's, known_folder's 0 to 7, and
+// from 1 << 32 what the error whose code are the lower 32 bits is, error_text):
 // empty where it gives none.
 SableString *sable_system_text(int64_t which) {
-    char *text = which == 0 ? host_name()
+    char *text = which >= INT64_C(1) << 32 ? error_text((int32_t)(uint32_t)which)
+        : which == 0        ? host_name()
         : which == 1        ? user_name()
         : which == 2        ? home_directory()
         : which == 3        ? temporary_directory()

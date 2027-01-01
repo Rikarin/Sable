@@ -736,6 +736,24 @@ static char *known_folder(int64_t which) {
     return NULL;
 }
 
+static char *error_text(int64_t code) {
+    if (code <= 0) {
+        return NULL;
+    }
+
+    // GNU's strerror_r gives the text, POSIX's a number, the text in the
+    // buffer.
+    char buffer[256] = "";
+    __typeof__(strerror_r((int)code, buffer, sizeof buffer)) given = strerror_r((int)code, buffer, sizeof buffer);
+    const char *text = _Generic(given, char *: (const char *)(intptr_t)given, default: buffer);
+    // Of a code it does not know: glibc's, macOS' and bionic's words, and musl's.
+    if (text == NULL || *text == '\0' || strncmp(text, "Unknown error", 13) == 0 || strcmp(text, "No error information") == 0) {
+        return NULL;
+    }
+
+    return copy_text(text);
+}
+
 static int64_t page_size(void) {
 #if defined(__wasi__)
     return 65536;

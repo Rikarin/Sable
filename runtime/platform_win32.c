@@ -1311,24 +1311,17 @@ static void platform_at_thread_exit(void *value) {
 
 // What the system says of an error. Some of its messages have a place for a
 // file's name, '%1', which the caller says itself: 'the file' is put there.
-// The one a file that is no library gives, '%1 is not a valid Win32
-// application.', is said better here.
-static char *windows_error(DWORD code) {
-    if (code == ERROR_BAD_EXE_FORMAT) {
-        return copy_text("it is not a library for this processor");
-    }
-
+static char *error_text(int64_t code) {
     wchar_t *text = NULL;
-    DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-        NULL, code, 0, (wchar_t *)&text, 0, NULL);
-    while (length > 0 && (text[length - 1] == L'\n' || text[length - 1] == L'\r' || text[length - 1] == L' ')) {
+    DWORD length = code == 0 ? 0 : FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, (DWORD)code, 0, (wchar_t *)&text, 0, NULL);
+    while (length > 0 && (text[length - 1] == L'\n' || text[length - 1] == L'\r' || text[length - 1] == L' ' || text[length - 1] == L'.')) {
         text[--length] = L'\0';
     }
 
     if (length == 0) {
-        char number[48];
-        snprintf(number, sizeof number, "the system's error %lu", (unsigned long)code);
-        return copy_text(number);
+        LocalFree(text);
+        return NULL;
     }
 
     // 'the file' for each place, four times as long as it.
@@ -1345,7 +1338,8 @@ static char *windows_error(DWORD code) {
             written += sizeof file / sizeof *file - 1;
             i++;
         } else {
-            named[written++] = text[i];
+            // A message of more than one line is said in one.
+            named[written++] = text[i] == L'\r' || text[i] == L'\n' ? L' ' : text[i];
         }
     }
 
@@ -1354,6 +1348,23 @@ static char *windows_error(DWORD code) {
     free(named);
     LocalFree(text);
     return message;
+}
+
+// The error's text, or its number. The one a file that is no library gives,
+// '%1 is not a valid Win32 application', is said better here.
+static char *windows_error(DWORD code) {
+    if (code == ERROR_BAD_EXE_FORMAT) {
+        return copy_text("it is not a library for this processor");
+    }
+
+    char *text = error_text((int64_t)code);
+    if (text != NULL) {
+        return text;
+    }
+
+    char number[48];
+    snprintf(number, sizeof number, "the system's error %lu", (unsigned long)code);
+    return copy_text(number);
 }
 
 // The program, as a library: its symbols are looked for in every module loaded.

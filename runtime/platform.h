@@ -785,6 +785,9 @@ static char *user_region(void);
 // music, 5 videos, 6 the roaming application data, 7 the local. NULL
 // elsewhere, for any other number, or where Windows does not say.
 static char *known_folder(int64_t which);
+// What the system says of one of its error codes, errno's or GetLastError's,
+// with no full stop after it; NULL where it has no text. The caller frees it.
+static char *error_text(int64_t code);
 static int64_t page_size(void);
 // The machine's physical memory in bytes; 0 when it is not known.
 static int64_t physical_memory(void);

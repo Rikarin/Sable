@@ -1,0 +1,83 @@
+module Mp3DecodeBench
+
+import Sable.Audio
+import Sable.Testing
+
+// A hundred frames of MPEG-1 Layer III, 2.6 s of 44.1 kHz joint stereo at
+// 128 kbit/s, decoded a frame at a time by Sable.Audio's Mp3Decoder into an
+// array that is used again. Every granule has so many bits of Huffman codes,
+// made at random: any bits are codes of tables 13, 10 and 7 and of the
+// quadruples' table A, and 762 bits fill the frame. Of 0 bits the frames are
+// silence. What it comes to is the sum of the samples' magnitudes, in tenths.
+
+struct Bits {
+    var bytes: U8[]
+    var count: Int
+
+    mutating fn write(_ value: Int, _ width: Int) {
+        var i = width - 1
+        while i >= 0 {
+            if ((value >> i) & 1) == 1 {
+                bytes[count / 8] |= U8(0x80 >> (count % 8))
+            }
+
+            count += 1
+            i -= 1
+        }
+    }
+}
+
+fn frame(_ seed: inout U64, _ granuleBits: Int) -> U8[] {
+    var bits = Bits(bytes: U8[](repeating: 0, count: 417), count: 0)
+    bits.write(0xFFFB_9060, 32)
+    // No main data before the frame's, and scale factors of their own.
+    bits.write(0, 20)
+    for _ in 0..<4 {
+        bits.write(granuleBits, 12)
+        bits.write(granuleBits == 0 ? 0 : 90, 9)
+        bits.write(168, 8)
+        // No scale factors, no window switched.
+        bits.write(0, 5)
+        for table in [13, 10, 7] {
+            bits.write(table, 5)
+        }
+
+        bits.write(5, 4)
+        bits.write(5, 3)
+        bits.write(0, 3)
+    }
+
+    for _ in 0..<granuleBits * 4 {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        bits.write(Int(seed >> 63), 1)
+    }
+
+    return bits.bytes
+}
+
+fn run(_ decoder: inout Mp3Decoder, _ frames: U8[][], _ samples: inout F32[]) -> String {
+    decoder.reset()
+    var total = 0.0
+    for frame in frames {
+        samples.removeAll(keepingCapacity: true)
+        _ = try! decoder.decode(frame, into: &samples)
+        for s in samples {
+            total += F64(s.abs())
+        }
+    }
+
+    return "\(Int((total * 10).rounded()))"
+}
+
+@bench(arguments: [762, 0])
+fn measure(_ b: Bencher, _ granuleBits: Int) {
+    var seed: U64 = 1
+    var frames: U8[][] = []
+    for _ in 0..<100 {
+        frames.append(frame(&seed, granuleBits))
+    }
+
+    var decoder = Mp3Decoder()
+    var samples: F32[] = []
+    b.check(b.iterate { run(&decoder, frames, &samples) })
+}

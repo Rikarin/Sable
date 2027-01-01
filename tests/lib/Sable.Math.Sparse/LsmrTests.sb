@@ -200,3 +200,66 @@ fn aDampedFitReportsItsOwnResidualAndRecordsTheDampedSystems() {
         expect((report.residualHistory.last! - damped).abs() < 1e-12, "\(report.residualHistory), \(damped)")
     }
 }
+
+// #5843: what the three least-squares solvers leave of a system.
+fn leastSquares(_ a: SparseMatrix<F64>, _ right: F64[], _ x: inout F64[], _ relative: F64) -> SolveReport[] {
+    let tolerance = SolveTolerance(relative: relative)
+    var reports: SolveReport[] = []
+    let start = x
+    reports.append(Lsqr(a).solve(right, &x, iterations: 5000, tolerance: tolerance))
+    x = start
+    reports.append(Lsmr(a).solve(right, &x, iterations: 5000, tolerance: tolerance))
+    x = start
+    reports.append(LeastSquaresSolver(a).solve(right, &x, iterations: 5000, tolerance: tolerance))
+    return reports
+}
+
+@test
+fn aSecondLeastSquaresSolveFromTheAnswerHasNothingToDo() {
+    var random = SeededRandomNumberGenerator(seed: 5843)
+    let a = SparseMatrix(rows: 120, columns: 30, dense: randomVector(&random, 3600, -1, 1))
+    let right = randomVector(&random, 120, -1, 1)
+    var x = F64[](repeating: 0, count: 30)
+    let cold = leastSquares(a, right, &x, 1e-8)
+    let warm = leastSquares(a, right, &x, 1e-8)
+    for (first, second) in zip(cold, warm) {
+        expect(first.converged && first.iterations > 5 && first.residual > 1)
+        expect(second.converged && !second.stoppedEarly && second.iterations <= 1, "\(second)")
+    }
+
+    // And where the residual meets it, of a system that has an answer.
+    let square = SparseMatrix<F64>(diagonal: [1, 2, 3])
+    var exact = [1.0, 1, 1 + 1e-9]
+    for report in leastSquares(square, [1, 2, 3], &exact, 1e-8) {
+        expect(report.converged && report.iterations == 0)
+    }
+}
+
+@test
+fn aStartFarFromTheAnswerLoosensNoTolerance() {
+    let n = 50
+    var builder = SparseMatrixBuilder<F64>(rowCount: n, columnCount: n)
+    for i in 0..<n {
+        builder.add(i, i, 2)
+        if i > 0 {
+            builder.add(i, i - 1, -1)
+            builder.add(i - 1, i, -1)
+        }
+    }
+
+    let a = builder.build()
+    let right = F64[](repeating: 1, count: n)
+    for start in [1e3, 1e6] {
+        var x = F64[](repeating: start, count: n)
+        for report in leastSquares(a, right, &x, 1e-6) {
+            // ‖r‖ is at most ‖A⁻¹‖ ‖Aᵀr‖, and ‖A⁻¹‖ is about 264.
+            expect(report.converged && report.residual < 1e-2, "from \(start): \(report)")
+        }
+    }
+
+    // So far off that no digit of it is left to meet the tolerance with.
+    var x = F64[](repeating: 1e12, count: n)
+    for report in leastSquares(a, right, &x, 1e-10) {
+        expect(!report.converged || report.residual < 1e-5, "\(report)")
+    }
+}

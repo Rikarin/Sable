@@ -28,8 +28,9 @@ public struct DiagnosticFormatterOptions: Sendable {
 }
 
 /// Writes diagnostics for a person: `path(line,col): severity CODE:
-/// message`, and under it the line of source with the span underlined. One
-/// in a generated text's mapping is placed where it came from, and its line
+/// message`, and under it the line of source with the span underlined: the
+/// carets are under the columns a terminal gives its characters
+/// (`Char.columnWidth`), while `col` counts UTF-16 units. One in a generated text's mapping is placed where it came from, and its line
 /// of generated source is said to be so, with its own place.
 ///
 /// ```sable
@@ -89,20 +90,9 @@ public enum DiagnosticFormatter {
 
         let lineSpan = diagnostic.location.lineSpan
         let line = lineSpan.start.line
-        // Columns are UTF-16 units; the line is walked in the same units to
-        // put the carets under them.
         let source = text.lineText(line)
-        var unitCount = 0
-        for c in source {
-            unitCount += c.utf16Length
-        }
-
         let number = "\(line + 1)"
         let gutter = " ".repeated(number.utf8Count)
-        // A span may run past its first line; what is on it is underlined.
-        let start = lineSpan.start.character.min(other: unitCount)
-        let end = lineSpan.end.line == line ? lineSpan.end.character.min(other: unitCount) : unitCount
-        let width = (end - start).max(other: 1)
         builder.append("\n")
         // A mapped one's place is where it came from; the source is what
         // was generated, said so with its own place.
@@ -116,20 +106,45 @@ public enum DiagnosticFormatter {
         builder.append(source)
         builder.append("\n")
         builder.append(DiagnosticFormatter.colored("  \(gutter) | ", DiagnosticFormatter.dim, options))
-        // A tab before the span stays a tab, so that a line indented with
-        // tabs lines up.
+        // A span may run past its first line; what is on it is underlined.
+        let start = text.lineStart(line)
+        let span = diagnostic.location.span
+        let (before, carets) = DiagnosticFormatter.marks(source, span.start - start, span.end - start)
+        builder.append(before)
+        builder.append(DiagnosticFormatter.colored(carets, DiagnosticFormatter.color(diagnostic.severity), options))
+        builder.append("\n")
+    }
+
+    // What goes under a line of source: the blanks before the bytes from
+    // 'start' to 'end', and the carets under them, as a terminal shows both.
+    // Each character takes the columns it takes there, one of several scalars
+    // whole if any of it is meant, and a tab is a tab in both. One caret at
+    // least.
+    static fn marks(_ line: String, _ start: Int, _ end: Int) -> (before: String, carets: String) {
+        var before = ""
+        var carets = ""
+        var marked = false
         var at = 0
-        for c in source {
-            if at >= start {
+        for cluster in line.graphemes {
+            let next = at + cluster.utf8Count
+            let isMeant = next > start && at < end
+            if at >= start && !isMeant {
                 break
             }
 
-            builder.append(c == '\t' ? "\t" : " ")
-            at += c.utf16Length
+            let isTab = cluster == "\t"
+            let width = isTab ? 1 : cluster.columnWidth()
+            if isMeant {
+                carets += isTab ? "\t" : "^".repeated(width)
+                marked = marked || (!isTab && width > 0)
+            } else {
+                before += isTab ? "\t" : " ".repeated(width)
+            }
+
+            at = next
         }
 
-        builder.append(DiagnosticFormatter.colored("^".repeated(width), DiagnosticFormatter.color(diagnostic.severity), options))
-        builder.append("\n")
+        return (before: before, carets: marked ? carets : carets + "^")
     }
 
     static fn color(_ severity: Severity) -> String {

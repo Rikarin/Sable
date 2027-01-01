@@ -998,12 +998,13 @@ extension FunctionLowering {
         // Every piece first, then one string of them all: an
         // interpolation of five pieces is one allocation, not four.
         var pieces: SilValue[] = []
-        return interpolationPieces(interpolated, &pieces) ? joined(pieces) : none
+        return interpolationPieces(interpolated, &pieces, ranges: true) ? joined(pieces) : none
     }
 
     /// The pieces of an interpolation, in order, each held; false when one
-    /// could not be lowered.
-    fn interpolationPieces(_ interpolated: BoundInterpolatedString, _ pieces: inout SilValue[]) -> Bool {
+    /// could not be lowered. With `ranges`, a Substring is a piece as it is,
+    /// for 'joined' to take its bytes from where they are.
+    fn interpolationPieces(_ interpolated: BoundInterpolatedString, _ pieces: inout SilValue[], ranges: Bool = false) -> Bool {
         guard let syntax = InterpolatedStringExpressionSyntax.cast(interpolated.syntax) else {
             _ = missing(interpolated, "this interpolated string")
             return false
@@ -1024,7 +1025,9 @@ extension FunctionLowering {
                     return false
                 }
 
-                guard let written = self.hole(interpolated.parts[hole], interpolated.formats[hole]) else {
+                let part = interpolated.parts[hole]
+                let isRange = ranges && interpolated.formats[hole] == none && isSubstring(part.type)
+                guard let written = isRange ? expression(part) : self.hole(part, interpolated.formats[hole]) else {
                     return false
                 }
 
@@ -1086,7 +1089,12 @@ extension FunctionLowering {
     /// Whether the sum is a String and a Substring, by Sable.Core's '+'.
     fn addsPiece(_ sum: BoundBinaryOperator) -> Bool {
         return sum.operatorKind == .UserDefined && sub(sum.left.type).equals(core.string)
-            && FunctionLowering.isNamed(sub(sum.right.type), "Substring", inModule: CoreLibrary.moduleName)
+            && isSubstring(sum.right.type)
+    }
+
+    /// Whether the type is Sable.Core's Substring.
+    fn isSubstring(_ type: TypeSymbol) -> Bool {
+        return FunctionLowering.isNamed(sub(type), "Substring", inModule: CoreLibrary.moduleName)
     }
 
     /// 'text += added': the pieces first — as an inout argument's access
@@ -1124,18 +1132,19 @@ extension FunctionLowering {
         return UnitValue.instance
     }
 
-    /// Held strings, joined: the one itself, or one string of them all,
-    /// each piece ended after — in the order they were held.
+    /// Held strings, and Substrings, joined: the one string itself, or one
+    /// string of them all, each piece ended after — in the order they were held.
     fn joined(_ pieces: SilValue[]) -> SilValue {
         if pieces.isEmpty {
             return emit(StringLiteralInst(""))
         }
 
-        if pieces.count == 1 {
+        let isWhole = pieces.allSatisfy { $0.type == .string }
+        if pieces.count == 1 && isWhole {
             return unhold(pieces[0])
         }
 
-        let joinedValue = emit(BuiltinInst("string_concat_many", .string, pieces))
+        let joinedValue = emit(isWhole ? BuiltinInst("string_concat_many", .string, pieces) : BuiltinInst("string_concat_ranges", .string, rangesOf(pieces)))
         var i = pieces.count - 1
         while i >= 0 {
             end(pieces[i])
@@ -1143,6 +1152,25 @@ extension FunctionLowering {
         }
 
         return joinedValue
+    }
+
+    /// What 'string_concat_ranges' takes for the pieces: for each a string and
+    /// where its part starts and ends, a Substring's three fields.
+    fn rangesOf(_ pieces: SilValue[]) -> SilValue[] {
+        var operands: SilValue[] = []
+        for piece in pieces {
+            if piece.type == .string {
+                operands.append(piece)
+                operands.append(emit(IntegerLiteralInst(.int, 0)))
+                operands.append(emit(IntegerLiteralInst(.int, -1)))
+            } else {
+                for field in 0..<3 {
+                    operands.append(emit(StructExtractInst(piece, field)))
+                }
+            }
+        }
+
+        return operands
     }
 
     /// What a hole writes: a string itself; a number, a Bool or a Char as

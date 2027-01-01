@@ -571,6 +571,36 @@ SableString *sable_string_concat_many(int64_t n, SableString *const *pieces) {
     return s;
 }
 
+// The same of parts of strings, each from a byte up to another, at character
+// boundaries: an interpolation with a Substring in it. A part up to -1 is the
+// whole string, whose characters need no counting.
+SableString *sable_string_concat_ranges(int64_t n, SableString *const *pieces, const int64_t *ranges) {
+    int64_t length = 0, count = 0, filled = 0, last = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t from = ranges[2 * i], to = ranges[2 * i + 1];
+        int64_t size = to < 0 ? pieces[i]->length : to - from;
+        length += size;
+        count += size == pieces[i]->length ? pieces[i]->count : count_scalars(pieces[i]->bytes + from, size);
+        filled += size != 0;
+        last = size != 0 ? i : last;
+    }
+
+    if (__builtin_expect(filled == 1, 0) && length == pieces[last]->length) {
+        return whole_string(pieces[last]);
+    }
+
+    SableString *s = new_string(length, count);
+    char *end = s->bytes;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t from = ranges[2 * i], to = ranges[2 * i + 1];
+        int64_t size = to < 0 ? pieces[i]->length : to - from;
+        copy_bytes_to(end, pieces[i]->bytes + from, size);
+        end += size;
+    }
+
+    return s;
+}
+
 // Eight bytes from 'p' as one number whose order is the bytes' order: the
 // first byte the most significant.
 static inline uint64_t load_ordered(const char *p) {

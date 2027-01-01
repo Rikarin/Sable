@@ -755,8 +755,28 @@ static int told_count;
 static uintptr_t told_state;
 #define TOLD_ANSWERING (UINTPTR_MAX - 1)
 #define TOLD_ANSWERED UINTPTR_MAX
-// How often a thread is looked at, a millisecond apart, before it is let be.
-#define TELL_TRIES 200
+// How long a thread is waited for, in nanoseconds, before it is let be.
+#define TELL_LIMIT 200000000
+
+// The wait between two looks at what a thread answers, 'began' when the first
+// was: most answer in a few microseconds, which others are let run in
+// meanwhile; one that has not by then may not be running, and is looked at
+// less and less often, a millisecond apart at the most. False once its time
+// is over.
+static bool tell_wait(int64_t began) {
+    int64_t waited = sable_time_monotonic() - began;
+    if (waited >= TELL_LIMIT) {
+        return false;
+    }
+
+    if (waited < 100000) {
+        thread_yield();
+    } else {
+        sable_time_sleep(waited / 2 < 1000000 ? waited / 2 : 1000000);
+    }
+
+    return true;
+}
 
 static uintptr_t own_thread(void) {
 #if defined(__APPLE__)
@@ -814,12 +834,11 @@ static bool in_one_function(const void *a, const void *b) {
 // The thread is the one asked from now on, to be sent the signal; false while
 // one that was let be is still at its answer, which has the only place for one.
 static bool ask_thread(uintptr_t thread) {
-    for (int tries = 0; __atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERING; tries++) {
-        if (tries == TELL_TRIES) {
+    int64_t began = sable_time_monotonic();
+    while (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERING) {
+        if (!tell_wait(began)) {
             return false;
         }
-
-        sable_time_sleep(1000000);
     }
 
     __atomic_store_n(&told_state, thread, __ATOMIC_RELEASE);
@@ -838,7 +857,8 @@ static void ask_no_thread(void) {
 // follows those by itself. (A frame is an address after a call: name_frame
 // looks a byte back.)
 static void tell_thread(void (*told)(void **frames, int count, bool waits, uintptr_t thread), bool waits, uintptr_t thread) {
-    for (int tries = 0; tries < TELL_TRIES; tries++) {
+    int64_t began = sable_time_monotonic();
+    do {
         if (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERED) {
             void **frames = told_frames + 2;
             int count = told_count > 2 ? told_count - 2 : 0;
@@ -863,9 +883,7 @@ static void tell_thread(void (*told)(void **frames, int count, bool waits, uintp
 
             break;
         }
-
-        sable_time_sleep(1000000);
-    }
+    } while (tell_wait(began));
 
     ask_no_thread();
 }

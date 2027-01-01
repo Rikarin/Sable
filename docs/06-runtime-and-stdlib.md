@@ -2675,7 +2675,7 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     ParentBased), SpanLimits, SpanExporter
                     InMemorySpanExporter; metrics: Meter (until its close),
                     Counter UpDownCounter Histogram (explicit or exponential
-                    buckets, by name or prefix by `Metrics.setBuckets`) Gauge and
+                    buckets, by name by `Metrics.setBuckets`, `*` and `?` in it) Gauge and
                     observable ones, MetricReader MetricExporter MetricData,
                     Exemplar and ExemplarFilter; Instrumentation (what the
                     library records of itself, its propagator,
@@ -5122,8 +5122,9 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   attributes as `LogRecordLimits` keep.
 - **Metrics** go cumulative, or as deltas of counters and histograms
   (`MetricTemporality.Delta`; up-down counters stay cumulative). A
-  `MetricView` renames, drops, or keeps only some attributes (merging the
-  points that become one); its buckets apply to histograms made after it.
+  `MetricView` chooses instruments by name (`*` any text, `?` one
+  character), meter, kind and unit, and renames, describes or drops them, or
+  keeps only some attributes (merging the points that become one); its buckets apply to histograms made after it.
   **Exemplars** (`Metrics.setExemplarFilter`, `OTEL_METRICS_EXEMPLAR_FILTER`,
   trace-based by default under the SDK) keep the last measurement of each
   bucket of an explicit histogram, and the last of any other point, with the
@@ -5248,7 +5249,7 @@ parts; "No" is not done, and "—" does not apply.
 | Propagation | OT Trace (its `ot-baggage-` headers not read) | Yes |
 | Metrics | Counter, UpDownCounter, Histogram, Gauge, and the observable three | Yes |
 | Metrics | Explicit-bucket and exponential histograms | Yes |
-| Metrics | Views: rename, description, attribute keys, buckets, drop, wildcards | Yes |
+| Metrics | Views: by name with wildcards, meter, kind and unit; rename, description, attribute keys, buckets, drop | Yes |
 | Metrics | Cumulative and delta temporality | Yes |
 | Metrics | Cardinality limit (2000, then `otel.metric.overflow`) | Yes |
 | Metrics | Exemplars: AlwaysOn, AlwaysOff, TraceBased filters; bucket-aligned reservoir | Yes |

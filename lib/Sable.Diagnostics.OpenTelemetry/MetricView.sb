@@ -4,10 +4,11 @@ import Sable.Diagnostics
 
 /// What the SDK makes of an instrument's metrics before they are exported:
 /// a name, a description, only some of the attributes (the points that are
-/// then one merged), other buckets, or nothing at all. The instrument is
-/// named, or a prefix is, ending in '*' ("http.*", or "*" for all); the
-/// first view that names it is the one. OpenTelemetry's View,
-/// `AddView` in .NET. Buckets, a prefix's too, apply to the histograms made
+/// then one merged), other buckets, or nothing at all. The instruments are
+/// chosen by name, where '*' is any text and '?' one character ("http.*", or
+/// "*" for all), and by meter, kind and unit where those are given; of an
+/// instrument the first view that chooses it is the one. OpenTelemetry's
+/// View, `AddView` in .NET. Buckets apply to the histograms made
 /// after the views are set (`OpenTelemetry.configure`), as they are counted
 /// as they are recorded, and no more to those made after its `shutdown`.
 /// Two counters of a meter given one name are exported as one, by
@@ -26,10 +27,16 @@ import Sable.Diagnostics
 /// let seen = MetricView.apply(views, to: [metric])
 /// assert(seen[0].name == "http.requests" && seen[0].points.count == 1)
 /// assert(seen[0].point([KeyValue("route", "/a")])!.number == 5.0)
+/// assert(MetricView.apply([MetricView("*", meter: "web", kind: .Counter, drop: true)], to: [metric]).isEmpty)
 /// ```
 public struct MetricView: Sendable {
-    /// The instrument's name, or a prefix of names ending in '*'.
+    /// The instruments' name: '*' in it is any text, '?' one character.
     public let instrument: String
+
+    /// The meter, the kind and the unit of the instruments; none for any.
+    public let meter: String?
+    public let kind: InstrumentKind?
+    public let unit: String?
 
     /// The name and description its metric is exported under; none for its
     /// own.
@@ -39,14 +46,20 @@ public struct MetricView: Sendable {
     /// The attributes its points keep; none for all of them.
     public let attributeKeys: String[]?
 
-    /// The buckets a histogram of the name counts in.
+    /// The buckets a histogram of them counts in.
     public let buckets: HistogramBuckets?
 
     /// Whether it is not exported at all.
     public let drop: Bool
 
-    public init(_ instrument: String, name: String? = none, description: String? = none, attributeKeys: String[]? = none, buckets: HistogramBuckets? = none, drop: Bool = false) {
+    public init(
+        _ instrument: String, meter: String? = none, kind: InstrumentKind? = none, unit: String? = none, name: String? = none, description: String? = none,
+        attributeKeys: String[]? = none, buckets: HistogramBuckets? = none, drop: Bool = false
+    ) {
         self.instrument = instrument
+        self.meter = meter
+        self.kind = kind
+        self.unit = unit
         self.name = name
         self.description = description
         self.attributeKeys = attributeKeys
@@ -54,8 +67,20 @@ public struct MetricView: Sendable {
         self.drop = drop
     }
 
-    /// Whether it is a view of the instrument of the name.
-    public fn matches(_ name: String) -> Bool => BucketView.matches(instrument, name)
+    var pattern: InstrumentPattern => InstrumentPattern(instrument, meter: meter, kind: kind, unit: unit)
+
+    /// Whether it is a view of the metric's instrument.
+    ///
+    /// ```sable
+    /// let waited = MetricData {
+    ///     meter: "jobs", meterVersion: "", name: "jobs.wait", unit: "s", description: "", kind: .Histogram, isInteger: false, points: [], time: 0,
+    /// }
+    /// assert(MetricView("jobs.????", unit: "s").matches(waited) && MetricView("*.wait", kind: .Histogram).matches(waited))
+    /// assert(!MetricView("*", meter: "web").matches(waited))
+    /// ```
+    public fn matches(_ metric: MetricData) -> Bool {
+        return pattern.matches(metric.name, meter: metric.meter, kind: metric.kind, unit: metric.unit)
+    }
 
     /// The metrics as the views make them: each by the first view of its
     /// instrument, and as it is where there is none.
@@ -68,7 +93,7 @@ public struct MetricView: Sendable {
         for metric in metrics {
             var view: MetricView? = none
             for each in views {
-                if view == none && each.matches(metric.name) {
+                if view == none && each.matches(metric) {
                     view = each
                 }
             }

@@ -40,6 +40,7 @@ static void metadata_of(const struct stat *info, FileMetadata *metadata) {
     metadata->device = (int64_t)info->st_dev;
     metadata->links = (int64_t)info->st_nlink;
     metadata->has_identity = 1;
+    metadata->inode_rest = 0;
 #if defined(__wasi__)
     // No user owns a file WASI shows.
     metadata->uid = metadata->gid = metadata->has_owner = 0;
@@ -97,6 +98,7 @@ static int statx_metadata(int fd, const char *name, int flags, FileMetadata *met
     metadata->device = (int64_t)makedev(info.stx_dev_major, info.stx_dev_minor);
     metadata->links = (int64_t)info.stx_nlink;
     metadata->has_identity = 1;
+    metadata->inode_rest = 0;
     metadata->uid = (int64_t)info.stx_uid;
     metadata->gid = (int64_t)info.stx_gid;
     metadata->has_owner = 1;
@@ -319,6 +321,20 @@ static void tree_pop(Tree *tree) {
     free(tree->levels[--tree->depth].name);
 }
 
+// One that may not be read or searched cannot be emptied, but is removed all
+// the same where there is nothing in it: that is its parent's to allow
+// (#6328). It is removed as it is found, as rmdir does it, which follows no
+// link and removes none that holds anything. Otherwise errno stays as it is.
+static bool tree_remove_closed(int parent, const char *name) {
+    int code = errno;
+    if (code == EACCES && unlinkat(parent, name, AT_REMOVEDIR) == 0) {
+        return true;
+    }
+
+    errno = code;
+    return false;
+}
+
 // Unlinks what the directory holds, up to the first directory in it, whose
 // name is given in 'into' (the caller frees it); NULL when there is none.
 static bool tree_scan(int fd, char **into, FileError *error) {
@@ -402,7 +418,7 @@ static bool tree_empty(Tree *tree, int fd, FileError *error) {
             int child = openat(fd, into, TREE_DIRECTORY);
             if (child < 0) {
                 // Gone, or no longer a directory: looked at again.
-                bool changed = (errno == ENOENT || errno == ENOTDIR || errno == ELOOP) && tree->retries-- > 0;
+                bool changed = tree_remove_closed(fd, into) || ((errno == ENOENT || errno == ENOTDIR || errno == ELOOP) && tree->retries-- > 0);
                 if (!changed) {
                     file_failed(error);
                 }
@@ -413,10 +429,18 @@ static bool tree_empty(Tree *tree, int fd, FileError *error) {
                 break;
             }
 
-            if (fstat(child, &info) != 0) {
-                file_failed(error);
+            // By a name in it, as all it holds is: one that may be read and
+            // not searched is found here, where its parent is still open.
+            if (fstatat(child, ".", &info, 0) != 0) {
+                bool gone = tree_remove_closed(fd, into);
+                if (!gone) {
+                    file_failed(error);
+                }
                 free(into);
                 close(child);
+                if (gone) {
+                    continue;
+                }
                 break;
             }
 
@@ -512,9 +536,10 @@ static bool fs_remove_tree(const char *name, FileError *error) {
     bool removed = false;
     struct stat info, root, now;
     int fd = openat(above, base, TREE_DIRECTORY);
-    if (fd < 0 || fstat(fd, &info) != 0) {
+    if (fd < 0 || fstatat(fd, ".", &info, 0) != 0) {
+        removed = tree_remove_closed(above, base);
         file_failed(error);
-        if (fd < 0 && fstatat(above, base, &now, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(now.st_mode)) {
+        if (!removed && fd < 0 && fstatat(above, base, &now, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(now.st_mode)) {
             error->kind = FILE_ERROR_NOT_DIRECTORY;
         }
         if (fd >= 0) {
@@ -572,6 +597,49 @@ static bool fs_remove_tree(const char *name, FileError *error) {
 
 // ---- Renaming and links ------------------------------------------------------
 
+// Why a directory is not renamed without replacing where the system, or the
+// file system, has no such call: something is there, it would be in itself,
+// or, for neither, that there is no such call.
+static int rename_refusal(const char *from, const char *to) {
+    struct stat there;
+    if (lstat(to, &there) == 0) {
+        return EEXIST;
+    }
+
+    bool inside = false;
+#if !defined(__wasi__)
+    // Where the new name is to be, which need not be told by its text alone.
+    char *parent = strdup(to);
+    if (parent == NULL) {
+        sable_trap("out of memory");
+    }
+
+    size_t length = strlen(parent);
+    while (length > 0 && parent[length - 1] == '/') {
+        length--;
+    }
+
+    while (length > 0 && parent[length - 1] != '/') {
+        length--;
+    }
+
+    parent[length] = '\0';
+    char *above = realpath(length == 0 ? "." : parent, NULL);
+    char *whole = realpath(from, NULL);
+    if (above != NULL && whole != NULL) {
+        length = strlen(whole);
+        inside = strncmp(above, whole, length) == 0 && (above[length] == '\0' || above[length] == '/');
+    }
+
+    free(whole);
+    free(above);
+    free(parent);
+#else
+    (void)from;
+#endif
+    return inside ? EINVAL : ENOTSUP;
+}
+
 static bool fs_rename(const char *from, const char *to, bool replace, FileError *error) {
     int result;
     if (replace) {
@@ -589,7 +657,13 @@ static bool fs_rename(const char *from, const char *to, bool replace, FileError 
             // A system or file system that has no such call: a link, which
             // replaces nothing, and the old name then taken away. A
             // directory, which has no second name, is not renamed so.
-            result = link(from, to);
+            struct stat moved;
+            if (lstat(from, &moved) == 0 && S_ISDIR(moved.st_mode)) {
+                errno = rename_refusal(from, to);
+            } else {
+                result = link(from, to);
+            }
+
             if (result == 0 && unlink(from) != 0) {
                 int code = errno;
                 unlink(to);
@@ -957,13 +1031,51 @@ static char *fs_copy(const char *text) {
     return copy;
 }
 
+#if defined(__linux__)
+// Whether the format is one the kernel says is on no device ("nodev" in
+// /proc/filesystems): one it makes of itself, where it is no network's and
+// none of those that say so and are on a disk all the same, by way of other
+// file systems or of devices they look for themselves. What a program makes
+// (FUSE) may be on one.
+static bool format_has_no_device(const char *format) {
+    static const char *const on_disk[] = { "overlay", "aufs", "btrfs", "zfs", "bcachefs", "ubifs", "jffs2", "ecryptfs", "fuse" };
+    for (size_t i = 0; i < sizeof on_disk / sizeof on_disk[0]; i++) {
+        if (strcmp(format, on_disk[i]) == 0) {
+            return false;
+        }
+    }
+
+    FILE *formats = fopen("/proc/filesystems", "rb");
+    if (formats == NULL) {
+        return false;
+    }
+
+    bool found = false;
+    char *line = NULL;
+    size_t room = 0;
+    while (!found && getline(&line, &room, formats) > 0) {
+        line[strcspn(line, "\n")] = '\0';
+        found = strncmp(line, "nodev\t", 6) == 0 && strcmp(line + 6, format) == 0;
+    }
+
+    free(line);
+    fclose(formats);
+    return found;
+}
+#endif
+
 // A drive's kind, by what its format says, as the system says it no other
 // way: a network's (or one not on this machine), a disc's, memory's (the
 // system's own, proc and the like, too); any other a fixed disk's.
 static int64_t drive_kind_of(const char *format, bool local) {
-    static const char *const network[] = { "nfs", "nfs4", "cifs", "smb3", "smbfs", "afpfs", "webdav", "ncpfs", "fuse.sshfs", "ceph", "glusterfs", "lustre" };
+    // (A virtual machine's share of its host's files is another machine's.)
+    static const char *const network[] = { "nfs", "nfs4", "cifs", "smb3", "smbfs", "afpfs", "webdav", "ncpfs", "ceph", "glusterfs", "lustre",
+                                           "9p", "virtiofs", "vboxsf", "afs", "davfs", "fuse.sshfs", "fuse.davfs2", "fuse.rclone", "fuse.s3fs", "fuse.glusterfs",
+                                           "fuse.vmhgfs-fuse" };
     static const char *const optical[] = { "iso9660", "udf", "cd9660" };
-    static const char *const memory[] = { "tmpfs", "ramfs", "devtmpfs", "devfs", "proc", "sysfs", "devpts", "cgroup", "cgroup2" };
+    static const char *const memory[] = { "tmpfs", "ramfs", "devtmpfs", "devfs", "proc", "sysfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs",
+                                          "tracefs", "configfs", "fusectl", "mqueue", "hugetlbfs", "bpf", "pstore", "efivarfs", "selinuxfs", "binfmt_misc",
+                                          "autofs", "nsfs", "fuse.lxcfs" };
     for (size_t i = 0; i < sizeof network / sizeof network[0]; i++) {
         if (strcmp(format, network[i]) == 0) {
             return DRIVE_KIND_NETWORK;
@@ -982,6 +1094,11 @@ static int64_t drive_kind_of(const char *format, bool local) {
     if (!local) {
         return DRIVE_KIND_NETWORK;
     }
+#if defined(__linux__)
+    if (format_has_no_device(format)) {
+        return DRIVE_KIND_RAM;
+    }
+#endif
     return *format == '\0' ? DRIVE_KIND_UNKNOWN : DRIVE_KIND_FIXED;
 }
 

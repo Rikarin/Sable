@@ -152,3 +152,49 @@ fn pointsAreMadeOneByTheAttributesKept() {
     ])[0]
     expect(merged.points.map { $0.number } == [2.0, 2.0, 2.0], "\(merged.points:?)")
 }
+
+fn buckets(_ metric: MetricData) -> ExponentialHistogramData {
+    if case .ExponentialHistogram(let h) = metric.points[0].value {
+        return h
+    }
+
+    fail("not exponential")
+}
+
+// Two values far apart, each in a fine histogram of its own, are one that
+// keeps to its instrument's size, by a coarser scale.
+@test(arguments: [(160, 3), (20, 0)])
+fn aMergedHistogramKeepsToItsSize(_ maxSize: Int, _ scale: Int) {
+    let reader = MetricReader()
+    let meter = Meter("far")
+    let latency = meter.histogram("latency", buckets: .Exponential(maxSize: maxSize, maxScale: 20))
+    latency.record(0.001, [KeyValue("user", "1")])
+    latency.record(1000.0, [KeyValue("user", "2")])
+    let collected = reader.collect().filter { $0.meter == "far" }
+    reader.shutdown()
+    meter.close()
+    let h = buckets(MetricView.apply([MetricView("latency", attributeKeys: [])], to: collected)[0])
+    expect(h.maxSize == maxSize && h.scale == scale && h.counts.count <= maxSize && h.counts.count > maxSize / 2, "\(h.scale) \(h.counts.count)")
+    expect(h.count == 2 && h.counts[0] == 1 && h.counts.last == 1 && h.counts.reduce(0) { $0 + $1 } == 2)
+    expect(h.min == 0.001 && h.max == 1000.0)
+}
+
+// Given at the finest scale, as another SDK's may be, for 1 and 1000:
+// 160 buckets, where between them there are 10 million. Of a size
+// that cannot be kept to, the coarsest scale there is.
+@test
+fn aMergeOfFineScalesMakesNoBucketsBetween() {
+    let only = [MetricView("x", attributeKeys: [])]
+    let far = [point("1", exponential(20, -1, [1])), point("2", exponential(20, 10_449_999, [2]))]
+    let h = buckets(MetricView.apply(only, to: [data("x", .Histogram, far)])[0])
+    expect(h.scale == 3 && h.counts.count <= 160 && h.counts[0] == 1 && h.counts.last == 2 && h.count == 3, "\(h.scale) \(h.counts.count)")
+
+    fn one(_ offset: Int) -> MetricValue {
+        return .ExponentialHistogram(ExponentialHistogramData {
+            count: 1, sum: 1.0, min: 1.0, max: 1.0, scale: 0, zeroCount: 0, offset: offset, counts: [1], maxSize: 1,
+        })
+    }
+
+    let small = buckets(MetricView.apply(only, to: [data("x", .Histogram, [point("1", one(-1)), point("2", one(0))])])[0])
+    expect(small.scale == -10 && small.offset == -1 && small.counts == [1, 1])
+}

@@ -3,6 +3,7 @@ module SettingsTests
 // A pipeline from configuration (Sable.Logging.Configuration): Serilog.Settings.
 // Configuration's shape, from a JSON file, TOML and plain values.
 
+import Sable.Concurrency
 import Sable.Configuration
 import Sable.Diagnostics
 import Sable.IO
@@ -224,7 +225,7 @@ fn everyBuiltInSinkIsMadeFromItsArguments() async {
     expect((sinks[4] as? ElasticsearchSink)?.index == "logs-x-default")
     expect((sinks[5] as? LokiSink)?.labels?["app"] == "x")
     expect((sinks[6] as? SplunkSink)?.url == "http://splunk:8088")
-    expect((sinks[7] as? SyslogSink)?.transport == .Tcp && (sinks[7] as? SyslogSink)?.facility == 3 && (sinks[7] as? SyslogSink)?.timeout == Duration.seconds(5))
+    expect((sinks[7] as? SyslogSink)?.transport == .Tcp && (sinks[7] as? SyslogSink)?.facility == .Daemon && (sinks[7] as? SyslogSink)?.timeout == Duration.seconds(5))
     expect((sinks[8] as? OtlpEventSink) != none)
     await log.close()
 }
@@ -248,6 +249,9 @@ fn everyBuiltInSinkIsMadeFromItsArguments() async {
     ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Syslog\",\"Args\":{\"server\":\"127.0.0.1:514\",\"transport\":\"Tls\"}}]}}", "Udp or Tcp"),
     ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"OpenTelemetry\",\"Args\":{\"protocol\":\"thrift\"}}]}}", "http/protobuf, http/json or grpc"),
     ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Splunk\",\"Args\":{\"splunkHost\":\"http://s\"}}]}}", "'eventCollectorToken' is needed"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Syslog\",\"Args\":{\"server\":\"127.0.0.1:514\",\"facility\":24}}]}}", "Args:facility is '24', and should be a facility, 0 to 23"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Syslog\",\"Args\":{\"server\":\"127.0.0.1:514\",\"facility\":-5}}]}}", "Args:facility is '-5'"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Syslog\",\"Args\":{\"server\":\"127.0.0.1:514\",\"facility\":\"local8\"}}]}}", "Args:facility is 'local8'"),
     // What nothing reads (#4137).
     ("{\"Serilog\":{\"MinimumLevels\":\"Debug\"}}", "Serilog:MinimumLevels: no setting has that name; there are MinimumLevel, "),
     ("{\"Serilog\":{\"MinimumLevel\":{\"Defualt\":\"Debug\"}}}", "Serilog:MinimumLevel:Defualt: no setting"),
@@ -299,6 +303,7 @@ fn aSinkOfTheProgramsHasItsArgumentsLookedAt() async {
 @test(arguments: [
     ("2s", Duration.seconds(2)), ("1m 30s", Duration.seconds(90)), ("PT1M", Duration.minutes(1)), ("00:00:02", Duration.seconds(2)),
     ("01:02:03.5", Duration.milliseconds(3_723_500)), ("1.00:00:00", Duration.hours(24)),
+    (" 1.23:59:59.000000001 ", Duration.seconds(172_799) + .nanoseconds(1)), ("106750.00:00:00", Duration.hours(106_750 * 24)), ("00:00:00", Duration.zero),
 ])
 fn aDurationIsAnyOfItsSpellings(_ text: String, _ duration: Duration) async {
     var builder = ConfigurationBuilder()
@@ -308,7 +313,12 @@ fn aDurationIsAnyOfItsSpellings(_ text: String, _ duration: Duration) async {
     await log.close()
 }
 
-@test(arguments: ["1:2", "x:00:00", "00:y:00", "00:00:z", "d.00:00:00"])
+@test(arguments: [
+    "1:2", "x:00:00", "00:y:00", "00:00:z", "d.00:00:00",
+    // Out of range, or no digits (#5905).
+    "00:00:nan", "00:00:1e30", "99999999999999999.00:00:00", "1:00:-5", "00:99:00", "24:00:00", "00:00:60", "-1:00:00", "-1.00:00:00", "+1:00:00",
+    "00:00:.5", "00:00:1.", "00:00:", "::", "106751.00:00:00", "00:00:0.1234567891", "00:00:1.-5", "99999999999999999999999d",
+])
 fn aTimeSpanThatIsNotOneIsAnError(_ text: String) async {
     var builder = ConfigurationBuilder()
     builder.addValues(["Serilog:WriteTo:0:Name": "Console", "Serilog:WriteTo:0:Args:period": text])
@@ -351,4 +361,40 @@ fn twoSinksOfOneBufferPathAreRefused(_ second: String) async {
     }
 
     expect(said.contains(second + "Args:bufferPath") && said.contains("another sink"), said)
+}
+
+// The code has the last word over the settings: on a source's level (#5904),
+// and on the clock of a sub-logger the settings made (#5911).
+@test
+fn whatTheCodeSaysAfterTheSettingsIsSo() async {
+    let (settings, sink) = memory()
+    let configured = await section("""
+        {
+          "Serilog": {
+            "MinimumLevel": { "Override": { "App": "Error" } },
+            "WriteTo": [
+              { "Name": "Logger", "Args": { "configureLogger": { "WriteTo": [ { "Name": "Memory", "Args": { "period": "01:00:00" } } ] } } }
+            ]
+          }
+        }
+        """)
+    let clock = TestClock()
+    let log = try! LoggerConfiguration.from(configured, settings: settings).override("App", .Debug).sleeping(on: clock).create()
+    try! await clock.waitForSleepers()
+    log.forContext("App").debug("kept")
+    await Task.settle()
+    expect(sink.events.isEmpty)
+    await clock.advance(by: .hours(1))
+    await Task.settle()
+    expect(sink.messages == ["kept"])
+    await log.close()
+}
+
+@test(arguments: [("local7", SyslogFacility.Local7), ("Local0", .Local0), ("authpriv", .AuthPriv), ("23", .Local7), ("0", .Kernel)])
+fn aFacilityIsItsNameOrItsNumber(_ text: String, _ facility: SyslogFacility) async {
+    var builder = ConfigurationBuilder()
+    builder.addValues(["Serilog:WriteTo:0:Name": "Syslog", "Serilog:WriteTo:0:Args:server": "127.0.0.1:514", "Serilog:WriteTo:0:Args:facility": text])
+    let log = try! LoggerConfiguration.from((try! await builder.build()).section("Serilog")).create()
+    expect((log.deliveries[0].sink as? SyslogSink)?.facility == facility, text)
+    await log.close()
 }

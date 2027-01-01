@@ -39,6 +39,17 @@ public struct WebSocketCloseStatus: Formattable, Sendable {
     public static var mandatoryExtension: WebSocketCloseStatus => WebSocketCloseStatus(code: 1010)
     public static var internalError: WebSocketCloseStatus => WebSocketCloseStatus(code: 1011)
 
+    /// The server restarts: a client may connect again, after a while of its
+    /// own.
+    public static var serviceRestart: WebSocketCloseStatus => WebSocketCloseStatus(code: 1012)
+
+    /// The server has too much to do: a client may connect to another
+    /// address, or to this one once its user asks.
+    public static var tryAgainLater: WebSocketCloseStatus => WebSocketCloseStatus(code: 1013)
+
+    /// The server is a gateway, and what is behind it answered wrongly.
+    public static var badGateway: WebSocketCloseStatus => WebSocketCloseStatus(code: 1014)
+
     public fn format(_ spec: FormatSpec) -> String {
         let name = match code {
             case 1000 => "normal closure"
@@ -52,10 +63,13 @@ public struct WebSocketCloseStatus: Formattable, Sendable {
             case 1009 => "message too big"
             case 1010 => "mandatory extension"
             case 1011 => "internal error"
+            case 1012 => "service restart"
+            case 1013 => "try again later"
+            case 1014 => "bad gateway"
             default   => ""
         }
 
-        return name.isEmpty ? "\(code)" : "\(code) \(name)"
+        return spec.padded(name.isEmpty ? "\(code)" : "\(code) \(name)")
     }
 }
 
@@ -473,6 +487,10 @@ public final class WebSocket {
         self.responseHeaders = responseHeaders
     }
 
+    /// The most interim responses, as 103 is, that a handshake over HTTP/1.1
+    /// passes over for the one that answers it.
+    static var mostInterim: Int => 32
+
     /// The GUID every handshake's accept key is made with.
     static var guid: String => "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -591,7 +609,19 @@ public final class WebSocket {
             throw .of(error)
         }
 
-        let head = try await reader.readResponseHead()
+        let limit = options.connection.maxResponseHeadersLength
+        var head = try await reader.readResponseHead(limit: limit)
+        // Others may come before the one that answers (RFC 9110 §15.2).
+        var interim = 0
+        while head.status.isInformational && head.status != .switchingProtocols {
+            interim += 1
+            if interim > WebSocket.mostInterim {
+                throw .InvalidResponse("more than \(WebSocket.mostInterim) interim responses came before the handshake's")
+            }
+
+            head = try await reader.readResponseHead(limit: limit)
+        }
+
         if head.status != .switchingProtocols {
             throw .Status(head.status, headers: head.headers)
         }
@@ -827,33 +857,86 @@ public final class WebSocket {
         }
     }
 
+    /// What a server answers a request over HTTP/1.1 whose handshake `accept`
+    /// refuses; none for one it takes (RFC 6455 §4.2.1, §4.2.2): 426 with the
+    /// version there is, `Sec-WebSocket-Version: 13`, for one of another
+    /// version, 426 for one that is not for a WebSocket, and 400 for one
+    /// without a `Sec-WebSocket-Key`, or whose key is not 16 bytes in base64.
+    /// Asked before the connection is taken over, the answer is one like any
+    /// other, which middleware sees.
+    ///
+    /// ```sable
+    /// var headers = HttpHeaders([HttpField("Upgrade", "websocket"), HttpField("Connection", "Upgrade")])
+    /// headers["Sec-WebSocket-Key"] = "dGhlIHNhbXBsZSBub25jZQ=="
+    /// headers["Sec-WebSocket-Version"] = "8"
+    /// let answer = WebSocket.refusal(.get, headers)!
+    /// assert(answer.status == .upgradeRequired && answer.headers["Sec-WebSocket-Version"] == "13")
+    /// headers["Sec-WebSocket-Version"] = "13"
+    /// assert(WebSocket.refusal(.get, headers) == none)
+    /// ```
+    public static fn refusal(_ method: HttpMethod, _ headers: HttpHeaders) -> HttpResponse? {
+        guard let (status, _) = WebSocket.fault(method, headers) else {
+            return none
+        }
+
+        var fields = HttpHeaders([HttpField("Content-Length", "0")])
+        if status == .upgradeRequired {
+            // A 426 says to what (RFC 9110 §15.5.22).
+            fields.add("Upgrade", "websocket")
+            fields.add("Sec-WebSocket-Version", "13")
+        }
+
+        return HttpResponse(status, headers: fields)
+    }
+
+    /// Why a handshake over HTTP/1.1 is refused, and with which status; none
+    /// if it is not.
+    static fn fault(_ method: HttpMethod, _ headers: HttpHeaders) -> (HttpStatus, String)? {
+        if method != .get || !headers.hasToken("websocket", in: "Upgrade") || !headers.hasToken("upgrade", in: "Connection") {
+            return (.upgradeRequired, "the request is not for a WebSocket")
+        }
+
+        // First of these: a client of another version may have no key either.
+        let version = headers["Sec-WebSocket-Version"]
+        if version != none && version != "13" {
+            return (.upgradeRequired, "the request's Sec-WebSocket-Version is not 13")
+        }
+
+        guard let key = headers["Sec-WebSocket-Key"] else {
+            return (.badRequest, "the request has no Sec-WebSocket-Key")
+        }
+
+        if version == none {
+            return (.upgradeRequired, "the request's Sec-WebSocket-Version is not 13")
+        }
+
+        if key.utf8Count != 24 || (try? Base64.decode(key))?.count != 16 {
+            return (.badRequest, "the request's Sec-WebSocket-Key is not 16 bytes in base64")
+        }
+
+        return none
+    }
+
     /// The server's end of a WebSocket a client asked for: the request's
     /// head was read off the reader, and its 101 is written to the writer.
     /// What is agreed is as `agree` says. `InvalidRequest` if the request is
-    /// not a WebSocket's: the server answers it with a 400 of its own.
+    /// one `refusal` has an answer for, which the server is to send: nothing
+    /// was written.
     ///
     /// 'ending' is called once the WebSocket is done with the connection.
     public static fn accept(
         _ head: Http1RequestHead, reader: Http1Reader, writer: any AsyncWriter, subprotocols: String[:] = [], compression: Bool = false,
         maxMessageSize: Int = 16 << 20, headers extra: HttpHeaders = HttpHeaders(), ending: @escaping @Sendable () -> () = { }
     ) async throws(HttpError) -> WebSocket {
-        guard let key = head.headers["Sec-WebSocket-Key"] else {
-            throw .InvalidRequest("the request has no Sec-WebSocket-Key")
-        }
-
-        if head.method != .get || !head.headers.hasToken("websocket", in: "Upgrade") || !head.headers.hasToken("upgrade", in: "Connection") {
-            throw .InvalidRequest("the request is not for a WebSocket")
-        }
-
-        if head.headers["Sec-WebSocket-Version"] != "13" {
-            throw .InvalidRequest("the request's Sec-WebSocket-Version is not 13")
+        if let (_, why) = WebSocket.fault(head.method, head.headers) {
+            throw .InvalidRequest(why)
         }
 
         let agreed = WebSocket.agree(head.headers, subprotocols: subprotocols, compression: compression)
         var headers = HttpHeaders()
         headers.add("Upgrade", "websocket")
         headers.add("Connection", "Upgrade")
-        headers.add("Sec-WebSocket-Accept", WebSocket.acceptKey(key))
+        headers.add("Sec-WebSocket-Accept", WebSocket.acceptKey(head.headers["Sec-WebSocket-Key"]!))
         headers.append(contentsOf: agreed.headers)
         headers.append(contentsOf: extra)
         let bytes = try Http1.responseHead(Http1ResponseHead(.switchingProtocols, headers: headers))
@@ -1142,7 +1225,8 @@ public final class WebSocket {
     /// may be called after this, where nobody reads or no longer than so.
     /// It waits for a message being sent, and for the other end to take it,
     /// as a send does; canceled then, the WebSocket is broken. A second call,
-    /// or one once the other end has closed, sends nothing.
+    /// or one once the other end has closed, sends nothing. A status no close
+    /// frame may carry throws `InvalidRequest`, as `close` does.
     ///
     /// ```sable
     /// /// Asks everything, and then reads the answers.
@@ -1161,6 +1245,7 @@ public final class WebSocket {
     /// }
     /// ```
     public fn finishSending(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "") async throws(HttpError) {
+        try WebSocket.checkSendable(status)
         if isEnded && !closeSent {
             throw over()
         }
@@ -1202,12 +1287,18 @@ public final class WebSocket {
     /// error, without the close where the other end did not take even that.
     /// A reason is sent up to 123 bytes of UTF-8, which is what a close frame
     /// has room for: a longer one is cut after the last character that fits.
+    ///
+    /// The status is one a close frame may carry (RFC 6455 §7.4): 1000 to
+    /// 1003, 1007 to 1014 or 3000 to 4999, or `noStatus`, which sends a close
+    /// without one. Any other throws `InvalidRequest`, and the WebSocket is as
+    /// it was.
     public fn close(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "", timeout: Duration = .seconds(10)) async throws(HttpError) {
         try await close(status, reason: reason, timeout: timeout, clock: MonotonicClock())
     }
 
     /// The WebSocket closed, its timeout measured on the clock.
     public fn close<C: Clock>(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "", timeout: Duration = .seconds(10), clock: C) async throws(HttpError) {
+        try WebSocket.checkSendable(status)
         let isOwn = beginClose()
         let isSent = Atomic(!isOwn)
         await within(timeout, clock) { socket in
@@ -1311,7 +1402,7 @@ public final class WebSocket {
         }
 
         var payload: U8[] = []
-        if status != .noStatus && status != .abnormalClosure {
+        if status != .noStatus {
             payload.append(U8(status.code >> 8))
             payload.append(U8(status.code & 0xFF))
             // A control frame has 125 bytes at most, and what of the reason
@@ -2233,8 +2324,16 @@ public final class WebSocket {
     /// Whether a close frame may carry the code (RFC 6455 §7.4): those the
     /// RFC and IANA's registry define, and 3000 to 4999, which are others'
     /// to define; never 1004, 1005, 1006 or 1015, which are not sent.
-    static fn mayBeReceived(_ code: Int) -> Bool {
+    static fn mayBeSent(_ code: Int) -> Bool {
         return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+    }
+
+    /// Throws for a status that neither goes in a close frame nor is said by
+    /// one without a code.
+    static fn checkSendable(_ status: WebSocketCloseStatus) throws(HttpError) {
+        if status != .noStatus && !WebSocket.mayBeSent(status.code) {
+            throw .InvalidRequest("a close frame may not carry the code \(status.code)")
+        }
     }
 
     fn receivedClose(_ payload: U8[:]) async throws(HttpError) {
@@ -2245,7 +2344,7 @@ public final class WebSocket {
 
         if payload.count >= 2 {
             let code = Int(payload[0]) << 8 | Int(payload[1])
-            if !WebSocket.mayBeReceived(code) {
+            if !WebSocket.mayBeSent(code) {
                 throw await failing(.protocolError, "a close frame of code \(code)")
             }
 

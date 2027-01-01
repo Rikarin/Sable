@@ -185,3 +185,54 @@ fn aLogRecordsTimeOutsideWhatOtlpHoldsIsTheNearestOrLeftOut() {
 fn aLevelIsItsSeverity(_ level: Level, _ severity: I32) {
     expect(Otlp.severity(level) == severity)
 }
+
+@test
+fn limitsOfALogRecordBelowNoneAreNone() {
+    let limits = LogRecordLimits(attributeValueLength: -1)
+    expect(limits.cut(.Text("abc")) == .Text("") && limits.cut(.Integer(7)) == .Integer(7))
+    expect(limits.cut(.Sequence([.Text("abc")])) == .Sequence([.Text("")]))
+    let record = LogRecord(level: .Info, name: "a", message: "m", fields: [field("k", "abc")])
+    let cut = Message(Otlp.logs([record], resource: resource, observed: 1, limits: limits)).one(1).one(2).one(2)
+    expect(cut.attributes(6) == ["k=s:"])
+    let bare = Message(Otlp.logs([record], resource: resource, observed: 1, limits: LogRecordLimits(attributeCount: -1))).one(1).one(2).one(2)
+    expect(!bare.has(6) && bare.number(7) == 1)
+}
+
+// What a clock that is not set yet gives: a time OTLP has none for is its
+// unknown one, 0, and ends no program.
+@test(arguments: [-1, Int.min])
+fn aTimeBefore1970IsUnknown(_ early: Int) {
+    let record = SpanRecord {
+        name: "a", context: SpanContext(traceId: traceId, spanId: spanId), parentSpanId: none, kind: .Server, tracer: "t", tracerVersion: "",
+        startTime: early, endTime: early, attributes: [], events: [SpanEvent(name: "e", time: early)], status: .Unset, duration: 0,
+    }
+    let sent = Message(Otlp.traces([record], resource: resource)).one(1).one(2).one(2)
+    expect(sent.has(7) && sent.number(7) == 0 && sent.number(8) == 0 && sent.one(11).has(1) && sent.one(11).number(1) == 0)
+
+    let explicit = HistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, boundaries: [], counts: [1] }
+    let exponential = ExponentialHistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, scale: 0, zeroCount: 0, offset: -1, counts: [1] }
+    let values: (InstrumentKind, MetricValue, Int, Int)[] = [
+        (.Counter, .Sum(1.0), 7, 5), (.Gauge, .Gauge(1.0), 5, 5), (.Histogram, .Histogram(explicit), 9, 8),
+        (.Histogram, .ExponentialHistogram(exponential), 10, 11),
+    ]
+    for (kind, value, field, exemplars) in values {
+        let metric = MetricData {
+            meter: "m", meterVersion: "", name: "n", unit: "", description: "", kind: kind, isInteger: false,
+            points: [MetricPoint { attributes: [], value: value, exemplars: [Exemplar(value: 1.0, time: early, context: none)] }], time: early,
+        }
+        let point = Message(Otlp.metrics([metric], resource: resource, start: early)).one(1).one(2).one(2).one(field).one(1)
+        expect(point.number(2) == 0 && point.number(3) == 0, kind.name)
+        expect(point.one(exemplars).number(2) == 0 && point.one(exemplars).double(3) == 1.0, kind.name)
+    }
+
+    let log = Message(Otlp.logs([LogRecord(level: .Info, name: "a", message: "m", fields: [])], resource: resource, observed: early)).one(1).one(2).one(2)
+    expect(log.number(1) == 0 && log.number(11) == 0)
+}
+
+// A bucket's count is a delta's too, which a program may have made itself.
+@test
+fn aCountBelowNoneIsNone() {
+    let h = HistogramData { count: -1, sum: 1.0, min: 1.0, max: 1.0, boundaries: [], counts: [-1] }
+    let point = Message(Otlp.metrics([metric("h", .Histogram, .Histogram(h))], resource: resource, start: 1)).one(1).one(2).one(2).one(9).one(1)
+    expect(point.number(4) == 0 && point.one(6).bytes == [0, 0, 0, 0, 0, 0, 0, 0])
+}

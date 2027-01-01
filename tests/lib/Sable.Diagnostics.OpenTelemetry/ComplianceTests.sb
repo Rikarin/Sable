@@ -7,6 +7,7 @@ module ComplianceTests
 //     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
 
 import OtelSupport
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Diagnostics
@@ -563,4 +564,64 @@ fn aStrategysJsonIsReadAsItsMessage(_ json: String, _ sampler: String) {
     let jaeger = JaegerRemoteSampler(serviceName: "orders", initialSampler: AlwaysOnSampler(), pipeline: FakeHttpHandler())
     expect(jaeger.apply(json.replacing("'", with: "\"")) == !sampler.isEmpty)
     expect(jaeger.description == "JaegerRemoteSampler{\(sampler.isEmpty ? "AlwaysOnSampler" : sampler)}")
+}
+
+// The service is asked for in the endpoint's query, after what it has.
+@test(arguments: [
+    ("http://localhost:5778/sampling", "http://localhost:5778/sampling?service=web%20%26%20shop"),
+    ("http://localhost:5778/sampling?tenant=a", "http://localhost:5778/sampling?tenant=a&service=web%20%26%20shop"),
+    ("http://localhost:5778/sampling?a=%20&b#part", "http://localhost:5778/sampling?a=%20&b&service=web%20%26%20shop"),
+    ("http://localhost:5778/sampling?", "http://localhost:5778/sampling?service=web%20%26%20shop"),
+])
+fn aJaegerEndpointsQueryIsKeptBesideTheService(_ endpoint: String, _ asked: String) async {
+    let jaeger = FakeHttpHandler()
+    jaeger.respond(.ok, text: limit(1))
+    let sampler = JaegerRemoteSampler(serviceName: "web & shop", endpoint: endpoint, pipeline: jaeger)
+    expect(await sampler.poll())
+    var sent = jaeger.requests[0].url
+    sent.setFragment(none)
+    expect(sent.href == asked, sent.href)
+    expect(!(await JaegerRemoteSampler(serviceName: "s", endpoint: "no address", pipeline: jaeger).poll()))
+}
+
+// What is polled is the sampler the options have as the SDK begins, and none
+// that they had before.
+@test(arguments: [true, false])
+fn onlyTheSamplerInUseIsPolled(_ replaced: Bool) async {
+    let asked = Oneshot<Bool>()
+    let jaeger = FakeHttpHandler()
+    jaeger.respond(always: true) { _ in
+        asked.send(true)
+        return HttpResponse(.serviceUnavailable)
+    }
+
+    let collector = FakeHttpHandler()
+    collector.respond(.ok, always: true)
+    var options = OpenTelemetryOptions(resource: resource)
+    options.exporter = OtlpExporter(resource: resource, pipeline: collector)
+    options.metrics = false
+    let remote = JaegerRemoteSampler(serviceName: "orders", pipeline: jaeger)
+    options.sampler = ParentBasedSampler(root: remote)
+    if replaced {
+        options.sampler = AlwaysOnSampler()
+    }
+
+    let otel = OpenTelemetry(options)
+    if !replaced {
+        // The first poll comes at once: that it never does is a failure, not
+        // a test without end.
+        let was = try? await withTimeout(.seconds(30)) { await asked.receive() }
+        expect(was == true)
+    }
+
+    await otel.shutdown()
+    expect(jaeger.requests.isEmpty == replaced && (options.remoteSampler == none) == replaced)
+}
+
+@test
+fn aSamplerSetOverTheVariableLeavesNoneToPoll() {
+    var options = OpenTelemetryOptions.fromEnvironment(["OTEL_TRACES_SAMPLER": "jaeger_remote"])
+    expect(options.remoteSampler!.endpoint == "http://localhost:5778/sampling")
+    options.sampler = AlwaysOnSampler()
+    expect(options.remoteSampler == none)
 }

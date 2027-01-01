@@ -718,3 +718,107 @@ fn aRefusalBehindADatagramIsReportedByTheNextReceive() async throws {
     assertEqual(came, [[1, 2]])
     assertEqual(refused, 1)
 }
+
+@test(arguments: [(0, 3), (-1, 3), (Int.min, 3), (4, 3), (Int.max, 3), (0, 0), (2, 0)])
+fn aDatagramOfNoSegmentSizeIsOneSegment(_ size: Int, _ count: Int) {
+    let bytes = U8[](repeating: 7, count: count)
+    let datagram = Datagram(bytes: bytes, source: SocketAddress(.v4Loopback, port: 9), isTruncated: false, ecn: .NotEct, segmentSize: size)
+    expect(datagram.segments.map { $0.toArray() } == [bytes])
+}
+
+@test
+fn aNegativeSizeOrInterfaceIsRefused() throws {
+    let socket = try loopback()
+    let before = (try socket.receiveBufferSize(), try socket.sendBufferSize())
+    expect(thrownBy { try socket.setReceiveBufferSize(-1) } == IoError.InvalidInput(path: "a receive buffer of -1 bytes").description())
+    expect(thrownBy { try socket.setSendBufferSize(-2) } == IoError.InvalidInput(path: "a send buffer of -2 bytes").description())
+    expect(thrownBy { try socket.setMulticastInterface(-1) } == IoError.InvalidInput(path: "a multicast interface of index -1").description())
+    expect((try socket.receiveBufferSize()) == before.0 && (try socket.sendBufferSize()) == before.1)
+}
+
+/// Received whole, each of a size and as many as they should be; what the
+/// system said of the last that came.
+fn takeAll(_ receiver: UdpSocket, count: Int, size: Int) async throws -> Datagram {
+    var got = 0
+    while true {
+        let datagram = try await receiver.receive()
+        for segment in datagram.segments {
+            expect(segment.count == size)
+            got += 1
+        }
+
+        if got >= count {
+            expect(got == count)
+            return datagram
+        }
+    }
+}
+
+// More datagrams than one call has, more bytes, and both, by size and count.
+@test(arguments: [(10, 200), (10, 65), (1200, 100), (1000, 65), (30_000, 3), (40_000, 2)])
+fn aRunLongerThanOneCallIsSentInSeveral(_ size: Int, _ count: Int) async throws {
+    let receiver = try loopback()
+    try? receiver.setReceiveBufferSize(4 << 20)
+    let sender = try loopback()
+    // macOS sends none longer than this, and has room for 9,216 bytes unasked.
+    try sender.setSendBufferSize(65_536)
+    // A system that counts a datagram's overhead has less room than it says.
+    let room = (try receiver.receiveBufferSize()) / 2
+    try skip(if: room < size * count, "the system gives a socket no room for so many bytes")
+    try await sender.send(U8[](repeating: 7, count: size * count), to: receiver.localAddress, segmentSize: size)
+    _ = try await takeAll(receiver, count: count, size: size)
+}
+
+@test
+fn aDatagramTooLongForAnySizeIsRefused() async throws {
+    let socket = try loopback()
+    await expectThrows { try await socket.send(U8[](repeating: 7, count: 70_000), to: socket.localAddress, segmentSize: 66_000) }
+}
+
+#if os(linux)
+@extern("c", "setsockopt")
+unsafe fn setSocketOption(_ fd: CInt, _ level: CInt, _ name: CInt, _ value: RawPtr<CInt>, _ size: U32) -> CInt
+
+// Datagrams that were sent as one come as one where that is asked for: so a
+// receiver tells whether the sender still uses the system's offload.
+
+@test(arguments: [(10, 200), (40_000, 2)])
+fn aLongRunDoesNotEndTheOffload(_ size: Int, _ count: Int) async throws {
+    let receiver = try loopback()
+    let sender = try loopback()
+    try skip(if: (try? receiver.setCoalescing(true)) == none, "the kernel does not coalesce datagrams")
+    try await sender.send(U8[](repeating: 1, count: 3000), to: receiver.localAddress, segmentSize: 1000)
+    let before = try await takeAll(receiver, count: 3, size: 1000)
+    try skip(if: before.segmentSize == none, "the kernel has no segmentation offload")
+    try await sender.send(U8[](repeating: 2, count: size * count), to: receiver.localAddress, segmentSize: size)
+    _ = try await takeAll(receiver, count: count, size: size)
+    try await sender.send(U8[](repeating: 3, count: 3000), to: receiver.localAddress, segmentSize: 1000)
+    expect((try await takeAll(receiver, count: 3, size: 1000)).segmentSize == 1000)
+}
+
+@test
+fn datagramsTooLongForTheLinkDoNotEndTheOffload() async throws {
+    let receiver = try? UdpSocket.bind(SocketAddress(.v6Loopback, port: 0))
+    try skip(if: receiver == none, "there is no IPv6")
+    try skip(if: (try? receiver!.setCoalescing(true)) == none, "the kernel does not coalesce datagrams")
+    // The link's room made less for this socket alone: IPV6_MTU, 1280 bytes.
+    var taken = try (try UdpSocket.bind(SocketAddress(.v6Loopback, port: 0))).takeDescriptor()
+    let descriptor = taken.release()
+    let isSet = unsafe {
+        let value = RawPtr<CInt>.allocate(count: 1)
+        defer {
+            value.deallocate()
+        }
+
+        value.initialize(to: 1280)
+        setSocketOption(descriptor, 41, 24, value, 4) == 0
+    }
+
+    let sender = try UdpSocket.adopting(descriptor: Int(descriptor))
+    try skip(if: !isSet, "the kernel does not take a link's room for a socket")
+    try await sender.send(U8[](repeating: 1, count: 6000), to: receiver!.localAddress, segmentSize: 2000)
+    _ = try await takeAll(receiver!, count: 3, size: 2000)
+    try await sender.send(U8[](repeating: 2, count: 3000), to: receiver!.localAddress, segmentSize: 1000)
+    expect((try await takeAll(receiver!, count: 3, size: 1000)).segmentSize == 1000)
+}
+#endif

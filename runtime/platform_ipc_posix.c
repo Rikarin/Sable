@@ -263,7 +263,17 @@ static PlatformHandle shared_open(const char *name, int64_t size, bool create, i
 
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     struct stat info;
-    if ((create && !shared_resize(fd, size)) || fstat(fd, &info) != 0) {
+    // Made with no size it is left without: macOS lets one be sized once.
+    bool sized = (!create || size == 0 || shared_resize(fd, size)) && fstat(fd, &info) == 0;
+    // Its maker makes the name, and gives it its size after: one that has
+    // none yet is looked at again for half a second. What is empty still is
+    // what a maker that ended between the two left.
+    for (int tries = 0; sized && !create && info.st_size == 0 && tries < 100; tries++) {
+        sable_time_sleep(tries < 20 ? 100000 : 6000000);
+        sized = fstat(fd, &info) == 0;
+    }
+
+    if (!sized) {
         int code = errno;
         close(fd);
         if (create) {

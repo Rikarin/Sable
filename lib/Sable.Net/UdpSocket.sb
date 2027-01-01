@@ -21,8 +21,8 @@ public final class UdpSocket {
     /// chose when asked for 0.
     public let localAddress: SocketAddress
 
-    /// Whether the system refused to send datagrams of a size as one
-    /// buffer: they go one by one from then on.
+    /// Whether the system cannot send datagrams of a size as one buffer:
+    /// they go one by one from then on.
     let segmentsRefused: Atomic<Bool>
 
     init(handle: Int, localAddress: SocketAddress) {
@@ -79,19 +79,21 @@ public final class UdpSocket {
     /// more than one holds (65,507 bytes at most over IPv4, and fewer where
     /// a network's links are asked not to break them up).
     public fn send(_ bytes: U8[:], to address: SocketAddress) async throws(IoError) {
-        _ = try await send(bytes, address.familyNumber, address, 0)
+        try await sendDatagram(handle, bytes, address.familyNumber, address) { "\(address)" }
     }
 
     /// The bytes sent to the address it is connected to, as one datagram.
     public fn send(_ bytes: U8[:]) async throws(IoError) {
-        _ = try await send(bytes, 0, localAddress, 0)
+        try await sendDatagram(handle, bytes, 0, localAddress) { "the socket" }
     }
 
     /// The bytes sent to the address as datagrams of 'segmentSize' bytes
     /// each, the last the rest, as QUIC sends a run of packets: in one call
     /// where the system can (Linux's segmentation offload, UDP_SEGMENT;
-    /// Windows' USO), and one call each elsewhere. The system takes 64
-    /// datagrams at most so, and 65,507 bytes in all over IPv4.
+    /// Windows' USO), and one call each elsewhere. A call is of 64 datagrams
+    /// and 65,507 bytes at most, and more go in as many as they need; a run
+    /// the system will not take so, as one of datagrams longer than its link
+    /// has room for, goes one by one.
     ///
     /// ```sable
     /// fn sendThree() async throws(IoError) {
@@ -108,21 +110,30 @@ public final class UdpSocket {
             return
         }
 
-        if !segmentsRefused.load() {
-            if try await send(bytes, address.familyNumber, address, segmentSize) {
-                return
-            }
-
-            segmentsRefused.store(true)
-        }
-
+        // What one call may have: Linux's UDP_MAX_SEGMENTS, which newer
+        // kernels have more of, and the most one of IPv4's datagrams holds.
+        let run = (UdpSocket.longestRun / segmentSize).min(64) * segmentSize
+        var asOne = run > segmentSize && !segmentsRefused.load()
         var at = 0
         while at < bytes.count {
-            let end = at + segmentSize < bytes.count ? at + segmentSize : bytes.count
+            let left = bytes.count - at
+            if asOne && left > segmentSize {
+                let end = at + left.min(run)
+                if try await sendAsOne(bytes[at..<end], address, segmentSize) {
+                    at = end
+                    continue
+                }
+
+                asOne = false
+            }
+
+            let end = at + left.min(segmentSize)
             try await send(bytes[at..<end], to: address)
             at = end
         }
     }
+
+    const longestRun: Int = 65507
 
     /// Datagrams sent to the address, of the sizes, back to back in the
     /// bytes, as QUIC sends packets of sizes of their own: in as few calls
@@ -151,46 +162,36 @@ public final class UdpSocket {
 
                 next += sent
                 times = 0
-            } else if !(try await waitToSend(&times)) {
+            } else if !(try await waitToSend(handle, &times)) {
                 throw socketError("\(address)")
             }
         }
     }
 
-    // After a send that did not go, a wait until it may be tried again:
-    // for room, a while longer each time, or for the socket. False if it
-    // failed for good, the error the last call's.
-    fn waitToSend(_ times: inout Int) async throws(IoError) -> Bool {
-        if isOutOfRoom() && times < 100 {
-            try await waitForRoom(times < 4 ? times : 4)
-            times += 1
-            return true
-        }
-
-        if Runtime.socketStatus() == 2 {
-            return false
-        }
-
-        try await waitForHandle(handle, writable: true, of: "the socket")
-        return true
-    }
-
-    // Of family 0, the address is no matter. False if the system cannot
-    // send datagrams of a segment size as one buffer.
-    fn send(_ bytes: U8[:], _ family: Int, _ address: SocketAddress, _ segment: Int) async throws(IoError) -> Bool {
+    // Datagrams of the segment size sent in one call, of no more than one
+    // may have: false if the system will not have these so, or any, which is
+    // kept.
+    fn sendAsOne(_ bytes: U8[:], _ address: SocketAddress, _ segment: Int) async throws(IoError) -> Bool {
         var times = 0
         while true {
-            _ = Runtime.sendDatagram(handle, bytes, family, address.highBits, address.lowBits, address.scopeNumber, address.port, "", segment)
+            _ = Runtime.sendDatagram(handle, bytes, address.familyNumber, address.highBits, address.lowBits, address.scopeNumber, address.port, "", segment)
             if Runtime.socketStatus() == 0 {
                 return true
             }
 
-            if !(try await waitToSend(&times)) {
-                if segment > 0 && Runtime.socketError() == 10 {
+            if !(try await waitToSend(handle, &times)) {
+                // No such call here; or not for these, which are too long
+                // for the link it may be (8, 9).
+                let why = Runtime.socketError()
+                if why == 10 {
+                    segmentsRefused.store(true)
+                }
+
+                if why >= 8 && why <= 10 {
                     return false
                 }
 
-                throw socketError(family == 0 ? "the socket" : "\(address)")
+                throw socketError("\(address)")
             }
         }
     }
@@ -330,9 +331,10 @@ public final class UdpSocket {
         }
     }
 
-    /// Has what it sends to groups go out by the interface of that index.
+    /// Has what it sends to groups go out by the interface of that index; 0
+    /// is the system's choice, and InvalidInput what is below it.
     public fn setMulticastInterface(_ index: Int) throws(IoError) {
-        try setOption(handle, 13, index)
+        try setCount(handle, 13, index) { "a multicast interface of index \(index)" }
     }
 
     /// Whether this machine hears what it sends to groups, as it does to
@@ -380,9 +382,10 @@ public final class UdpSocket {
         return try option(handle, 6)
     }
 
-    /// Asks for so many, which the system takes as a hint.
+    /// Asks for so many, which the system takes as a hint: InvalidInput for
+    /// fewer than none.
     public fn setReceiveBufferSize(_ bytes: Int) throws(IoError) {
-        try setOption(handle, 6, bytes)
+        try setReceiveBuffer(handle, bytes)
     }
 
     /// How many bytes wait to be sent, and the most one datagram has on some
@@ -391,9 +394,10 @@ public final class UdpSocket {
         return try option(handle, 7)
     }
 
-    /// Asks for so many, which the system takes as a hint.
+    /// Asks for so many, which the system takes as a hint: InvalidInput for
+    /// fewer than none.
     public fn setSendBufferSize(_ bytes: Int) throws(IoError) {
-        try setOption(handle, 7, bytes)
+        try setSendBuffer(handle, bytes)
     }
 
     /// How many routers a datagram passes before it is dropped.

@@ -538,3 +538,143 @@ fn aHostWithAnUnderscoreIsConnectedTo() throws {
     let error = expectThrows(TlsError.self) { try exchange(&other, &again) }
     expect(error?.alert == .badCertificate)
 }
+
+/// The trace's hello with an empty early_data at its end (RFC 8446 §4.2.10),
+/// and a client that sent it.
+fn earlyClient(_ options: TlsClientOptions) -> TlsClientConnection {
+    var hello = Rfc8448.clientHello
+    // Its extensions' length is after the headers, the version, the random,
+    // no session id, three suites and a compression method.
+    let at = 4 + 2 + 32 + 1 + 2 + 6 + 2
+    let extensions = (Int(hello[at]) << 8 | Int(hello[at + 1])) + 4
+    hello.append(contentsOf: [0, 42, 0, 0])
+    hello[at] = U8(extensions >> 8)
+    hello[at + 1] = U8(extensions & 0xFF)
+    hello[2] = U8((hello.count - 4) >> 8)
+    hello[3] = U8((hello.count - 4) & 0xFF)
+    return TlsClientConnection(host: "server", options: options, clientHello: hello, keyShares: [.X25519(try! X25519PrivateKey(Rfc8448.clientPrivateKey))])
+}
+
+/// So many bytes of records of data sealed under a key the server does not
+/// have, each record of 'size'.
+fn earlyRecords(_ count: Int, _ size: Int) throws -> U8[] {
+    var writer = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: SymmetricKey(U8[](repeating: 5, count: 32)))
+    var bytes: U8[] = []
+    while bytes.count < count {
+        let record = (count - bytes.count).min(other: size)
+        bytes.append(contentsOf: try writer.seal(U8[](repeating: 1, count: record - 22), type: .ApplicationData))
+    }
+
+    return bytes
+}
+
+/// A server over a stream takes no early data: what a client sends of it,
+/// with a ticket of another server's, is passed over up to 64 KiB of records,
+/// before its Finished, and before its second hello where it is asked again.
+@test(arguments: [(false, 0), (false, 100), (false, 65536), (false, 65537), (true, 100), (true, 65536), (true, 65537)])
+fn earlyDataIsPassedOverByAServerThatTakesNone(isAskedAgain: Bool, _ count: Int) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey, host: "server")
+    var options = pki.serverOptions()
+    if isAskedAgain {
+        options.groups = [.P256]
+    }
+
+    var client = earlyClient(pki.clientOptions())
+    var server = TlsServerConnection(options: options)
+    try server.receive(client.takeOutgoing())
+    let answer = server.takeOutgoing()
+    expect((serverRandom(answer) == retryRandom()) == isAskedAgain)
+    let early = try earlyRecords(count, 1000)
+    expect(early.count == count)
+    if count > 65536 {
+        let error = expectThrows(TlsError.self) { try server.receive(early) }
+        expect(error?.alert == (isAskedAgain ? .unexpectedMessage : .badRecordMac), "\(error:?)")
+        return
+    }
+
+    try server.receive(early)
+    expect(server.takeOutgoing().isEmpty && server.takeReceived().isEmpty)
+    try client.receive(answer)
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete && !server.isEarlyDataAccepted)
+    try client.write([1, 2])
+    try server.receive(client.takeOutgoing())
+    expect(server.takeReceived() == [1, 2])
+    // None is passed over from then on.
+    expect(expectThrows(TlsError.self) { try server.receive(try! earlyRecords(100, 100)) }?.alert == .badRecordMac)
+}
+
+/// Only what may be early data is: not after a hello that offers none, nor
+/// once a record of the client's handshake has opened, nor after its second
+/// hello, nor a record that says it is of another type.
+@test
+fn noOtherRecordThatDoesNotOpenIsPassedOver() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey, host: "server")
+    let early = try earlyRecords(100, 100)
+    var client = TlsClientConnection(host: "server", options: pki.clientOptions())
+    var server = TlsServerConnection(options: pki.serverOptions())
+    try server.receive(client.takeOutgoing())
+    expect(expectThrows(TlsError.self) { try server.receive(early) }?.alert == .badRecordMac)
+
+    client = earlyClient(pki.clientOptions())
+    server = TlsServerConnection(options: pki.serverOptions())
+    try server.receive(client.takeOutgoing())
+    var handshake = early
+    handshake[0] = 22
+    expect(expectThrows(TlsError.self) { try server.receive(handshake) }?.alert == .unexpectedMessage)
+
+    // The client's Certificate, of none, opens before it.
+    var options = pki.verifyingServerOptions(demanding: false)
+    client = earlyClient(pki.clientOptions())
+    server = TlsServerConnection(options: options)
+    try server.receive(client.takeOutgoing())
+    try client.receive(server.takeOutgoing())
+    let sent = client.takeOutgoing()
+    let first = 5 + (Int(sent[3]) << 8 | Int(sent[4]))
+    expect(first < sent.count && sent[0] == 23)
+    try server.receive(sent[0..<first])
+    expect(expectThrows(TlsError.self) { try server.receive(early) }?.alert == .badRecordMac)
+
+    options = pki.serverOptions()
+    options.groups = [.P256]
+    client = earlyClient(pki.clientOptions())
+    server = TlsServerConnection(options: options)
+    try server.receive(client.takeOutgoing())
+    try client.receive(server.takeOutgoing())
+    try server.receive(client.takeOutgoing())
+    expect(!server.takeOutgoing().isEmpty)
+    expect(expectThrows(TlsError.self) { try server.receive(early) }?.alert == .badRecordMac)
+}
+
+/// A server's options are asked as they are checked what a client's are.
+@test
+fn aServersOptionsThatSpeakNothingAreFound() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    var options = pki.serverOptions()
+    options.applicationProtocols = ["a".repeated(255), "h2"]
+    try options.validate()
+    let cases = [
+        ("applicationProtocols", { $0.applicationProtocols = [""] }),
+        ("applicationProtocols", { $0.applicationProtocols = ["a".repeated(300)] }),
+        ("minimumVersion", {
+            $0.minimumVersion = .Tls13
+            $0.maximumVersion = .Tls12
+        }),
+        ("cipherSuites", { $0.cipherSuites = [] }),
+    ] as (String, (inout TlsServerOptions) -> Void)[]
+
+    for (named, change) in cases {
+        var wrong = pki.serverOptions()
+        change(&wrong)
+        expect(expectThrows(TlsError.self) { try wrong.validate() }?.description().contains(named) ?? false, named)
+    }
+}
+
+/// No application protocol has an empty name (RFC 7301 §3.1).
+@test
+fn aHelloWithAnEmptyProtocolIsRefused() {
+    var server = traceServer(["h2"])
+    let names: U8[] = [0, 16, 0, 6, 0, 4, 2, 0x68, 0x32, 0]
+    let record = hello(joined(joined(joined(versions(), schemes()), x25519Share()), names))
+    expect(expectThrows(TlsError.self) { try server.receive(record) }?.alert == .decodeError)
+}

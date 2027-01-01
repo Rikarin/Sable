@@ -533,3 +533,55 @@ fn aMessageChunkedTwiceIsRefused(_ codings: String[]) {
     expect((try? Http1.requestFraming(Http1RequestHead(.post, "/", headers: headers))) == none)
     expect((try? Http1.responseFraming(Http1ResponseHead(.ok, headers: headers), method: .get)) == none)
 }
+
+// RFC 9112 §2.2 and §4: no head is read that could not be written again.
+@test(arguments: ["\0", "\r", "\u{7F}", "\u{1}", "\t"])
+fn aStartLineWithAControlCharacterIsRefused(_ control: String) async throws {
+    let request = "GET /a\(control)b HTTP/1.1\r\nHost: h\r\n\r\n"
+    expectThrows(saying: "the request cannot be sent: the target has white space or a control character") { _ = try Http1.parseRequestHead(request.utf8Bytes()) }
+    let response = "HTTP/1.1 200 O\(control)K\r\n\r\n".utf8Bytes()
+    if control == "\t" {
+        expect(try Http1.parseResponseHead(response).reason == "O\tK")
+    } else {
+        expectThrows(saying: "the response is not valid HTTP: the reason has a control character") { _ = try Http1.parseResponseHead(response) }
+    }
+
+    // After one that was read, whose text would be used again.
+    let pipe = Pipe()
+    try await pipe.writer.write(("GET /ab HTTP/1.1\r\nHost: h\r\n\r\n" + request).utf8Bytes())
+    let reader = Http1Reader(pipe.reader)
+    expect(try await reader.readRequestHead()?.target == "/ab")
+    await expectThrows(HttpError.self) { _ = try await reader.readRequestHead() }
+}
+
+@test
+fn aReasonMayHaveOtherBytes() throws {
+    let head = try Http1.parseResponseHead("HTTP/1.1 200 Tout va bien é\r\n\r\n".utf8Bytes())
+    expect(head.reason == "Tout va bien é")
+    expect(try Http1.parseResponseHead(try Http1.responseHead(head)) == head)
+}
+
+@test(arguments: [false, true])
+fn aBodyOfNoBytesIsAtItsEnd(_ isRead: Bool) async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write("GET /next HTTP/1.1\r\n\r\n".utf8Bytes())
+    let reader = Http1Reader(pipe.reader)
+    let told = Mutex<Bool[]>([])
+    let body = reader.body(.Length(0), onEnd: { finished in
+        told.withLock { $0.append(finished) }
+    })
+
+    if isRead {
+        expect(try await body.bytes().isEmpty)
+    } else {
+        body.close()
+    }
+
+    expect(told.withLock { $0 } == [true])
+    expect(try await reader.readRequestHead()?.target == "/next")
+}
+
+@test(traps: "precondition failed: a body of -1 bytes")
+fn aBodyOfANegativeLengthIsNotMade() {
+    _ = Http1Reader(Pipe().reader).body(.Length(-1))
+}

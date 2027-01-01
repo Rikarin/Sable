@@ -6,6 +6,7 @@ module HeaderValuesTests
 // HttpHeaders' typed fields. Run with
 //     tools/stdlib-coverage.sh Sable.Net.Http
 
+import Sable.Net
 import Sable.Net.Http
 import Sable.Testing
 import Sable.Time
@@ -347,4 +348,167 @@ fn aLongCacheControlCostsNoMoreThanItsLength(_ unit: String) {
 ])
 fn whatIsAfterAnOpenQuoteIsReadAtEachComma(_ text: String, _ read: String) {
     assertEqual("\(HttpHeaders([HttpField("Cache-Control", text)]).cacheControl!)", read)
+}
+
+@test(arguments: [
+    (ByteRange(first: 5, last: 2), 10), (ByteRange(first: -5), 10), (ByteRange(first: -5, last: 3), 10), (ByteRange(first: 0, last: -1), 10),
+    (ByteRange(suffix: -1), 10), (ByteRange(first: 0), 0), (ByteRange(suffix: 1), -1), (ByteRange(first: 0), -1),
+])
+fn aRangeOfNoByteHasNoSpan(_ range: ByteRange, _ total: Int) {
+    expect(range.span(of: total) == none, "\(range) of \(total)")
+}
+
+@test
+fn aContentRangeHasAFirstAndALastByteOrNeither() throws {
+    for text in ["bytes 2-5/10", "bytes 2-5/*", "bytes */10"] {
+        var range = try ContentRange.parse(text)
+        expect((range.first == none) == (range.last == none) && "\(range)" == text)
+        range.unit = "items"
+        range.length = 7
+        expect("\(range)" == (range.first == none ? "items */7" : "items 2-5/7"))
+    }
+}
+
+// RFC 7617 §2: a user with a colon would be read as another, with another
+// password; neither has a control character.
+@test(arguments: [
+    ("a:b", "c", "the user of Basic credentials has a ':'"), (":", "", "the user of Basic credentials has a ':'"),
+    ("a\n", "c", "the user of Basic credentials has a control character"), ("a", "b\0", "the password of Basic credentials has a control character"),
+    ("a", "b\u{7F}", "the password of Basic credentials has a control character"),
+])
+fn whatBasicCredentialsCannotHaveIsRefused(_ user: String, _ password: String, _ why: String) async throws {
+    let said = "a header field cannot be sent: " + why
+    expectThrows(saying: said) { _ = try AuthenticationHeader.basic(user: user, password: password) }
+    expectThrows(saying: said) { _ = try BasicAuthHandler(FakeHttpHandler(), user: user, password: password) }
+    let tokens = RefreshingTokenSource.clientCredentials(
+        HttpClient(FakeHttpHandler()), tokenUrl: "https://a.test/", clientId: user, clientSecret: password, encodesCredentials: false)
+    await expectThrows(saying: said) { _ = try await tokens.token(after: none) }
+}
+
+@test
+fn aPasswordMayHaveAColon() throws {
+    for (user, password) in [("a", "b:c"), ("", ":"), ("Jürgen", "pässword")] {
+        expect(try AuthenticationHeader.basic(user: user, password: password).basicCredentials! == (user, password))
+    }
+}
+
+/// A proxy's URL has its user percent-encoded: one with a colon is refused
+/// before the proxy is connected to, as port 1 would show.
+@test(arguments: ["http://b.test/", "https://b.test/"])
+fn aProxysUserWithAColonIsRefused(_ url: String) async throws {
+    var options = HttpConnectionOptions()
+    options.proxy = HttpProxy(try Url.parse("http://a%3Ab:c@127.0.0.1:1"))
+    let client = HttpClient(HttpClientHandler(options: options))
+    await expectThrows(saying: "a header field cannot be sent: the user of Basic credentials has a ':'") { _ = try await client.get(url) }
+}
+
+@test
+fn aDirectiveWithFieldsOrALimitNeedsNoFlag() {
+    var control = CacheControl()
+    control.noCacheFields = ["A", "B"]
+    control.privateFields = ["Set-Cookie"]
+    control.maxStaleLimit = .seconds(5)
+    expect("\(control)" == "no-cache=\"A, B\", max-stale=5, private=\"Set-Cookie\"")
+}
+
+// RFC 9111 §1.2.2: digits alone, which a parser of this library takes again.
+@test(arguments: [(-5, "0"), (0, "0"), (90, "90"), (1 << 31, "2147483648"), (1 << 32, "2147483648")])
+fn aDirectivesSecondsAreDigits(_ seconds: Int, _ written: String) throws {
+    var control = CacheControl()
+    control.maxAge = .seconds(seconds)
+    control.sharedMaxAge = .seconds(seconds)
+    control.maxStaleLimit = .seconds(seconds)
+    control.minFresh = .seconds(seconds)
+    control.staleWhileRevalidate = .seconds(seconds)
+    control.staleIfError = .seconds(seconds)
+    let names = ["max-age", "s-maxage", "max-stale", "min-fresh", "stale-while-revalidate", "stale-if-error"]
+    expect("\(control)" == names.map { $0 + "=" + written }.toArray().joined(separator: ", "))
+    expect("\(try CacheControl.parse("\(control)"))" == "\(control)")
+}
+
+// RFC 9110 §11.6.1: a comma is before another challenge.
+@test(arguments: [
+    "Basic realm=\"a\" Bearer", "Basic abc def", "Bearer a b", "Digest a=1 b=2", "Basic abc def=1", "Negotiate Basic realm=a", "Basic a=1, b=2 Bearer", "Bearer a \"b\"",
+])
+fn aChallengeWithNoCommaBeforeItIsRefused(_ text: String) {
+    for read in [{ _ = try AuthenticationHeader.challenges(text) }, { _ = try AuthenticationHeader.parse(text) }] as (() throws -> ())[] {
+        let error = expectThrows(ParseError.self, text) { try read() }
+        expect(error?.description().contains("a challenge has more after it") == true, text)
+    }
+}
+
+@test(arguments: [
+    ("Negotiate, Basic realm=a", ["Negotiate", "Basic"]), ("Basic a=1,, b=2, ,Bearer,", ["Basic", "Bearer"]), (",Bearer abc==,NTLM", ["Bearer", "NTLM"]),
+    ("Basic abc , Digest a = 1", ["Basic", "Digest"]),
+])
+fn challengesWithCommasBetweenThemAreRead(_ text: String, _ schemes: String[]) throws {
+    expect(try AuthenticationHeader.challenges(text).map { $0.scheme }.toArray() == schemes, text)
+}
+
+// RFC 9110 §8.8.3: a '\' is a tag's own character, and a ',' may be in one.
+@test(arguments: [
+    ("\"a\\\", \"b\"", ["a\\", "b"]), ("\"\\\"", ["\\"]), ("\"a,b\",W/\"c\"", ["a,b", "c"]), (", \"a\" ,\t, \"\",", ["a", ""]),
+])
+fn aListOfEntityTagsIsReadTagByTag(_ text: String, _ tags: String[]) throws {
+    guard case .Tags(let read) = try EntityTagCondition.parse(text) else {
+        fail("a wildcard")
+    }
+
+    expect(read.map { $0.opaque }.toArray() == tags, text)
+}
+
+@test(arguments: ["\"a\" \"b\"", "\"a\"b", "\"a\", *", "a", "\"a\", \"b", ",", ""])
+fn whatIsNoListOfEntityTagsIsRefused(_ text: String) {
+    expect((try? EntityTagCondition.parse(text)) == none, text)
+}
+
+@test(arguments: [
+    "Sun, +6 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 +8:49:37 GMT", "Sun, 06 Nov 1994 08:+9:37 GMT", "Sun, 06 Nov 1994 08:49:-7 GMT",
+    "Sun, 06 Nov +994 08:49:37 GMT", "Sunday, 06-Nov-+4 08:49:37 GMT", "Sun Nov +6 08:49:37 1994", "Sun, 06 Nov 1994 08:49:61 GMT", "Sun, 06 Nov 1994 08:60:60 GMT",
+])
+fn aDateOfSignsOrOfNoSuchTimeIsRefused(_ text: String) {
+    expect(HttpDate.parse(text) == none, text)
+}
+
+// RFC 9110 §5.6.7: 60 is a leap second.
+@test(arguments: ["Sat, 31 Dec 2016 23:59:60 GMT", "Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"])
+fn aLeapSecondIsTheLastOfItsMinute(_ text: String) {
+    expect(HttpDate.parse(text, now: .fromUnix(1483228800)) == .fromUnix(1483228799))
+}
+
+@test(arguments: [(2080, 10, 2110), (2080, 30, 2130), (2080, 31, 2031), (2080, 80, 2080), (2050, 0, 2100), (2050, 1, 2001), (2049, 99, 2099), (2049, 0, 2000), (2026, 76, 2076), (2026, 77, 1977)])
+fn aYearOfTwoDigitsIsTheLatestWithin50Years(_ current: Int, _ year: Int, _ read: Int) {
+    let now = UtcDateTime.of(year: current, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    expect(HttpDate.parse("Friday, 30-Dec-\(year:02) 00:00:00 GMT", now: now)?.local.year == read)
+}
+
+// RFC 9110 §14.1.2: numbers of any length are read.
+@test(arguments: [
+    ("0-99999999999999999999", (0, 9)), ("3-9223372036854775808", (3, 9)), ("99999999999999999999-", none), ("99999999999999999998-99999999999999999999", none),
+    ("-99999999999999999999", (0, 9)), ("0-9223372036854775807", (0, 9)),
+] as (String, (Int, Int)?)[])
+fn aRangesNumberMayBeOfAnyLength(_ text: String, _ span: (Int, Int)?) throws {
+    let range = try HttpRange.parse("bytes=" + text)
+    expect(range.ranges.count == 1)
+    let found = range.ranges[0].span(of: 10)
+    expect(found?.0 == span?.0 && found?.1 == span?.1, text)
+}
+
+@test(arguments: ["bytes 0-99999999999999999999/*", "bytes 0-1/99999999999999999999", "bytes */99999999999999999999"])
+fn aContentRangesNumberIsOneThereCanBe(_ text: String) {
+    expect((try? ContentRange.parse(text)) == none, text)
+}
+
+@test(arguments: [
+    (0, "0"), (1, "1"), (500, "1"), (1000, "1"), (1500, "2"), (2000, "2"), (-1, "0"), (-5000, "0"), (-1500, "0"),
+])
+fn aDelayIsWrittenRoundedUp(_ milliseconds: Int, _ written: String) {
+    let delay = RetryAfter.Delay(.milliseconds(milliseconds))
+    expect("\(delay)" == written)
+    expect(delay.delay(from: .fromUnix(0)) == .milliseconds(milliseconds < 0 ? 0 : milliseconds))
+}
+
+@test
+fn aDelayIsWrittenInItsWidth() {
+    expect("[\(RetryAfter.Delay(.max):>12)] [\(RetryAfter.Delay(.seconds(5)):<3)]" == "[  2147483648] [5  ]")
 }

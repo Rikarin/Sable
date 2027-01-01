@@ -105,10 +105,10 @@ final class ScriptedInterfaces: NetworkChangeSource {
 }
 
 @test
-fn aWatchGivesEachChangeOfItsSourceInTurn() async {
+fn aWatchGivesEachChangeOfItsSourceInTurn() async throws {
     let loopback = NetworkInterface(name: "lo", index: 1, isUp: true, addresses: [entry("127.0.0.1", 8)])
     let source = ScriptedInterfaces([loopback])
-    var changes = NetworkChange.events(from: source).makeAsyncIterator()
+    var changes = (try NetworkChange.events(from: source)).makeAsyncIterator()
     // An interface added and up, with an address: three changes, from one.
     let tunnel = NetworkInterface(name: "utun3", index: 9, isUp: true, addresses: [entry("10.8.0.2", 32)])
     await source.lists.send([loopback, tunnel])
@@ -126,9 +126,9 @@ fn aWatchGivesEachChangeOfItsSourceInTurn() async {
 }
 
 @test
-fn aWatchBeginsFromTheInterfacesAsItsSourceFirstListedThem() async {
+fn aWatchBeginsFromTheInterfacesAsItsSourceFirstListedThem() async throws {
     let source = ScriptedInterfaces([])
-    let changes = NetworkChange.events(from: source)
+    let changes = try NetworkChange.events(from: source)
     let quiet = NetworkInterface(name: "eth1", index: 3, isUp: false)
     // What each iterator waits for.
     await source.lists.send([quiet])
@@ -141,9 +141,9 @@ fn aWatchBeginsFromTheInterfacesAsItsSourceFirstListedThem() async {
 }
 
 @test
-fn aWatchOfASourceEndsWhenItsTaskIsCanceled() async {
+fn aWatchOfASourceEndsWhenItsTaskIsCanceled() async throws {
     let source = ScriptedInterfaces([])
-    let changes = NetworkChange.events(from: source)
+    let changes = try NetworkChange.events(from: source)
     let watching = Task.spawn {
         var iterator = changes.makeAsyncIterator()
         return await iterator.next()
@@ -151,4 +151,45 @@ fn aWatchOfASourceEndsWhenItsTaskIsCanceled() async {
 
     watching.cancel()
     expect(await watching.value == none)
+}
+
+/// Interfaces that cannot be listed the first time, or the second: the
+/// number that fails.
+@immutable
+final class FailingInterfaces: NetworkChangeSource {
+    let failing: Int
+    let listed: Atomic<Int>
+
+    init(failing: Int) {
+        self.failing = failing
+        listed = Atomic(0)
+    }
+
+    fn interfaces() throws(IoError) -> NetworkInterface[] {
+        let before = listed.add(1)
+        if before == failing {
+            throw .Os(path: "the interfaces", code: 5)
+        }
+
+        // One more each time it is asked.
+        return (0...before).map { NetworkInterface(name: "en\($0)", index: $0 + 1, isUp: false) }
+    }
+
+    fn changed() async { }
+}
+
+@test
+fn aWatchWhoseFirstListingFailsDoesNotBegin() async throws {
+    let source = FailingInterfaces(failing: 0)
+    expectThrows(saying: IoError.Os(path: "the interfaces", code: 5).description()) { _ = try NetworkChange.events(from: source) }
+    // Begun again, it goes from what there is.
+    var changes = (try NetworkChange.events(from: source)).makeAsyncIterator()
+    assertEqual(await changes.next(), .InterfaceAdded(name: "en2"))
+}
+
+@test
+fn aListingThatFailsLaterIsPassedOver() async throws {
+    var changes = (try NetworkChange.events(from: FailingInterfaces(failing: 1))).makeAsyncIterator()
+    assertEqual(await changes.next(), .InterfaceAdded(name: "en1"))
+    assertEqual(await changes.next(), .InterfaceAdded(name: "en2"))
 }

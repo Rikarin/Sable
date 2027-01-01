@@ -263,9 +263,12 @@ fn noSinksDebugTextHasTheTokenOfItsUrl() {
 }
 
 @test
-fn aBulkReplyThatIsNotOneSaysNothingWasRefused() {
-    expect(ElasticsearchSink.refusals("", of: 1) == none && ElasticsearchSink.refusals("[]", of: 1) == none)
-    expect(ElasticsearchSink.refusals("{\"errors\":true,\"items\":[{}, 1, {\"create\":{}}]}", of: 3) == none)
+fn aBulkReplyThatIsNotOneSaysNothingOfTheDocuments() {
+    for reply in ["", "[]", "{}", "{\"errors\":1}", "{\"errors\":true}", "{\"errors\":true,\"items\":[{}, 1, {\"create\":{}}]}", "{\"errors\":true,\"items\":[{\"create\":{\"status\":429", "<html>"] {
+        let error = ElasticsearchSink.refusals(reply, of: 3)
+        expect(error != none && error?.again == none && error?.refused == 0, reply)
+    }
+
     // More items than documents, and an error given as a text.
     let error = ElasticsearchSink.refusals("{\"errors\":true,\"items\":[{\"create\":{\"error\":\"old\"}},{\"create\":{\"status\":500}}]}", of: 1)!
     expect(error.refused == 1 && error.again == [] && error.reason == "400 old", "\(error)")
@@ -561,7 +564,7 @@ fn noDebugTextOfASinkOrAHandlerHasItsCredentials() {
     options.logsEndpoint = url
     options.headers = headers
     options.tracesOtlp = signal
-    options.remoteSampler = sampler
+    options.sampler = sampler
     let bearer = BearerTokenHandler(fake, token: "s3cret")
     var connection = HttpConnectionOptions()
     connection.proxy = HttpProxy(try! Url.parse(url))
@@ -578,16 +581,16 @@ fn noDebugTextOfASinkOrAHandlerHasItsCredentials() {
         ("OpenTelemetryOptions", "\(options:?)"),
         ("JaegerRemoteSampler", "\(sampler:?)"),
         ("BearerTokenHandler", "\(bearer:?)"),
-        ("BasicAuthHandler", "\(BasicAuthHandler(fake, user: "u", password: "s3cret"):?)"),
+        ("BasicAuthHandler", "\(try! BasicAuthHandler(fake, user: "u", password: "s3cret"):?)"),
         ("DigestAuthHandler", "\(DigestAuthHandler(fake, user: "u", password: "s3cret"):?)"),
         ("AccessToken", "\(AccessToken("s3cret"):?)"),
         ("RetryHandler", "\(RetryHandler(bearer):?)"),
         ("HttpClientHandler", "\(HttpClientHandler(options: connection):?)"),
         ("HttpClient", "\(HttpClient(bearer):?)"),
-        ("HttpClient", "\(HttpClient(BasicAuthHandler(fake, user: "u", password: "s3cret")):?)"),
+        ("HttpClient", "\(HttpClient(try! BasicAuthHandler(fake, user: "u", password: "s3cret")):?)"),
     ]
 
-    let basic = "\(AuthenticationHeader.basic(user: "u", password: "s3cret"))".split(" ")[1]
+    let basic = "\(try! AuthenticationHeader.basic(user: "u", password: "s3cret"))".split(" ")[1]
     for (name, text) in texts {
         expect(text.hasPrefix(name + "("), text)
         expect(text.contains("***"), text)
@@ -601,4 +604,45 @@ fn aSinksAddressIsStillWhole() {
     expect(SeqSink(url, client: HttpClient(FakeHttpHandler())).serverUrl == url)
     expect(OtlpExporter(endpoint: url, pipeline: FakeHttpHandler()).endpoint == url)
     expect("\(SeqSink(url, client: HttpClient(FakeHttpHandler())):?)".contains("apiKey: none"))
+}
+
+// A reply that cannot be read says nothing of the documents: they are sent
+// again, as where there is no reply, and not taken for indexed (#5835).
+@test(arguments: ["{\"errors\":true,\"items\":[{\"create\":{\"status\":429", "<html><body>Sign in</body></html>"])
+fn elasticsearchSendsAgainWhatAReplyThatCannotBeReadAnswers(_ reply: String) async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: reply, always: true)
+    let files = InMemoryFileSystem()
+    var batching = LogBatching()
+    batching.retries = 0
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let log = LoggerConfiguration().writeTo(ElasticsearchSink("http://es:9200", client: HttpClient(fake)), batching: batching, durable: DurableLogBuffer("b", files: files)).create()
+    log.info("kept")
+    await log.flush()
+    await log.close()
+    SelfLog.disable()
+    expect(log.deliveries[0].emitted == 0 && DurableLogBuffer("b", files: files).pending().count == 1)
+    let lines = said.withLock { $0 }
+    expect(lines.count == 1 && lines[0].contains("the reply cannot be read"), "\(lines)")
+}
+
+// One that is longer than is read is the server's own, and would be again: it
+// is said, and nothing is sent twice for it.
+@test
+fn aBulkReplyThatIsTooLongIsSaid() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: " ".repeated(80_000), always: true)
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    try await ElasticsearchSink("http://es:9200", client: HttpClient(fake)).emit([event("a", at: day1)])
+    SelfLog.disable()
+    let lines = said.withLock { $0 }
+    expect(lines.count == 1 && lines[0].contains("longer than 69632 bytes"), "\(lines)")
 }

@@ -75,7 +75,7 @@ final class Instrument {
         if kind == .Histogram {
             match buckets {
                 case .Explicit(let bounds) => {
-                    boundaries = bounds
+                    boundaries = HistogramBuckets.ordered(bounds)
                 }
                 case .Exponential(let size, let scale) => {
                     maxSize = size < 2 ? 2 : size
@@ -225,6 +225,9 @@ final class Instrument {
         }
 
         series.cells.store(1, 1)
+        if unlikely(.atomicLoad(Metrics.exemplarCell, 0) != 0) {
+            offer(number, isInteger ? integer : none, 0, series)
+        }
     }
 
     // The bucket is counted last, and read first (`point`), so that a value
@@ -311,7 +314,7 @@ final class Instrument {
         var points: MetricPoint[] = []
         if let observation = observe.withLock({ $0 }) {
             for (integer, number, attributes) in observation.ask() {
-                points.append(MetricPoint(attributes: attributes, value: made(integer, number)))
+                points.append(MetricPoint(attributes: uniqueKeys(attributes), value: made(integer, number)))
             }
         } else {
             var all = [plain]
@@ -509,7 +512,7 @@ final class MetricSeries {
         let max = cells.loadF64(maxCell)
         var scale = recordedScale
         if indexes.isEmpty {
-            return ExponentialHistogramData { count: count, sum: sum, min: min, max: max, scale: scale < maxScale ? scale : maxScale, zeroCount: zeroCount, offset: 0, counts: [] }
+            return ExponentialHistogramData { count: count, sum: sum, min: min, max: max, scale: scale < maxScale ? scale : maxScale, zeroCount: zeroCount, offset: 0, counts: [], maxSize: maxSize }
         }
 
         var first = indexes[0]
@@ -530,7 +533,7 @@ final class MetricSeries {
             dense[(index >> shift) - first] += counts[i]
         }
 
-        return ExponentialHistogramData { count: count, sum: sum, min: min, max: max, scale: scale, zeroCount: zeroCount, offset: first, counts: dense }
+        return ExponentialHistogramData { count: count, sum: sum, min: min, max: max, scale: scale, zeroCount: zeroCount, offset: first, counts: dense, maxSize: maxSize }
     }
 }
 
@@ -541,6 +544,9 @@ final class MetricSeries {
 final class SeriesTable {
     let tags: AtomicCells
     let slots: RawPtr<MetricSeries?>
+
+    // How many sets there are, or one more than the limit once a set was
+    // counted in the overflow.
     let count: Mutex<Int>
     let overflow: MetricSeries
     let exponential: Bool
@@ -584,7 +590,7 @@ final class SeriesTable {
         while true {
             let found = tags.load(at)
             if found == 0 {
-                return add(attributes, tag, at)
+                return add(attributes, tag, at, instrument)
             }
 
             if found == tag {
@@ -601,8 +607,14 @@ final class SeriesTable {
     }
 
     // A new set's series, under the lock: another may have added it, or
-    // something else may have taken the place, since it was looked for.
-    fn add(_ attributes: KeyValue[], _ tag: Int, _ from: Int) -> MetricSeries {
+    // something else may have taken the place, since it was looked for. One
+    // with a key twice is no set: the series is that of the last of each.
+    fn add(_ attributes: KeyValue[], _ tag: Int, _ from: Int, _ instrument: Instrument) -> MetricSeries {
+        let unique = uniqueKeys(attributes)
+        if unique.count < attributes.count {
+            return find(unique, instrument)
+        }
+
         return count.withLock { added in
             var at = from
             while true {
@@ -624,6 +636,8 @@ final class SeriesTable {
             }
 
             if added >= cardinalityLimit {
+                // One more than are kept says that one was not.
+                added = cardinalityLimit + 1
                 return overflow
             }
 
@@ -648,7 +662,7 @@ final class SeriesTable {
             }
         }
 
-        if count.withLock({ $0 }) >= cardinalityLimit {
+        if count.withLock({ $0 }) > cardinalityLimit {
             all.append(overflow)
         }
 

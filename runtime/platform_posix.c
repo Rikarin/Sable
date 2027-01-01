@@ -3174,8 +3174,16 @@ static int64_t socket_send_segments(int fd, const void *bytes, int64_t size, str
         }
 
         // An older kernel, or a device that cannot checksum what it is
-        // given: the caller sends them one by one.
-        if (errno == EINVAL || errno == ENOPROTOOPT || errno == EIO || errno == EOPNOTSUPP) {
+        // given: the caller sends them one by one. EINVAL is a kernel's that
+        // has no such option, or one's that has and will not send this run:
+        // of datagrams too long for the link, or of too many.
+        if (errno == EINVAL) {
+            int held = 0;
+            socklen_t room = sizeof held;
+            return socket_fail_as(getsockopt(fd, SOL_UDP, UDP_SEGMENT, &held, &room) == 0 ? NET_ERROR_INVALID : NET_ERROR_UNSUPPORTED);
+        }
+
+        if (errno == ENOPROTOOPT || errno == EIO || errno == EOPNOTSUPP) {
             return socket_fail_as(NET_ERROR_UNSUPPORTED);
         }
 

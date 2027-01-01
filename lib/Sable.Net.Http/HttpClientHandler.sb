@@ -269,6 +269,14 @@ public final class HttpClientHandler: HttpHandler {
         }
     }
 
+    /// The fields that are of a request's body, and go with it where a
+    /// redirect makes the request a GET without one (RFC 9110 §15.4); so does
+    /// an expectation, which a request of no content may not have (§10.1.1).
+    static let contentFields: String[] = [
+        "Content-Type", "Content-Length", "Transfer-Encoding", "Content-Encoding", "Content-Language", "Content-Location",
+        "Content-Disposition", "Digest", "Content-Digest", "Repr-Digest", "Last-Modified", "Expect",
+    ]
+
     /// The request a redirect response leads to; none if it is not one, or
     /// is not followed: to a scheme other than http and https, from https
     /// or wss to http, to another origin where the request is for its own alone, or
@@ -312,9 +320,9 @@ public final class HttpClientHandler: HttpHandler {
         if toGet {
             next.method = .get
             next.body = none
-            next.headers.remove("Content-Type")
-            next.headers.remove("Content-Length")
-            next.headers.remove("Transfer-Encoding")
+            for name in HttpClientHandler.contentFields {
+                next.headers.remove(name)
+            }
         } else if let body = request.body {
             guard let replay = body.replayed() else {
                 return none
@@ -812,6 +820,11 @@ public final class HttpClientHandler: HttpHandler {
             throw .Proxy("'\(through.url.scheme)' is not a scheme of a proxy")
         }
 
+        // Before it is connected to: nothing is sent it otherwise.
+        if let through = proxy, !through.isSocks {
+            _ = try through.authorization()
+        }
+
         do {
             if onlyGlobal {
                 if let tcp = try await connectGlobally(host, port, timing) {
@@ -976,7 +989,7 @@ public final class HttpClientHandler: HttpHandler {
     static fn tunnel(_ connection: Transport, _ proxy: HttpProxy, _ authority: String) async throws(HttpError) {
         var headers = HttpHeaders()
         headers.add("Host", authority)
-        if let credentials = proxy.authorization {
+        if let credentials = try proxy.authorization() {
             headers.add("Proxy-Authorization", credentials)
         }
 
@@ -1051,12 +1064,16 @@ public final class HttpClientHandler: HttpHandler {
         if let through = proxy {
             if !request.isSecure && !through.isSocks && options.connectTo == none {
                 target = request.url.scheme + "://" + request.authority + request.target
-                if let credentials = through.authorization {
+                // One it cannot have was refused before it was connected to.
+                if let credentials = try? through.authorization() {
                     headers.add("Proxy-Authorization", credentials)
                 }
             }
         }
 
+        // A connection on which this end said close has no other request
+        // after it, whatever the server says (RFC 9112 §9.6).
+        let saidClose = headers.hasToken("close", in: "Connection")
         var bytes: U8[] = []
         do {
             bytes = try Http1.requestHead(Http1RequestHead(request.method, target, headers: headers))
@@ -1194,6 +1211,7 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         let keep = Http1.keepsAlive(response.version, response.headers) && framing != .UntilClose && response.status.code != 101 && unsent == none
+            && !saidClose
         let pool = self.pool
         // A `let` for the closure to hold: a `var` is put in a box of its own
         // for each request, with a body or not.

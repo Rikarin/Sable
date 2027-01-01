@@ -54,12 +54,66 @@ struct HeaderEntry: Sendable {
     var size: Int => nameBytes + valueBytes + 32
 }
 
+/// The entries of a dynamic table, HPACK's or QPACK's, the oldest first: a
+/// ring, so that one added and the oldest dropped cost the same however many
+/// there are.
+struct HeaderEntries: Sendable {
+    /// The ring: a power of two of them, or none, those not in use of no text.
+    /// What looks for a field reads them where they are (`slot`), as a copy of
+    /// an entry retains its text.
+    var slots: HeaderEntry[] = []
+
+    /// The slot of the oldest entry.
+    var head: Int = 0
+    var count: Int = 0
+
+    init() { }
+
+    /// The slot of the entry so many after the oldest.
+    fn slot(_ index: Int) -> Int => (head &+ index) & (slots.count &- 1)
+
+    mutating fn append(_ entry: HeaderEntry) {
+        if count == slots.count {
+            grow()
+        }
+
+        slots[slot(count)] = entry
+        count += 1
+    }
+
+    /// The oldest entry, of which there is one, let go of: its size.
+    mutating fn dropOldest() -> Int {
+        let size = slots[head].size
+        slots[head] = HeaderEntries.unused
+        head = slot(1)
+        count -= 1
+        return size
+    }
+
+    static var unused: HeaderEntry => HeaderEntry(HttpField("", ""), nameBytes: 0, valueBytes: 0)
+
+    @inline(never)
+    mutating fn grow() {
+        let room = count == 0 ? 8 : count * 2
+        var wider: HeaderEntry[] = []
+        wider.reserveCapacity(room)
+        for i in 0..<count {
+            wider.append(slots[slot(i)])
+        }
+
+        for _ in count..<room {
+            wider.append(HeaderEntries.unused)
+        }
+
+        slots = wider
+        head = 0
+    }
+}
+
 /// HPACK's dynamic table: the fields most recently added first, their
 /// sizes counted as §4.1 does.
 struct HpackTable {
-    var entries: HeaderEntry[] = []
-
-    /// Where the newest entry is, the table being a ring.
+    var entries: HeaderEntries = HeaderEntries()
     var size: Int = 0
     var maxSize: Int
 
@@ -76,7 +130,7 @@ struct HpackTable {
 
         let at = index - 62
         if at >= 0 && at < entries.count {
-            return entries[entries.count - 1 - at]
+            return entries.slots[entries.slot(entries.count - 1 - at)]
         }
 
         return none
@@ -94,14 +148,8 @@ struct HpackTable {
     }
 
     mutating fn evict() {
-        var drop = 0
-        while size > maxSize && drop < entries.count {
-            size -= entries[drop].size
-            drop += 1
-        }
-
-        if drop > 0 {
-            entries = entries[drop...].toArray()
+        while size > maxSize && entries.count > 0 {
+            size -= entries.dropOldest()
         }
     }
 }
@@ -315,9 +363,9 @@ public struct HpackEncoder {
 
         for i in 0..<table.entries.count {
             // Looked at in place: a copy of each entry would retain its text.
-            let at = table.entries.count - 1 - i
-            if table.entries[at].field.name == field.name {
-                if !isSecret && table.entries[at].field.value == field.value {
+            let at = table.entries.slot(table.entries.count - 1 - i)
+            if table.entries.slots[at].field.name == field.name {
+                if !isSecret && table.entries.slots[at].field.value == field.value {
                     hpackAppendInteger(&sink, 62 + i, bits: 7, first: 0x80)
                     return
                 }

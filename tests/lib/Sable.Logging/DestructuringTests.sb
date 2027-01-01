@@ -165,7 +165,7 @@ struct Holder {
 fn unsignedNumbersAndBytes() {
     let policy = DestructuringPolicy()
     expect(policy.destructure(U64(5)) == .Int(5))
-    expect(policy.destructure(U64.max) == .Float(F64(U64.max)))
+    expect(policy.destructure(U64(Int.max)) == .Int(.max) && policy.destructure(U64.max) == .UInt(.max))
     expect(policy.destructure(CborValue.Bytes([0xAB, 0x01])) == .Text("AB01"))
 }
 
@@ -273,4 +273,77 @@ fn aPairsKeyIsItsOwnThroughWhatIsNested() {
     expect(policy.destructure(stock) == .Structure(type: "Stock", properties: [
         LogProperty("counts", .Dictionary([LogEntry(.Text("a"), .Int(1))])), LogProperty("lines", .Sequence([line])),
     ]))
+}
+
+@derive(Serializable)
+struct Nested {
+    var inner: Line
+    var counts: [String: Int]
+    var more: Int
+    var name: String
+}
+
+@derive(Serializable)
+struct Outer {
+    var id: Int
+
+    @serialize(flatten)
+    var nested: Nested
+
+    var tail: Int
+}
+
+@derive(Serializable)
+struct Around {
+    var outer: Outer
+    var after: Int
+}
+
+// A flattened struct's fields after one that is below the depth are there
+// (#5832).
+@test
+fn aFlattenedStructKeepsItsFieldsAtTheDepthLimit() {
+    let value = Outer { id: 1, nested: Nested { inner: Line { sku: "x", quantity: 2 }, counts: ["a": 1], more: 6, name: "n" }, tail: 9 }
+    var policy = DestructuringPolicy()
+    policy.maxDepth = 1
+    expect(policy.destructure(value).render() == "Outer { id: 1, inner: null, counts: null, more: 6, name: \"n\", tail: 9 }", policy.destructure(value).render())
+    // The flattened struct itself below the depth, its fields go with the one
+    // around it.
+    expect(policy.destructure(Around { outer: value, after: 3 }).render() == "Around { outer: null, after: 3 }")
+    policy.maxDepth = 2
+    let whole = policy.destructure(Around { outer: value, after: 3 }).render()
+    expect(whole.contains("inner: Line {") == false && whole.contains("more: 6, name: \"n\", tail: 9 }, after: 3 }"), whole)
+}
+
+// What is flattened in may name a field that is there: the value given last is
+// kept, where the name was first, as an event's properties are (#3781).
+@test
+fn aFieldGivenTwiceIsThereOnce() {
+    let tagged = Tagged { name: "t", line: Line { sku: "a-1", quantity: 2 }, extra: ["sku": 7, "name": 8, "more": 9] }
+    let value = DestructuringPolicy().destructure(tagged)
+    guard case .Structure(_, let properties) = value else {
+        fail(value.render())
+    }
+
+    expect(properties.map { $0.name }.sorted() == ["more", "name", "quantity", "sku"], value.render())
+    expect(properties[0] == LogProperty("name", .Int(8)) && properties[1] == LogProperty("sku", .Int(7)), value.render())
+}
+
+// A number past Int.max keeps every digit, wherever it goes (#5912).
+@test(arguments: [U64.max, 14695981039346656037, 9223372036854775808])
+fn aNumberPastAnIntsKeepsItsDigits(_ id: U64) {
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().writeTo(sink).create()
+    log.info("{Id} {Id:j} {Id:>22} {Id:x}", id)
+    log.flushNow()
+    let event = sink.events[0]
+    let value = event.property("Id")!
+    expect(value == .UInt(id) && value.isScalar && value.render() == "\(id)" && value.json() == "\(id)")
+    expect(event.message == "\(id) \(id) \(id.format(try! FormatSpec.parse(">22"))) \(id.format(try! FormatSpec.parse("x")))", event.message)
+    let back = ClefFormatter.parse(ClefFormatter().format(event))!
+    expect(back.property("Id") == value && back.message == event.message)
+    expect(value.attribute == .Text("\(id)"))
+    for (text, matches) in [("Id = \(id)", true), ("Id <> \(id)", false), ("Id > 9223372036854775807", true), ("Id > -1", true), ("-1 < Id", true), ("Id < 1.0", false), ("Id in [1, \(id)]", true), ("Id >= 9223372036854775809", id > 9223372036854775808)] {
+        expect((try! FilterExpression.parse(text)).matches(event) == matches, text)
+    }
 }

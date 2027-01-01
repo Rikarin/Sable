@@ -198,3 +198,51 @@ fn aReservoirKeepsSoManyOfThePointsMeasurements() {
     Metrics.setExemplarReservoirSize(1)
     Metrics.setExemplarFilter(.AlwaysOff)
 }
+
+fn kept(_ name: String, _ attributes: KeyValue[], _ reader: MetricReader) -> Exemplar[] {
+    return reader.collect().filter { $0.name == name }[0].point(attributes)!.exemplars
+}
+
+@test
+fn aGaugeKeepsExemplarsAsACounterDoes() {
+    let reader = MetricReader()
+    let gauge = meter.gauge("exemplar.gauge", of: Int.self)
+    let b = [KeyValue("room", "b")]
+    gauge.record(1)
+    gauge.record(2, b)
+    expect(kept("exemplar.gauge", [], reader).isEmpty && kept("exemplar.gauge", b, reader).isEmpty)
+
+    Metrics.setExemplarFilter(.AlwaysOn)
+    gauge.record(.max)
+    gauge.record(4, b)
+    gauge.record(5, b)
+    expect(kept("exemplar.gauge", [], reader).map { $0.integer } == [Int.max])
+    expect(kept("exemplar.gauge", b, reader).map { $0.integer } == [5])
+
+    Metrics.setExemplarFilter(.TraceBased)
+    let listening = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter()))
+    let temperature = meter.gauge("exemplar.gauge.traced", of: F64.self)
+    temperature.record(1.5)
+    expect(kept("exemplar.gauge.traced", [], reader).isEmpty)
+    let sampled = tracer.withSpan("sampled") { span in
+        temperature.record(2.5)
+        temperature.record(3.5, b)
+        return span.context
+    }
+
+    listening.cancel()
+    temperature.record(4.5)
+    let traced = kept("exemplar.gauge.traced", [], reader)
+    expect(traced.map { $0.value } == [2.5] && traced[0].context == sampled && traced[0].integer == none)
+    expect(kept("exemplar.gauge.traced", b, reader).map { $0.value } == [3.5])
+
+    Metrics.setExemplarFilter(.AlwaysOn)
+    Metrics.setExemplarReservoirSize(2)
+    let many = meter.gauge("exemplar.gauge.reservoir", of: Int.self)
+    Metrics.setExemplarReservoirSize(1)
+    many.record(1)
+    many.record(2)
+    expect(kept("exemplar.gauge.reservoir", [], reader).map { $0.value } == [1.0, 2.0])
+    Metrics.setExemplarFilter(.AlwaysOff)
+    reader.shutdown()
+}

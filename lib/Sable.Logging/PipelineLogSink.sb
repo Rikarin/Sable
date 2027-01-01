@@ -10,7 +10,9 @@ import Sable.Time
 /// `AddSerilog`). A record is an event: its template where it had one (a
 /// `LogMessage`, a `@logMessage` method's), else its message as a template
 /// of no holes; its logger's name its "SourceContext", whose overrides
-/// apply; its fields properties of their values.
+/// apply; its fields properties of their values, but for `trace_id` and
+/// `span_id`: where they are ids they are the event's own, whichever span it
+/// is written in, and the event of a record that has none is in no span.
 ///
 /// ```sable
 /// let sink = InMemoryEventSink()
@@ -35,9 +37,16 @@ public final class PipelineLogSink: LogSink {
             properties.append(LogProperty("SourceContext", .Text(record.name)))
         }
 
+        var trace: TraceId? = none
+        var span: SpanId? = none
         for field in record.fields {
-            // The span is the event's own.
-            if field.key == "trace_id" || field.key == "span_id" {
+            if field.key == "trace_id", case .Text(let text) = field.value, let (high, low) = PipelineLogSink.id(text, 32) {
+                trace = TraceId(high: high, low: low)
+                continue
+            }
+
+            if field.key == "span_id", case .Text(let text) = field.value, let (_, low) = PipelineLogSink.id(text, 16) {
+                span = SpanId(value: low)
                 continue
             }
 
@@ -46,7 +55,33 @@ public final class PipelineLogSink: LogSink {
 
         // A message is no template: each may be another, and is kept by nothing.
         let template = record.template.map { MessageTemplate.parse($0) } ?? MessageTemplate(message: record.message)
-        pipeline.write(LogEvent(level: record.level, parsed: template, properties: properties, error: none, timestamp: record.time ?? UtcDateTime.now()))
+        pipeline.write(LogEvent(
+            level: record.level, parsed: template, properties: properties, error: none, timestamp: record.time ?? UtcDateTime.now(), trace: trace, span: span))
+    }
+
+    // The number of so many hexadecimal digits, 32 at most, in two halves;
+    // none for another text, and for zero, which is no id. Every record of a
+    // span is asked, so nothing is allocated, as `TraceId.parse` does.
+    static fn id(_ text: String, _ digits: Int) -> (high: U64, low: U64)? {
+        if text.utf8Count != digits {
+            return none
+        }
+
+        var high: U64 = 0
+        var low: U64 = 0
+        for byte in text.utf8 {
+            let digit = match byte {
+                case 0x30...0x39 => byte - 0x30
+                case 0x41...0x46 => byte - 0x41 + 10
+                case 0x61...0x66 => byte - 0x61 + 10
+                default          => return none
+            }
+
+            high = (high << 4) | (low >> 60)
+            low = (low << 4) | U64(digit)
+        }
+
+        return high == 0 && low == 0 ? none : (high: high, low: low)
     }
 
     /// Blocks until the pipeline's sinks have what was written: the

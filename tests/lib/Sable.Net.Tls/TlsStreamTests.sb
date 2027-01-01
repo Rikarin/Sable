@@ -430,3 +430,122 @@ fn dataIsReadBeforeTheErrorThatCameWithIt(isAlert: Bool) async throws {
         }
     }
 }
+
+/// What `Replay` is, which once it has given all it has counts a read and
+/// gives an error: one that waited would for ever.
+final class Silent: AsyncReader, AsyncWriter {
+    let inner: Replay
+    var reads = 0
+
+    init(_ inner: Replay) {
+        self.inner = inner
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if inner.next == inner.chunks.count {
+            reads += 1
+            throw .TimedOut
+        }
+
+        return try await inner.read(upTo: count)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        try await inner.write(bytes)
+    }
+}
+
+@test
+fn aReadOfNoBytesDoesNotWait() async throws {
+    let silent = Silent(Replay([Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord]))
+    let stream = try await TlsStream.connect(silent, connection: traceClient())
+    for count in [0, -1] {
+        assertEqual(try await stream.read(upTo: count), [])
+    }
+
+    var nothing: U8[] = []
+    expect(try await stream.read(into: &nothing[0...]) == 0 && silent.reads == 0)
+}
+
+@test
+fn aWriteAfterTheCloseIsDisconnected() async throws {
+    let server = Replay([Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord])
+    let stream = try await TlsStream.connect(server, connection: traceClient())
+    try await stream.close()
+    let sent = server.written.count
+    for _ in 0..<2 {
+        assertEqual(await failure { () async throws(IoError) in try await stream.write([1]) }, IoError.Disconnected.description())
+    }
+
+    expect(server.written.count == sent)
+}
+
+/// Options a client can make no ClientHello of, or a host: what is wrong,
+/// and what the reason names.
+fn faulty(_ what: String) -> (TlsClientOptions, String, String) {
+    var options = TlsClientOptions(trust: .Pinned([]))
+    var host = "localhost"
+    var named = "applicationProtocols"
+    match what {
+        case "an empty protocol"  => options.applicationProtocols = ["h2", ""]
+        case "a protocol of 256"  => options.applicationProtocols = ["a".repeated(256)]
+        case "too many protocols" => options.applicationProtocols = String[](repeating: "a".repeated(255), count: 65)
+        case "no version" => {
+            options.minimumVersion = .Tls13
+            options.maximumVersion = .Tls12
+            named = "minimumVersion"
+        }
+        case "no suite" => {
+            options.cipherSuites = []
+            named = "cipherSuites"
+        }
+        case "no suite of a version" => {
+            options.cipherSuites = [.Aes128GcmSha256]
+            options.maximumVersion = .Tls12
+            named = "cipherSuites"
+        }
+        default => {
+            host = "a.".repeated(127)
+            named = "host"
+        }
+    }
+
+    return (options, host, named)
+}
+
+@test(arguments: ["an empty protocol", "a protocol of 256", "too many protocols", "no version", "no suite", "no suite of a version", "a long host"])
+fn optionsThatOfferNothingFailBeforeAnythingIsSent(_ what: String) async throws {
+    let (options, given, named) = faulty(what)
+    let host = what == "a long host" ? given + "a" : given
+    let silent = Silent(Replay([]))
+    do {
+        _ = try await TlsStream.connect(silent, host: host, options: options)
+        fail("connected")
+    } catch {
+        expect(error.alert == .internalError && error.description().contains(named), "\(error)")
+        expect(expectThrows(TlsError.self) { try options.validate(host: host) } == error)
+    }
+
+    expect(silent.inner.written.isEmpty && silent.reads == 0)
+    // By hand there is nothing to send, and any read says why.
+    var client = TlsClientConnection(host: host, options: options)
+    for _ in 0..<2 {
+        expect(expectThrows(TlsError.self) { try client.receive([]) }?.description().contains(named) ?? false)
+        client.close()
+        expect(client.takeOutgoing().isEmpty)
+    }
+}
+
+@test
+fn optionsAtTheirEndsOfferWhatTheySay() throws {
+    var options = TlsClientOptions(trust: .Pinned([]))
+    options.applicationProtocols = String[](repeating: "a".repeated(255), count: 64)
+    options.minimumVersion = .Tls13
+    // A name of 253 bytes, its dot beside it, and an address.
+    for host in ["a.".repeated(126) + "a", "a.".repeated(126) + "a.", "[fe80::1%" + "e".repeated(300) + "]"] {
+        try options.validate(host: host)
+        var client = TlsClientConnection(host: host, options: options)
+        let hello = client.takeOutgoing()
+        expect(hello.count > 16384, "\(hello.count)")
+    }
+}

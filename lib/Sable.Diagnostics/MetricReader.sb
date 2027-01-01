@@ -20,6 +20,11 @@ import Sable.Time
 public final class MetricReader {
     let isOpen: Atomic<Bool>
 
+    // The tasks that export every so often, until each ends: what 'shutdown'
+    // wakes.
+    let exporting: Mutex<[Int: Task<Void>]> = Mutex([:])
+    let nextId: Atomic<Int> = Atomic(0)
+
     /// A reader: the instruments record from now on.
     public init() {
         isOpen = Atomic(true)
@@ -30,21 +35,27 @@ public final class MetricReader {
         shutdown()
     }
 
-    /// Every instrument's measurements, as they are now.
+    /// Every instrument's measurements, as they are now; nothing once the
+    /// reader is shut down.
     public fn collect() -> MetricData[] {
-        return Metrics.collect()
+        return isOpen.load() ? Metrics.collect() : []
     }
 
-    /// What is collected now, given to the exporter.
+    /// What is collected now, given to the exporter, which is given nothing
+    /// once the reader is shut down.
     public fn export(to exporter: any MetricExporter) {
-        exporter.export(collect())
+        if isOpen.load() {
+            exporter.export(Metrics.collect())
+        }
     }
 
     /// What is collected given to the exporter every so often, on a task of
     /// its own, until the task is canceled, the reader shut down or the
-    /// program ends, which it does not keep it from; and once more then. An
-    /// interval under a millisecond is taken as one. The task keeps the
-    /// reader, which need not be kept beside it.
+    /// program ends, which it does not keep it from; and once more then, at
+    /// once: with the task's `value` the last export is done. An interval under
+    /// a millisecond is taken as one. The task keeps the reader, which need not
+    /// be kept beside it. Of a reader that is shut down already it exports
+    /// nothing.
     public fn exportPeriodically(to exporter: any MetricExporter, every interval: Duration) -> Task<Void> {
         return exportPeriodically(to: exporter, every: interval, clock: MonotonicClock())
     }
@@ -61,19 +72,56 @@ public final class MetricReader {
     /// ```
     public fn exportPeriodically<C: Clock>(to exporter: any MetricExporter, every interval: Duration, clock: C) -> Task<Void> {
         let pause = exportPause(interval)
-        return Task.detached {
-            while self.isOpen.load() && !Task.isCanceled {
-                try? await ProgramEnd.waiting { () throws(CancellationError) in try await clock.sleep(for: pause) }
-                self.export(to: exporter)
+        let id = nextId.add(1)
+        // Added under the lock that the task's end takes: it is there before
+        // it is taken out, and 'shutdown' finds each that saw the reader open.
+        return exporting.withLock { tasks in
+            if !isOpen.load() {
+                return Task.detached { }
             }
+
+            let task = Task.detached {
+                await self.exportUntilEnded(to: exporter, every: pause, clock: clock)
+                _ = self.exporting.withLock { $0.remove(id) }
+            }
+
+            tasks[id] = task
+            return task
         }
     }
 
-    /// The reader collects no more; with none left, instruments record
-    /// nothing. Shutting it down again does nothing.
+    // What ends it is looked for between a sleep and the export after it, and
+    // so has one begun after it: one that comes amid an export has the next
+    // sleep end at once, and is then followed by the last.
+    fn exportUntilEnded<C: Clock>(to exporter: any MetricExporter, every pause: Duration, clock: C) async {
+        var isLast = false
+        while !isLast {
+            try? await ProgramEnd.waiting { () throws(CancellationError) in try await clock.sleep(for: pause) }
+            isLast = Task.isCanceled || !isOpen.load()
+            exporter.export(Metrics.collect())
+        }
+    }
+
+    /// The reader collects no more, once the tasks that export every so often
+    /// have done so a last time, each now; with no reader left, instruments
+    /// record nothing. Shutting it down again does nothing.
+    ///
+    /// ```sable
+    /// let reader = MetricReader()
+    /// let exports = Atomic<Int>(0)
+    /// let task = reader.exportPeriodically(to: ConsoleExporter { _ in exports.add(1) }, every: .seconds(60))
+    /// Meter("app").counter("done").add(1)
+    /// reader.shutdown()
+    /// await task.value
+    /// assert(exports.load() > 0 && reader.collect().isEmpty)
+    /// ```
     public fn shutdown() {
         if isOpen.exchange(false) {
             _ = Int.atomicSub(Metrics.readers, 1, 4)
+            let tasks = exporting.withLock { $0.values.toArray() }
+            for task in tasks {
+                task.cancel()
+            }
         }
     }
 }

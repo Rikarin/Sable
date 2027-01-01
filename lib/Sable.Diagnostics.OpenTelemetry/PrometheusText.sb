@@ -121,19 +121,26 @@ public struct PrometheusText {
     /// assert(PrometheusText.name("http.server.request.duration", "s") == "http_server_request_duration_seconds")
     /// assert(PrometheusText.name("queue-size", "{item}") == "queue_size")
     /// assert(PrometheusText.name("disk.io", "By/s") == "disk_io_bytes_per_second")
+    /// assert(PrometheusText.name("temperature", "°C") == "temperature_C")
     /// ```
     public static fn name(_ name: String, _ unit: String) -> String {
         let text = PrometheusText.sanitized(name, colons: true)
         let suffix = PrometheusText.unit(unit)
-        return suffix.isEmpty || text.hasSuffix("_" + suffix) ? text : text + "_" + suffix
+        if suffix.isEmpty || text.hasSuffix("_" + suffix) {
+            return text
+        }
+
+        return text.hasSuffix("_") ? text + suffix : text + "_" + suffix
     }
 
     // A counter's name without "_total", the unit after it: "_total" is the
-    // last suffix, written once whether the instrument's name has it or not.
+    // last suffix, written once whether the instrument's name has it or not,
+    // and with one '_' before it where the name ends in that.
     static fn counterName(_ name: String, _ unit: String) -> String {
         let text = PrometheusText.sanitized(name, colons: true)
         let isTotal = text.hasSuffix("_total") && text.count > 6
-        return PrometheusText.name(isTotal ? text.slice(from: 0, to: text.count - 6) : text, unit)
+        let name = PrometheusText.name(isTotal ? text.slice(from: 0, to: text.count - 6) : text, unit)
+        return name.hasSuffix("_") && name.count > 1 ? name.slice(from: 0, to: name.count - 1) : name
     }
 
     // The text as a name: each run of other characters than letters, digits,
@@ -162,17 +169,23 @@ public struct PrometheusText {
     static fn unit(_ unit: String) -> String {
         let plain = PrometheusText.withoutAnnotations(unit)
         guard let (over, under) = plain.splitOnce("/") else {
-            return plain.isEmpty ? "" : PrometheusText.unitNames[plain] ?? PrometheusText.sanitized(plain, colons: false)
+            return plain.isEmpty ? "" : PrometheusText.unitNames[plain] ?? PrometheusText.unitPart(plain)
         }
 
         // "{request}/s" and "1/s" are so many a second.
-        let first = over == "1" || over.isEmpty ? "" : PrometheusText.unitNames[over] ?? PrometheusText.sanitized(over, colons: false)
-        if under.isEmpty {
+        let first = over == "1" || over.isEmpty ? "" : PrometheusText.unitNames[over] ?? PrometheusText.unitPart(over)
+        let second = under.isEmpty ? "" : PrometheusText.perUnitNames[under] ?? PrometheusText.unitPart(under)
+        if second.isEmpty {
             return first
         }
 
-        let second = "per_" + (PrometheusText.perUnitNames[under] ?? PrometheusText.sanitized(under, colons: false))
-        return first.isEmpty ? second : first + "_" + second
+        return first.isEmpty ? "per_" + second : first + "_per_" + second
+    }
+
+    // A unit the tables have no name for as part of a suffix: '_' is between
+    // parts only, so "°C" is "C", and one of no letter or digit nothing.
+    static fn unitPart(_ text: String) -> String {
+        return PrometheusText.sanitized(text, colons: false).trimmed { $0 == '_' }
     }
 
     static fn withoutAnnotations(_ unit: String) -> String {
@@ -212,7 +225,10 @@ public struct PrometheusText {
 
     /// An OpenMetrics exemplar of a sample: the last of those kept whose
     /// value is above 'from' and at most 'to' (a bucket's bounds), with its
-    /// span's ids as labels and its time in seconds; "" where none is.
+    /// span's ids as labels and its time in seconds; "" where none is. Of the
+    /// attributes its series leaves out, those are labels too which fit: the
+    /// names and values together are 128 characters at most, as OpenMetrics
+    /// has it, and a scraper may refuse a page with more.
     ///
     /// ```sable
     /// let context = SpanContext(traceId: TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!, spanId: SpanId.parse(hex: "00f067aa0ba902b7")!)
@@ -231,13 +247,14 @@ public struct PrometheusText {
                     labels.append(KeyValue("span_id", context.spanId.hex))
                 }
 
-                for attribute in exemplar.filteredAttributes {
-                    labels.append(attribute)
-                }
+                PrometheusText.addFitting(exemplar.filteredAttributes, to: &labels)
 
-                let seconds = exemplar.time / 1_000_000_000
-                let fraction = exemplar.time % 1_000_000_000
-                var time = "\(seconds)"
+                // One before 1970 is below 0, its fraction counted as it is
+                // written.
+                let since = exemplar.time.magnitude
+                let seconds = since / 1_000_000_000
+                let fraction = since % 1_000_000_000
+                var time = "\(exemplar.time < 0 ? "-" : "")\(seconds)"
                 if fraction != 0 {
                     var digits = "\(1_000_000_000 + fraction)".slice(from: 1, to: 10)
                     while digits.hasSuffix("0") {
@@ -254,6 +271,32 @@ public struct PrometheusText {
         }
 
         return ""
+    }
+
+    // The attributes added to an exemplar's labels, but for each with which
+    // those would be more than the 128 characters OpenMetrics has at most
+    // ("Exemplars"), escapes not counted. Of two that become one label, the
+    // name is there once, and a ';' between the values.
+    static fn addFitting(_ attributes: KeyValue[], to labels: inout KeyValue[]) {
+        var names: String[] = []
+        var length = 0
+        for label in labels {
+            names.append(label.key)
+            length += label.key.count + label.value.description().count
+        }
+
+        for attribute in attributes {
+            let name = PrometheusText.sanitized(attribute.key, colons: false)
+            let isKnown = names.contains(name)
+            let more = (isKnown ? 1 : name.count) + attribute.value.description().count
+            if length + more <= 128 {
+                length += more
+                labels.append(attribute)
+                if !isKnown {
+                    names.append(name)
+                }
+            }
+        }
     }
 
     // The attributes as the labels between a sample's braces, "" for none,
@@ -296,7 +339,8 @@ public struct PrometheusText {
         return text.build()
     }
 
-    // '\' and a line break escaped, and '"' in a label's value.
+    // '\' and a line break escaped, and '"' in a label's value, and in
+    // OpenMetrics' HELP.
     static fn escaped(_ text: String, quote: Bool) -> String {
         var escaped = text.replacing("\\", with: "\\\\").replacing("\n", with: "\\n")
         if quote {
@@ -388,7 +432,7 @@ struct PrometheusFamily {
 
     fn write(into text: TextBuilder, _ openMetrics: Bool) {
         if !description.isEmpty {
-            text.append("# HELP \(family) \(PrometheusText.escaped(description, quote: false))\n")
+            text.append("# HELP \(family) \(PrometheusText.escaped(description, quote: openMetrics))\n")
         }
 
         text.append("# TYPE \(family) \(type)\n")

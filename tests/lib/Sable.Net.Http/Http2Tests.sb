@@ -2549,3 +2549,115 @@ fn anHttp2ServerThatAnswersPingsIsKeptAndAskedLessOften() async throws {
     listener.close()
     await server.value
 }
+
+// ---- What a frame has no room for (#5032) -----------------------------------------
+
+@test(traps: "precondition failed: an HTTP/2 frame's payload is of 16777216 bytes, and the most is 16777215")
+fn aFrameOfATooLongPayloadIsNotWritten() {
+    _ = Http2Frame(.data, streamId: 1, payload: U8[](repeating: 0, count: 1 << 24)).encoded()
+}
+
+@test(traps: "precondition failed: an HTTP/2 frame's type is 256, and the most is 255")
+fn aFrameOfATypePastAByteIsNotWritten() {
+    _ = Http2Frame(Http2FrameType(code: 256)).encoded()
+}
+
+@test(traps: "precondition failed: an HTTP/2 frame's flags are 256, and the most is 255")
+fn aFrameOfFlagsPastAByteIsNotWritten() {
+    _ = Http2Frame(.ping, flags: 256).encoded()
+}
+
+@test(traps: "precondition failed: an HTTP/2 frame's stream is -1, and the most is 2147483647")
+fn aFrameOfANegativeStreamIsNotWritten() {
+    _ = Http2Frame(.data, streamId: -1).encoded()
+}
+
+@test(traps: "precondition failed: SETTINGS_INITIAL_WINDOW_SIZE is -1, and not from 0 to 2147483647")
+fn settingsOfANegativeWindowAreNotWritten() {
+    var settings = Http2Settings()
+    settings.initialWindowSize = -1
+    _ = settings.frame()
+}
+
+@test(traps: "precondition failed: SETTINGS_MAX_FRAME_SIZE is 5, and not from 16384 to 16777215")
+fn settingsOfATooSmallFrameSizeAreNotWritten() {
+    var settings = Http2Settings()
+    settings.maxFrameSize = 5
+    _ = settings.frame()
+}
+
+@test
+fn theLargestOfEachIsWrittenAndRead() throws {
+    let frame = Http2Frame(Http2FrameType(code: 255), flags: 255, streamId: 0x7FFFFFFF, payload: U8[](repeating: 7, count: 0xFFFFFF)).encoded()
+    expect(frame[0..<9] == [255, 255, 255, 255, 255, 127, 255, 255, 255] && frame.count == 0xFFFFFF + 9)
+    var settings = Http2Settings()
+    settings.headerTableSize = 0xFFFFFFFF
+    settings.maxConcurrentStreams = 0xFFFFFFFF
+    settings.initialWindowSize = 0x7FFFFFFF
+    settings.maxFrameSize = 16777215
+    settings.maxHeaderListSize = 0xFFFFFFFF
+    var read = Http2Settings()
+    try read.apply(settings.frame().payload)
+    expect(read == settings)
+}
+
+// ---- A dynamic table that is full (#4991) ------------------------------------------
+
+/// What a field costs in a table full of others: the bytes allocated for so
+/// many, each added in the place of the oldest.
+fn bytesOfAddedFields(_ tableSize: Int) throws -> Int {
+    var decoder = HpackDecoder(maxTableSize: tableSize, maxHeaderListSize: 1 << 30)
+    var block: U8[] = []
+    for _ in 0..<2500 {
+        block.append(contentsOf: [0x40, 1, 0x61, 1, 0x62])
+    }
+
+    _ = try decoder.decode(block)
+    Runtime.countMemory(true)
+    let before = MemoryStatistics.current().bytesAllocated
+    _ = try decoder.decode(block)
+    let after = MemoryStatistics.current().bytesAllocated
+    Runtime.countMemory(false)
+    return after - before
+}
+
+@test
+fn aFieldAddedCostsTheSameInATableOfAnySize() throws {
+    let small = try bytesOfAddedFields(64)
+    let large = try bytesOfAddedFields(65536)
+    expect(large <= small + 1024, "\(small) bytes in a table of 1 field, \(large) in one of 1927")
+}
+
+/// The indexes of a table that is filled, emptied and made smaller over and
+/// over, looked up by a model: RFC 7541 §2.3.3, §4.3 and §4.4.
+@test
+fn aTableThatRunsRoundKeepsItsNewestEntries() throws {
+    var decoder = HpackDecoder(maxTableSize: 400)
+    var kept: String[] = []
+    var size = 400
+    for i in 0..<2000 {
+        var block: U8[] = []
+        if i % 97 == 0 {
+            size = [400, 35, 0, 170][i / 97 % 4]
+            // §6.3's update, an integer of 5 bits and what goes on after it.
+            let updates: U8[][] = [[0x3F, 0xF1, 0x02], [0x3F, 0x04], [0x20], [0x3F, 0x8B, 0x01]]
+            block.append(contentsOf: updates[i / 97 % 4])
+        }
+
+        let value = "\(i)"
+        block.append(contentsOf: [0x40, 1, 0x61, U8(value.utf8Count)])
+        block.append(contentsOf: value.utf8Bytes())
+        expect(try decoder.decode(block)["a"] == value)
+        kept.append(value)
+        while kept.map({ $0.utf8Count + 33 }).reduce(0, { $0 + $1 }) > size {
+            kept.remove(at: 0)
+        }
+
+        for (age, wanted) in kept.reversed().enumerated() {
+            expect(try decoder.decode([U8(0x80 | 62 + age)])["a"] == wanted)
+        }
+
+        var past = decoder
+        expect((try? past.decode([U8(0x80 | 62 + kept.count)])) == none)
+    }
+}

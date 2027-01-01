@@ -573,7 +573,8 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
 // datagram's codepoint, and is it then, or 0.
 // A 'segment' over 0 and under 'size' sends the bytes as datagrams of so many
 // each, the last the rest, in one call where the system can (Linux's
-// UDP_SEGMENT, Windows' UDP_SEND_MSG_SIZE); NET_ERROR_UNSUPPORTED where not.
+// UDP_SEGMENT, Windows' UDP_SEND_MSG_SIZE); NET_ERROR_UNSUPPORTED where not,
+// and NET_ERROR_INVALID or NET_ERROR_TOO_LONG where it can, but not these.
 // In receiving, 'segment' says whether NET_OPTION_COALESCE was set, and is
 // then the size of each of the datagrams the bytes are, if several came as
 // one, or 0.
@@ -813,6 +814,7 @@ enum {
     FILE_ERROR_NOT_DIRECTORY = 9,
     FILE_ERROR_CROSSES = 10,
     FILE_ERROR_UNSUPPORTED = 11,
+    FILE_ERROR_WATCHES = 12, // the system watches no more directories (inotify)
 };
 
 typedef struct FileError {
@@ -878,6 +880,9 @@ typedef struct FileMetadata {
     // What it takes on the disk, in bytes, where the system says.
     int64_t allocated;
     int64_t has_allocated;
+    // What of the file's number 'inode' has no room for: the upper half of
+    // the 128 bits ReFS numbers by, and 0 elsewhere.
+    int64_t inode_rest;
 } FileMetadata;
 
 // Opened as the flags say, a file made with the permissions (POSIX's mode

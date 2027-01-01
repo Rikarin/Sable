@@ -50,7 +50,7 @@ enum OutputKind: Sendable {
 /// A line by an output template, Serilog's: holes for the event's own
 /// parts — `{Timestamp}` (a .NET date pattern after ':', "HH:mm:ss"),
 /// `{Level}` (`LogEvent.levelName`'s formats, "u3"), `{Message}` ("l" its
-/// texts without quotes, "j" its structures as JSON), `{Exception}` (the
+/// texts without quotes, "j" its values as JSON, "lj" all but the texts), `{Exception}` (the
 /// error and a line break, or nothing), `{NewLine}`, `{Properties}` (those
 /// the message does not hold, "j" as JSON), `{TraceId}`, `{SpanId}` — and
 /// for any property by its name, aligned (`,-10`) and formatted as in a
@@ -168,7 +168,7 @@ public struct OutputTemplateFormatter: LogEventFormatter {
                     if theme == .None && holes[at].alignment == none {
                         event.template.writeLine(event.properties, format: holes[at].format, into: buffer)
                     } else {
-                        buffer.append(holes[at].aligned(message(event, holes[at].format)))
+                        writeMessage(event, holes[at], into: buffer)
                     }
                 }
                 case .NewLine => {
@@ -237,26 +237,6 @@ public struct OutputTemplateFormatter: LogEventFormatter {
 
     fn part(_ hole: TemplateHole, _ event: LogEvent) -> String {
         match hole.name {
-            case "Timestamp" => {
-                let text = hole.format.isEmpty ? event.timestamp.toString() : event.timestamp.format(pattern: hole.format)
-                return hole.aligned(text)
-            }
-            case "Level" => {
-                return theme.level(event.level, hole.aligned(LogEvent.levelName(event.level, format: hole.format)))
-            }
-            case "Message" => {
-                return hole.aligned(message(event, hole.format))
-            }
-            case "NewLine" => {
-                return "\n"
-            }
-            case "Exception" => {
-                guard let error = event.error else {
-                    return ""
-                }
-
-                return theme.error(OutputTemplateFormatter.indented(error.description())) + "\n"
-            }
             case "Properties" => {
                 let named = event.template.names
                 var rest: LogProperty[] = []
@@ -303,32 +283,48 @@ public struct OutputTemplateFormatter: LogEventFormatter {
         return buffer.build()
     }
 
-    // The message, its control characters escaped, and its values colored
-    // by the theme.
-    fn message(_ event: LogEvent, _ format: String) -> String {
+    // The message, its control characters escaped, its values colored by the
+    // theme, and the whole padded as the output template's hole says: by what
+    // is seen of it, the theme's escapes not counted.
+    fn writeMessage(_ event: LogEvent, _ whole: TemplateHole, into buffer: TextBuilder) {
         if theme == .None {
-            return LogText.escaped(event.template.render(event.properties, format: format))
+            buffer.append(whole.aligned(LogText.escaped(event.template.render(event.properties, format: whole.format))))
+            return
         }
 
-        let buffer = TextBuilder()
+        let painted = TextBuilder()
+        var seen = 0
         for token in event.template.tokens {
             match token {
                 case .Text(let text) => {
-                    LogText.write(text, into: buffer)
+                    let plain = LogText.escaped(text)
+                    seen += plain.count
+                    painted.append(plain)
                 }
                 case .Hole(let hole) => {
                     guard let value = event.property(hole.name) else {
-                        LogText.write(hole.raw, into: buffer)
+                        let plain = LogText.escaped(hole.raw)
+                        seen += plain.count
+                        painted.append(plain)
                         continue
                     }
 
-                    let text = LogText.escaped(value.render(format: hole.format.isEmpty ? format : hole.format))
-                    buffer.append(theme.value(value, hole.aligned(text)))
+                    let plain = hole.aligned(LogText.escaped(value.render(format: hole.format.isEmpty ? whole.format : hole.format)))
+                    seen += plain.count
+                    painted.append(theme.value(value, plain))
                 }
             }
         }
 
-        return buffer.build()
+        let width = whole.alignment ?? 0
+        if width > seen {
+            buffer.append(" ".repeated(width - seen))
+        }
+
+        buffer.append(painted.build())
+        if -width > seen {
+            buffer.append(" ".repeated(-width - seen))
+        }
     }
 }
 
@@ -358,6 +354,7 @@ public enum ConsoleTheme: Sendable {
         return match value {
             case .Text(_)  => paint("36", text)
             case .Int(_)   => paint("35", text)
+            case .UInt(_)  => paint("35", text)
             case .Float(_) => paint("35", text)
             case .Bool(_)  => paint("34", text)
             case .Null     => paint("34", text)

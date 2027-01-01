@@ -6,6 +6,7 @@ module ConfigurationTests
 import Sable.Concurrency
 import Sable.Configuration
 import Sable.IO
+import Sable.Serialize
 import Sable.Testing
 import Sable.Time
 import ConfigurationSupport
@@ -429,4 +430,64 @@ async fn aFileThatIsALinkIsReloadedAfterAnotherLinkIsReplaced() throws {
     await watching.value
     ticks.cancel()
     await ticks.value
+}
+
+/// A store of one secret, which it has not got at first.
+@immutable
+final class Late: ConfigurationProvider {
+    let isOn: Atomic<Bool> = Atomic(false)
+    init() { }
+    var name: String => "late"
+    var isSecret: Bool => true
+
+    fn load() async throws(ConfigurationError) -> ConfigurationValues {
+        return isOn.load() ? ConfigurationValues(["NAME": "shop"]) : ConfigurationValues()
+    }
+}
+
+// A reload that gives the same values is no change, but the values may be
+// another provider's since, and secrets (#5572).
+@test
+async fn whoseAValueIsIsOfTheLatestReload() throws {
+    let late = Late()
+    var builder = ConfigurationBuilder()
+    builder.addValues(["Name": "shop"])
+    builder.add(late)
+    let configuration = try await builder.build()
+    var changes = configuration.changes()
+    assertEqual(configuration.debugView(), "Name = shop (memory)\n")
+    late.isOn.store(true)
+    try await configuration.reload()
+    assertEqual(configuration.version, 0)
+    assertEqual(configuration.debugView(), "NAME = [redacted] (late)\n")
+    late.isOn.store(false)
+    try await configuration.reload()
+    assertEqual(configuration.debugView(), "Name = shop (memory)\n")
+    // Nobody was told of either: the next is the first.
+    (configuration.providers[0] as! MemoryConfigurationProvider).set("Name", "store")
+    try await configuration.reload()
+    assertEqual(await changes.next(), 1)
+}
+
+// Each part of a key is a level of a tree (#5579).
+@test
+async fn aKeyHasNoMorePartsThanTheFormatsNest() throws {
+    let deepest = SerializeLimits.maximumDepth
+    let configuration = await built([["a" + ":a".repeated(deepest - 1): "x", "::b::c:": "y"]])
+    assertEqual(configuration.value("a" + "::a".repeated(deepest - 1)), "x")
+    assertEqual(configuration.debugView().split(separator: '\n').count, 3)
+    for parts in [deepest + 1, 40000] {
+        var builder = ConfigurationBuilder()
+        builder.add(MemoryConfigurationProvider(["a" + ":a".repeated(parts - 1): "x"], name: "store"))
+        let error = await expectThrows(ConfigurationError.self) { _ = try await builder.build() }
+        let start = "a:".repeated(20)
+        assertEqual(error, .Malformed(source: "store", reason: "the key '\(start)…' has \(parts) parts, and a key has no more than \(deepest)"))
+    }
+
+    // And as it is reloaded, which then changes nothing.
+    let memory = MemoryConfigurationProvider(["a": "1"])
+    let other = await builtWith(memory)
+    memory.set("b:".repeated(deepest + 1), "2")
+    await expectThrows(ConfigurationError.self) { try await other.reload() }
+    expect(other.value("a") == "1" && other.version == 0 && other.refusal != none)
 }

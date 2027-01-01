@@ -591,3 +591,59 @@ fn aServerOfTls12SendsOnlyTheExtensionsTheClientSent() throws {
         expect(sent == wanted, "\(sent), not \(wanted)")
     }
 }
+
+/// A ClientHello of TLS 1.2 alone may offer compression beside none (RFC
+/// 5246 §7.4.1.2), one that TLS 1.3 is chosen for may not (RFC 8446 §4.1.2),
+/// and none may leave none out.
+@test(arguments: [
+    ([0], false, 0),
+    ([1, 0], false, 0),
+    ([0, 1], false, 0),
+    ([1], false, 47),
+    ([], false, 47),
+    ([0], true, 0),
+    ([1, 0], true, 47),
+    ([0, 1], true, 47),
+    ([1], true, 47),
+] as (U8[], Bool, Int)[])
+fn compressionIsOfferedOnlyInTls12AndNeverTaken(_ methods: U8[], isTls13: Bool, _ code: Int) throws {
+    let pki = TestPki(key: key("p256"))
+    var share: U8[] = [0, 43, 0, 3, 2, 3, 4, 0, 51, 0, 71, 0, 69, 0, 0x17, 0, 65]
+    share.append(contentsOf: EcdhPrivateKey<P256>.generate().publicKey.bytes)
+    let record = isTls13 ? smallHello([0x13, 0x01], share) : smallHello([0xC0, 0x2B], [])
+    // After the headers, the version, the random, no session id and a suite.
+    let at = 5 + 4 + 2 + 32 + 1 + 4
+    expect(record[at..<at + 2] == [1, 0])
+    var hello = record[0..<at].toArray()
+    hello.append(U8(methods.count))
+    hello.append(contentsOf: methods)
+    hello.append(contentsOf: record[at + 2...])
+    hello[4] = U8(hello.count - 5)
+    hello[8] = U8(hello.count - 9)
+    var server = TlsServerConnection(options: pki.serverOptions())
+    if code == 0 {
+        try server.receive(hello)
+        expect(server.version == (isTls13 ? .Tls13 : .Tls12))
+        // The ServerHello's own method is none: after its suite.
+        expect(server.takeOutgoing()[at - 2] == 0)
+    } else {
+        let error = expectThrows(TlsError.self) { try server.receive(hello) }
+        expect(error?.alert == TlsAlert(code: code), "\(error:?)")
+        assertEqual(server.takeOutgoing(), [21, 3, 3, 0, 2, 2, U8(code)])
+    }
+}
+
+/// A server of TLS 1.2 may answer only what the hello has (RFC 5246
+/// §7.4.1.4): no server_name to a client of an address, which names none.
+@test
+fn aServerNameNotAskedForIsRefusedInTls12() throws {
+    let pki = TestPki(key: key("p256"))
+    var options = clientOptions(pki, "p256")
+    options.maximumVersion = .Tls12
+    var client = TlsClientConnection(host: "127.0.0.1", options: options)
+    var server = TlsServerConnection(options: pki.serverOptions())
+    try server.receive(client.takeOutgoing())
+    let flight = replacing(server.takeOutgoing(), [0, 23, 0, 0], [0, 0, 0, 0], from: 43)
+    let error = expectThrows(TlsError.self) { try client.receive(flight) }
+    expect(error?.alert == .unsupportedExtension, "\(error:?)")
+}

@@ -39,7 +39,9 @@ public final class LoggerConfiguration {
     var destinations: LogDestinationSpec[] = []
     package var policy: DestructuringPolicy? = none
     var redaction: (any Redactor)? = none
-    var sleep: any LogSleeper = ClockSleeper(MonotonicClock(), { F64.random(in: 0.0..<1.0) })
+
+    // None for that of the pipeline above, or the system's clock.
+    var sleep: (any LogSleeper)? = none
 
     // The directories of the buffers settings gave its sinks, one each.
     package var bufferPaths: FilePath[] = []
@@ -62,17 +64,23 @@ public final class LoggerConfiguration {
     }
 
     /// The least level of the events of a source — a `SourceContext` that
-    /// is it or begins with it and a '.' — in place of the pipeline's.
+    /// is it or begins with it and a '.' — in place of the pipeline's, and of
+    /// one given for the source before.
     @discardable
     public fn override(_ source: String, _ level: Level) -> LoggerConfiguration {
-        overrides.append(LevelOverride(source: source, levels: LevelSwitch(level)))
-        return self
+        return override(source, LevelSwitch(level))
     }
 
     /// A source's least level, as the switch has it.
     @discardable
     public fn override(_ source: String, _ levels: LevelSwitch) -> LoggerConfiguration {
-        overrides.append(LevelOverride(source: source, levels: levels))
+        let made = LevelOverride(source: source, levels: levels)
+        if let at = overrides.firstIndex(where: { $0.source == source }) {
+            overrides[at] = made
+        } else {
+            overrides.append(made)
+        }
+
         return self
     }
 
@@ -146,7 +154,8 @@ public final class LoggerConfiguration {
     }
 
     /// What the sinks' tasks wait with between batches and tries: a test's
-    /// clock (`TestClock`) in place of the system's. `random` draws how much
+    /// clock (`TestClock`) in place of the system's, for the pipelines below
+    /// that have none of their own too. `random` draws how much
     /// of a wait before another try is waited (`LogBatching.backoff`).
     @discardable
     public fn sleeping<C: Clock>(on clock: C, random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) }) -> LoggerConfiguration {
@@ -177,12 +186,10 @@ public final class LoggerConfiguration {
     }
 
     /// The configuration of a pipeline below this one, for `writeTo(inner:)`:
-    /// of every level, its sinks waiting as this one's do, and knowing the
-    /// directories this one's buffers have.
+    /// of every level, and knowing the directories this one's buffers have.
     package fn inner() -> LoggerConfiguration {
         let made = LoggerConfiguration()
         made.minimumFixed = .Trace
-        made.sleep = sleep
         made.bufferPaths = bufferPaths
         return made
     }
@@ -200,11 +207,12 @@ public final class LoggerConfiguration {
 
     /// The pipeline, whose sinks' tasks start now.
     public fn create() -> LogPipeline {
-        return create(under: none, none)
+        return create(under: none, none, ClockSleeper(MonotonicClock(), { F64.random(in: 0.0..<1.0) }))
     }
 
-    // The pipeline, below one of the policy and the redactor.
-    fn create(under above: DestructuringPolicy?, _ redactorAbove: (any Redactor)?) -> LogPipeline {
+    // The pipeline, below one of the policy, the redactor and the clock.
+    fn create(under above: DestructuringPolicy?, _ redactorAbove: (any Redactor)?, _ sleepAbove: any LogSleeper) -> LogPipeline {
+        let sleep = self.sleep ?? sleepAbove
         let redactor = redaction ?? redactorAbove ?? ErasingRedactor()
         var policy = self.policy ?? above ?? DestructuringPolicy()
         for name in above?.masked ?? [] {
@@ -220,7 +228,7 @@ public final class LoggerConfiguration {
                     made.append(.Delivery(LogDelivery(sink, batching, level, durable, sleep)))
                 }
                 case .Sub(let inner) => {
-                    made.append(.Sub(inner.create(under: policy, redactor).core))
+                    made.append(.Sub(inner.create(under: policy, redactor, sleep).core))
                 }
             }
         }
@@ -237,7 +245,7 @@ public final class LoggerConfiguration {
 
         let core = LogPipelineCore(
             root: minimum ?? LevelSwitch(minimumFixed), overrides: sorted, enrichers: enriching, filters: filters, destinations: made, policy: policy)
-        return LogPipeline(core, core.root, [], none)
+        return LogPipeline(core, core.root, [])
     }
 }
 
@@ -424,13 +432,11 @@ public final class LogPipeline: Sendable {
     package var policy: DestructuringPolicy => core.policy
     let gate: LevelSwitch
     let context: LogProperty[]
-    let source: String?
 
-    init(_ core: LogPipelineCore, _ gate: LevelSwitch, _ context: LogProperty[], _ source: String?) {
+    init(_ core: LogPipelineCore, _ gate: LevelSwitch, _ context: LogProperty[]) {
         self.core = core
         self.gate = gate
         self.context = context
-        self.source = source
     }
 
     /// Whether an event of the level would be kept by the minimum level.
@@ -451,7 +457,7 @@ public final class LogPipeline: Sendable {
     /// assert(sink.events[0].property("SourceContext") == .Text("Orders.Payment") && sink.events[0].property("User") == .Text("gus"))
     /// ```
     public fn forContext(_ source: String) -> LogPipeline {
-        return LogPipeline(core, core.levels(for: source), carrying(LogProperty("SourceContext", .Text(source))), source)
+        return LogPipeline(core, core.levels(for: source), carrying(LogProperty("SourceContext", .Text(source))))
     }
 
     /// The pipeline whose events all carry the property, in place of one of
@@ -465,7 +471,7 @@ public final class LogPipeline: Sendable {
             }
         }
 
-        return LogPipeline(core, gate, carrying(LogProperty(name, captured)), source)
+        return LogPipeline(core, gate, carrying(LogProperty(name, captured)))
     }
 
     // The context with the property, in place of the one of its name.
@@ -500,10 +506,11 @@ public final class LogPipeline: Sendable {
     }
 
     /// The event through the pipeline: kept if its level passes its
-    /// source's minimum, enriched, filtered, and given to each sink.
+    /// source's minimum, enriched, filtered, and given to each sink. Its source
+    /// is its own "SourceContext" where it has one, whatever this pipeline's.
     public fn write(_ event: LogEvent) {
         var levels = gate
-        if source == none && !core.overrides.isEmpty {
+        if !core.overrides.isEmpty {
             if case .Some(.Text(let from)) = event.property("SourceContext") {
                 levels = core.levels(for: from)
             }

@@ -20,12 +20,17 @@ extension ServiceCollection {
     /// }
     /// ```
     public fn build(validate: Bool = true) throws(ServiceError) -> ServiceProvider {
-        let waiting = descriptors.filter { $0.isAsync }.map { $0.key }.toArray()
+        try refuseWaiting(validate)
+        return try begun(try provided(validate))
+    }
+
+    // Says what only `buildAsync` can make. What waits and is AnyKey's nothing
+    // can, which is said with all else that is wrong.
+    fn refuseWaiting(_ validate: Bool) throws(ServiceError) {
+        let waiting = descriptors.filter { $0.isAsync && !(validate && ServiceKey.isAny($0.key.key)) }.map { $0.key }.toArray()
         if !waiting.isEmpty {
             throw .NeedsAsync(services: waiting)
         }
-
-        return try begun(try provided(validate))
     }
 
     /// The provider of what is registered, checked as `build` checks it, with
@@ -97,11 +102,7 @@ extension ServiceCollection {
 
     // A provider of these, for a scope of the one they were added to.
     fn build(under parent: ServiceProvider) throws(ServiceError) -> ServiceProvider {
-        let waiting = descriptors.filter { $0.isAsync }.map { $0.key }.toArray()
-        if !waiting.isEmpty {
-            throw .NeedsAsync(services: waiting)
-        }
-
+        try refuseWaiting(true)
         return try begun(try provided(true, under: parent))
     }
 
@@ -113,18 +114,18 @@ extension ServiceCollection {
         }
 
         // A scope's own take places after its provider's, which the next
-        // scope's take too: no scope has the services of both, but one of a
-        // tag, begun before either, so what is tagged there is kept apart.
+        // scope's take too: no scope has the services of both.
         let slots = parent?.slots ?? Atomic(0)
         var slot = slots.add(decorated.count)
         var place = parent?.places ?? 0
         let places = place + scoped
+        let depth = ServiceProvider.depth(under: parent)
 
         var entries: [ServiceKey: ServiceEntry[]] = [:]
         var all: ServiceEntry[] = []
         var firstLink = 0
         for descriptor in decorated {
-            let entry = descriptor.entry(slot: slot, place: parent != none && descriptor.tag != none ? -1 : place, firstLink: parent == none ? firstLink : -1)
+            let entry = descriptor.entry(slot: slot, place: place, firstLink: parent == none ? firstLink : -1, depth: depth)
             all.append(entry)
             slot += 1
             place += descriptor.lifetime == .Scoped ? 1 : 0
@@ -161,7 +162,15 @@ extension ServiceCollection {
                     check.problems.append(misfit)
                 }
 
+                if descriptor.isEager && ServiceKey.isAny(descriptor.key.key) {
+                    check.problems.append(.EagerAnyKey(service: descriptor.key))
+                }
+
                 check.check(descriptor.key)
+            }
+
+            if parent != none {
+                check.checkDecorations()
             }
 
             if !check.problems.isEmpty {

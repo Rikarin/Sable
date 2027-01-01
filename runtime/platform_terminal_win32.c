@@ -130,8 +130,11 @@ static void terminal_own(void) {
 
 static void terminal_restore(void) {
     terminal_undo_all();
-    // The lines of status on standard error's console erased.
-    int lines = (int)(InterlockedExchange(&terminal_shown, 0) >> TERMINAL_STATUS_SHIFT);
+}
+
+// The lines of status on standard error's console erased.
+static void terminal_erase_status(int shown) {
+    int lines = shown >> TERMINAL_STATUS_SHIFT;
     if (lines > 0) {
         char text[32];
         DWORD written;
@@ -212,6 +215,32 @@ static char terminal_typed[16];
 static int terminal_typed_count, terminal_typed_at;
 static WCHAR terminal_high;
 
+// Whether the key is one a terminal sends NUL for with Ctrl: Space and '@',
+// which '2' is the key of on a US keyboard. The keys a layout types '@' and
+// NUL with are asked of user32.dll, which no program links, where it is
+// loaded: a pseudoconsole gives a NUL it was sent as the latter.
+static bool terminal_types_nul(const KEY_EVENT_RECORD *key) {
+    // (Ctrl and the right Alt are AltGr, which is no Ctrl.)
+    DWORD held = key->dwControlKeyState;
+    if (!key->bKeyDown || !(held & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) || (held & RIGHT_ALT_PRESSED)) {
+        return false;
+    }
+
+    WORD code = key->wVirtualKeyCode;
+    if (code == VK_SPACE || code == '2') {
+        return true;
+    }
+
+    HMODULE user = GetModuleHandleW(L"user32.dll");
+    __typeof__(&VkKeyScanW) key_of = user == NULL ? NULL : (__typeof__(&VkKeyScanW))(void *)GetProcAddress(user, "VkKeyScanW");
+    if (key_of == NULL) {
+        return false;
+    }
+
+    SHORT at = key_of(L'@'), nul = key_of(L'\0');
+    return (at != -1 && code == (at & 0xFF)) || (nul != -1 && code == (nul & 0xFF));
+}
+
 static void terminal_take(const INPUT_RECORD *record) {
     if (record->EventType != KEY_EVENT) {
         return;
@@ -219,9 +248,9 @@ static void terminal_take(const INPUT_RECORD *record) {
 
     const KEY_EVENT_RECORD *key = &record->Event.KeyEvent;
     WCHAR unit = key->uChar.UnicodeChar;
-    // A key that is let go, but for Alt after a character entered by its
-    // number, which comes then.
-    if (unit == 0 || (!key->bKeyDown && key->wVirtualKeyCode != VK_MENU)) {
+    // A key that types nothing, as Shift alone, or is let go, but for Alt
+    // after a character entered by its number, which comes then.
+    if ((unit == 0 && !terminal_types_nul(key)) || (!key->bKeyDown && key->wVirtualKeyCode != VK_MENU)) {
         return;
     }
 

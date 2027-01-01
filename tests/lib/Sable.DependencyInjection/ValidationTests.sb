@@ -362,3 +362,134 @@ fn whatIsOneOfAGenericProtocolIsBuilt() throws {
     expect(try provider.resolve((any Sorted<Int>)?.self) != none)
     expect(try provider.resolve((any Hidden).self) is Mole)
 }
+
+/// A scope and its provider are services of themselves, with no key, by
+/// whatever they are asked for, and of no wider type (#5613).
+@test
+fn aScopeAndItsProviderAreGivenHoweverTheyAreAskedFor() throws {
+    var services = ServiceCollection()
+    services.add(.of(Int.self, .Transient, from: [ServiceDependency(ServiceScope.self), ServiceDependency(ServiceProvider.self)]) { scope in (try scope.resolveAll(ServiceScope.self)).count })
+    let provider = try services.build()
+    expect(provider.contains(ServiceScope.self) && provider.contains(ServiceProvider.self))
+    expect(!provider.contains(ServiceScope.self, key: "k") && !provider.contains((any Any).self))
+    try provider.withScope { scope in
+        let (scopes, providers): (Type, Type) = (ServiceScope.self, ServiceProvider.self)
+        expect((try scope.resolve(ServiceScope.self)) === scope && (try scope.resolve(ServiceProvider.self)) === provider)
+        expect((try scope.find(ServiceScope.self)) === scope && (try scope.find(ServiceProvider.self)) === provider)
+        expect((try scope.resolve(scopes)) as? ServiceScope === scope && (try scope.resolve(providers)) as? ServiceProvider === provider)
+        expect((try scope.resolveAll(ServiceScope.self))[0] === scope && (try scope.resolveAll(ServiceProvider.self))[0] === provider)
+        assertEqual(try scope.resolve(Int.self), 1)
+        expectThrows(saying: "nothing provides Sable.DependencyInjection.ServiceScope (\"k\")") { _ = try scope.resolve(ServiceScope.self, key: "k") }
+        expectThrows(saying: "nothing provides Sable.DependencyInjection.ServiceScope (\"k\")") { _ = try scope.resolve(scopes, key: "k") }
+        expect((try scope.find(ServiceProvider.self, key: "k")) == none && (try scope.resolveAll(ServiceScope.self, key: "k")).isEmpty)
+        expectThrows(saying: "nothing provides any Any") { _ = try scope.resolve((any Any).self) }
+        expect((try scope.find((any Any).self)) == none && (try scope.resolveAll((any Any).self)).isEmpty)
+    }
+
+    services.add(.of(Bool.self, .Transient, from: [ServiceDependency((any Any).self)]) { _scope in true })
+    services.add(.of(F64.self, .Transient, from: [ServiceDependency(ServiceScope.self, key: "k")]) { _scope in 1.0 })
+    assertEqual(problems(services), "the services cannot be provided: nothing provides any Any: Bool -> any Any; nothing provides Sable.DependencyInjection.ServiceScope (\"k\"): F64 -> Sable.DependencyInjection.ServiceScope (\"k\")")
+}
+
+@test
+fn onlyASingletonIsMadeAsTheProviderIsBuilt() {
+    expectPanic("only a singleton is made as the provider is built; Int is ServiceLifetime.Scoped") { _ = ServiceDescriptor.of(Int.self, .Scoped, from: [], eager: true) { _scope in 1 } }
+    expectPanic("only a singleton is made as the provider is built; ValidationTests.Animal (\"k\") is ServiceLifetime.Transient") { _ = ServiceDescriptor.of(Animal.self, .Transient, "k", from: [], eager: true) { _scope in Animal() } }
+}
+
+/// What answers every key is made for the one it is asked for, and for none as
+/// the provider is built (#5615).
+@test
+async fn whatAnswersEveryKeyIsNotMadeAsTheProviderIsBuilt() throws {
+    let record = Record()
+    var waiting = ServiceCollection()
+    waiting.addSingleton(String.self, key: AnyKey()) { _scope in
+        await Task.yield()
+        record.add("made")
+        return "v"
+    }
+
+    let why = "String (AnyKey) is made for each key as it is asked for, so it is neither eager nor made by a closure that waits: register one for each key there is"
+    assertEqual(problems(waiting), "the services cannot be provided: " + why)
+    await expectThrows(saying: "the services cannot be provided: " + why) { _ = try await waiting.buildAsync() }
+    var eager = ServiceCollection()
+    eager.add(.of(String.self, .Singleton, AnyKey(), from: [], eager: true) { _scope in
+        record.add("made")
+        return "v"
+    })
+
+    assertEqual(problems(eager), "the services cannot be provided: " + why)
+    await expectThrows(saying: "the services cannot be provided: " + why) { _ = try await eager.buildAsync() }
+    assertEqual(record.all, "")
+}
+
+struct Absent { }
+
+@injectable
+struct Asks {
+    init(_absent: Absent) { }
+}
+
+@injectable
+struct Chick {
+    init(_hatched: Hatched) { }
+}
+
+@injectable
+struct Hatched {
+    init(_chick: Chick) { }
+}
+
+@immutable
+@injectable
+final class Holds {
+    init(_asks: Asks, _chick: Chick) { }
+}
+
+/// What is wrong whoever holds it is said once, where it is first found
+/// (#5618).
+@test
+fn aMissingServiceIsSaidOnceForEachThatNeedsIt() {
+    var services = ServiceCollection()
+    services.addTransient(Asks.self)
+    services.addTransient(Chick.self)
+    services.addTransient(Hatched.self)
+    services.addSingleton(Holds.self)
+    assertEqual(problems(services), "the services cannot be provided: nothing provides ValidationTests.Absent: ValidationTests.Asks -> ValidationTests.Absent; a service needs itself: ValidationTests.Chick -> ValidationTests.Hatched -> ValidationTests.Chick")
+    services.remove(Asks.self)
+    services.remove(Chick.self)
+    services.remove(Hatched.self)
+    services.addTransient(open: Sorted.self, Few.self)
+    services.add(.of(Int.self, .Transient, from: [ServiceDependency((any Sorted<String>).self)]) { _scope in 1 })
+    services.add(.of(Bool.self, .Singleton, from: [ServiceDependency(Int.self)]) { _scope in true })
+    services.remove(Holds.self)
+    assertEqual(problems(services), "the services cannot be provided: any ValidationTests.Sorted<String> cannot be made from ValidationTests.Few: a type argument does not meet its constraints")
+}
+
+@injectable
+final class Few<T: Numeric>: Sorted<T> {
+    init() { }
+    fn first() -> T? { return none }
+}
+
+/// A singleton may fail as the provider is built, before it is asked for.
+@test
+fn anInjectableSingletonMayBeEager() {
+    var services = ServiceCollection()
+    services.addSingleton(Refusing.self)
+    expect((try? services.build()) != none)
+    services.remove(Refusing.self)
+    services.addSingleton(Refusing.self, eager: true)
+    assertEqual(problems(services), "ValidationTests.Refusing could not be made: refused")
+    services.remove(Refusing.self)
+    services.addSingleton((any Refuses).self, Refusing.self, key: "k", eager: true)
+    assertEqual(problems(services), "any ValidationTests.Refuses (\"k\") could not be made: refused")
+}
+
+protocol Refuses: Sendable { }
+
+@immutable
+@injectable
+final class Refusing: Refuses {
+    init() throws { throw TestError("refused") }
+}

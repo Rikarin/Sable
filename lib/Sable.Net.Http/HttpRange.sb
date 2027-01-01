@@ -34,23 +34,32 @@ public struct ByteRange: Formattable, Sendable {
     }
 
     /// Its first and last byte in a representation of so many: none if it
-    /// has no byte of it (§14.1.1's unsatisfiable range).
+    /// has no byte of it (§14.1.1's unsatisfiable range), as one whose last
+    /// byte is before its first, or whose first is negative.
+    ///
+    /// ```sable
+    /// assert(ByteRange(first: 5, last: 2).span(of: 10) == none)
+    /// ```
     public fn span(of total: Int) -> (Int, Int)? {
         guard let start = first else {
             let count = last ?? 0
-            if count <= 0 || total == 0 {
+            if count <= 0 || total <= 0 {
                 return none
             }
 
             return (total > count ? total - count : 0, total - 1)
         }
 
-        if start >= total {
+        if start < 0 || start >= total {
             return none
         }
 
         guard let end = last else {
             return (start, total - 1)
+        }
+
+        if end < start {
+            return none
         }
 
         return (start, end < total - 1 ? end : total - 1)
@@ -88,7 +97,13 @@ public struct HttpRange: Formattable, Parsable, Sendable {
     }
 
     /// The range of the field's value: ParseError where it is not one, or
-    /// a range's last byte is before its first.
+    /// a range's last byte is before its first. A number too large for an
+    /// `Int` is `Int.max`, as no representation has so many bytes (§14.1.2).
+    ///
+    /// ```sable
+    /// let range = try! HttpRange.parse("bytes=5-99999999999999999999")
+    /// assert(range.ranges[0].span(of: 10)! == (5, 9))
+    /// ```
     public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> HttpRange {
         var lexer = HeaderLexer(text.toString())
         lexer.space()
@@ -103,7 +118,7 @@ public struct HttpRange: Formattable, Parsable, Sendable {
         let rest = String.fromUtf8Lossy(lexer.bytes[lexer.at...])
         var ranges: ByteRange[] = []
         for element in HttpHeaders.listElements(rest) {
-            ranges.append(try HttpRange.range(element))
+            ranges.append(try HttpRange.range(element, clamps: true))
         }
 
         if ranges.isEmpty {
@@ -113,7 +128,9 @@ public struct HttpRange: Formattable, Parsable, Sendable {
         return HttpRange(unit: unit, ranges)
     }
 
-    static fn range(_ text: String) throws(ParseError) -> ByteRange {
+    /// The range of the text; `clamps` takes a number too large for an `Int`
+    /// as `Int.max`, where it would throw.
+    static fn range(_ text: String, clamps: Bool) throws(ParseError) -> ByteRange {
         guard let dash = text.firstIndex(of: '-') else {
             throw .Malformed(at: 0, reason: "a range of no '-'")
         }
@@ -121,15 +138,15 @@ public struct HttpRange: Formattable, Parsable, Sendable {
         let before = text[..<dash].toString()
         let after = text[text.index(after: dash)...].toString()
         if before.isEmpty {
-            return ByteRange(suffix: try HttpRange.number(after))
+            return ByteRange(suffix: try HttpRange.number(after, clamps: clamps))
         }
 
-        let first = try HttpRange.number(before)
+        let first = try HttpRange.number(before, clamps: clamps)
         if after.isEmpty {
             return ByteRange(first: first)
         }
 
-        let last = try HttpRange.number(after)
+        let last = try HttpRange.number(after, clamps: clamps)
         if last < first {
             throw .Malformed(at: 0, reason: "a range whose last byte is before its first")
         }
@@ -138,7 +155,7 @@ public struct HttpRange: Formattable, Parsable, Sendable {
     }
 
     /// Digits alone, as a number.
-    static fn number(_ text: String) throws(ParseError) -> Int {
+    static fn number(_ text: String, clamps: Bool) throws(ParseError) -> Int {
         if text.isEmpty {
             throw .Empty
         }
@@ -149,7 +166,7 @@ public struct HttpRange: Formattable, Parsable, Sendable {
             }
         }
 
-        return try Int.parse(text)
+        return clamps ? (try? Int.parse(text)) ?? Int.max : try Int.parse(text)
     }
 
     /// "unit=range, range".
@@ -178,8 +195,9 @@ public struct ContentRange: Formattable, Parsable, Sendable {
     public var unit: String = "bytes"
 
     /// The first and the last byte carried; none for an unsatisfied range.
-    public var first: Int? = none
-    public var last: Int? = none
+    /// Both are there or neither is, as the initializers set them.
+    public internal(set) var first: Int? = none
+    public internal(set) var last: Int? = none
 
     /// How many bytes the representation has; none if unknown.
     public var length: Int? = none
@@ -213,7 +231,7 @@ public struct ContentRange: Formattable, Parsable, Sendable {
 
         let span = parts[0].toString()
         let total = parts[1].toString()
-        let length = total == "*" ? none : try HttpRange.number(total)
+        let length = total == "*" ? none : try HttpRange.number(total, clamps: false)
         var range = ContentRange(unsatisfiable: 0)
         range.unit = unit.asciiLowercased()
         range.length = length
@@ -225,7 +243,7 @@ public struct ContentRange: Formattable, Parsable, Sendable {
             return range
         }
 
-        let given = try HttpRange.range(span)
+        let given = try HttpRange.range(span, clamps: false)
         guard let last = given.last, given.first != none, last < (length ?? Int.max) else {
             throw lexer.failure("a content range of no first and last byte in its length")
         }

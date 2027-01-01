@@ -1318,3 +1318,216 @@ fn whatACloseGivesUpStaysInTheBuffer() async {
     await closing.value
     expect(DurableLogBuffer("b", files: files).pending().count == 2 && log.deliveries[0].failed == 0)
 }
+
+fn saying(_ body: async () -> Void) async -> String[] {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    await body()
+    SelfLog.disable()
+    return said.withLock { $0 }
+}
+
+// Of the files of its directory a buffer takes only those named as it names
+// its own, and numbers its own on from no number that leaves none after it
+// (#5831).
+@test
+fn aBuffersFilesAreThoseNamedAsItNamesThem() {
+    let files = InMemoryFileSystem()
+    try! files.createDirectory("buf", recursive: true)
+    let others = ["9223372036854775807.clef", "12.clef", "12-1b4e28ba.clef", "000000000012.clef", "000000000012-1b4e28b.clef", "000000000012-1b4e28bx.clef",
+        "+00000000012-1b4e28ba.clef", "99999999999999999999-1b4e28ba.clef", "000000000012-1b4e28ba.json"]
+    for name in others {
+        try! files.writeBytes("buf/" + name, "x".utf8.toArray())
+    }
+
+    expect(DurableLogBuffer("buf", files: files).pending().isEmpty)
+    // Of its form, and the last there is.
+    try! files.writeBytes("buf/9223372036854775807-1b4e28ba.clef", "x".utf8.toArray())
+    try! files.writeBytes("buf/000000000041-1b4e28ba.clef", "x".utf8.toArray())
+    let buffer = DurableLogBuffer("buf", files: files)
+    expect(buffer.store([LogEvent(level: .Info, template: "one")]))
+    let pending = buffer.pending().map { $0.fileName ?? "" }
+    expect(pending.count == 3 && pending[1].hasPrefix("000000000042-") && pending[2] == "9223372036854775807-1b4e28ba.clef", "\(pending)")
+}
+
+// A clock that counts how often it is waited on.
+struct Counted: Clock {
+    let clock: TestClock<Instant>
+    let waits: Atomic<Int>
+
+    fn now() -> Instant => clock.now()
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        waits.add(1)
+        try await clock.sleep(until: deadline)
+    }
+}
+
+// A period of no time is none: what is logged is sent at once, and nothing
+// waits for a tick that comes all the time (#5836).
+@test(arguments: [Duration.zero, .seconds(-1)])
+fn aPeriodOfNoTimeIsNone(_ period: Duration) async {
+    let sink = InMemoryEventSink()
+    let clock = Counted { clock: TestClock(), waits: Atomic(0) }
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, batching: .size(100, every: period)).create()
+    log.info("a")
+    // No flush, and a bounded wait for the sink's task.
+    for _ in 0..<10_000 {
+        if !sink.events.isEmpty {
+            break
+        }
+
+        await Task.settle()
+    }
+
+    expect(sink.messages == ["a"] && clock.waits.load() == 0)
+    await log.close(timeout: none)
+}
+
+// Why an event is dropped is said for each of the two reasons, the first time
+// (#5837).
+@test
+fn whyAnEventIsDroppedIsSaid() async {
+    let sink = Gated()
+    var batching = LogBatching()
+    batching.size = 1
+    batching.queueLimit = 1
+    let log = LoggerConfiguration().writeTo(sink, batching: batching).create()
+    let lines = await saying {
+        log.info("first")
+        _ = await sink.entered.receive()
+        for _ in 0..<3 {
+            log.info("more")
+        }
+
+        sink.gate.send(true)
+        await log.close()
+        log.info("late")
+        log.info("later")
+    }
+
+    expect(lines == ["a sink's queue is full (1): events are dropped", "an event was logged after its pipeline was closed: it is dropped, as is any after it"], "\(lines)")
+    expect(log.deliveries[0].dropped == 4 && log.deliveries[0].emitted == 2)
+}
+
+// A source's level is the one given last, in whichever form (#5904).
+@test
+fn aLaterOverrideOfASourceTakesThePlaceOfTheEarlier() {
+    let app = LoggerConfiguration().minimumLevel(.Info).override("App", .Error).override("App", .Debug).create().forContext("App")
+    expect(app.isEnabled(.Debug))
+    let level = LevelSwitch(.Warning)
+    let other = LoggerConfiguration().override("App", .Debug).override("Other", .Trace).override("App", level).create()
+    expect(!other.forContext("App").isEnabled(.Info) && other.forContext("Other").isEnabled(.Trace))
+    level.minimumLevel = .Info
+    expect(other.forContext("App").isEnabled(.Info))
+}
+
+// An event is held to the level of the source it is written with: its own
+// where it has one, whatever pipeline it is given to (#5910).
+@test
+fn anEventIsHeldToTheLevelOfItsOwnSource() {
+    let sink = kept({ $0.override("Quiet", .Error).override("Other", .Warning).override("Loud", .Trace) }) { log in
+        fn event(_ source: String?, _ level: Level) -> LogEvent {
+            return LogEvent(level: level, template: "\(source ?? "none") \(level)", properties: source.map { [LogProperty("SourceContext", .Text($0))] } ?? [])
+        }
+
+        for pipeline in [log, log.forContext("Other")] {
+            pipeline.write(event("Quiet", .Info))
+            pipeline.write(event("Loud", .Debug))
+            pipeline.write(event(none, .Info))
+        }
+
+        let factory = LoggerFactory(sinks: [log.forContext("Other").sink], filters: LogFilters(minimumLevel: .Trace))
+        factory.logger("Quiet").warning("quiet")
+        factory.logger("Loud").debug("loud")
+    }
+
+    expect(sink.messages == ["Loud Debug", "none Info", "Loud Debug", "loud"], "\(sink.messages)")
+    expect(sink.events[3].property("SourceContext") == .Text("Loud"))
+}
+
+// A sub-logger waits on the clock of the one it is below, whichever was given
+// first, and on its own where it has one (#5911).
+@test
+fn aSubLoggerWaitsOnTheClockAboveIt() async {
+    let (clock, inner) = (TestClock(), TestClock())
+    let (own, below, deep, apart) = (InMemoryEventSink(), InMemoryEventSink(), InMemoryEventSink(), InMemoryEventSink())
+    let every = LogBatching.size(100, every: .hours(1))
+    let log = LoggerConfiguration()
+        .writeTo(own, batching: every)
+        .writeTo(subLogger: { $0.writeTo(below, batching: every).writeTo(subLogger: { $0.writeTo(deep, batching: every) }) })
+        .writeTo(subLogger: { $0.writeTo(apart, batching: every).sleeping(on: inner) })
+        .sleeping(on: clock)
+        .create()
+    try! await clock.waitForSleepers(3)
+    try! await inner.waitForSleepers()
+    log.info("x")
+    await clock.advance(by: .hours(1))
+    await Task.settle()
+    expect(own.events.count == 1 && below.events.count == 1 && deep.events.count == 1 && apart.events.isEmpty)
+    await inner.advance(by: .hours(1))
+    await Task.settle()
+    expect(apart.events.count == 1)
+    await log.close()
+}
+
+// A record's trace is the one its fields say, not the one it is written in;
+// what is no id stays a property (#5907).
+@test
+fn aRecordsTraceIsItsFields() {
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let sink = kept({ $0 }) { log in
+        let logger = Logger("Orders", sinks: [log.sink])
+        logger.info("no id", [field("trace_id", "abc"), field("span_id", "0000000000000000"), field("other", "x")])
+        logger.info("given", [field("trace_id", trace), field("span_id", "00F067AA0BA902B7")])
+        // Kept as it was logged, and written later: in no span, and in another.
+        let held = InMemoryLogSink()
+        let later = Logger("Orders", sinks: [held])
+        let context = SpanContext.parse(traceparent: "00-\(trace)-00f067aa0ba902b7-01")!
+        Tracing.withContext(context) { later.info("in a span") }
+        later.info("in none")
+        log.sink.write(held.records[0])
+        Tracing.withContext(SpanContext.parse(traceparent: "00-\(trace.replacing("4", with: "5"))-00f067aa0ba902b8-01")!) {
+            log.sink.write(held.records[0])
+            log.sink.write(held.records[1])
+        }
+    }
+
+    let events = sink.events
+    expect(events[0].traceId == none && events[0].spanId == none)
+    expect(events[0].property("trace_id") == .Text("abc") && events[0].property("span_id") == .Text("0000000000000000") && events[0].property("other") == .Text("x"))
+    for event in events[1..<4] {
+        expect(event.traceId?.hex == trace && event.spanId?.hex == "00f067aa0ba902b7", event.message)
+        expect(event.property("trace_id") == none && event.property("span_id") == none, event.message)
+    }
+
+    expect(events[4].traceId == none && events[4].spanId == none)
+}
+
+// Each event logged while the pipeline is closed is given to the sink or
+// counted as dropped, however the two meet (#5837).
+@test
+fn anEventLoggedDuringACloseIsSentOrCounted() async {
+    for _ in 0..<20 {
+        let sink = InMemoryEventSink()
+        let log = LoggerConfiguration().writeTo(sink).create()
+        let begun = Oneshot<Bool>()
+        let logging = Task.detached {
+            for i in 0..<500 {
+                log.info("{N}", i)
+                if i == 50 {
+                    begun.send(true)
+                }
+            }
+        }
+
+        _ = await begun.receive()
+        await log.close(timeout: none)
+        await logging.value
+        let delivery = log.deliveries[0]
+        expect(delivery.emitted + delivery.dropped == 500 && sink.events.count == delivery.emitted, "\(delivery.emitted) and \(delivery.dropped)")
+    }
+}

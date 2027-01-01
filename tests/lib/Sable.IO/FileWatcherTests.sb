@@ -5,6 +5,7 @@ module FileWatcherTests
 import IoSupport
 import Sable.Concurrency
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -500,3 +501,322 @@ fn theTwoHalvesOfARenameComeToTwoLoops(temp: TemporaryFiles) async throws {
     expect(await comes(watcher, .Removed, old))
     expect(await comes(watcher, .Created, new))
 }
+
+// The test run again in a process of its own, which is given the directory
+// (directoryAlone): by a script of sh's where there is one, in which the
+// program is "$0" and what it is given "$@".
+fn runAlone(_ test: String, _ directory: FilePath, by script: String = "") async throws {
+    let program = Runtime.executablePath()
+    let command = script.isEmpty ? Command(program) : Command("sh").arguments(["-c", script, program])
+    let done = try await command.arguments(["--run-test", "FileWatcherTests.\(test)"]).environment("SABLE_TEST_AGAIN", "\(directory)").output()
+    expect(done.succeeded, "\(done.status:?): \(done.output)\(done.errors)")
+}
+
+// The directory the test is given where it is run again.
+fn directoryAlone() -> FilePath? => Runtime.environment("SABLE_TEST_AGAIN").map { FilePath($0) }
+
+// A path that is relative is that of where the program was as it began to
+// watch, also for a directory found later (#2029).
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn aRelativePathIsWatchedWhereverTheProgramGoes(temp: TemporaryFiles) async throws {
+    guard let directory = directoryAlone() else {
+        try await runAlone("aRelativePathIsWatchedWhereverTheProgramGoes", try temp.path.canonical())
+        return
+    }
+
+    expect(Environment.changeCurrentDirectory(to: directory))
+    try Directory.create("tree")
+    // Of the same name where it goes: not to be taken for it.
+    try Directory.create("elsewhere/tree/new", recursive: true)
+    let watcher = try FileWatcher.watch("tree")
+    expect(Environment.changeCurrentDirectory(to: "elsewhere"))
+    try Directory.create(directory.appending("tree/new"))
+    expect(await comes(watcher, .Created, FilePath("tree/new")))
+    try File.write(directory.appending("tree/new/x"), "x")
+    expect(await comes(watcher, .Created, FilePath("tree/new/x")))
+    expect(Environment.changeCurrentDirectory(to: "/"))
+}
+
+// More renames than one read of the system's queue holds, before any is
+// taken: each is one event still, also where its two halves came in two
+// reads (#2030).
+@test
+fn everyOneOfManyRenamesComesAsOne(temp: TemporaryFiles) async throws {
+    fn inside(_ name: String) -> FilePath => temp.path.appending(name)
+
+    for i in 0..<600 {
+        try File.write(inside("\(i)"), "")
+    }
+
+    let watcher = try FileWatcher.watch(temp.path, kinds: [.Renamed, .Removed])
+    for i in 0..<600 {
+        try File.rename(from: inside("\(i)"), to: inside("\(i)-\("x".repeated(i % 50))"))
+    }
+
+    #if os(macos)
+    expect(await comes(watcher, .Removed, inside("599")))
+    #else
+    var iterator = watcher.makeAsyncIterator()
+    for i in 0..<600 {
+        let event = require(await iterator.next())
+        require(event.kind == .Renamed && event.oldPath == inside("\(i)"), "\(i): \(event:?)")
+    }
+    #endif
+}
+
+// A tree of many directories is watched in each of them, also once it is
+// renamed, and in none once it is moved out (#2031, #2032).
+@test
+fn aTreeOfManyDirectoriesIsWatched(temp: TemporaryFiles) async throws {
+    let inside = temp.path.appending("inside")
+    let tree = inside.appending("tree")
+    for i in 0..<1500 {
+        try Directory.create(tree.appending("\(i % 30)/\(i)"), recursive: true)
+    }
+
+    let watcher = try FileWatcher.watch(inside)
+    for i in [0, 777, 1499] {
+        let path = tree.appending("\(i % 30)/\(i)/x")
+        try File.write(path, "x")
+        expect(await comes(watcher, .Created, path))
+    }
+
+    let renamed = inside.appending("renamed")
+    try File.rename(from: tree, to: renamed)
+    expect(await renameComes(watcher, from: tree, to: renamed))
+    for i in [1, 778, 1498] {
+        let path = renamed.appending("\(i % 30)/\(i)/y")
+        try File.write(path, "y")
+        expect(await comes(watcher, .Created, path))
+    }
+
+    // Directories taken out of it, others made in their places.
+    try Directory.remove(renamed.appending("7"), recursive: true)
+    expect(await comes(watcher, .Removed, renamed.appending("7")))
+    try Directory.create(renamed.appending("7/again"), recursive: true)
+    expect(await comes(watcher, .Created, renamed.appending("7/again")))
+    try File.write(renamed.appending("7/again/z"), "z")
+    expect(await comes(watcher, .Created, renamed.appending("7/again/z")))
+
+    let outside = temp.path.appending("outside")
+    try File.rename(from: renamed, to: outside)
+    expect(await comes(watcher, .Removed, renamed))
+    try File.write(outside.appending("8/8/not"), "")
+    try File.write(inside.appending("last"), "")
+    let after = await eventsUpTo(watcher, inside.appending("last")) ?? []
+    expect(!after.isEmpty && !after.contains { $0.path.fileName == "not" }, "\(after:?)")
+}
+
+#if os(linux) || os(macos)
+// A tree deeper than the files the program may have open is watched to its
+// bottom, as no directory is held open while those in it are gone into
+// (#6336).
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn aTreeDeeperThanTheDescriptorsThereAreIsWatched(temp: TemporaryFiles) async throws {
+    guard let directory = directoryAlone() else {
+        var deep = temp.path
+        for _ in 0..<150 {
+            deep = deep.appending("d")
+        }
+
+        try Directory.create(deep, recursive: true)
+        try File.write(deep.appending("file"), "one")
+        try await runAlone("aTreeDeeperThanTheDescriptorsThereAreIsWatched", temp.path, by: "ulimit -n 64 && exec \"$0\" \"$@\"")
+        return
+    }
+
+    let watcher = try FileWatcher.watch(directory)
+    var deep = directory
+    for _ in 0..<150 {
+        deep = deep.appending("d")
+    }
+
+    try File.append(deep.appending("file"), "two")
+    expect(await comes(watcher, .Modified, deep.appending("file")))
+}
+
+// With no descriptor left to read a directory by, what is in it could not be
+// watched: that is an error, and no watcher that says nothing of it (#6336).
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn noDescriptorLeftToWatchByIsAnError(temp: TemporaryFiles) async throws {
+    guard let directory = directoryAlone() else {
+        try Directory.create(temp.path.appending("in"))
+        try File.write(temp.path.appending("file"), "")
+        try await runAlone("noDescriptorLeftToWatchByIsAnError", temp.path, by: "ulimit -n 64 && exec \"$0\" \"$@\"")
+        return
+    }
+
+    // What the program opens once is open already.
+    let first = try FileWatcher.watch(directory)
+    expect(first.path == directory)
+    var files: FileHandle[] = []
+    while let file = try? File.open(directory.appending("file")) {
+        files.append(file)
+    }
+
+    // A file closed until there are enough.
+    var free = 0
+    var watcher: FileWatcher? = none
+    while watcher == none {
+        do {
+            watcher = try FileWatcher.watch(directory)
+        } catch {
+            // EMFILE.
+            expect("\(error:?)".contains("code: 24"), "\(free) free: \(error:?)")
+            require(!files.isEmpty)
+            files.removeLast().close()
+            free += 1
+        }
+    }
+
+    files.removeAll()
+    try File.write(directory.appending("in/x"), "")
+    expect(await comes(watcher!, .Created, directory.appending("in/x")), "\(free) free")
+    #if os(linux)
+    // inotify's own, and one to read directories by.
+    assertEqual(free, 2)
+    #endif
+}
+#endif
+
+#if os(linux)
+// More directories than the system watches for the user: the error says so,
+// and names the limit (#6335). The limit is lowered in a user namespace of
+// the test's own, which one that may not make skips it for.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn moreThanTheSystemWatchesIsSaid(temp: TemporaryFiles) async throws {
+    guard let directory = directoryAlone() else {
+        let lowered = "unshare --user --map-root-user sh -c 'echo 20 > /proc/sys/user/max_inotify_watches"
+        try skip(if: !(try await Command("sh").arguments(["-c", "\(lowered)'"]).output()).succeeded, "no user namespace may be made here")
+        for i in 0..<30 {
+            try Directory.create(temp.path.appending("\(i)"))
+        }
+
+        try await runAlone("moreThanTheSystemWatchesIsSaid", temp.path, by: "\(lowered) && exec \"$0\" \"$@\"' \"$0\" \"$@\"")
+        return
+    }
+
+    let error = expectThrows(IoError.self) { _ = try FileWatcher.watch(directory) }
+    assertEqual(error?.description(), IoError.TooManyWatches(path: "\(directory)").description())
+    expect(error!.description().contains("fs.inotify.max_user_watches"))
+
+    // One that comes to be too much as it goes on says to look again.
+    for i in 15..<30 {
+        try Directory.remove(directory.appending("\(i)"))
+    }
+
+    let watcher = try FileWatcher.watch(directory)
+    for i in 15..<30 {
+        try Directory.create(directory.appending("\(i)"))
+    }
+
+    let found = try? await withTimeout(.seconds(10)) {
+        for await event in watcher {
+            if event.kind == .Rescan {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    expect(found ?? false)
+}
+#endif
+
+#if os(linux) || os(macos)
+// The directory watched removed, with the one it is in, and made again: it
+// is watched again, as what comes to be in it is (#2033).
+@test
+fn aDirectoryRemovedAndMadeAgainIsWatchedAgain(temp: TemporaryFiles) async throws {
+    let above = temp.path.appending("above")
+    let built = above.appending("built")
+    try Directory.create(built.appending("old"), recursive: true)
+    let watcher = try FileWatcher.watch(built)
+
+    // At once, before its removal is read.
+    try Directory.remove(built, recursive: true)
+    try Directory.create(built.appending("deep"), recursive: true)
+    try File.write(built.appending("deep/x"), "x")
+    expect(await comes(watcher, .Created, built.appending("deep/x")))
+    try File.write(built.appending("deep/y"), "y")
+    expect(await comes(watcher, .Created, built.appending("deep/y")))
+
+    // And once it is, a step at a time, from one further up.
+    try Directory.remove(above, recursive: true)
+    expect(await comes(watcher, .Removed, built))
+    try Directory.create(above)
+    try File.write(above.appending("other"), "")
+    try Directory.create(built)
+    expect(await comes(watcher, .Created, built))
+    try File.write(built.appending("z"), "z")
+    expect(await comes(watcher, .Created, built.appending("z")))
+
+    // Renamed away, and another renamed to its place.
+    try File.rename(from: built, to: above.appending("away"))
+    expect(await comes(watcher, .Removed, built))
+    try File.write(above.appending("away/not"), "")
+    try Directory.create(above.appending("next/in"), recursive: true)
+    try File.rename(from: above.appending("next"), to: built)
+    let events = await eventsUpTo(watcher, built.appending("in")) ?? []
+    expect(!events.isEmpty && !events.contains { $0.path.fileName == "not" }, "\(events:?)")
+    try File.write(built.appending("in/last"), "")
+    expect(await comes(watcher, .Created, built.appending("in/last")))
+}
+
+// So is a file, whose directory is.
+@test
+fn aFileWhoseDirectoryIsMadeAgainIsWatchedAgain(temp: TemporaryFiles) async throws {
+    let directory = temp.path.appending("d")
+    let path = directory.appending("file")
+    try Directory.create(directory)
+    try File.write(path, "one")
+    let watcher = try FileWatcher.watch(path)
+    for i in 0..<2 {
+        try Directory.remove(directory, recursive: true)
+        expect(await comes(watcher, .Removed, path), "\(i)")
+        try Directory.create(directory)
+        try File.write(directory.appending("other"), "")
+        try File.write(path, "two")
+        expect(await comes(watcher, .Created, path), "\(i)")
+    }
+}
+#endif
+
+#if os(windows)
+// A directory written as what is in it changes is no event, however long its
+// path is (#6331); what is made in it is one.
+@test
+fn aDirectoryOfALongPathIsNotSaidToBeModified(temp: TemporaryFiles) async throws {
+    var deep = temp.path
+    for _ in 0..<5 {
+        deep = deep.appending("d".repeated(50))
+    }
+
+    try Directory.create(deep, recursive: true)
+    require("\(deep)".count > 260)
+    let watcher = try FileWatcher.watch(temp.path)
+    try File.setModified(deep, .fromUnix(1_000_000_000))
+    let file = deep.appending("file")
+    try File.write(file, "")
+    let events = require(await eventsUpTo(watcher, file))
+    assertEqual(events, [FileEvent { kind: .Created, path: file, oldPath: none }])
+}
+
+// A file has a long name and, where the volume makes them, a short one: what
+// is written through either is heard by a watcher of either (#6330).
+@test
+fn aFileIsWatchedByItsLongAndItsShortName(temp: TemporaryFiles) async throws {
+    let names = ["averylongname.txt", "AVERYL~1.TXT"]
+    try File.write(temp.path.appending(names[0]), "")
+    try skip(if: !File.exists(temp.path.appending(names[1])), "the volume makes no short names")
+    for name in names {
+        let path = temp.path.appending(name)
+        for written in names {
+            let watcher = try FileWatcher.watch(path)
+            try File.append(temp.path.appending(written), "x")
+            expect(await comes(watcher, .Modified, path), "watched as \(name), written as \(written)")
+        }
+    }
+}
+#endif

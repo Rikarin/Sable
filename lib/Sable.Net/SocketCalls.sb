@@ -214,6 +214,26 @@ fn setOption(_ handle: Int, _ option: Int, _ value: Int) throws(IoError) {
     }
 }
 
+// The same of a number that is none below zero, which a system would take for
+// one of its own, or for another thing; 'what' is what it is of, as an error
+// names it.
+fn setCount(_ handle: Int, _ option: Int, _ value: Int, _ what: () -> String) throws(IoError) {
+    if value < 0 {
+        throw .InvalidInput(path: what())
+    }
+
+    try setOption(handle, option, value)
+}
+
+// The bytes a socket holds for what came, or for what is to go.
+fn setReceiveBuffer(_ handle: Int, _ bytes: Int) throws(IoError) {
+    try setCount(handle, 6, bytes) { "a receive buffer of \(bytes) bytes" }
+}
+
+fn setSendBuffer(_ handle: Int, _ bytes: Int) throws(IoError) {
+    try setCount(handle, 7, bytes) { "a send buffer of \(bytes) bytes" }
+}
+
 fn option(_ handle: Int, _ option: Int) throws(IoError) -> Int {
     let value = Runtime.socketOption(handle, option)
     if Runtime.socketStatus() != 0 {
@@ -237,4 +257,38 @@ fn setHops(_ handle: Int, _ hops: Int) throws(IoError) {
 fn wholeSeconds(_ duration: Duration) -> Int {
     let seconds = duration.totalNanoseconds / 1_000_000_000
     return duration.totalNanoseconds > seconds * 1_000_000_000 ? seconds + 1 : seconds
+}
+
+// After a send that did not go, a wait until it may be tried again: for
+// room, a while longer each time, or for the socket. False if it failed for
+// good, the error the last call's.
+fn waitToSend(_ handle: Int, _ times: inout Int) async throws(IoError) -> Bool {
+    if isOutOfRoom() && times < 100 {
+        try await waitForRoom(times < 4 ? times : 4)
+        times += 1
+        return true
+    }
+
+    if Runtime.socketStatus() == 2 {
+        return false
+    }
+
+    try await waitForHandle(handle, writable: true, of: "the socket")
+    return true
+}
+
+// The bytes sent to the address as one datagram; of family 0, to the one the
+// socket is connected to. 'what' is what an error names.
+fn sendDatagram(_ handle: Int, _ bytes: U8[:], _ family: Int, _ address: SocketAddress, _ what: () -> String) async throws(IoError) {
+    var times = 0
+    while true {
+        _ = Runtime.sendDatagram(handle, bytes, family, address.highBits, address.lowBits, address.scopeNumber, address.port, "", 0)
+        if Runtime.socketStatus() == 0 {
+            return
+        }
+
+        if !(try await waitToSend(handle, &times)) {
+            throw socketError(what())
+        }
+    }
 }

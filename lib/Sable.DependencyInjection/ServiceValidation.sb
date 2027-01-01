@@ -7,7 +7,7 @@ struct ServiceValidation {
 
     // What has been gone through, by its slot, twice: held by a singleton,
     // or by what any thread may ask, when nothing scoped may be under it, and
-    // not.
+    // not. What is wrong whoever holds it is said the first time alone.
     var done: [Int: Bool] = [:]
     var path: ServiceEntry[] = []
 
@@ -19,7 +19,7 @@ struct ServiceValidation {
     }
 
     mutating fn check(_ key: ServiceKey) {
-        for entry in found(key) ?? [] {
+        for entry in found(key, true) ?? [] {
             check(entry, none)
         }
 
@@ -29,12 +29,29 @@ struct ServiceValidation {
         }
     }
 
-    // None where there is something wrong with it, said already.
-    mutating fn found(_ key: ServiceKey) -> ServiceEntry[]? {
+    // What a scope's registrations say is around a service that is a singleton
+    // of the provider's: none of it would be.
+    mutating fn checkDecorations() {
+        var said: ServiceKey[] = []
+        for each in provider.decorations where !said.contains(each.key) {
+            said.append(each.key)
+            if let entry = try? provider.entry(each.key) {
+                if entry.lifetime == .Singleton && !provider.owns(entry) {
+                    problems.append(.NotDecorated(service: each.key))
+                }
+            }
+        }
+    }
+
+    // None where there is something wrong with it, said now or already.
+    mutating fn found(_ key: ServiceKey, _ isFirst: Bool) -> ServiceEntry[]? {
         do {
             return try provider.entries(key)
         } catch {
-            problems.append(error)
+            if isFirst {
+                problems.append(error)
+            }
+
             return none
         }
     }
@@ -52,10 +69,15 @@ struct ServiceValidation {
             return
         }
 
+        let isFirst = done[entry.slot * 2] == none && done[entry.slot * 2 + 1] == none
         done[mark] = true
         path.append(entry)
         for dependency in entry.dependencies {
-            guard let all = found(dependency.key) else {
+            guard let all = found(dependency.key, isFirst) else {
+                continue
+            }
+
+            if all.isEmpty && !isFirst {
                 continue
             }
 
@@ -68,7 +90,7 @@ struct ServiceValidation {
                 }
 
                 let needed = dependency.kind != .Optional && dependency.kind != .All
-                if needed && !ServiceValidation.isBuiltIn(dependency.key) {
+                if needed && !dependency.key.isBuiltIn {
                     problems.append(.NotRegistered(service: dependency.key, path: path.map { $0.key }.toArray()))
                 }
 
@@ -77,18 +99,18 @@ struct ServiceValidation {
 
             if dependency.kind == .All {
                 for next in all {
-                    follow(next, holder, dependency.kind)
+                    follow(next, holder, dependency.kind, isFirst)
                 }
             } else {
                 // One asked for is the last registered.
-                follow(all[all.count - 1], holder, dependency.kind)
+                follow(all[all.count - 1], holder, dependency.kind, isFirst)
             }
         }
 
         path.removeLast()
     }
 
-    mutating fn follow(_ next: ServiceEntry, _ holder: ServiceEntry?, _ kind: DependencyKind) {
+    mutating fn follow(_ next: ServiceEntry, _ holder: ServiceEntry?, _ kind: DependencyKind, _ isFirst: Bool) {
         // What the provider is asked for is not to be a scope's, whoever has
         // what asks.
         let above = kind == .Shared ? holder ?? path[path.count - 1] : holder
@@ -103,7 +125,9 @@ struct ServiceValidation {
         if kind == .Deferred || kind == .Shared {
             later.append(Later { entry: next, holder: above })
         } else if path.contains(where: { $0 === next }) {
-            problems.append(.Circular(path: keys(from: next, to: next)))
+            if isFirst {
+                problems.append(.Circular(path: keys(from: next, to: next)))
+            }
         } else {
             check(next, holder)
         }
@@ -124,10 +148,6 @@ struct ServiceValidation {
 
         keys.append(last.key)
         return keys
-    }
-
-    static fn isBuiltIn(_ key: ServiceKey) -> Bool {
-        return key.key == none && (key.type == ServiceScope.self || key.type == ServiceProvider.self)
     }
 }
 

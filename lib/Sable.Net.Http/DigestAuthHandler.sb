@@ -5,6 +5,65 @@ import Sable.Crypto
 import Sable.Net
 import Sable.Text
 
+/// The challenges a handler answered, each with the origin it is of: no more
+/// than `most`, past which the one used longest ago goes.
+struct KeptChallenges {
+    var all: Dictionary<String, (DigestChallenge, Int)> = Dictionary()
+
+    /// The number of the last use.
+    var uses: Int = 0
+
+    static var most: Int => 256
+
+    init() { }
+
+    /// The origin's challenge, counted for one request more; none if it has
+    /// asked for none.
+    mutating fn next(of origin: String) -> DigestChallenge? {
+        guard var (challenge, _) = all[origin] else {
+            return none
+        }
+
+        challenge.count += 1
+        keep(challenge, of: origin)
+        return challenge
+    }
+
+    /// The challenge as it is answered the first time: a nonce sent before
+    /// goes on being counted, and its session has the client nonce it had.
+    mutating fn answer(_ challenge: DigestChallenge, of origin: String) -> DigestChallenge {
+        var answered = challenge
+        answered.count = 1
+        if let (before, _) = all[origin], before.nonce == challenge.nonce {
+            answered.count = before.count + 1
+            answered.clientNonce = before.clientNonce
+        }
+
+        if answered.isSession && answered.clientNonce == none {
+            answered.clientNonce = DigestChallenge.newClientNonce()
+        }
+
+        keep(answered, of: origin)
+        return answered
+    }
+
+    mutating fn keep(_ challenge: DigestChallenge, of origin: String) {
+        uses += 1
+        if all[origin] == none && all.count >= KeptChallenges.most {
+            var oldest = ""
+            var used = Int.max
+            for (each, (_, when)) in all where when < used {
+                oldest = each
+                used = when
+            }
+
+            all.remove(oldest)
+        }
+
+        all[origin] = (challenge, uses)
+    }
+}
+
 /// A handler that answers a server's Digest challenge (RFC 7616): a
 /// request refused (401) with a `WWW-Authenticate: Digest …` is sent once
 /// more with credentials of the user and password, and later requests are
@@ -17,7 +76,9 @@ import Sable.Text
 /// Each request has credentials of its own URL: one that a redirect led to is
 /// answered itself, and not the request that was redirected. They are sent to
 /// the origin of the request alone, none to another that a redirect leads to;
-/// and to an origin that has not asked for them, only once it has.
+/// and to an origin that has not asked for them, only once it has. Each
+/// origin's challenge is kept for its own later requests (§3.3), those of the
+/// 256 origins asked last.
 ///
 /// A request that has its own `Authorization` is sent as it is, and one
 /// whose body cannot be sent again is not sent again.
@@ -38,9 +99,9 @@ public final class DigestAuthHandler: Debug, HttpHandler {
     let user: String
     let password: String
 
-    /// The challenge answered last, of which origin, and how many requests
-    /// its nonce has been sent with.
-    let last: Mutex<(String, DigestChallenge)?> = Mutex(none)
+    /// The challenge answered last of each origin, and how many requests its
+    /// nonce has been sent with.
+    let kept: Mutex<KeptChallenges> = Mutex(KeptChallenges())
 
     /// How many redirects to a URL that asks for credentials are followed.
     static var mostRedirects: Int => 10
@@ -61,19 +122,7 @@ public final class DigestAuthHandler: Debug, HttpHandler {
 
         let origin = request.url.origin
         var current = request
-        var sent = last.withLock { state -> DigestChallenge? in
-            guard var (of, counted) = state else {
-                return none
-            }
-
-            if of != origin {
-                return none
-            }
-
-            counted.count += 1
-            state = (of, counted)
-            return counted
-        }
+        var sent = kept.withLock { $0.next(of: origin) }
 
         // Whether the credentials sent answer a challenge of this very URL.
         var isAnswer = false
@@ -120,33 +169,24 @@ public final class DigestAuthHandler: Debug, HttpHandler {
                 current.body = replay
             }
 
-            sent = last.withLock { state in
-                var answered = challenge
-                // A nonce sent before goes on being counted.
-                answered.count = 1
-                if let (of, before) = state, of == origin && before.nonce == challenge.nonce {
-                    answered.count = before.count + 1
-                }
-
-                state = (origin, answered)
-                return answered
-            }
-
+            sent = kept.withLock { $0.answer(challenge, of: origin) }
             isAnswer = true
             response.body.close()
         }
     }
 
-    /// The `Authorization` of the request answering the challenge, of a
-    /// new client nonce.
+    /// The `Authorization` of the request answering the challenge, of a new
+    /// client nonce, or of its session's.
     fn authorization(_ challenge: DigestChallenge, _ request: HttpRequest) -> String {
-        let cnonce = Base64.encode(SecureRandom.bytes(18))
+        let cnonce = challenge.clientNonce ?? DigestChallenge.newClientNonce()
         return DigestAuthHandler.credentials(challenge, user: user, password: password, method: request.method.name, uri: request.target, cnonce: cnonce)
     }
 
     /// The `Authorization` value answering the challenge (RFC 7616 §3.4):
     /// the user's (or its hash, where the challenge asks for `userhash`),
-    /// the response's digest, and what it was made of.
+    /// the response's digest, and what it was made of. The client nonce is
+    /// sent where the server offers a quality of protection, and where it is
+    /// of the session's key (`-sess`).
     ///
     /// ```sable
     /// var challenge = DigestChallenge.best(try! AuthenticationHeader.challenges("Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=MD5, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\""))!
@@ -186,6 +226,8 @@ public final class DigestAuthHandler: Debug, HttpHandler {
             parameters.append(HeaderParameter("nc", count))
             parameters.append(HeaderParameter("cnonce", cnonce))
             parameters.append(HeaderParameter("qop", "auth"))
+        } else if challenge.isSession {
+            parameters.append(HeaderParameter("cnonce", cnonce))
         }
 
         parameters.append(HeaderParameter("response", response))
@@ -253,6 +295,14 @@ public struct DigestChallenge: Sendable {
 
     /// The nonce count of the next request: from 1.
     public var count: Int = 1
+
+    /// The client nonce of the session, where it has one (`-sess`): its key
+    /// is made of that of the first request that answers the challenge, and
+    /// a server may keep the key rather than work it out again (RFC 7616
+    /// §3.4.2). So each request of it has the same.
+    var clientNonce: String? = none
+
+    static fn newClientNonce() -> String => Base64.encode(SecureRandom.bytes(18))
 
     init(realm: String, nonce: String, opaque: String?, algorithm: DigestAlgorithm, isSession: Bool, algorithmName: String?, hasQop: Bool, userHash: Bool, isStale: Bool) {
         self.realm = realm

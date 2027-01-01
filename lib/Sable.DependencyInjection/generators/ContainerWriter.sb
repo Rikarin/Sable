@@ -3,6 +3,18 @@ module DependencyInjectionGenerators
 import Sable.Generators
 import Sable.Text
 
+// Where code is that gives a service.
+enum Place {
+    // In the provider.
+    Provider
+
+    // In the container's 'build', which has the provider as 'provider'.
+    Build
+
+    // In a scope, which has it so too.
+    Scope
+}
+
 // Writes a container's provider and scope, of a graph nothing is wrong with.
 struct ContainerWriter {
     let declaration: Declaration
@@ -80,48 +92,45 @@ struct ContainerWriter {
         return scoped[at] ?? false
     }
 
-    var hasAsync: Bool => graph.registrations.contains(where: { $0.disposal == "async" })
+    // Whether a scope makes what is waited for as it ends: no singleton is its.
+    var hasAsync: Bool => graph.registrations.contains(where: { $0.disposal == "async" && !$0.isSingleton })
 
     // ---- What makes them ------------------------------------------------
 
-    // The call that gives one, in the provider or in a scope.
-    fn giving(_ at: Int, _ inScope: Bool) -> String {
+    // The call that gives one.
+    fn giving(_ at: Int, _ place: Place) -> String {
         let registration = graph.registrations[at]
-        return inScope && registration.isSingleton ? "provider.get_\(registration.name)()" : "self.get_\(registration.name)()"
+        let holder = place == .Build || place == .Scope && registration.isSingleton ? "provider" : "self"
+        return "\(holder).get_\(registration.name)()"
     }
 
-    fn list(_ all: Int[], _ inScope: Bool) -> String {
+    fn list(_ all: Int[], _ place: Place) -> String {
         var given: String[] = []
         for each in all {
-            given.append(giving(each, inScope))
+            given.append(giving(each, place))
         }
 
         return "[" + given.joined(separator: ", ") + "]"
     }
 
-    fn reachable(_ all: Int[], _ inScope: Bool) -> Int[] {
-        var found: Int[] = []
-        for each in all {
-            if inScope || !isScoped(each) {
-                found.append(each)
-            }
-        }
-
-        return found
-    }
-
     // One that is '@Sendable', as a Lazy's is, holds no scope, which is used
     // by one task at a time: it gives what the provider does.
-    fn closure(_ at: Int, _ inScope: Bool, shared: Bool) -> String {
-        if inScope && !shared {
-            return "{ \(giving(at, true)) }"
+    fn closure(_ at: Int, _ place: Place, shared: Bool) -> String {
+        if place == .Scope && !shared {
+            return "{ \(giving(at, place)) }"
         }
 
         let registration = graph.registrations[at]
-        return "[weak \(inScope ? "owner = self.provider" : "self")] { guard let provider = \(inScope ? "owner" : "self") else { fatalError(\(quoted(registration.title + " was asked for after its provider had gone"))) } return provider.get_\(registration.name)() }"
+        let (held, name) = match place {
+            case .Provider => ("self", "self")
+            case .Build    => ("provider", "provider")
+            case .Scope    => ("owner = self.provider", "owner")
+        }
+
+        return "[weak \(held)] { guard let provider = \(name) else { fatalError(\(quoted(registration.title + " was asked for after its provider had gone"))) } return provider.get_\(registration.name)() }"
     }
 
-    mutating fn arguments(_ needs: Need[], _ inScope: Bool) -> String {
+    mutating fn arguments(_ needs: Need[], _ place: Place) -> String {
         var all: String[] = []
         for need in needs {
             // Its default is what it is given.
@@ -132,22 +141,22 @@ struct ContainerWriter {
             var value = ""
             match need.kind {
                 case .One => {
-                    value = giving(need.targets[0], inScope)
+                    value = giving(need.targets[0], place)
                 }
                 case .Optional => {
-                    value = need.targets.isEmpty ? "none" : giving(need.targets[0], inScope)
+                    value = need.targets.isEmpty ? "none" : giving(need.targets[0], place)
                 }
                 case .All => {
-                    value = list(need.targets, inScope)
+                    value = list(need.targets, place)
                 }
                 case .Factory => {
-                    value = closure(need.targets[0], inScope, shared: false)
+                    value = closure(need.targets[0], place, shared: false)
                 }
                 case .SharedFactory => {
-                    value = closure(need.targets[0], inScope, shared: true)
+                    value = closure(need.targets[0], place, shared: true)
                 }
                 case .Lazy, .SharedLazy => {
-                    value = "\(types.source(need.type))(\(closure(need.targets[0], inScope, shared: need.isShared)))"
+                    value = "\(types.source(need.type))(\(closure(need.targets[0], place, shared: need.isShared)))"
                 }
                 case .Scope => {
                     continue
@@ -161,14 +170,14 @@ struct ContainerWriter {
     }
 
     // The expression that makes a new one.
-    mutating fn making(_ registration: Registration, _ inScope: Bool) -> String {
-        let given = arguments(registration.needs, inScope)
+    mutating fn making(_ registration: Registration, _ place: Place) -> String {
+        let given = arguments(registration.needs, place)
         match registration.making {
             case .Initializer => {
                 return "\(types.source(registration.type ?? registration.service))(\(given))"
             }
             case .Function => {
-                return (inScope ? "provider.container." : "container.") + "\(registration.callee)(\(given))"
+                return (place == .Scope ? "provider.container." : "container.") + "\(registration.callee)(\(given))"
             }
             case .Fragment => {
                 types.add(registration.callee.splitLastOnce(".")?.0?.splitLastOnce(".")?.0 ?? "")
@@ -210,7 +219,7 @@ struct ContainerWriter {
         for at in order {
             let registration = graph.registrations[at]
             let lead = (registration.isThrowing ? "try " : "") + (registration.isAsync ? "await " : "")
-            text.appendLine("        \(indent)let made_\(registration.name) = \(lead)\(makingOutside(registration))")
+            text.appendLine("        \(indent)let made_\(registration.name) = \(lead)\(making(registration, .Build))")
             let kept = registration.disposal == "no" ? "made_" + registration.name : "provider.made.noted(made_\(registration.name))"
             text.appendLine("        \(indent)_ = provider.cell_\(registration.name).getOrInit { \(kept) }")
         }
@@ -226,11 +235,6 @@ struct ContainerWriter {
         text.appendLine("    }")
         text.appendLine("}")
         text.appendLine()
-    }
-
-    // The same expression as the provider's own, from outside it.
-    mutating fn makingOutside(_ registration: Registration) -> String {
-        return making(registration, false).replacing("self.", with: "provider.").replacing("[weak self]", with: "[weak provider]").replacing("guard let provider = self else", with: "guard let provider = provider else")
     }
 
     // Whether the container is made with nothing.
@@ -402,7 +406,7 @@ struct ContainerWriter {
             text.appendLine("        if let value = cell_\(registration.name).get() {")
             text.appendLine("            return value")
             text.appendLine("        }")
-            let making = making(registration, false)
+            let making = making(registration, .Provider)
             text.appendLine("        return cell_\(registration.name).getOrInit(named: \(quoted(registration.title))) { \(registration.disposal == "no" ? making : "made.noted(\(making))") }")
         }
 
@@ -413,7 +417,7 @@ struct ContainerWriter {
         let type = types.source(registration.service)
         text.appendLine()
         text.appendLine("    fn get_\(registration.name)() -> \(type) {")
-        let making = making(registration, inScope)
+        let making = making(registration, inScope ? .Scope : .Provider)
         if registration.disposal == "no" {
             text.appendLine("        return \(making)")
         } else if inScope {
@@ -428,11 +432,12 @@ struct ContainerWriter {
     }
 
     mutating fn writeProvided(_ inScope: Bool) {
+        let place = inScope ? Place.Scope : .Provider
         for at in provided(inScope) {
             let registration = graph.registrations[at]
             text.appendLine()
             text.appendLine("    \(isShown(at) ? access : "")fn \(isShown(at) ? "provide" : "resolve")(_ _type: \(types.name(registration.service)).Type) -> \(types.source(registration.service)) {")
-            text.appendLine("        return \(giving(at, inScope))")
+            text.appendLine("        return \(giving(at, place))")
             text.appendLine("    }")
         }
 
@@ -443,28 +448,44 @@ struct ContainerWriter {
             let registration = graph.registrations[at]
             let service = registration.service.identity
             let shown = registration.service.isPublic ? access : ""
-            let all = reachable(graph.byService[Graph.slot(registration.service, "")] ?? [], inScope)
-            if registration.key.isEmpty && all.count > 1 && !several.contains(service) {
+            let all = graph.byService[Graph.slot(registration.service, "")] ?? []
+            // Where one of them is a scope's, only a scope gives them all: to
+            // ask the provider does not compile, as 'resolve' does not.
+            if registration.key.isEmpty && all.count > 1 && (inScope || !all.contains(where: { isScoped($0) })) && !several.contains(service) {
                 several.append(service)
                 text.appendLine()
                 text.appendLine("    /// Every registration of it, in order.")
                 text.appendLine("    \(shown)fn resolveAll(_ _type: \(types.name(registration.service)).Type) -> \(types.name(registration.service))[] {")
-                text.appendLine("        return \(list(all, inScope))")
+                text.appendLine("        return \(list(all, place))")
                 text.appendLine("    }")
             }
 
             if !registration.key.isEmpty && !keyed.contains(service) {
                 keyed.append(service)
                 text.appendLine()
-                text.appendLine("    /// The one registered with this key; none, if there is none.")
+                text.appendLine("    /// The one registered with this key, the last of several; none, if there is none.\(inScope ? "" : " One that")")
+                if !inScope {
+                    text.appendLine("    /// only a scope gives is a trap.")
+                }
+
                 text.appendLine("    \(shown)fn find(_ _type: \(types.name(registration.service)).Type, key: any Hashable & Sendable) -> \(types.name(registration.service))? {")
-                for i in 0..<graph.registrations.count {
+                var keys: String[] = []
+                for i in (0..<graph.registrations.count).reversed() {
                     let each = graph.registrations[i]
-                    if !each.key.isEmpty && each.service.identity == service && (inScope || !isScoped(i)) {
-                        text.appendLine("        if ServiceKey(_type, key: key) == ServiceKey(_type, key: \(each.key)) {")
-                        text.appendLine("            return \(giving(i, inScope))")
-                        text.appendLine("        }")
+                    if each.key.isEmpty || each.service.identity != service || keys.contains(each.key) {
+                        continue
                     }
+
+                    keys.append(each.key)
+                    text.appendLine("        if ServiceKey(_type, key: key) == ServiceKey(_type, key: \(each.key)) {")
+                    if inScope || !isScoped(i) {
+                        text.appendLine("            return \(giving(i, place))")
+                    } else {
+                        let why = each.isScoped ? "is scoped" : "is made of what is scoped"
+                        text.appendLine("            fatalError(\(quoted(each.title + " " + why + ": ask a scope for it, not the provider")))")
+                    }
+
+                    text.appendLine("        }")
                 }
 
                 text.appendLine("        return none")
@@ -556,7 +577,7 @@ struct ContainerWriter {
         text.appendLine("        if isEnded {")
         text.appendLine("            fatalError(\(quoted(registration.title + " was asked for after its scope had ended")))")
         text.appendLine("        }")
-        text.appendLine("        let value: \(type) = \(making(registration, true))")
+        text.appendLine("        let value: \(type) = \(making(registration, .Scope))")
         text.appendLine("        held_\(registration.name) = value")
         text.appendLine("        order.append(\(slot))")
         if registration.disposal != "no" {
@@ -602,18 +623,19 @@ struct ContainerWriter {
     }
 
     mutating fn functionOf(_ registration: Registration) -> String {
-        let (given, asks) = DependencyInjectionGenerators.arguments(registration.needs, from: "scope", &types)
-        let lead = (asks || registration.isThrowing ? "try " : "") + (registration.isAsync ? "await " : "")
-        let scopeName = given.contains("scope") ? "scope" : "_scope"
+        let others = declaration.methods.filter { $0.name == registration.callee && !isOf($0, registration.needs) }.toArray()
+        let lines = calling("self.\(registration.callee)", (throwing: registration.isThrowing, waiting: registration.isAsync), registration.needs, others, from: "scope", &types)
+        let scopeName = registration.needs.isEmpty ? "_scope" : "scope"
         let key = registration.key.isEmpty ? "" : registration.key + ", "
         let dependencies = dependencyList(registration.needs, &types)
         let service = types.name(registration.service) + ".self"
-        let making = "{ \(scopeName) in \(lead)self.\(registration.callee)(\(given)) }"
+        let body = lines.count == 1 ? " \(lines[0].trimmingPrefix("return ")) " : "\n            \(lines.joined(separator: "\n            "))\n        "
+        let making = "{ \(scopeName) in\(body)}"
         if registration.isAsync {
             return "services.add(ServiceDescriptor.waiting(\(service), \(key)from: \(dependencies)) \(making))"
         }
 
-        return "services.add(ServiceDescriptor.of(\(service), .\(registration.lifetime), \(key)from: \(dependencies), eager: \(registration.isEager)) \(making))"
+        return "services.add(ServiceDescriptor.of(\(service), .\(registration.lifetime), \(key)from: \(dependencies), eager: \(registration.isEager && !isAnyKey(registration.key))) \(making))"
     }
 }
 
@@ -621,7 +643,8 @@ struct ContainerWriter {
 fn registrationOf(_ declaration: Declaration, _ types: inout TypeWriter) -> String {
     let service = serviceType(of: declaration)
     let itself = types.qualifier(declaration.moduleName) + declaration.qualifiedName
-    let key = keyArgument(declaration.attribute(named: "injectable")?.argument(named: "key") ?? "")
+    let written = declaration.attribute(named: "injectable")?.argument(named: "key") ?? ""
+    let key = keyArgument(written)
     let name = "services.add\(lifetime(of: declaration))"
     let isItself = service == none || service?.qualifiedName == declaration.qualifiedName && service?.moduleName == declaration.moduleName
     if !declaration.typeParameters.isEmpty {
@@ -631,11 +654,16 @@ fn registrationOf(_ declaration: Declaration, _ types: inout TypeWriter) -> Stri
         return lifetime(of: declaration) == "Singleton" ? "unsafe { \(call) }" : call
     }
 
+    // One whose making throws fails as the provider is built, as a
+    // container's does; but of every key, none is known then.
+    let isThrowing = injected(declaration).map { $0.isThrowing && !$0.isAsync } ?? false
+    let isEager = isThrowing && lifetime(of: declaration) == "Singleton" && !isAnyKey(written)
+    let eager = isEager ? ", eager: true" : ""
     guard let other = service, !isItself else {
-        return "\(name)(\(itself).self\(key))"
+        return "\(name)(\(itself).self\(key)\(eager))"
     }
 
-    return "\(name)(\(types.name(other)).self, \(itself).self\(key))"
+    return "\(name)(\(types.name(other)).self, \(itself).self\(key)\(eager))"
 }
 
 // ---- A package's fragment -----------------------------------------------
@@ -674,22 +702,29 @@ fn writeFragment(_ all: Declaration[], _ pkg: Package, _ output: inout Output) {
             continue
         }
 
-        var taken: String[] = []
-        var given: String[] = []
-        for parameter in making.parameters {
-            let label = parameter.label.isEmpty ? "_ " : parameter.label == parameter.name ? "" : parameter.label + " "
-            let type = parameter.resolved.kind != "function" ? "" : need(of: parameter).0.isShared ? "@escaping @Sendable " : "@escaping "
-            taken.append("\(label)\(parameter.name): \(type)\(types.source(parameter.resolved))" + (parameter.defaultText.isEmpty ? "" : " = \(parameter.defaultText)"))
-            given.append(parameter.label.isEmpty ? parameter.name : "\(parameter.label): \(parameter.name)")
-        }
+        // One for each choice of the arguments that a container leaves out.
+        let needs = making.parameters.map { need(of: $0).0 }.toArray()
+        let without = leftOut(needs, notInjected(each))
+        for left in choices(without) {
+            var taken: String[] = []
+            var given: String[] = []
+            for (at, parameter) in making.parameters.enumerated() where !left.contains(at) {
+                let label = parameter.label.isEmpty ? "_ " : parameter.label == parameter.name ? "" : parameter.label + " "
+                let type = parameter.resolved.kind != "function" ? "" : needs[at].isShared ? "@escaping @Sendable " : "@escaping "
+                // What is asked for later is always given.
+                let isWritten = !parameter.defaultText.isEmpty && !needs[at].isDeferred && !without.contains(at)
+                taken.append("\(label)\(parameter.name): \(type)\(types.source(parameter.resolved))" + (isWritten ? " = \(parameter.defaultText)" : ""))
+                given.append(parameter.label.isEmpty ? parameter.name : "\(parameter.label): \(parameter.name)")
+            }
 
-        let effects = making.isAsync ? "async " : ""
-        let lead = (making.isThrowing ? "try " : "") + (making.isAsync ? "await " : "")
-        body.appendLine()
-        body.appendLine("    /// One, for a container that includes these.")
-        body.appendLine("    public static \(effects)fn \(fragmentFunction(each))(\(taken.joined(separator: ", "))) \(making.isThrowing ? "throws " : "")-> \(types.source(service)) {")
-        body.appendLine("        return \(lead)\(types.qualifier(each.moduleName))\(each.qualifiedName)(\(given.joined(separator: ", ")))")
-        body.appendLine("    }")
+            let effects = making.isAsync ? "async " : ""
+            let lead = (making.isThrowing ? "try " : "") + (making.isAsync ? "await " : "")
+            body.appendLine()
+            body.appendLine("    /// One, for a container that includes these.")
+            body.appendLine("    public static \(effects)fn \(fragmentFunction(each))(\(taken.joined(separator: ", "))) \(making.isThrowing ? "throws " : "")-> \(types.source(service)) {")
+            body.appendLine("        return \(lead)\(types.qualifier(each.moduleName))\(each.qualifiedName)(\(given.joined(separator: ", ")))")
+            body.appendLine("    }")
+        }
     }
 
     body.appendLine("}")

@@ -63,7 +63,8 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
 
     /// A connection to the host over the stream, once its handshake is
     /// over: the server's certificate must be the host's, as the options
-    /// say it is checked.
+    /// say it is checked. Options that can offer the server nothing throw
+    /// before anything is sent (`TlsClientOptions.validate`).
     public static fn connect(_ transport: S, host: String, options: TlsClientOptions = TlsClientOptions()) async throws(TlsError) -> TlsStream<S> {
         return try await .connect(transport, connection: TlsClientConnection(host: host, options: options))
     }
@@ -71,6 +72,10 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// The client connection given over the stream, once its handshake is
     /// over.
     public static fn connect(_ transport: S, connection: TlsClientConnection) async throws(TlsError) -> TlsStream<S> {
+        if let why = connection.fault {
+            throw why
+        }
+
         let stream = TlsStream(transport, TlsEnds(client: connection))
         try await stream.handshake()
         return stream
@@ -208,10 +213,14 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     }
 
     /// Up to 'count' bytes of application data, as soon as any have come;
-    /// none once the other end has closed the connection. A fault of TLS is
-    /// `InvalidData`, thrown once the data that came before it is read, and
-    /// by every read after.
+    /// none once the other end has closed the connection, or at once when
+    /// none are asked for. A fault of TLS is `InvalidData`, thrown once the
+    /// data that came before it is read, and by every read after.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if count <= 0 {
+            return []
+        }
+
         var waited = false
         while true {
             if let taken = try takePending(upTo: count, waited: waited) {
@@ -325,7 +334,8 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// canceled later may have sent a part of a record, which no other can
     /// follow: every later write, `updateKeys` and `close` then throw an
     /// error that says why, and send nothing. What the other end sent can
-    /// still be read, and the stream under this one is to be closed.
+    /// still be read, and the stream under this one is to be closed. After
+    /// `close` it is `Disconnected`.
     public fn write(_ bytes: U8[:]) async throws(IoError) {
         var at = 0
         do {
@@ -540,11 +550,11 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     }
 
     static fn ioError(_ error: TlsError) -> IoError {
-        if case .Io(let inner) = error {
-            return inner
+        return match error {
+            case .Io(let inner) => inner
+            case .Closed        => .Disconnected
+            default             => .InvalidData(what: "TLS: \(error.description())")
         }
-
-        return .InvalidData(what: "TLS: \(error.description())")
     }
 }
 

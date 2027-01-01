@@ -81,40 +81,38 @@ extension TlsClientConnection {
 
         var extendedMasterSecret = false
         if !body.isAtEnd {
-            var extensions = try body.reader(2, "ServerHello's extensions")
+            var extensions = TlsExtensions(try body.reader(2, "ServerHello's extensions"), "a ServerHello extension")
             try body.finish()
-            var seen: Int[] = []
-            while !extensions.isAtEnd {
-                let type = try extensions.number(2)
-                if seen.contains(type) {
-                    throw .Failed(.illegalParameter, reason: "a ServerHello with two extensions \(type)")
+            while let type = try extensions.next() {
+                // A renegotiation_info may answer a cipher suite as well (RFC
+                // 5746 §3.3).
+                if type != 0xFF01 && !offers(extension: type) {
+                    throw .Failed(.unsupportedExtension, reason: "a ServerHello extension \(type) that was not asked for")
                 }
 
-                seen.append(type)
-                var data = try extensions.reader(2, "a ServerHello extension")
                 match type {
                     case 23 => {
                         extendedMasterSecret = true
                     }
                     case 0xFF01 => {
-                        if !(try data.vector(1)).isEmpty {
+                        if !(try extensions.data.vector(1)).isEmpty {
                             throw .Failed(.handshakeFailure, reason: "a renegotiation_info of a renegotiation")
                         }
                     }
                     case 16 => {
-                        applicationProtocol = try readChosenProtocol(&data)
+                        applicationProtocol = try readChosenProtocol(&extensions.data)
                     }
                     case 11 => {
-                        let formats = try data.vector(1)
+                        let formats = try extensions.data.vector(1)
                         if !formats.contains(0) {
                             throw .Failed(.illegalParameter, reason: "ec_point_formats without uncompressed points")
                         }
                     }
                     case 0  => { }
-                    default => throw .Failed(.unsupportedExtension, reason: "a ServerHello extension \(type) that was not asked for")
+                    default => throw .Failed(.unsupportedExtension, reason: "a ServerHello extension \(type) of TLS 1.3")
                 }
 
-                try data.finish()
+                try extensions.data.finish()
             }
         }
 
@@ -141,7 +139,7 @@ extension TlsClientConnection {
 
                 peerCertificates = certificates
                 addToTranscript(message)
-                try options.checkTrust(certificates, host: host, at: options.time ?? UtcDateTime.now())
+                try options.checkTrust(certificates, host: host, at: options.time())
                 let key = try certificateKey(certificates[0])
                 if !cipherSuite!.isSigned(by: key) {
                     throw .Failed(.unsupportedCertificate, reason: "a certificate of a key \(cipherSuite!) is not signed by")

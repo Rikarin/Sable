@@ -19,7 +19,10 @@ extension RouteBuilder {
     /// agreed to, the origins taken, the keep-alive — and the handler given
     /// the WebSocket and the request's context; once it returns, the
     /// WebSocket is closed, with 1011 if it threw. Any other request is
-    /// answered 426 (400 over HTTP/2), one of an origin not allowed 403.
+    /// answered 426 (400 over HTTP/2), one of an origin not allowed 403, one
+    /// of another version of the protocol 426 (400 over HTTP/2) with the one
+    /// there is, `Sec-WebSocket-Version: 13`, and one whose
+    /// `Sec-WebSocket-Key` is not one 400.
     ///
     /// ```sable
     /// let app = WebApplication()
@@ -63,7 +66,9 @@ extension RequestContext {
     /// logged under "Sable.Web" — and the
     /// connection or the stream ended. A request that is not for a
     /// WebSocket is answered 426 (400 over HTTP/2), one whose `Origin` the
-    /// options do not allow 403.
+    /// options do not allow 403, and one whose handshake is not right as
+    /// `WebSocket.refusal` says; over HTTP/2 and HTTP/3, one of another
+    /// version 400 with `Sec-WebSocket-Version: 13`.
     public fn acceptWebSocket<C: Clock>(_ options: WebSocketOptions, clock: C, _ handle: @escaping @Sendable async (WebSocket) throws -> ()) -> HttpResponse {
         let request = self.request
         if !request.isWebSocketRequest {
@@ -85,6 +90,12 @@ extension RequestContext {
 
         let failure = ResponseFailure(self)
         if request.method != .connect {
+            // Before the connection is taken over: middleware is told the
+            // status the client gets.
+            if let refusal = WebSocket.refusal(request.method, request.headers) {
+                return refusal
+            }
+
             var response = request.upgrade { connection in
                 var socket: WebSocket? = none
                 do {
@@ -97,9 +108,9 @@ extension RequestContext {
                             }
                         })
                 } catch {
-                    // Not a WebSocket's request after all: 400, as the
-                    // server would answer it.
-                    try? await connection.writer.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8Bytes())
+                    // The handshake is right: a field of the answer's is not
+                    // one, and nothing was written, or nothing can be.
+                    try? await connection.writer.write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8Bytes())
                     connection.close()
                     return
                 }
@@ -115,6 +126,7 @@ extension RequestContext {
         var bad = HttpHeaders()
         bad.add("Content-Length", "0")
         if request.headers["Sec-WebSocket-Version"] != "13" {
+            bad.add("Sec-WebSocket-Version", "13")
             return HttpResponse(.badRequest, headers: bad)
         }
 

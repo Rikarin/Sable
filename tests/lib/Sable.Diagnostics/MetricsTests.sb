@@ -651,3 +651,185 @@ fn aClosedMeterIsCollectedNoMore() {
     expect(namesOf(reader, "closes").isEmpty)
     reader.shutdown()
 }
+
+// The overflow is there once a set was counted in it, not as the last that is
+// kept apart is added.
+@test(arguments: [(2000, 2000), (2001, 2001), (2005, 2001)])
+fn theOverflowIsThereOnceASetIsCountedInIt(_ sets: Int, _ points: Int) {
+    let reader = MetricReader()
+    let meter = Meter("overflow")
+    let hits = meter.counter("hits")
+    let open = meter.upDownCounter("open")
+    for i in 0..<sets {
+        hits.add(1, [KeyValue("id", i)])
+        open.add(-1, [KeyValue("id", i)])
+    }
+
+    let overflow = [KeyValue("otel.metric.overflow", true)]
+    for (name, each) in [("hits", 1), ("open", -1)] {
+        let metric = data(reader, meter, name)
+        expect(metric.points.count == points, name)
+        expect(metric.point(overflow)?.integer == (sets > 2000 ? each * (sets - 2000) : none), name)
+    }
+
+    reader.shutdown()
+    meter.close()
+}
+
+// Bounds out of order, given twice, or that are none: the same buckets,
+// whether the histogram or a view says them.
+@test(arguments: [
+    [10.0, 1.0, 5.0], [1.0, 5.0, 5.0, 10.0, 1.0], [F64.nan, 1.0, -F64.nan, 5.0, 10.0], [F64.infinity, 10.0, 5.0, 1.0, -F64.infinity], [1.0, 5.0, 10.0],
+])
+fn aHistogramsBoundsAreInOrder(_ bounds: F64[]) {
+    let reader = MetricReader()
+    let meter = Meter("bounds")
+    Metrics.setBuckets(.Explicit(boundaries: bounds), for: "viewed")
+    for histogram in [meter.histogram("given", buckets: .Explicit(boundaries: bounds)), meter.histogram("viewed")] {
+        for value in [0.5, 3.0, 7.0, 20.0, 5.0] {
+            histogram.record(value, [KeyValue("a", 1)])
+        }
+    }
+
+    Metrics.setBuckets(none, for: "viewed")
+    for name in ["given", "viewed"] {
+        if case .Histogram(let h) = data(reader, meter, name).points[0].value {
+            expect(h.boundaries == [1.0, 5.0, 10.0] && h.counts == [1, 2, 1, 1], "\(h:?)")
+        } else {
+            recordFailure("not a histogram")
+        }
+    }
+
+    reader.shutdown()
+    meter.close()
+}
+
+// Every NaN is one value of an attribute, alone and in a list (the bits of
+// 0/0 differ from those of .nan on some processors).
+@test(arguments: [(KeyValue("a", F64.nan), KeyValue("a", -F64.nan)), (KeyValue("a", [1.0, F64.nan]), KeyValue("a", [1.0, -F64.nan]))])
+fn whatIsMeasuredUnderNaNIsOneSeries(_ first: KeyValue, _ second: KeyValue) {
+    let reader = MetricReader()
+    let meter = Meter("nan")
+    let counter = meter.counter("c")
+    for _ in 0..<5 {
+        counter.add(1, [first, KeyValue("b", 2)])
+        counter.add(1, [KeyValue("b", 2), second])
+    }
+
+    let metric = data(reader, meter, "c")
+    reader.shutdown()
+    meter.close()
+    expect(metric.points.count == 1, "\(metric.points:?)")
+    expect(metric.point([KeyValue("b", 2), first])!.integer == 10)
+    expect(first == second && first.hashValue == second.hashValue)
+}
+
+@test
+fn valuesOfAttributesAreEqualByTheirKind() {
+    let all: AttributeValue[] = [
+        .Empty, .Text(""), .Text("1"), .Integer(1), .Integer(0), .Number(1.0), .Number(.nan), .Boolean(true), .Boolean(false), .Sequence([]), .Sequence([.Integer(1)]),
+        .Structure([]), .Structure([KeyValue("a", 1)]),
+    ]
+    for (i, a) in all.enumerated() {
+        for (j, b) in all.enumerated() {
+            expect((a == b) == (i == j), "\(a:?) \(b:?)")
+            expect(i != j || a.hashValue == b.hashValue)
+        }
+    }
+
+    expect(AttributeValue.Number(0.0) == .Number(-0.0) && AttributeValue.Number(0.0).hashValue == AttributeValue.Number(-0.0).hashValue)
+}
+
+// A list with a key twice is the set with its last value, whatever records
+// it, and is found as that.
+@test
+fn aKeyGivenTwiceIsOneOfASeries() {
+    let reader = MetricReader()
+    let meter = Meter("twice")
+    let hits = meter.counter("hits")
+    let twice = [KeyValue("k", 1), KeyValue("k", 2)]
+    for _ in 0..<3 {
+        hits.add(1, twice)
+    }
+
+    hits.series(twice).add(1)
+    hits.add(1, [KeyValue("k", 2)])
+    meter.observableGauge("seen") { [Measurement(4, twice)] }
+    let metric = data(reader, meter, "hits")
+    let seen = data(reader, meter, "seen")
+    expect(metric.points.count == 1 && metric.points[0].attributes == [KeyValue("k", 2)] && metric.points[0].integer == 5)
+    expect(metric.point(twice)?.integer == 5 && metric.point([KeyValue("k", 1)]) == none)
+    expect(seen.points[0].attributes == [KeyValue("k", 2)])
+
+    // What was not recorded is not found by half of it.
+    let pairs = meter.counter("pairs")
+    pairs.add(5, [KeyValue("a", 1), KeyValue("a", 1)])
+    expect(data(reader, meter, "pairs").point([KeyValue("a", 1), KeyValue("b", 2)]) == none)
+    reader.shutdown()
+    meter.close()
+}
+
+// An exporter that counts, and ends what it is given amid an export.
+@immutable
+final class Interrupted: MetricExporter {
+    let exports = Atomic<Int>(0)
+    let task: Mutex<Task<Void>?> = Mutex(none)
+    let reader: Mutex<MetricReader?> = Mutex(none)
+
+    init() { }
+
+    fn export(_ metrics: MetricData[]) {
+        exports.add(1)
+        task.withLock { $0 }?.cancel()
+        reader.withLock { $0 }?.shutdown()
+    }
+}
+
+// Shut down, a reader's tasks export once more, no interval waited for, and
+// it collects nothing after (#4903).
+@test
+fn aReaderShutDownExportsOnceMoreAndCollectsNothing() async {
+    let clock = TestClock()
+    let reader = MetricReader()
+    Meter("shut").counter("c").add(1)
+    let (first, second) = (Interrupted(), Interrupted())
+    let tasks = [
+        reader.exportPeriodically(to: first, every: .seconds(60), clock: clock), reader.exportPeriodically(to: second, every: .seconds(90), clock: clock),
+    ]
+    try! await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(60))
+    try! await clock.waitForSleepers(2)
+    expect(first.exports.load() == 1 && second.exports.load() == 0)
+    reader.shutdown()
+    reader.shutdown()
+    for task in tasks {
+        await task.value
+    }
+
+    expect(first.exports.load() == 2 && second.exports.load() == 1 && clock.nextDeadline == none)
+    expect(reader.collect().isEmpty && !Metrics.isCollecting)
+    reader.export(to: first)
+    await reader.exportPeriodically(to: first, every: .seconds(60), clock: clock).value
+    expect(first.exports.load() == 2)
+}
+
+// What ends the task as it exports is followed by an export too: what was
+// recorded since the one under way collected is not lost.
+@test(arguments: [true, false])
+fn aTaskEndedAsItExportsExportsOnceMore(_ canceled: Bool) async {
+    let clock = TestClock()
+    let reader = MetricReader()
+    let exporter = Interrupted()
+    let task = reader.exportPeriodically(to: exporter, every: .seconds(60), clock: clock)
+    if canceled {
+        exporter.task.withLock { $0 = task }
+    } else {
+        exporter.reader.withLock { $0 = reader }
+    }
+
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(60))
+    await task.value
+    assertEqual(exporter.exports.load(), 2)
+    reader.shutdown()
+}

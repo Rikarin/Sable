@@ -45,7 +45,8 @@ public struct Span: Sendable {
 
     /// The attribute set, or the one of its key replaced; dropped, and counted,
     /// where the span has as many as its limits keep (`SpanLimits`), as an
-    /// event and a link are.
+    /// event and a link are. Of a key given twice in a list, as a span, an
+    /// event or a link begins, the last value is kept too.
     public fn setAttribute(_ attribute: KeyValue) {
         if let state = state {
             let limits = state.limits
@@ -70,7 +71,7 @@ public struct Span: Sendable {
     /// An event at this moment.
     public fn addEvent(_ name: String, _ attributes: KeyValue[] = []) {
         if let state = state {
-            state.add(SpanEvent(name: name, time: Runtime.wallClockNanoseconds(), attributes: attributes), none)
+            state.add(SpanEvent(name: name, time: Runtime.wallClockNanoseconds(), attributes: uniqueKeys(attributes)), none)
         }
     }
 
@@ -82,7 +83,7 @@ public struct Span: Sendable {
             let limits = state.limits
             state.change { data in
                 if data.links.count < limits.linkCount {
-                    data.links.append(limits.apply(link))
+                    data.links.append(limits.apply(link.withUniqueKeys))
                 } else {
                     data.droppedLinks += 1
                 }
@@ -90,21 +91,47 @@ public struct Span: Sendable {
         }
     }
 
-    /// How its work went.
+    /// How its work went. `Ok` is final: no status or error said after it
+    /// changes it. `Unset` changes nothing. Of errors the last is kept
+    /// (OpenTelemetry's SetStatus).
+    ///
+    /// ```sable
+    /// let exporter = InMemorySpanExporter()
+    /// let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    /// Tracer("t").withSpan("a") { span in
+    ///     span.setStatus(.Ok)
+    ///     span.setStatus(.Error("late"))
+    /// }
+    /// listening.cancel()
+    /// assert(exporter.spans[0].status == .Ok)
+    /// ```
     public fn setStatus(_ status: SpanStatus) {
         if let state = state {
             state.change { data in
-                data.status = status
+                data.setStatus(status)
             }
         }
     }
 
     /// The error noted, as OpenTelemetry has it: an "exception" event with
-    /// its type and message, and the status an error.
-    public fn recordError(_ error: any Error) {
+    /// its type (`exception.type`) and message (`exception.message`), and the
+    /// status an error, unless it is `Ok`. The attributes are the event's too,
+    /// and win over those two: an `exception.stacktrace`, say.
+    ///
+    /// ```sable
+    /// let exporter = InMemorySpanExporter()
+    /// let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    /// Tracer("t").withSpan("a") { span in span.recordError(CancellationError(), [KeyValue("attempt", 3)]) }
+    /// listening.cancel()
+    /// let noted = exporter.spans[0].events[0].attributes
+    /// assert(noted[0] == KeyValue("exception.type", "Sable.Core.CancellationError") && noted[2] == KeyValue("attempt", 3))
+    /// ```
+    public fn recordError(_ error: any Error, _ attributes: KeyValue[] = []) {
         if let state = state {
             let message = "\(error)"
-            let event = SpanEvent(name: "exception", time: Runtime.wallClockNanoseconds(), attributes: [KeyValue("exception.message", message)])
+            var all = [KeyValue("exception.type", type(of: error).name), KeyValue("exception.message", message)]
+            all.append(contentsOf: attributes)
+            let event = SpanEvent(name: "exception", time: Runtime.wallClockNanoseconds(), attributes: uniqueKeys(all))
             state.add(event, .Error(message))
         }
     }
@@ -123,7 +150,7 @@ public struct Span: Sendable {
                     return
                 }
 
-                data.status = .Error("")
+                data.setStatus(.Error(""))
             }
         }
     }
@@ -205,6 +232,12 @@ struct SpanData {
     var droppedEvents: Int = 0
     var droppedLinks: Int = 0
 
+    mutating fn setStatus(_ given: SpanStatus) {
+        if given != .Unset && status != .Ok {
+            status = given
+        }
+    }
+
     mutating fn setAttribute(_ attribute: KeyValue, _ limits: SpanLimits) {
         for i in 0..<attributes.count {
             if attributes[i].key == attribute.key {
@@ -246,14 +279,21 @@ final class SpanState {
         self.started = Runtime.monotonicNanoseconds()
         self.listeners = listeners
         let limits = SpanLimits.loosest(listeners)
-        let kept = limits.kept(attributes, limits.attributeCount)
+        var kept = limits.kept(attributes, limits.attributeCount)
+        var droppedAttributes = attributes.count - kept.count
+        if mayRepeat(attributes, { $0.key }) {
+            let unique = lastOfEach(attributes) { $0.key }
+            kept = limits.kept(unique, limits.attributeCount)
+            droppedAttributes = unique.count - kept.count
+        }
+
         var linked = links
         if !links.isEmpty {
-            linked = links.prefix(limits.linkCount.max(other: 0)).map { limits.apply($0) }.toArray()
+            linked = links.prefix(limits.linkCount.max(other: 0)).map { limits.apply($0.withUniqueKeys) }.toArray()
         }
 
         self.data = Mutex(SpanData {
-            name: name, attributes: kept, events: [], links: linked, status: .Unset, ended: false, droppedAttributes: attributes.count - kept.count,
+            name: name, attributes: kept, events: [], links: linked, status: .Unset, ended: false, droppedAttributes: droppedAttributes,
             droppedLinks: links.count - linked.count,
         })
     }
@@ -273,7 +313,7 @@ final class SpanState {
             }
 
             if let given = status {
-                data.status = given
+                data.setStatus(given)
             }
         }
     }

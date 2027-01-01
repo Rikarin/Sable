@@ -8,7 +8,7 @@ import Sable.Time
 /// .NET's `Ping.SendPingAsync`. On macOS and Linux by an ICMP socket that
 /// needs no privilege where the system allows it (Linux's
 /// `net.ipv4.ping_group_range`), else a raw one, which needs root:
-/// PermissionDenied with neither. On Windows by the system's own ICMP
+/// PermissionDenied where it may have neither. On Windows by the system's own ICMP
 /// service (`IcmpSendEcho2`), which needs nothing. IPv4 and IPv6 alike.
 ///
 /// ```sable
@@ -44,7 +44,8 @@ public struct Ping {
         return try await Ping.bySystem(address, timeout, options, payload)
         #else
         let family: IpFamily = address.isV4 ? .V4 : .V6
-        let socket = try Ping.socket(family)
+        let socket = try Ping.socket(icmp: { () throws(IoError) in try RawSocket.icmp(family) },
+            raw: { () throws(IoError) in try RawSocket.open(family, protocol: family == .V4 ? .icmp : .icmpV6) })
         defer {
             socket.close()
         }
@@ -86,16 +87,33 @@ public struct Ping {
         #endif
     }
 
-    // An ICMP socket where the system gives one, else a raw one.
-    static fn socket(_ family: IpFamily) throws(IoError) -> RawSocket {
+    /// An ICMP socket where the system gives one, else a raw one, by what
+    /// makes each: how `send` comes by its own. A raw one is made only where
+    /// the first was not allowed (PermissionDenied), or is no such thing here
+    /// (Unsupported): what else kept it from being made would keep the other
+    /// too, and is thrown. Where neither is, PermissionDenied if that is why
+    /// of one of them, and else what the second threw.
+    ///
+    /// ```sable
+    /// let made = try! Ping.socket(icmp: { () throws(IoError) in throw .Unsupported(what: "an ICMP socket") }, raw: { "a raw socket" })
+    /// assert(made == "a raw socket")
+    /// ```
+    public static fn socket<Socket>(icmp: () throws(IoError) -> Socket, raw: () throws(IoError) -> Socket) throws(IoError) -> Socket {
+        var isDenied = false
         do {
-            return try .icmp(family)
+            return try icmp()
+        } catch .PermissionDenied(_) {
+            isDenied = true
+        } catch .Unsupported(_) { }
+
+        do {
+            return try raw()
         } catch {
-            do {
-                return try .open(family, protocol: family == .V4 ? .icmp : .icmpV6)
-            } catch .PermissionDenied(_) {
-                throw .PermissionDenied(path: "ping")
+            if case .PermissionDenied(_) = error {
+                isDenied = true
             }
+
+            throw isDenied ? .PermissionDenied(path: "ping") : error
         }
     }
 
@@ -161,10 +179,10 @@ public struct Ping {
         let start = Instant.now()
         // The call can be waited for alone, not ended: by a task that is no
         // child, which this one leaves to it when it is canceled.
-        let answer = Oneshot<Int[]>()
+        let answer = Oneshot<Outcome<Int[], IoError>>()
         _ = Task.detached(priority: Task.currentPriority) {
-            answer.send(await Task.blocking {
-                var parts = [0, 0, 0, 0, 0, 0, 0, 0]
+            answer.send(await Task.blocking { () -> Outcome<Int[], IoError> in
+                var parts = [0, 0, 0, 0, 0, 0]
                 let sent = payload.withPointer { bytes in
                     return parts.withMutablePointer { into in
                         unsafe {
@@ -174,27 +192,20 @@ public struct Ping {
                     }
                 }
 
-                if !sent {
-                    parts[6] = -1
-                    parts[7] = Runtime.socketErrorCode()
+                if sent {
+                    return .Ok(parts)
                 }
 
-                return parts
+                // No code of the system's: there is no such call here.
+                return .Err(Runtime.socketErrorCode() == 0 ? .Unsupported(what: "ping") : socketError("\(address)"))
             })
         }
 
-        guard let results = await answer.receive() else {
+        guard let came = await answer.receive() else {
             throw .Canceled
         }
 
-        if results[6] == -1 {
-            // No code of the system's: there is no such call here.
-            if results[7] == 0 {
-                throw .Unsupported(what: "ping")
-            }
-
-            throw .Os(path: "ping", code: results[7])
-        }
+        let results = try came.get()
 
         let from = results[2] == 4 ? IpAddress(v4: results[4] unchecked as U32)
             : results[2] == 6 ? IpAddress(high: results[3] unchecked as U64, low: results[4] unchecked as U64, scope: U32(results[5])) : address

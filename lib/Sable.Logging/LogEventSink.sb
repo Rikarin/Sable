@@ -77,6 +77,9 @@ public struct LogSinkError: Error {
 @derive(Equatable, Debug)
 public struct LogBatching: Sendable {
     public var size: Int = 1000
+
+    /// How long events are waited for to fill a batch; none, or no time at
+    /// all (zero or less), to send them as they are logged.
     public var period: Duration? = none
     public var queueLimit: Int = 100_000
     public var retries: Int = 3
@@ -90,7 +93,18 @@ public struct LogBatching: Sendable {
         get {
             let limit = queueLimit < 1 ? 1 : queueLimit
             let least = size < 1 ? 1 : size
-            return period != none && limit < least ? limit : least
+            return waits && limit < least ? limit : least
+        }
+    }
+
+    // Whether a batch is waited for.
+    var waits: Bool {
+        get {
+            guard let wait = period else {
+                return false
+            }
+
+            return wait > .zero
         }
     }
 
@@ -101,6 +115,28 @@ public struct LogBatching: Sendable {
         made.period = period
         return made
     }
+}
+
+// The events not yet taken by a sink's task, whether any more are staged, and
+// which reasons to drop one have been said.
+struct LogStage {
+    var events: LogEvent[] = []
+    var isClosed: Bool = false
+    var saidFull: Bool = false
+    var saidClosed: Bool = false
+}
+
+// What became of an event offered.
+enum LogOffer {
+    Staged
+
+    // The task is to be woken.
+    Woken
+    Full
+    Closed
+
+    // Dropped for a reason said before.
+    Dropped
 }
 
 // What a sink's task is given.
@@ -129,7 +165,7 @@ public final class LogDelivery: Sendable {
     public let minimumLevel: LevelSwitch?
 
     // The events not yet taken by the task, and the queue that wakes it.
-    let staged: Mutex<LogEvent[]>
+    let staged: Mutex<LogStage>
     let queue: Channel<LogDeliveryItem>
     let counts: LogDeliveryCounts
     let worker: Task<Void>
@@ -144,7 +180,7 @@ public final class LogDelivery: Sendable {
         // that under load it takes them by the hundred, and an event costs
         // an append, not a send. One that finds the queue limit reached is
         // dropped (`offer` does not wait); a flush waits for room.
-        let staged: Mutex<LogEvent[]> = Mutex([])
+        let staged = Mutex(LogStage())
         let queue = Channel<LogDeliveryItem>(capacity: 16, fullMode: .Wait)
         let counts = LogDeliveryCounts()
         self.staged = staged
@@ -152,7 +188,7 @@ public final class LogDelivery: Sendable {
         self.counts = counts
         self.sleep = sleep
         let size = batching.most
-        let waits = batching.period != none
+        let waits = batching.waits
         worker = Task.detached {
             // A sink's own requests are not traced or measured.
             await Instrumentation.suppressed {
@@ -212,7 +248,7 @@ public final class LogDelivery: Sendable {
             }
         }
 
-        if let period = batching.period {
+        if waits, let period = batching.period {
             ticker = Task.detached {
                 while !queue.isClosed {
                     do {
@@ -243,10 +279,10 @@ public final class LogDelivery: Sendable {
     public var failed: Int => counts.failed.load()
 
     // What was staged, the stage left empty.
-    static fn take(_ staged: Mutex<LogEvent[]>) -> LogEvent[] {
-        return staged.withLock { all in
-            let taken = all
-            all = []
+    static fn take(_ staged: Mutex<LogStage>) -> LogEvent[] {
+        return staged.withLock { stage in
+            let taken = stage.events
+            stage.events = []
             return taken
         }
     }
@@ -262,31 +298,47 @@ public final class LogDelivery: Sendable {
         let limit = batching.queueLimit < 1 ? 1 : batching.queueLimit
         // Sent each period, the task is woken by a batch's worth; sent as
         // they come, by the first event it has not taken.
-        let wakeAt = batching.period == none ? 1 : batching.most
-        let closed = queue.isClosed
-        // 1 staged and the task to be woken, 0 staged, -1 dropped.
-        let outcome = staged.withLock { all in
-            if closed || all.count >= limit {
-                return -1
+        let wakeAt = batching.waits ? batching.most : 1
+        let outcome = staged.withLock { stage in
+            // Asked under the lock the close takes: an event is staged before
+            // the last of them are taken, or dropped.
+            if stage.isClosed {
+                let isSaid = stage.saidClosed
+                stage.saidClosed = true
+                return isSaid ? LogOffer.Dropped : .Closed
             }
 
-            if all.isEmpty {
+            if stage.events.count >= limit {
+                let isSaid = stage.saidFull
+                stage.saidFull = true
+                return isSaid ? .Dropped : .Full
+            }
+
+            if stage.events.isEmpty {
                 // Room for the batch the task will take.
-                all.reserveCapacity(wakeAt)
+                stage.events.reserveCapacity(wakeAt)
             }
 
-            all.append(event)
-            return all.count % wakeAt == 0 || all.count == 1 && wakeAt == 1 ? 1 : 0
+            stage.events.append(event)
+            return stage.events.count % wakeAt == 0 ? .Woken : .Staged
         }
 
-        if outcome == 1 {
-            // A full queue holds wakes already.
-            queue.trySend(.Wake)
-        }
-
-        if outcome < 0 {
-            if counts.dropped.add(1) == 0 {
+        match outcome {
+            case .Staged => { }
+            case .Woken => {
+                // A full queue holds wakes already.
+                queue.trySend(.Wake)
+            }
+            case .Full => {
+                counts.dropped.add(1)
                 SelfLog.write("a sink's queue is full (\(batching.queueLimit)): events are dropped")
+            }
+            case .Closed => {
+                counts.dropped.add(1)
+                SelfLog.write("an event was logged after its pipeline was closed: it is dropped, as is any after it")
+            }
+            case .Dropped => {
+                counts.dropped.add(1)
             }
         }
     }
@@ -315,6 +367,9 @@ public final class LogDelivery: Sendable {
     // What the sink has not taken by then is given up, and counted; a sink
     // that goes on all the same is not waited for.
     fn close(within limit: Duration?) async {
+        // Nothing is staged from here on, so that the task, which ends once
+        // the queue is closed, takes all that was.
+        staged.withLock { $0.isClosed = true }
         queue.close()
         if let most = limit, !(await ended(within: most)) {
             SelfLog.write("a sink had not taken what was logged \(most) after its pipeline was closed: the rest is given up")
@@ -549,8 +604,8 @@ public final class DurableLogBuffer: Sendable {
         var last = 0
         if let names = try? files.list(directory) {
             for name in names {
-                if let n = DurableLogBuffer.number(name) {
-                    last = n > last ? n : last
+                if let n = DurableLogBuffer.number(name), n > last && n <= DurableLogBuffer.lastCounted {
+                    last = n
                 }
             }
         }
@@ -558,15 +613,24 @@ public final class DurableLogBuffer: Sendable {
         next = Atomic(last + 1)
     }
 
-    // A file's number, "000000000012-1b4e28ba.clef" having 12; none for a
-    // file not a buffer's.
+    // The greatest number the next is counted from: there are as many after
+    // it as any buffer needs, which there may not be after a file's that
+    // something else named.
+    static let lastCounted = 1_000_000_000_000_000_000
+
+    // A file's number, "000000000012-1b4e28ba.clef" having 12; none for a file
+    // not named as `name(_:)` names one: twelve digits or more, '-', and the
+    // eight hexadecimal digits of a mark.
     static fn number(_ name: String) -> Int? {
-        if !name.hasSuffix(".clef") {
+        guard name.hasSuffix(".clef"), let (digits, mark) = name.slice(from: 0, to: name.count - 5).splitOnce("-") else {
             return none
         }
 
-        let stem = name.slice(from: 0, to: name.count - 5)
-        return try? Int.parse(stem.splitOnce("-")?.0 ?? stem)
+        if digits.count < 12 || !digits.allSatisfy({ $0.isAsciiDigit }) || mark.count != 8 || !mark.allSatisfy({ $0.isAsciiHexDigit }) {
+            return none
+        }
+
+        return try? Int.parse(digits)
     }
 
     /// The batches kept, oldest first, by their files' paths.

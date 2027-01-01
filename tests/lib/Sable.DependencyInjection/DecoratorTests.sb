@@ -262,3 +262,175 @@ fn whatAnyKeyAnswersIsDecorated() {
 
     assertEqual(record.all, "released 3(2(1(a))) released 3(2(1(a)))")
 }
+
+@interceptable
+protocol Speaker: Sendable {
+    fn speak() -> String
+}
+
+@immutable
+final class Person: Speaker, Disposable {
+    let record: Record
+    init(_ record: Record) { self.record = record }
+    fn speak() -> String { return "hi" }
+    fn dispose() { record.add("gone") }
+}
+
+struct Louder: Speaker {
+    let inner: any Speaker
+    fn speak() -> String { return inner.speak() + "!" }
+}
+
+@immutable
+final class Counted: Interceptor {
+    let record: Record
+    init(_ record: Record) { self.record = record }
+
+    fn intercept(_ invocation: Invocation) throws -> any Any {
+        record.add(invocation.method)
+        return try invocation.proceed()
+    }
+}
+
+fn speaking(_ way: String, _ record: Record) -> ServiceCollection {
+    var services = ServiceCollection()
+    if way == "transient" {
+        services.addTransient((any Speaker).self) { _scope in Person(record) }
+    } else {
+        services.addScoped((any Speaker).self, tag: way == "tagged" ? "request" : none) { _scope in Person(record) }
+    }
+
+    services.addTransient(String.self) { scope in (try scope.resolve((any Speaker).self)).speak() }
+    return services
+}
+
+/// What a scope's registrations say is around a service holds for the
+/// provider's, made in that scope or one begun in it, and for no other
+/// scope's (#5617).
+@test(arguments: ["transient", "scoped", "tagged"])
+fn aScopeDecoratesWhatTheProviderRegistered(_ way: String) throws {
+    let record = Record()
+    let provider = try speaking(way, record).build()
+    try provider.withScope(tag: "request", adding: { added in
+        added.decorate((any Speaker).self) { inner, _scope in Louder { inner: inner } }
+        added.onActivated((any Speaker).self) { speaker, _scope in record.add("made \(speaker.speak())") }
+        added.onRelease((any Speaker).self) { speaker in record.add("released \(speaker.speak())") }
+    }) { scope in
+        // By what asks for it too, and in a list.
+        assertEqual(try scope.resolve(String.self), "hi!")
+        assertEqual(record.all, "made hi!")
+        assertEqual(try scope.resolveAll((any Speaker).self).map { $0.speak() }.toArray(), ["hi!"])
+        assertEqual(record.all, way == "transient" ? "made hi! made hi!" : "made hi!")
+    }
+
+    assertEqual(record.all, way == "transient" ? "made hi! made hi! released hi! gone released hi! gone" : "made hi! released hi! gone")
+    try provider.withScope(tag: "request") { scope in assertEqual(try scope.resolve(String.self), "hi") }
+}
+
+@test
+fn aScopeInterceptsWhatTheProviderRegistered() throws {
+    let record = Record()
+    let provider = try speaking("scoped", record).build()
+    try provider.withScope(adding: { $0.intercept((any Speaker).self, by: InterceptedSpeaker.self, with: [Counted(record)]) }) { scope in
+        assertEqual(try scope.resolve(String.self), "hi")
+        assertEqual(record.all, "speak()")
+        // One in another has both, this one's innermost.
+        try scope.withScope(adding: { $0.decorate((any Speaker).self) { inner, _scope in Louder { inner: inner } } }) { inner in
+            assertEqual(try inner.resolve(String.self), "hi!")
+            assertEqual(record.all, "speak() speak()")
+        }
+
+        try scope.withScope { inner in assertEqual(try inner.resolve(String.self), "hi") }
+    }
+
+    assertEqual(record.all, "speak() speak() gone speak() gone gone")
+}
+
+/// A service that a scope further out shares is made there, as it is.
+@test
+fn aTaggedServiceOfAnOuterScopeIsSharedAsItIs() throws {
+    let record = Record()
+    try (try speaking("tagged", record).build()).withScope(tag: "request") { request in
+        try request.withScope(adding: { $0.decorate((any Speaker).self) { inner, _scope in Louder { inner: inner } } }) { scope in
+            expect((try scope.resolve((any Speaker).self)) as? Person === (try request.resolve((any Speaker).self)) as? Person)
+            assertEqual(try scope.resolve(String.self), "hi")
+        }
+
+        assertEqual(record.all, "")
+    }
+
+    assertEqual(record.all, "gone")
+}
+
+/// An open generic's of the provider, and what its AnyKey answers.
+@test
+fn aScopeDecoratesWhatTheProviderMakesAsItIsAskedFor() throws {
+    var services = ServiceCollection()
+    services.addScoped(open: Shelf.self, PlainShelf.self)
+    services.addTransient(String.self, key: AnyKey()) { scope in "\(scope.serviceKey!)" }
+    services.addTransient(String.self, key: "own") { _scope in "own" }
+    services.decorate(String.self, key: AnyKey()) { inner, _scope in "1(\(inner))" }
+    let provider = try services.build()
+    try provider.withScope(adding: { added in
+        added.decorate((any Shelf<Int>).self) { inner, _scope in LabeledShelf { label: "a", inner: inner } }
+        added.decorate(String.self, key: AnyKey()) { inner, _scope in "2(\(inner))" }
+        added.decorate(String.self, key: "k") { inner, _scope in "3(\(inner))" }
+        added.decorate(String.self, key: "own") { inner, _scope in "4(\(inner))" }
+    }) { scope in
+        assertEqual((try scope.resolve((any Shelf<Int>).self)).name(), "a(plain)")
+        assertEqual((try scope.resolve((any Shelf<String>).self)).name(), "plain")
+        assertEqual(try scope.resolve(String.self, key: "k"), "3(2(1(k)))")
+        assertEqual(try scope.resolve(String.self, key: "j"), "2(1(j))")
+        assertEqual(try scope.resolve(String.self, key: "own"), "4(own)")
+        try scope.withScope(adding: { _ in }) { inner in assertEqual(try inner.resolve(String.self, key: "k"), "3(2(1(k)))") }
+    }
+
+    assertEqual(try provider.resolve(String.self, key: "k"), "1(k)")
+}
+
+/// The provider's singleton is every scope's: what would not be around it is
+/// said, where it is the one a scope is given.
+@test
+fn aScopeDoesNotDecorateTheProvidersSingleton() throws {
+    var services = ServiceCollection()
+    services.addTransient(Int.self) { _scope in 1 }
+    services.addSingleton(Int.self, value: 2)
+    let provider = try services.build()
+    let hooks: (inout ServiceCollection) -> Void = { added in
+        added.decorate(Int.self) { inner, _scope in inner + 10 }
+        added.onRelease(Int.self) { _value in }
+    }
+
+    let error = expectThrows(ServiceError.self) { try provider.withScope(adding: hooks) { _scope in } }
+    assertEqual(error?.description() ?? "", "the services cannot be provided: Int is a singleton of the provider's, which every scope shares: what a scope's own registrations say is around it would not be; register one of the scope's own")
+    try provider.withScope(adding: { added in
+        hooks(&added)
+        added.addSingleton(Int.self, value: 3)
+    }) { scope in
+        assertEqual(try scope.resolve(Int.self), 13)
+        assertEqual(try scope.resolveAll(Int.self), [11, 2, 13])
+    }
+}
+
+/// What a hook did not take is disposed once, after a decorator too, and a
+/// singleton is made again when it is asked for again (#5612).
+@test
+fn whatAHookRefusesIsDisposedOnce() throws {
+    let record = Record()
+    let refusals = Atomic(1)
+    var services = ServiceCollection()
+    services.addSingleton((any Greeting).self) { _scope in Kept("made", none, record) }
+    services.decorate((any Greeting).self) { inner, _scope in Kept("around", inner, record) }
+    services.onActivated((any Greeting).self) { _value, _scope in
+        if refusals.subtract(1) > 0 {
+            throw TestError("no")
+        }
+    }
+
+    let provider = try services.build()
+    expectThrows(saying: "any DecoratorTests.Greeting could not be made: no") { _ = try provider.resolve((any Greeting).self) }
+    _ = try provider.resolve((any Greeting).self)
+    assertEqual(record.all, "")
+    provider.dispose()
+    assertEqual(record.all, "around made around made")
+}

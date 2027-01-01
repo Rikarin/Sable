@@ -18,6 +18,7 @@ import Sable.Text
 /// let order = LogValue.Structure(type: "Order", properties: [LogProperty("Id", .Int(7)), LogProperty("Total", .Float(9.5))])
 /// assert(order.render() == "Order { Id: 7, Total: 9.5 }")
 /// assert(LogValue.Text("ada").render() == "\"ada\"" && LogValue.Text("ada").render(format: "l") == "ada")
+/// assert(LogValue.Text("ada").render(format: "j") == "\"ada\"" && LogValue.Text("ada").render(format: "lj") == "ada")
 /// assert(order.json() == "{\"Id\":7,\"Total\":9.5,\"$type\":\"Order\"}")
 /// ```
 @derive(Equatable, Debug)
@@ -25,6 +26,10 @@ public union LogValue: Sendable {
     Null
     Bool(Bool)
     Int(Int)
+
+    /// A whole number past `Int.max`, as a `U64` may be: one within it is an
+    /// `Int`.
+    UInt(U64)
     Float(F64)
     Text(String)
     Sequence(LogValue[])
@@ -42,16 +47,13 @@ public union LogValue: Sendable {
     /// The value as a message writes it, as Serilog does: text in quotes
     /// unless the format is "l" (literal), a structure as
     /// `Type { Name: value }`, a sequence in brackets; "j" writes it as
-    /// JSON. Another format is a number's spec (`FormatSpec`: ".2", ">8").
+    /// JSON, and "lj" so but a text that is the whole of it. Another format
+    /// is a number's spec (`FormatSpec`: ".2", ">8").
     public fn render(format: String = "") -> String {
-        if format.contains("j") && !isScalar {
-            return json()
-        }
-
         // A scalar's text is made with no builder.
         match self {
             case .Text(let text) => {
-                if format.contains("l") || format.contains("j") {
+                if format.contains("l") {
                     return text
                 }
             }
@@ -59,6 +61,10 @@ public union LogValue: Sendable {
                 return LogValue.formatted(self, format) ?? "\(n)"
             }
             default => { }
+        }
+
+        if isJson(format) {
+            return json()
         }
 
         let text = TextBuilder()
@@ -73,12 +79,22 @@ public union LogValue: Sendable {
 
     // The same, its control characters escaped where told (`LogText`).
     fn write(_ buffer: TextBuilder, _ format: String, escaped: Bool) {
-        if !isScalar && format.contains("j") {
+        if isJson(format) {
             LogValue.append(json(), buffer, escaped)
             return
         }
 
         write(buffer, format: format, top: true, escaped: escaped)
+    }
+
+    // Whether the format writes the value as its JSON: a text but not where
+    // the format has "l" too, and no other scalar, whose text is the same.
+    fn isJson(_ format: String) -> Bool {
+        if case .Text(_) = self {
+            return format.contains("j") && !format.contains("l")
+        }
+
+        return !isScalar && format.contains("j")
     }
 
     static fn append(_ text: String, _ buffer: TextBuilder, _ escaped: Bool) {
@@ -104,11 +120,14 @@ public union LogValue: Sendable {
                     buffer.append(n)
                 }
             }
+            case .UInt(let n) => {
+                buffer.append(LogValue.formatted(self, format) ?? "\(n)")
+            }
             case .Float(let x) => {
                 buffer.append(LogValue.formatted(self, format) ?? "\(x)")
             }
             case .Text(let text) => {
-                if top && (format.contains("l") || format.contains("j")) {
+                if top && format.contains("l") {
                     LogValue.append(text, buffer, escaped)
                 } else {
                     buffer.append('"')
@@ -180,6 +199,7 @@ public union LogValue: Sendable {
 
         return match value {
             case .Int(let n)   => n.format(spec)
+            case .UInt(let n)  => n.format(spec)
             case .Float(let x) => x.format(spec)
             default            => none
         }
@@ -205,6 +225,9 @@ public union LogValue: Sendable {
             }
             case .Int(let n) => {
                 writer.writeInt(n)
+            }
+            case .UInt(let n) => {
+                writer.writeUInt(n)
             }
             case .Float(let x) => {
                 if x.isFinite {
@@ -252,16 +275,20 @@ public union LogValue: Sendable {
 
     /// The value a JSON value is, as the JSON formatters wrote it: an object
     /// with "$type" a structure of that type, any other object a structure
-    /// of none; a whole number an `Int`.
+    /// of none; a whole number an `Int`, or a `UInt` past that.
     public static fn from(json value: JsonValue) -> LogValue {
         return match value {
             case .Null          => .Null
             case .Bool(let b)   => .Bool(b)
             case .Number(let x) => x == x.rounded() && x.abs() < 9.0e15 ? .Int(wholeNumber(x)) : .Float(x)
             case .BigNumber(let text) => {
-                // An Int where it fits, the nearest F64 where there is one.
+                // An Int or a UInt where it fits, the nearest F64 where there is one.
                 if let whole = logInteger(value) {
                     return .Int(whole)
+                }
+
+                if let whole = value.integer(as: U64.self) {
+                    return .UInt(whole)
                 }
 
                 if let x = value.float {
@@ -311,7 +338,8 @@ public union LogValue: Sendable {
 
     /// The value as an attribute's, what a log record's field and
     /// OpenTelemetry have: a structure's type its member "$type", as JSON
-    /// has it, and a dictionary the attributes of its keys' text.
+    /// has it, a dictionary the attributes of its keys' text, and a whole
+    /// number past `Int.max`, which an attribute's is not, its digits.
     ///
     /// ```sable
     /// let order = LogValue.Structure(type: "Order", properties: [LogProperty("Id", .Int(7))])
@@ -323,6 +351,7 @@ public union LogValue: Sendable {
                 case .Null           => { return .Empty }
                 case .Bool(let b)    => { return .Boolean(b) }
                 case .Int(let n)     => { return .Integer(n) }
+                case .UInt(let n)    => { return .Text("\(n)") }
                 case .Float(let x)   => { return .Number(x) }
                 case .Text(let text) => { return .Text(text) }
                 case .Sequence(let all) => {

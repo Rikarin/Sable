@@ -1,5 +1,6 @@
 module Sable.Logging
 
+import Sable.Diagnostics
 import Sable.Serialize
 import Sable.Text
 
@@ -13,6 +14,10 @@ import Sable.Text
 /// is written as `mask`, at any depth: an event's own property too, whichever
 /// way it came to it (a template's hole, `forContext`, `LogContext`, a
 /// `Logger`'s field, an enricher), and so in its message.
+///
+/// A structure has each property once: where what is flattened into it
+/// (`@serialize(flatten)`) names a field that is there, the value given last is
+/// kept, in the first's place, as an event's own properties are.
 ///
 /// ```sable
 /// @derive(Serializable)
@@ -190,6 +195,9 @@ struct LogFrame {
     var seen: Int = 0
     var payload: LogValue? = none
 
+    // Whether another was flattened into it, which may name what it has.
+    var isShared: Bool = false
+
     init(_ kind: LogFrameKind, name: String = "") {
         self.kind = kind
         self.name = name
@@ -302,7 +310,7 @@ final class LogValueEncoder: Encoder {
 
     fn encodeInt(_ value: Int) throws(SerializeError) { put(.Int(value)) }
 
-    fn encodeUInt(_ value: U64) throws(SerializeError) { put(value <= U64(Int.max) ? .Int(Int(value)) : .Float(F64(value))) }
+    fn encodeUInt(_ value: U64) throws(SerializeError) { put(value <= U64(Int.max) ? .Int(Int(value)) : .UInt(value)) }
 
     fn encodeFloat(_ value: F64) throws(SerializeError) { put(.Float(value)) }
 
@@ -325,13 +333,7 @@ final class LogValueEncoder: Encoder {
     }
 
     fn beginMap(count: Int?) throws(SerializeError) {
-        if flattenNextOne {
-            flattenNextOne = false
-            stack.append(LogFrame(.Flattened))
-            return
-        }
-
-        if !opening() {
+        if !flattening() && !opening() {
             stack.append(LogFrame(.Entries))
         }
     }
@@ -345,24 +347,13 @@ final class LogValueEncoder: Encoder {
     }
 
     fn endMap() throws(SerializeError) {
-        if stack.last?.kind == .Flattened {
-            stack.removeLast()
-            return
-        }
-
-        if let frame = closing() {
+        if !flattened(), let frame = closing() {
             put(.Dictionary(frame.entries))
         }
     }
 
     fn beginStruct(_ name: String, count: Int?) throws(SerializeError) {
-        if flattenNextOne {
-            flattenNextOne = false
-            stack.append(LogFrame(.Flattened))
-            return
-        }
-
-        if !opening() {
+        if !flattening() && !opening() {
             stack.append(LogFrame(.Fields, name: name))
         }
     }
@@ -376,14 +367,37 @@ final class LogValueEncoder: Encoder {
     }
 
     fn endStruct() throws(SerializeError) {
-        if stack.last?.kind == .Flattened {
-            stack.removeLast()
-            return
+        if !flattened(), let frame = closing() {
+            put(.Structure(type: frame.name, properties: frame.isShared ? lastOfEach(frame.properties) { $0.name } : frame.properties))
+        }
+    }
+
+    // Whether a struct or a map begun now is flattened into the one open. Of
+    // one that is let go, it is counted among what is.
+    fn flattening() -> Bool {
+        let isNext = flattenNextOne
+        flattenNextOne = false
+        if !isNext || skipped > 0 {
+            return false
         }
 
-        if let frame = closing() {
-            put(.Structure(type: frame.name, properties: frame.properties))
+        if let at = innermost() {
+            stack[at].isShared = true
         }
+
+        stack.append(LogFrame(.Flattened))
+        return true
+    }
+
+    // Whether the struct or map that ends was flattened, and not among what is
+    // let go.
+    fn flattened() -> Bool {
+        if skipped > 0 || stack.last?.kind != .Flattened {
+            return false
+        }
+
+        stack.removeLast()
+        return true
     }
 
     fn flattenNext() throws(SerializeError) {

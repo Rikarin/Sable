@@ -28,7 +28,8 @@ public final class ServiceProvider {
     let generics: OpenService[]
 
     // What is around the entries made as they are asked for: of an open
-    // generic, and of AnyKey. The others have it already.
+    // generic, of AnyKey, and of the provider it was added to. The others
+    // have it already.
     let decorations: Decoration[]
 
     // How many places its scopes keep scoped services in: its own after
@@ -40,6 +41,9 @@ public final class ServiceProvider {
     // Of a scope's own registrations, the provider they were added to; what
     // it has not, it asks of that one.
     let parent: ServiceProvider?
+
+    // How many providers it was added to, one to the other.
+    let depth: Int
 
     // The next entry's slot, of all the family's: shared, so that no two
     // entries of a provider and the providers of its scopes have one.
@@ -67,6 +71,7 @@ public final class ServiceProvider {
         self.decorations = decorations
         self.places = places
         self.parent = parent
+        depth = ServiceProvider.depth(under: parent)
         self.slots = slots
         state = Mutex(ProviderState())
         disposed = Atomic(false)
@@ -74,6 +79,10 @@ public final class ServiceProvider {
 
     deinit {
         dispose()
+    }
+
+    static fn depth(under parent: ServiceProvider?) -> Int {
+        return parent.map { $0.depth + 1 } ?? 0
     }
 
     /// The service of this type, and this key. A scoped one is a scope's to
@@ -104,10 +113,12 @@ public final class ServiceProvider {
         return try ServiceScope(self, isRoot: true).resolve(type, key: key)
     }
 
-    /// Whether the service is registered.
+    /// Whether the service is given: registered, or a ServiceScope or a
+    /// ServiceProvider, which each scope has of itself.
     public fn contains(_ type: Type, key: (any Hashable & Sendable)? = none) -> Bool {
-        let found = (try? entries(ServiceKey(type, key: key))) ?? []
-        return !found.isEmpty
+        let wanted = ServiceKey(type, key: key)
+        let found = (try? entries(wanted)) ?? []
+        return !found.isEmpty || wanted.isBuiltIn
     }
 
     /// What the closure makes of a new scope, which ends as it does.
@@ -143,6 +154,11 @@ public final class ServiceProvider {
     /// the provider registered as scoped or transient too, so that a request's
     /// user, or a test's stand-in, reaches it. Only the provider's singletons,
     /// which are every scope's, are made of the provider's registrations.
+    /// A decorator, a hook or an interceptor said here is around what the
+    /// provider registered as scoped or transient too, as it is made in the
+    /// scope; for a service that is the provider's singleton it is
+    /// ServiceError.NotDecorated. What is tagged here is shared in the scope
+    /// of its tag only where that is this scope, or one begun in it.
     ///
     /// ```sable
     /// var services = ServiceCollection()
@@ -338,7 +354,7 @@ public final class ServiceProvider {
             }
         }
 
-        if let found = try parent?.exact(key) {
+        if let found = try above(key) {
             return found
         }
 
@@ -401,7 +417,55 @@ public final class ServiceProvider {
             }
         }
 
-        return try parent?.exact(key)
+        return try above(key)
+    }
+
+    // The last registered of the key itself where this was added.
+    fn above(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry? {
+        guard let parent = parent else {
+            return none
+        }
+
+        if decorations.isEmpty {
+            return try parent.exact(key)
+        }
+
+        return decorated(try parent.registered(key), key).last
+    }
+
+    // The entries of the provider this was added to, with what is said here
+    // around those made in a scope, each made the first time: its singletons
+    // are every scope's, and as they are. 'isAnswered' where they are AnyKey's.
+    fn decorated(_ theirs: ServiceEntry[], _ key: ServiceKey, isAnswered: Bool = false) -> ServiceEntry[] {
+        let around = decorations.filter { $0.key == key || isAnswered && $0.key.type == key.type && ServiceKey.isAny($0.key.key) }.toArray()
+        if theirs.isEmpty || around.isEmpty {
+            return theirs
+        }
+
+        if let found = state.withLock({ (held: inout ProviderState) in held.decorated[key] }) {
+            return found
+        }
+
+        var made: ServiceEntry[] = []
+        for each in theirs {
+            if each.lifetime == .Singleton {
+                made.append(each)
+                continue
+            }
+
+            let maker = Decoration.around(each.maker, around, owned: each.owned)
+            made.append(ServiceEntry(key: key, lifetime: each.lifetime, dependencies: each.dependencies, slot: slots.add(1), place: -1, firstLink: -1, owned: each.owned, maker: maker, tag: each.tag, metadata: each.metadata, depth: depth, plain: each))
+        }
+
+        // Another thread's, if it was first.
+        return state.withLock { (held: inout ProviderState) in
+            if let found = held.decorated[key] {
+                return found
+            }
+
+            held.decorated[key] = made
+            return made
+        }
     }
 
     // A scope's own after the provider's they were added to; for a key
@@ -430,6 +494,10 @@ public final class ServiceProvider {
         var all = try parent.registered(key)
         if all.isEmpty {
             return own
+        }
+
+        if !decorations.isEmpty {
+            all = decorated(all, key)
         }
 
         all.append(contentsOf: own)
@@ -469,7 +537,8 @@ public final class ServiceProvider {
         }
 
         if any.isEmpty {
-            return try parent?.answering(key) ?? []
+            let theirs = try parent?.answering(key) ?? []
+            return decorations.isEmpty ? theirs : decorated(theirs, key, isAnswered: true)
         }
 
         if let found = state.withLock({ (held: inout ProviderState) in held.answered[key] }) {
@@ -481,7 +550,7 @@ public final class ServiceProvider {
         var made: ServiceEntry[] = []
         for each in any {
             let maker = Decoration.around(each.maker.bare ?? each.maker, around, owned: each.owned)
-            made.append(ServiceEntry(key: key, lifetime: each.lifetime, dependencies: each.dependencies, slot: slots.add(1), place: -1, firstLink: -1, owned: each.owned, maker: maker, tag: each.tag, metadata: each.metadata))
+            made.append(ServiceEntry(key: key, lifetime: each.lifetime, dependencies: each.dependencies, slot: slots.add(1), place: -1, firstLink: -1, owned: each.owned, maker: maker, tag: each.tag, metadata: each.metadata, depth: depth))
         }
 
         // Another thread's, if it was first.
@@ -512,7 +581,7 @@ public final class ServiceProvider {
         var made = ClosedEntries()
         for each in generics {
             do {
-                if let entry = try each.entry(key, slots, around) {
+                if let entry = try each.entry(key, slots, around, depth) {
                     made.entries.append(entry)
                 }
             } catch {
@@ -559,4 +628,8 @@ struct ProviderState {
 
     // What is registered with AnyKey, made for each key asked for so far.
     var answered: [ServiceKey: ServiceEntry[]] = [:]
+
+    // Of a scope's own, what the provider it was added to has, with what is
+    // said around it, asked for so far.
+    var decorated: [ServiceKey: ServiceEntry[]] = [:]
 }

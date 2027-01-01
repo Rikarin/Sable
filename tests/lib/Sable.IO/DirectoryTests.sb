@@ -5,6 +5,7 @@ module DirectoryTests
 // with it.
 
 import IoSupport
+import Sable.Concurrency
 import Sable.IO
 #if os(windows)
 import Sable.Process
@@ -584,3 +585,92 @@ fn theDirectoriesAboveCanBeWrittenInInMemoryToo() throws {
     try files.createDirectory("a/b/c", recursive: true, permissions: FilePermissions(mode: 0o555))
     assertEqual(try ["a", "a/b", "a/b/c"].map { (try files.metadata($0)).permissions.mode }, [0o755, 0o755, 0o555])
 }
+
+#if os(linux) || os(macos)
+// An empty directory its owner may not read or search is its parent's to
+// remove, with what it is in and by itself; one that holds something stays
+// (#6328).
+@test(arguments: [0o000, 0o300, 0o400, 0o100])
+fn anEmptyDirectoryThatMayNotBeReadIsRemovedWithItsTree(mode: Int, temp: TemporaryFiles) throws {
+    let tree = temp.path.appending("tree")
+    let locked = tree.appending("in/locked")
+    fn make() throws {
+        try Directory.create(locked, recursive: true)
+        try File.write(tree.appending("in/beside"), "")
+    }
+
+    fn close() throws => try File.setPermissions(locked, FilePermissions(mode: mode))
+
+    try make()
+    try close()
+    try Directory.remove(tree, recursive: true)
+    expect(!Directory.exists(tree))
+
+    try make()
+    try close()
+    try Directory.remove(locked, recursive: true)
+    expect(!Directory.exists(locked))
+
+    try make()
+    try File.write(locked.appending("file"), "")
+    try close()
+    let isRead = (try? Directory.entries(locked)) != none
+    if isRead && File.exists(locked.appending("file")) {
+        try skip("this user may read and search any directory")
+    }
+
+    expectIoError("PermissionDenied") { try Directory.remove(tree, recursive: true) }
+    expect(Directory.exists(locked))
+    try File.setPermissions(locked, FilePermissions(mode: 0o700))
+    try Directory.remove(tree, recursive: true)
+}
+#endif
+
+// However deep a tree is, its removal takes no more of the stack (#1936): more
+// levels than the smallest of a thread's has room for calls.
+@test(timeout: .minutes(2))
+fn aDeepTreeIsRemovedOnASmallStack(temp: TemporaryFiles) throws {
+    // Made from the inside out, as a path of them all is longer than any
+    // system takes: what there is is moved into a hundred levels more.
+    let tree = temp.path.appending("tree")
+    let outer = temp.path.appending("outer")
+    try Directory.create(tree)
+    for _ in 0..<20 {
+        let innermost = outer.appending("a" + "/a".repeated(98))
+        try Directory.create(innermost, recursive: true)
+        try Directory.create(outer.appending("empty"))
+        try File.write(outer.appending("file"), "x")
+        try File.write(innermost.appending("file"), "x")
+        try File.rename(from: tree, to: innermost.appending("a"))
+        try File.rename(from: outer, to: tree)
+    }
+
+    let error = Thread.spawn(stackSize: 262_144) { () -> IoError? in
+        do {
+            try Directory.remove(tree, recursive: true)
+            return none
+        } catch {
+            return error
+        }
+    }.join()
+
+    expect(error == none, "\(error:?)")
+    expect(!Directory.exists(tree))
+}
+
+#if os(windows)
+// A junction in a tree is removed as the link it is, which needs no privilege
+// to be seen, as a symbolic link's removal does.
+@test
+fn aJunctionInATreeIsNotFollowedAsItIsRemoved(temp: TemporaryFiles) async throws {
+    let outside = temp.path.appending("outside")
+    try make(outside, ["kept", "deep/kept"])
+    let tree = temp.path.appending("tree")
+    try make(tree, ["a/f", "b"])
+    try await joined(tree.appending("to-outside"), outside)
+    try await joined(tree.appending("a").appending("above"), temp.path)
+    try Directory.remove(tree, recursive: true)
+    expect(!Directory.exists(tree))
+    assertEqual(try walked(try Directory.walk(outside, options: sorted()), outside), ["deep", "deep/kept", "kept"])
+}
+#endif

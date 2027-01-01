@@ -4637,7 +4637,9 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   of the reactor's (§6.7), and `ReadDirectoryChangesW` on Windows, heard by
   the thread pool. FSEvents says only where something happened, so the paths
   there are remembered to say what. A file is watched by the directory it is
-  in, so that one that takes its place is watched too. A rename within it is
+  in, so that one that takes its place is watched too. A directory removed
+  and made again is watched again on macOS and Linux, where the nearest one
+  above it that is there is watched meanwhile. A rename within it is
   one `.Renamed` where the system pairs its two names: inotify's moves by
   their cookie, Windows' old and new names in one notification; FSEvents
   does not, so on macOS it is a removal and a making. What the system drops,
@@ -4806,8 +4808,9 @@ console's and the kitty protocol's.
   held twice so that a new one is written where no handler reads), with a
   descriptor of its own of the terminal. Each part of a program has its own;
   all of them, and `Console`'s, are undone in the reverse of the order they
-  were done in, once, by whoever comes first. A process forked undoes nothing
-  of its parent's.
+  were done in, once, by whoever comes first, and the program ends after that,
+  whichever thread ends it (it is waited for a second at most). A process
+  forked undoes nothing of its parent's.
 - **Ctrl+C** is `Signal.Interrupt` (`Console.interrupts`, in Sable.Process).
 - **Tests** run a test again under a pseudoterminal the runtime makes
   (`Runtime.ptyOpen`, `ptyAttach`; `Command.terminal` where it is to be the
@@ -5067,7 +5070,11 @@ parts; "No" is not done, and "—" does not apply.
   redacted as a `Logger` does it: erased, or by `LoggerConfiguration.redactor`.
 - **One of a name.** An event, as a record of `Sable.Diagnostics`' loggers,
   has each name once: the value given last, a call's over its scopes', the
-  inner one's over the outer one's, and those over the logger's.
+  inner one's over the outer one's, and those over the logger's. So has a
+  destructured structure, where a map flattened into it names a field of its.
+- **Whole numbers are exact.** One past `Int.max` is a `LogValue.UInt`, which
+  text and JSON write with all of its digits; an attribute
+  (OpenTelemetry's whole numbers are 64 bits with a sign) is their text.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
   context; `FilterExpression` is the part of Serilog.Expressions' language a
@@ -5076,14 +5083,17 @@ parts; "No" is not done, and "—" does not apply.
   `@t`, `@tr`, `@sp`, `@p['any name']`). Its other functions, arithmetic,
   `if`, wildcards (`Items[?]`) and object literals are not there.
 - **Sinks never block the caller.** Each has a bounded queue and a task that
-  sends it batches (a size and a period), retries with backoff and jitter, and counts
-  what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
+  sends it batches (a size and a period; a period of zero is none), retries with backoff and jitter, and counts
+  what it emitted, dropped and failed (`deliveries`); what is logged as a
+  pipeline closes is sent or counted as dropped. A `DurableLogBuffer`
   keeps batches in files until the sink takes them, so a restart while the
   sink is down loses nothing (a test ends a process with its sink down
   and sends what it left from another). It holds 1 GiB unless told
   (`sizeLimit`), its oldest batches dropped and counted past that, and lets
   go of a batch the sink refuses for good, as the HTTP sinks say of one
-  answered 400, 413, 415 or 422. `flush()` and `close()` wait for the sinks,
+  answered 400, 413, 415 or 422. A reply of Elasticsearch's that cannot be
+  read says nothing of its documents, and they are sent again: one may be
+  indexed twice, and none is lost. `flush()` and `close()` wait for the sinks,
   all at once, for 30 seconds unless told (`timeout`): what a sink has not
   taken as a close's time is over is given up, counted as failed and said to
   `SelfLog`, so that no server that stopped reading keeps a program. Those
@@ -5166,13 +5176,14 @@ a reference-counted runtime (#244):
 - **Counters.** `MemoryStatistics` (Sable.Core) has the memory manager's
   counts — allocations and frees, objects alive, bytes, retains and releases
   (counted only while counting is on: `SABLE_STATS`, a benchmark's memory
-  pass, or a tool reading them, for a while), and the memory the process holds now and at
+  pass, or a tool reading them, for a while: `isCounting`), and the memory the process holds now and at
   most, as the system says (`/proc/self/statm` and `VmHWM`, `task_info`, the
   working set). `TaskStatistics` (Sable.Concurrency) has the executor's: tasks
   spawned, alive, queued and asleep, workers, tasks stolen, and the
   reactor's: its wakes, the sockets, pipes and events it watches, and the
   tasks waiting for one. `RuntimeMetrics.observe(on:)` makes both a meter's
-  observable instruments.
+  observable instruments; one whose count is not kept, or not told by the
+  system, has no point.
 - **Events.** An `EventSource` writes named events with attributes to the
   listeners in the program (`Events.addListener`; `InMemoryEventListener`
   for a test) and, while a tool traces it, into a buffer the runtime keeps
@@ -5685,11 +5696,12 @@ provider.withScope { scope in
   An async initializer's is `AsyncInjectable`'s. With a lifetime, the type is
   also registered: as itself or `as:` what it conforms to, under `key:`. A
   generic type is registered for every type it is asked for as. Nothing is
-  called through reflection.
+  called through reflection. A class is `final`, or an error at it (S3232).
 - **Parameters.** `T`, `LazyService<T>`, `() -> T`, `Lazy<T>`,
   `@Sendable () -> T`, `T[]` (every registration), `T?`, `@keyed(key)`, and a
-  default value for what is not registered. Anything else is an error where
-  the parameter is (S3232). The first two that ask later ask the scope, and
+  default value for what is not registered: where that names anything, the
+  argument is left out, so the default may be what its file keeps private.
+  Anything else is an error where the parameter is (S3232). The first two that ask later ask the scope, and
   as it are not Sendable: one task at a time uses them. A `Lazy` and a
   `@Sendable` closure may be handed to any thread, so they hold no scope and
   give what the provider does: that one would give something scoped is an
@@ -5708,8 +5720,10 @@ provider.withScope { scope in
   Provides<Service>`, so asking for anything else does not compile. A public
   container is no `Provides` of a service its module keeps to itself: such a
   one is resolved in the module alone. Keyed
-  services are got by `find(_:key:)`, and those with several registrations by
-  `resolveAll`.
+  services are got by `find(_:key:)`, the last of two with one key, and those
+  with several registrations by `resolveAll`: the provider's does not compile
+  where a scope alone gives one of them, and its `find` of what a scope alone
+  gives is a trap that says so.
 - **Checked at compile time**, each error with the way to it and where it
   starts (`OrderService → OrderRepository → Database: nothing provides
   Database`): what is missing, a scoped service in a singleton, a service that
@@ -5718,8 +5732,9 @@ provider.withScope { scope in
   throwing or async maker of anything but a singleton.
 - **Effects.** A singleton whose making throws or waits is made by `build`,
   after what it is made from; `build` is `async` and `throws` just as they
-  are. So `resolve` does neither. Any other singleton is made the first time
-  it is wanted.
+  are. A collection the container is added to makes them in its `build` too. So
+  `resolve` does neither. Any other singleton is made the first time it is
+  wanted.
 - **Fragments.** A package with registered `@injectable` types gets a public
   `Services`, in the module of theirs fewest names deep, so nothing else there
   has that name, a container neither (S3232). `@include(M.Services.self)`
@@ -5735,9 +5750,11 @@ provider.withScope { scope in
   change what was added, as a test does: `remove`, then an `add…`, puts
   anything in place of what was there. `build` runs the same checks on what
   the registrations say they are made from, checks that the type registered
-  for a service is one, and `ServiceError.Invalid` has all that is wrong; `buildAsync` also makes what is waited for. A closure's
-  own dependencies are known only `from:` what it says, else as it runs, so
-  `resolve` throws a `ServiceError` here.
+  for a service is one, and `ServiceError.Invalid` has all that is wrong, each
+  thing once; `buildAsync` also makes what is waited for. A singleton that is
+  `eager` is made as the provider is built, and an error if it cannot be. A
+  closure's own dependencies are known only `from:` what it says, else as it
+  runs, so `resolve` throws a `ServiceError` here.
 - **Keys.** A service is known by its `Type` and, for a keyed one, a key:
   any Hashable, Sendable value, kept as an `(any Hashable & Sendable)?`, so
   `key: "hot"`, `key: 8080` and `key: Region.West` are three keys, a literal
@@ -5747,10 +5764,11 @@ provider.withScope { scope in
   holds, or no key where it is none. `AnyKey()` is .NET's `KeyedService.AnyKey`: a
   registration with it answers every key nothing is registered with, the
   provider making an entry of it for each key the first time it is asked
-  for (so a singleton is one for each key), and its closure reads the key
-  it is made for in `scope.serviceKey`; an open generic registered with it
-  does the same for each of its types. `@injectable` and `@container` write
-  a key as the attribute writes it (`@keyed(Region.West)`), and a container
+  for (so a singleton is one for each key, none of them eager or waited for),
+  and its closure reads the key it is made for in `scope.serviceKey`; an open
+  generic registered with it does the same for each of its types. `@injectable`
+  and `@container` write a key as the attribute writes it
+  (`@keyed(Region.West)`), and a container
   compares keys by that text: a key is written as it is named where the
   container is. A service is kept as an `any Any` and given as the type
   asked for, so one that only the running program knows is a service like
@@ -5809,10 +5827,11 @@ provider.withScope { scope in
     for any other; one that was being made is disposed at once. A container's
     `resolve` never throws, so there it is given, already disposed.
   - What must be waited for is, by a container's `withScope`, which must then
-    be awaited, and by `withAsyncScope`, of a provider or of a scope, with
-    registrations of its own or without, and the `disposeAsync` of a
-    `ServiceProvider` and an `Owned`; an `Owned` only let go ends in a task of
-    its own then. It is shielded from the task's cancellation, so a request
+    be awaited (where a scope makes any: a singleton is the provider's), and by
+    `withAsyncScope`, of a provider or of a scope, with registrations of its
+    own or without, and the `disposeAsync` of a `ServiceProvider` and an
+    `Owned`; an `Owned` only let go ends in a task of its own then. It is
+    shielded from the task's cancellation, so a request
     given up still flushes and rolls back what it must.
 
 What Autofac has beyond Microsoft.Extensions.DependencyInjection (#82) is
@@ -5821,7 +5840,7 @@ the collection's, as it runs. From Autofac's idioms:
 | Autofac | Sable.DependencyInjection |
 |---|---|
 | `Module.Load(builder)` | a `ServiceModule`'s `register(in:)`, added by `services.add(module)` |
-| `RegisterDecorator<CachingRepo, IRepo>()` | `services.decorate((any Repo).self) { inner, scope in CachingRepo(inner) }`: every registration of the service, added before or after; the one said last is outermost, and what it wraps is disposed apart, after it |
+| `RegisterDecorator<CachingRepo, IRepo>()` | `services.decorate((any Repo).self) { inner, scope in CachingRepo(inner) }`: every registration of the service, added before or after; the one said last is outermost, and what it wraps is disposed apart, after it. This, `onActivated`, `onRelease` and `intercept` said in `withScope(adding:)` are around what the provider registered as scoped or transient too, made in that scope; of a singleton of the provider's they are `ServiceError.NotDecorated` |
 | `OnActivated(e => …)`, property injection | `services.onActivated(T.self) { value, scope in value.log = try scope.resolve(Log.self) }` |
 | `OnRelease(x => …)` | `services.onRelease(T.self) { value in … }`, called after it is disposed |
 | `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`, and of a generic `Repository<Item>`, `InterceptedRepository<Order>.self` for `(any Repository<Order>).self`, an open generic's too. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. What an interceptor throws, the caller gets, of a method that `throws`; of one that throws one type of error, only that type, and of one that does not throw, nothing: another error ends the program, saying the method and the error. Nothing is made as the program runs |
@@ -5834,7 +5853,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `Register(c => c.Resolve<T>()).As<S>()`, `ExternallyOwned()` | `services.addAlias(S.self, to: T.self)`; `ServiceDescriptor.of(…).externallyOwned()` |
 | `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
 | `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. All that is made in the scope sees them first, however it asks (a parameter, a closure's `resolve`, a `LazyService`, a `T[]`), what the provider registered as scoped or transient too; only the provider's singletons are made of the provider's registrations |
-| `BeginLifetimeScope("request")`, `InstancePerMatchingLifetimeScope("request")` | `withScope(tag: "request")` and `addScoped(T.self, tag: "request")` (a descriptor's `tagged`): one for the scope of the tag, shared by those begun in it; made where there is none, `ServiceError.NoTaggedScope` |
+| `BeginLifetimeScope("request")`, `InstancePerMatchingLifetimeScope("request")` | `withScope(tag: "request")` and `addScoped(T.self, tag: "request")` (a descriptor's `tagged`): one for the scope of the tag, shared by those begun in it; made where there is none, `ServiceError.NoTaggedScope`. What `withScope(adding:)` tags is shared in its own scope or one begun in it, never in one further out, which does not know it |
 | `RegisterAssemblyTypes(…).AssignableTo<P>().As<P>()` | `services.addAll(conformingTo: (any P).self, in: InjectableTypes.self, lifetime: .Scoped)`: each `@injectable` type of the module that is a `P`, its own lifetime aside. `InjectableTypes` is written in each module that has them, as it is compiled, with what each is (itself, its classes, `any P` of its protocols but Sable.Core's); `Payments.InjectableTypes.self` is another package's. Generic and waiting ones are not in it |
 
 Over the fifty-service graph of `benchmarks/library/dependency-container`, the
@@ -7405,14 +7424,18 @@ into a `Configuration`.
 - **Keys.** Text by a path of parts parted by ':', compared without regard
   to case (`ConfigurationPath`), its empty parts left out wherever a key is
   taken ("Pin::Code" is "Pin:Code"), so that a section's path always leads
-  to it; .NET keeps them. A file's tables and arrays are flattened
+  to it; .NET keeps them. A key has as many parts at most as the formats
+  nest (`SerializeLimits.maximumDepth`): one of more, which a remote store
+  may give, is `ConfigurationError.Malformed`. A file's tables and arrays are flattened
   into paths, an array's elements keyed by position, so a later provider
   overrides an array element by element, as .NET's does. Every value is
   text; an empty table or array is "", which binds as an empty one, and a
   null is "" too, which an optional binds as none unless it is a value of
   what it wraps ("" of a `String?`, no elements of an `Int[]?`; .NET's
   binder has null of an empty value for a nullable type). So a later provider
-  takes a setting back by an empty value, but not the keys under one.
+  takes a setting back by an empty value, but not the keys under one. A
+  document that has a key twice, however cased, is an error; a `.env` file's
+  last is taken, as a shell takes it.
 - **Providers.** Files (`ConfigurationFormat`: TOML, JSON with comments,
   YAML, INI, XML, `.env`; its name says which, `.env.local` too, and one that
   says none, with none given, is an error rather than TOML), read through Sable.Serialize's decoders and flattened by a
@@ -7434,7 +7457,8 @@ into a `Configuration`.
   format. No reflection.
 - **Versions.** The values are an immutable tree, replaced as a whole when
   `reload` finds a provider's values changed; `changes` gives the versions
-  (a `Watch`), and `watch` reloads after a provider's files change
+  (a `Watch`; a reload that gives the same values is none, though
+  `debugView` then says whose they are since), and `watch` reloads after a provider's files change
   (`FileWatcher`), or are made, in a directory that is there, or anything
   in the directory of one that is a link (a Kubernetes config map's), or in a directory one is made of
   (`KeyPerFileConfigurationProvider`), the delay after a change waited out on any `Clock`, so
@@ -8671,6 +8695,7 @@ is lost, and what it had changed is changed.
   job sets once it is done, as for a socket (runtime/io.c; no system has a
   readiness for files; IOCP needs a handle opened overlapped, and io_uring
   is yet to be measured against the pool). On WASI, with no thread to give it to, the job is done at once.
+  All of it is in one queue and begun in the order it was asked for.
   (See docs/04, "Async, as implemented".)
 - Timers on Windows are as fine as the system's tick: a wait of 1 ms takes
   15.8 ms (the median), as in .NET. They are kept so. A high-resolution

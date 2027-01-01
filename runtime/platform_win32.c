@@ -102,6 +102,24 @@ static DWORD variable_text(const void *name, wchar_t *text, DWORD size) {
     return GetEnvironmentVariableW(name, text, size);
 }
 
+// A whole path with the prefix that has the system take it as it is written,
+// however long it is; one that has it, or is a device's, as it is.
+static wchar_t *verbatim_path(const wchar_t *whole) {
+    bool is = wcsncmp(whole, L"\\\\?\\", 4) == 0 || wcsncmp(whole, L"\\\\.\\", 4) == 0;
+    bool share = !is && wcsncmp(whole, L"\\\\", 2) == 0;
+    const wchar_t *prefix = is ? L"" : share ? L"\\\\?\\UNC\\" : L"\\\\?\\";
+    const wchar_t *rest = share ? whole + 2 : whole;
+    size_t before = wcslen(prefix);
+    wchar_t *path = malloc((before + wcslen(rest) + 1) * sizeof(wchar_t));
+    if (path == NULL) {
+        sable_trap("out of memory");
+    }
+
+    wcscpy(path, prefix);
+    wcscpy(path + before, rest);
+    return path;
+}
+
 // A path as the system's functions take it. One of more than 260 units, or of
 // a directory of more than 248, they take only as written ('\\\\?\\'), where '/',
 // '.' and '..' are names like any others: so it is made whole first. It is
@@ -124,27 +142,17 @@ static wchar_t *to_wide_path(const char *bytes) {
         return wide;
     }
 
-    // Room for the longer of the two prefixes before it.
-    wchar_t *whole = text_of(full_path_text, wide, 8);
-    if (whole == NULL) {
-        return wide;
-    }
-
-    wchar_t *full = whole + 8;
+    wchar_t *whole = text_of(full_path_text, wide, 0);
     // (A device's name, "NUL", is made '\\.\NUL', and is short.)
-    if (wcslen(full) < LONG) {
+    if (whole == NULL || wcslen(whole) < LONG) {
         free(whole);
         return wide;
     }
 
     free(wide);
-    bool share = wcsncmp(full, L"\\\\", 2) == 0;
-    const wchar_t *prefix = share ? L"\\\\?\\UNC\\" : L"\\\\?\\";
-    const wchar_t *rest = share ? full + 2 : full;
-    size_t before = wcslen(prefix);
-    memmove(whole + before, rest, (wcslen(rest) + 1) * sizeof(wchar_t));
-    memcpy(whole, prefix, before * sizeof(wchar_t));
-    return whole;
+    wchar_t *verbatim = verbatim_path(whole);
+    free(whole);
+    return verbatim;
 }
 
 // NULL where there is no memory: for a trap's report, which may be of that.
@@ -1962,8 +1970,15 @@ static int64_t socket_send_marked(SOCKET handle, const void *bytes, int64_t size
         return (int64_t)sent;
     }
 
-    // A Windows without the offload: the caller sends them one by one.
-    if (segment > 0 && (WSAGetLastError() == WSAEINVAL || WSAGetLastError() == WSAEOPNOTSUPP || WSAGetLastError() == WSAENOPROTOOPT)) {
+    // A Windows without the offload: the caller sends them one by one. One
+    // that has it says WSAEINVAL of a run it will not send.
+    if (segment > 0 && WSAGetLastError() == WSAEINVAL) {
+        DWORD held = 0;
+        int room = sizeof held;
+        return socket_fail_as(getsockopt(handle, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&held, &room) == 0 ? NET_ERROR_INVALID : NET_ERROR_UNSUPPORTED);
+    }
+
+    if (segment > 0 && (WSAGetLastError() == WSAEOPNOTSUPP || WSAGetLastError() == WSAENOPROTOOPT)) {
         return socket_fail_as(NET_ERROR_UNSUPPORTED);
     }
 
@@ -2942,10 +2957,17 @@ static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
     }
 
     HANDLE copy;
-    int descriptor = -1;
-    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(intptr_t)file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)
-        || (descriptor = _open_osfhandle((intptr_t)copy, _O_BINARY)) < 0) {
+    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(intptr_t)file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
         file_failed(error);
+        _close(saved);
+        return 0;
+    }
+
+    int descriptor = _open_osfhandle((intptr_t)copy, _O_BINARY);
+    if (descriptor < 0) {
+        // No descriptor left: the handle is none's yet, which would close it.
+        descriptor_failed(error);
+        CloseHandle(copy);
         _close(saved);
         return 0;
     }

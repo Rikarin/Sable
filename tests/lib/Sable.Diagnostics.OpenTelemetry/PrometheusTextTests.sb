@@ -222,3 +222,66 @@ fn whatWouldConflictIsLeftOut() {
     let late = PrometheusText.format([metric("m", "", "hits", .Gauge, .Gauge(2.0)), metric("m", "", "hits", .Counter, .Sum(1.0))], openMetrics: true)
     expect(late == "# TYPE hits gauge\nhits{otel_scope_name=\"m\"} 2\n# EOF\n", late)
 }
+
+// OpenMetrics' timestamps are seconds since 1970, below 0 before it.
+@test(arguments: [(-1, "-0.000000001"), (-1_500_000_000, "-1.5"), (-2_000_000_000, "-2"), (Int.min, "-9223372036.854775808"), (0, "0")])
+fn anExemplarBefore1970HasItsTime(_ time: Int, _ written: String) {
+    let text = PrometheusText.exemplar([Exemplar(value: 1.0, time: time, context: none)], from: 0.0, to: 2.0)
+    expect(text == " # {} 1 " + written, text)
+}
+
+// An exemplar's labels are 128 characters at most (OpenMetrics 1.0,
+// "Exemplars"): its ids, 63 of them, and the attributes that fit beside.
+@test
+fn anExemplarsLabelsAreNoMoreThanFit() {
+    let context = SpanContext(traceId: TraceId(high: 1, low: 2), spanId: SpanId(value: 3))
+    let ids = "span_id=\"0000000000000003\",trace_id=\"00000000000000010000000000000002\""
+    fn labels(_ attributes: KeyValue[]) -> String {
+        let text = PrometheusText.exemplar([Exemplar(value: 1.0, time: 0, context: context, filteredAttributes: attributes)], from: 0.0, to: 2.0)
+        expect(text.hasPrefix(" # {") && text.hasSuffix("} 1 0"), text)
+        return text.slice(from: 4, to: text.count - 5)
+    }
+
+    // Exactly 128, counted in characters, not in bytes or as escaped.
+    let whole = "é".repeated(62) + "\""
+    expect(labels([KeyValue("aa", whole)]) == "aa=\"" + "é".repeated(62) + "\\\"\"," + ids)
+    expect(labels([KeyValue("aa", whole + "x")]) == ids)
+    // One too long is left out, and one after it that fits is not.
+    expect(labels([KeyValue("url.full", "x".repeated(200)), KeyValue("a", 1)]) == "a=\"1\"," + ids)
+    // Two keys of one label: the name once, and ';' between the values.
+    expect(labels([KeyValue("a.b", "x".repeated(30)), KeyValue("a_b", "y".repeated(31))]) == "a_b=\"" + "x".repeated(30) + ";" + "y".repeated(31) + "\"," + ids)
+    expect(labels([KeyValue("a.b", "x".repeated(30)), KeyValue("a_b", "y".repeated(32))]) == "a_b=\"" + "x".repeated(30) + "\"," + ids)
+}
+
+// A description's '"' is escaped in OpenMetrics, and not in the text format.
+@test
+fn aDescriptionIsEscapedAsItsFormatHasIt() {
+    let described = MetricData {
+        meter: "", meterVersion: "", name: "a", unit: "", description: "The \"a\\b\"\nof c", kind: .Gauge, isInteger: false,
+        points: [MetricPoint { attributes: [], value: .Gauge(1.0) }], time: 0,
+    }
+    expect(PrometheusText.format([described]) == "# HELP a The \"a\\\\b\"\\nof c\n# TYPE a gauge\na 1\n")
+    expect(PrometheusText.format([described], openMetrics: true) == "# HELP a The \\\"a\\\\b\\\"\\nof c\n# TYPE a gauge\na 1\n# EOF\n")
+}
+
+// '_' stands once between the parts of a name, and a unit of no letter or
+// digit is no part.
+@test(arguments: [
+    ("temp", "°C", "temp_C"), ("x", "#", "x"), ("x", "m/#", "x_meters"), ("x", "#/s", "x_per_second"), ("x", "°C/°F", "x_C_per_F"), ("x", "#/#", "x"),
+    ("x.", "s", "x_seconds"), ("x-", "", "x_"), ("x.s.", "#", "x_s_"), ("x", "a.b", "x_a_b"), ("x", "_", "x"), ("x", "2", "x_2"),
+])
+fn aUnitIsPartedByOneUnderscore(_ name: String, _ unit: String, _ written: String) {
+    expect(PrometheusText.name(name, unit) == written, PrometheusText.name(name, unit))
+}
+
+@test(arguments: [("x.", "", "x"), ("x.", "s", "x_seconds"), ("x", "#", "x"), ("x.total", "°C", "x_C"), ("x..total", "", "x")])
+fn aCountersTotalIsPartedByOneUnderscore(_ name: String, _ unit: String, _ family: String) {
+    let counted = MetricData {
+        meter: "", meterVersion: "", name: name, unit: unit, description: "", kind: .Counter, isInteger: true,
+        points: [MetricPoint { attributes: [], value: .IntegerSum(1) }], time: 0,
+    }
+    let text = PrometheusText.format([counted])
+    expect(text == "# TYPE \(family)_total counter\n\(family)_total 1\n", text)
+    let open = PrometheusText.format([counted], openMetrics: true)
+    expect(open.hasPrefix("# TYPE \(family) counter\n") && open.hasSuffix("\n\(family)_total 1\n# EOF\n"), open)
+}

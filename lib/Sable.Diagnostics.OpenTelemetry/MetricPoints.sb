@@ -5,7 +5,8 @@ import Sable.Diagnostics
 // Arithmetic on metric points: two points' values added (a view that
 // drops attributes merges the points it makes one), and one taken from
 // another (a delta from two cumulative collections). Exponential
-// histograms are first brought to the coarser of their scales.
+// histograms are first brought to one scale: the coarser of theirs, or the
+// finest that has their buckets be no more than their instrument's maxSize.
 struct MetricPoints {
     // The points, those of equal attributes made one, their values added and
     // the exemplars of each kept; and whether all of them could be: values of
@@ -169,22 +170,20 @@ struct MetricPoints {
     }
 
     static fn combine(_ a: ExponentialHistogramData, _ b: ExponentialHistogramData, _ sign: Int) -> ExponentialHistogramData {
-        let scale = a.scale < b.scale ? a.scale : b.scale
-        let x = MetricPoints.downscale(a, scale)
-        let y = MetricPoints.downscale(b, scale)
-        var low = x.offset
-        var high = x.offset + x.counts.count
-        if !y.counts.isEmpty {
-            if x.counts.isEmpty || y.offset < low {
-                low = y.offset
-            }
-
-            if x.counts.isEmpty || y.offset + y.counts.count > high {
-                high = y.offset + y.counts.count
-            }
+        // The scale is told before a bucket is made: between two values far
+        // apart there are millions at a fine one. Below -10, the least an
+        // instrument has, no two buckets become one.
+        let maxSize = a.maxSize > b.maxSize ? a.maxSize : b.maxSize
+        var scale = a.scale < b.scale ? a.scale : b.scale
+        var (low, high) = MetricPoints.range(a, b, scale)
+        while high - low > maxSize && scale > -10 {
+            scale -= 1
+            (low, high) = MetricPoints.range(a, b, scale)
         }
 
-        var counts = Int[](repeating: 0, count: high > low ? high - low : 0)
+        let x = MetricPoints.downscale(a, scale)
+        let y = MetricPoints.downscale(b, scale)
+        var counts = Int[](repeating: 0, count: high - low)
         for i in 0..<x.counts.count {
             counts[x.offset + i - low] += x.counts[i]
         }
@@ -202,8 +201,29 @@ struct MetricPoints {
 
         return ExponentialHistogramData {
             count: a.count + sign * b.count, sum: a.sum + F64(sign) * b.sum, min: min, max: max, scale: scale,
-            zeroCount: a.zeroCount + sign * b.zeroCount, offset: low, counts: counts,
+            zeroCount: a.zeroCount + sign * b.zeroCount, offset: low, counts: counts, maxSize: maxSize,
         }
+    }
+
+    // The first bucket of the two at the scale, and the one after the last.
+    static fn range(_ a: ExponentialHistogramData, _ b: ExponentialHistogramData, _ scale: Int) -> (Int, Int) {
+        let (aLow, aHigh) = MetricPoints.range(a, scale)
+        let (bLow, bHigh) = MetricPoints.range(b, scale)
+        if b.counts.isEmpty {
+            return (aLow, aHigh)
+        }
+
+        if a.counts.isEmpty {
+            return (bLow, bHigh)
+        }
+
+        return (aLow < bLow ? aLow : bLow, aHigh > bHigh ? aHigh : bHigh)
+    }
+
+    static fn range(_ h: ExponentialHistogramData, _ scale: Int) -> (Int, Int) {
+        let shift = h.scale - scale
+        let low = h.offset >> shift
+        return (low, h.counts.isEmpty ? low : ((h.offset + h.counts.count - 1) >> shift) + 1)
     }
 
     // The histogram's buckets at a coarser scale: each 2^(scale - to) of
@@ -223,6 +243,7 @@ struct MetricPoints {
 
         return ExponentialHistogramData {
             count: h.count, sum: h.sum, min: h.min, max: h.max, scale: to, zeroCount: h.zeroCount, offset: offset, counts: counts,
+            maxSize: h.maxSize,
         }
     }
 }

@@ -1,0 +1,180 @@
+module DependencyInjectionGenerators
+
+import Sable.Generators
+
+// The defaults of parameters in code that is in another file than they are:
+// one of literals alone is written there again; any other may name what is
+// private to its file, or what its type has, and is taken by a call that
+// leaves the argument out.
+
+// Of more there would be a call for each of 128 choices: the rest are written
+// again.
+let mostLeftOut: Int = 6
+
+// Whether a default means the same wherever it is written: no name in it.
+fn isLiteral(_ text: String) -> Bool {
+    var quote: Char? = none
+    var isEscaped = false
+    var isNumber = false
+    var word = ""
+    for character in text + " " {
+        if let open = quote {
+            if isEscaped && character == '(' {
+                return false
+            }
+
+            if character == open && !isEscaped {
+                quote = none
+            }
+
+            isEscaped = character == '\\' && !isEscaped
+            continue
+        }
+
+        // A number's 'x', 'e' and '_' are after a digit.
+        let isLetter = character.isLetter || character == '_' || character == '@'
+        if word.isEmpty && (character.isDigit || isNumber && isLetter) {
+            isNumber = true
+            continue
+        }
+
+        if isLetter || character.isDigit {
+            word += "\(character)"
+            continue
+        }
+
+        if !word.isEmpty && word != "true" && word != "false" && word != "none" || character == '.' && !isNumber {
+            return false
+        }
+
+        word = ""
+        isNumber = false
+        if character == '"' || character == '\'' {
+            quote = character
+        }
+    }
+
+    return true
+}
+
+// Which of the parameters' arguments are left out where nothing is registered
+// for them: by their places, in order. 'others' are what else has the name of
+// what is called, which a call with fewer arguments must not be of.
+fn leftOut(_ needs: Need[], _ others: Member[]) -> Int[] {
+    var all: Int[] = []
+    for (at, need) in needs.enumerated() {
+        if need.isDeferred || !need.hasDefault || isLiteral(need.defaultText) || all.count == mostLeftOut {
+            continue
+        }
+
+        // Without it, a later one would be taken for it.
+        if !needs[(at + 1)...].contains(where: { $0.label == need.label }) {
+            all.append(at)
+        }
+    }
+
+    for without in choices(all) where !without.isEmpty {
+        var labels: String[] = []
+        for (at, need) in needs.enumerated() where !without.contains(at) {
+            labels.append(need.label)
+        }
+
+        if others.contains(where: { takes($0, labels) }) {
+            return []
+        }
+    }
+
+    return all
+}
+
+// Every choice of some of them: all of them first, none last.
+fn choices(_ all: Int[]) -> Int[][] {
+    var found: Int[][] = [[]]
+    for each in all {
+        var with: Int[][] = []
+        for choice in found {
+            var longer = choice
+            longer.append(each)
+            with.append(longer)
+        }
+
+        with.append(contentsOf: found)
+        found = with
+    }
+
+    return found
+}
+
+// Whether the function is the one whose parameters need these.
+fn isOf(_ method: Member, _ needs: Need[]) -> Bool {
+    return method.parameters.map { $0.label }.toArray() == needs.map { $0.label }.toArray()
+}
+
+// Whether a call with arguments of these labels may be of it.
+fn takes(_ other: Member, _ labels: String[]) -> Bool {
+    var at = 0
+    for parameter in other.parameters {
+        if at < labels.count && labels[at] == parameter.label {
+            at += 1
+        } else if !parameter.hasDefault {
+            return false
+        }
+    }
+
+    return at == labels.count
+}
+
+// The lines of code that give what a call makes of what a ServiceScope, by the
+// name of it, gives for each parameter: one call, or one for each choice of
+// those left out. Each is asked for once, in the order of the parameters, as a
+// provider expects it.
+fn calling(_ callee: String, _ lead: (throwing: Bool, waiting: Bool), _ needs: Need[], _ others: Member[], from scope: String, _ types: inout TypeWriter) -> String[] {
+    let without = leftOut(needs, others)
+    let (given, asks) = arguments(needs, from: scope, &types)
+    let waits = lead.waiting ? "await " : ""
+    if without.isEmpty {
+        return ["return \(asks || lead.throwing ? "try " : "")\(waits)\(callee)(\(given))"]
+    }
+
+    var lines: String[] = []
+    var values: String[] = []
+    for (at, need) in needs.enumerated() {
+        if without.contains(at) {
+            let name = need.kind == .All ? "resolveAll" : "find"
+            lines.append("let given\(at) = try \(scope).\(name)(\(types.name(need.service)).self\(keyArgument(need.key)))")
+            values.append(need.kind == .All ? "given\(at)" : "value\(at)")
+            continue
+        }
+
+        let (text, mayThrow) = asked(need, scope, &types)
+        if mayThrow {
+            lines.append("let given\(at) = try \(text)")
+        }
+
+        values.append(mayThrow ? "given\(at)" : text)
+    }
+
+    let call = "return \(lead.throwing ? "try " : "")\(waits)\(callee)"
+    for left in choices(without).reversed() {
+        var tests: String[] = []
+        for at in without where !left.contains(at) {
+            tests.append(needs[at].kind == .All ? "!given\(at).isEmpty" : "let value\(at) = given\(at)")
+        }
+
+        var all: String[] = []
+        for (at, need) in needs.enumerated() where !left.contains(at) {
+            all.append(need.label.isEmpty ? values[at] : "\(need.label): \(values[at])")
+        }
+
+        let text = "\(call)(\(all.joined(separator: ", ")))"
+        if tests.isEmpty {
+            lines.append(text)
+        } else {
+            lines.append("if \(tests.joined(separator: ", ")) {")
+            lines.append("    " + text)
+            lines.append("}")
+        }
+    }
+
+    return lines
+}

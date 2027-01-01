@@ -25,10 +25,14 @@ import Sable.Time
 public final class Configuration: Sendable {
     /// What it is made of, in order: the last's values over those before.
     public let providers: (any ConfigurationProvider)[]
-    let current: Watch<ConfigurationSnapshot>
+
+    // What it holds as it was last loaded, and the versions of it: a reload
+    // that gives the same values, from other providers perhaps, is none.
+    let held: Mutex<ConfigurationSnapshot>
+    let versions: Watch<Int>
 
     // Told after each change, until they say they are gone.
-    let listeners: Mutex<ConfigurationListener[]>
+    let listeners: Mutex<ConfigurationListeners>
 
     // One reload at a time.
     let reloading: AsyncMutex
@@ -36,18 +40,20 @@ public final class Configuration: Sendable {
 
     init(_ providers: (any ConfigurationProvider)[], _ loaded: ConfigurationValues[]) {
         self.providers = providers
-        current = Watch(.of(loaded, from: providers, version: 0))
-        let empty: ConfigurationListener[] = []
-        listeners = Mutex(empty)
+        held = Mutex(.of(loaded, from: providers, version: 0))
+        versions = Watch(0)
+        listeners = Mutex(ConfigurationListeners())
         reloading = AsyncMutex()
         refused = Mutex(none)
     }
+
+    var current: ConfigurationSnapshot => held.withLock { (now: inout ConfigurationSnapshot) in now }
 
     // ---- Values ------------------------------------------------------------
 
     /// The key's value, when it has one: "Database:Url".
     public fn value(_ key: String) -> String? {
-        return current.value.merged.value(key)
+        return current.merged.value(key)
     }
 
     /// The section at the path: one there is not is empty, and has no value.
@@ -65,7 +71,7 @@ public final class Configuration: Sendable {
     }
 
     /// How many times what it holds has changed: 0 as it was built.
-    public var version: Int => current.value.version
+    public var version: Int => current.version
 
     /// Why the latest reload was refused; none once one is not, or before
     /// any. What it holds is then what it was before that reload.
@@ -98,7 +104,7 @@ public final class Configuration: Sendable {
     /// assert(configuration.value("level") == "Debug")
     /// ```
     public fn changes() -> ConfigurationChanges {
-        return ConfigurationChanges(receiver: current.subscribe())
+        return ConfigurationChanges(receiver: versions.subscribe())
     }
 
     // ---- Reloading ---------------------------------------------------------
@@ -118,11 +124,16 @@ public final class Configuration: Sendable {
 
         do {
             let loaded = try await Configuration.load(providers)
-            let before = current.value
-            let after = ConfigurationSnapshot.of(loaded, from: providers, version: before.version + 1)
+            let before = current
+            let after = ConfigurationSnapshot.of(loaded, from: providers, version: before.version)
             refused.withLock { $0 = none }
-            if !after.merged.sameValues(before.merged) {
-                current.send(after)
+            if after.merged.sameValues(before.merged) {
+                // Each value's provider, and so whether it is a secret, may
+                // be another.
+                replace(after)
+            } else {
+                replace(ConfigurationSnapshot { root: after.root, merged: after.merged, version: before.version + 1 })
+                versions.send(before.version + 1)
                 await tellListeners()
             }
         } catch {
@@ -137,19 +148,36 @@ public final class Configuration: Sendable {
     static async fn load(_ providers: (any ConfigurationProvider)[]) throws(ConfigurationError) -> ConfigurationValues[] {
         var loaded: ConfigurationValues[] = []
         for provider in providers {
-            loaded.append(try await provider.load())
+            let values = try await provider.load()
+            for (_, entry) in values.entries {
+                let depth = ConfigurationPath.depth(of: entry.0)
+                if depth > ConfigurationPath.deepest {
+                    throw .Malformed(source: provider.name, reason: "the key '\(entry.0.prefix(40))…' has \(depth) parts, and a key has no more than \(ConfigurationPath.deepest)")
+                }
+            }
+
+            loaded.append(values)
         }
 
         return loaded
     }
 
+    fn replace(_ after: ConfigurationSnapshot) {
+        // What it held is let go of outside the lock.
+        _ = held.withLock { (now: inout ConfigurationSnapshot) in
+            let before = now
+            now = after
+            return before
+        }
+    }
+
     // The listener added: run after each change, until it says it is gone.
     fn listen(_ listener: ConfigurationListener) {
-        listeners.withLock { $0.append(listener) }
+        listeners.withLock { $0.add(listener) }
     }
 
     fn tellListeners() async {
-        let all = listeners.withLock { (all: inout ConfigurationListener[]) in all }
+        let all = listeners.withLock { $0.all }
         var gone = 0
         for listener in all {
             if !(await listener.tell()) {
@@ -159,9 +187,7 @@ public final class Configuration: Sendable {
 
         // Those gone alone: others may have been added meanwhile.
         if gone > 0 {
-            listeners.withLock { (all: inout ConfigurationListener[]) in
-                all.removeAll(where: { !$0.isHeld })
-            }
+            listeners.withLock { $0.removeGone() }
         }
     }
 
@@ -321,7 +347,7 @@ public final class Configuration: Sendable {
     /// ```
     public fn debugView() -> String {
         var lines: String[] = []
-        Configuration.describe(current.value.root, &lines)
+        Configuration.describe(current.root, &lines)
         return lines.joined()
     }
 
@@ -342,11 +368,11 @@ public struct ConfigurationChanges: AsyncSequence, AsyncIterator {
     public alias Element = Int
     public alias Iter = ConfigurationChanges
 
-    var receiver: WatchReceiver<ConfigurationSnapshot>
+    var receiver: WatchReceiver<Int>
 
     /// The next version, waiting for it; none once the task is canceled.
     public mutating fn next() async -> Int? {
-        return (await receiver.changed())?.version
+        return await receiver.changed()
     }
 
     public fn makeAsyncIterator() -> ConfigurationChanges {
@@ -389,6 +415,29 @@ final class ConfigurationListener {
     }
 
     var isHeld: Bool => held()
+}
+
+// Those there are, and maybe some that are gone: no more than there were the
+// last time they were looked through, so that one added and let go of again
+// and again takes no more room.
+struct ConfigurationListeners: Sendable {
+    var all: ConfigurationListener[] = []
+
+    // How many there may be before those gone are taken out.
+    var room: Int = 16
+
+    mutating fn add(_ listener: ConfigurationListener) {
+        if all.count >= room {
+            removeGone()
+        }
+
+        all.append(listener)
+    }
+
+    mutating fn removeGone() {
+        all.removeAll(where: { !$0.isHeld })
+        room = all.count < 8 ? 16 : all.count * 2
+    }
 }
 
 extension ConfigurationValues {

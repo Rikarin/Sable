@@ -4109,8 +4109,10 @@ Quality 11 takes as long as the reference's, 10 two thirds.
   is the reader's, once (`globalAttributes`). What no field is for is kept as
   the bytes it is (`attributes`), a file's extended attributes too
   (`extendedAttributes`), and is written again so. What ustar has no room for is
-  written as pax's records, or as GNU tar's, as the format asks. Nothing is
-  said of owners as files are made.
+  written as pax's records, or as GNU tar's, as the format asks. `Tar.create`
+  gives each entry the numbers of its file's owner and group, unless
+  `owners: false` leaves them out; nothing is done about owners as files are
+  extracted.
 - **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and
   written, and PKWARE's ZipCrypto, read only (`ZipEncryption`). AES's
   authentication code is checked over all of an entry's encrypted bytes, those

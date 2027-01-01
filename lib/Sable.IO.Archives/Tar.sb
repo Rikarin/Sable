@@ -12,6 +12,11 @@ public struct Tar {
     /// format's extension (`CompressionFormat.of(fileExtension:)`: ".gz",
     /// ".tgz", ".xz", ".zst", ".bz2", ".lz4"…) is compressed so.
     ///
+    /// Each entry has the numbers of its file's owner and group where the
+    /// system has them (`FileMetadata.uid`), not their names. With `owners`
+    /// false it has 0 for both, so that an archive does not say who made it;
+    /// so it is on Windows.
+    ///
     /// ```sable
     /// let temp = try! Temp.directory()
     /// try! Directory.create(temp.path.appending("in/sub"), recursive: true)
@@ -20,32 +25,37 @@ public struct Tar {
     /// try! Tar.extract(temp.path.appending("a.tar.xz"), to: temp.path.appending("out"))
     /// assert(try! File.read(temp.path.appending("out/sub/a.txt")) == "hello")
     /// ```
-    public static fn create<Target: PathLike, Source: PathLike>(_ path: Target, from directory: Source, format: TarFormat = .Pax) throws(IoError) {
+    public static fn create<Target: PathLike, Source: PathLike>(_ path: Target, from directory: Source, format: TarFormat = .Pax, owners: Bool = true) throws(IoError) {
         let made = try File.open(path, options: .writing)
         let own = try made.metadata()
         let file = BufferedWriter(made)
         guard let packing = CompressionFormat.of(fileExtension: path.filePath.pathExtension ?? "") else {
-            try Tar.write(file, from: directory.filePath, format: format, except: own)
+            try Tar.write(file, from: directory.filePath, format: format, owners: owners, except: own)
             return
         }
 
         var packed = Compression.writer(file, format: packing)
-        try Tar.write(packed, from: directory.filePath, format: format, except: own)
+        try Tar.write(packed, from: directory.filePath, format: format, owners: owners, except: own)
         try packed.finish()
     }
 
     /// The same, to anything that takes bytes: what compresses them, say.
-    public static fn write<Target: Writer, Source: PathLike>(_ target: Target, from directory: Source, format: TarFormat = .Pax) throws(IoError) {
-        try Tar.write(target, from: directory.filePath, format: format, except: none)
+    public static fn write<Target: Writer, Source: PathLike>(_ target: Target, from directory: Source, format: TarFormat = .Pax, owners: Bool = true) throws(IoError) {
+        try Tar.write(target, from: directory.filePath, format: format, owners: owners, except: none)
     }
 
     /// The same, but for the archive's own file, which is being written.
-    static fn write<Target: Writer>(_ target: Target, from directory: FilePath, format: TarFormat, except archive: FileMetadata?) throws(IoError) {
+    static fn write<Target: Writer>(_ target: Target, from directory: FilePath, format: TarFormat, owners: Bool, except archive: FileMetadata?) throws(IoError) {
         let writer = TarWriter(target, format: format)
         try ArchiveFiles.each(directory, except: archive) { name, path, metadata throws(IoError) in
             var entry = TarEntry(name)
             entry.mode = metadata.permissions.mode & 0o7777
             entry.modified = metadata.modified
+            if owners {
+                entry.userId = metadata.uid ?? 0
+                entry.groupId = metadata.gid ?? 0
+            }
+
             match metadata.kind {
                 case .Directory => {
                     entry.kind = .Directory

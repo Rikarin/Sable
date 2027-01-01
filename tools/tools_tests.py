@@ -619,7 +619,7 @@ class ABackgroundProgramsReader(unittest.TestCase):
 
     def test_one_that_goes_on_failing_is_said_to_the_case_that_waits(self):
         background = self.read([b"one\n"] + [ValueError("no buffer")] * compiler_tests.READS)
-        said, match = background.wait(re.compile("ready"), time.monotonic() + 60)
+        said, match = background.wait(re.compile("ready"), 60, time.monotonic() + 60)
         self.assertIsNone(match)
         self.assertIn("one\n(the runner could not read its stdout: ValueError: no buffer)", said)
 

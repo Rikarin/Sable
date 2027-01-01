@@ -581,7 +581,7 @@ test("Emacs highlights a directive, a documentation keyword, a hexadecimal float
  */
 function readTreeSitterGrammar() {
   const wrap = (rule) =>
-    typeof rule === "string" ? { type: "STRING", value: rule, members: [] } : rule instanceof RegExp ? { type: "PATTERN", members: [] } : rule;
+    typeof rule === "string" ? { type: "STRING", value: rule, members: [] } : rule instanceof RegExp ? { type: "PATTERN", value: rule, members: [] } : rule;
   const node = (type, members, extra = {}) => ({ type, members: members.map(wrap), ...extra });
   const prec = (a, b) => node("PREC", [b ?? a]);
   prec.left = prec.right = prec.dynamic = prec;
@@ -639,6 +639,78 @@ test("the tree-sitter scanner's tokens are the grammar's external ones, in their
   const scanner = fs.readFileSync(path.join(editors, "tree-sitter-sable", "src", "scanner.c"), "utf8");
   const tokens = [.../enum TokenType \{([^}]*)\}/.exec(scanner)[1].matchAll(/^\s*([A-Z_]+),/gm)].map((m) => m[1].toLowerCase());
   assert.deepEqual(tokens, externals.map((name) => name.replace(/^_/, "")));
+});
+
+test("the tree-sitter grammar tells a line's comment from documentation as the compiler does", () => {
+  const { rules } = readTreeSitterGrammar();
+  // The kinds whose pattern matches all of the line, of which there is to be one: for two, tree-sitter's choice is by their precedence.
+  const whole = (rule, text) => (rule.type === "PATTERN" ? new RegExp(`^(?:${rule.value.source})$`).test(text) : rule.members.some((r) => whole(r, text)));
+  const kinds = (text) => ["line_comment", "doc_comment"].filter((name) => whole(rules.get(name), text));
+  for (const text of ["//", "// a", "//a // b", "////", "//// a", "/////", "//\\", "// /// a"]) assert.deepEqual(kinds(text), ["line_comment"], text);
+  for (const text of ["///", "/// a", "///a //// b", "//!", "//! a", "//!/", "///!"]) assert.deepEqual(kinds(text), ["doc_comment"], text);
+});
+
+test("the tree-sitter scanner nests comments and ends a raw string at its own number of '#'", { skip: !has("clang") && "clang is not installed" }, () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "sable-scanner-"));
+  // As much of tree-sitter's header as the scanner uses, and a lexer over an argument's text.
+  fs.mkdirSync(path.join(work, "tree_sitter"));
+  fs.writeFileSync(path.join(work, "tree_sitter", "parser.h"), `#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef struct TSLexer TSLexer;
+struct TSLexer {
+  int32_t lookahead;
+  uint16_t result_symbol;
+  void (*advance)(TSLexer *, bool);
+  void (*mark_end)(TSLexer *);
+  bool (*eof)(const TSLexer *);
+};
+`);
+  const scanner = path.join(editors, "tree-sitter-sable", "src", "scanner.c");
+  fs.writeFileSync(path.join(work, "main.c"), `#include ${JSON.stringify(scanner.replaceAll("\\", "/"))}
+#include <stdio.h>
+#include <string.h>
+static const char *text;
+static size_t at, end;
+static bool marked;
+static void forward(TSLexer *l, bool skipped) { (void)skipped; if (text[at]) at++; l->lookahead = (unsigned char)text[at]; }
+static void mark(TSLexer *l) { (void)l; marked = true; end = at; }
+static bool finished(const TSLexer *l) { (void)l; return text[at] == 0; }
+int main(int argc, char **argv) {
+  for (int i = 1; i < argc; i++) {
+    text = argv[i];
+    at = end = 0;
+    marked = false;
+    TSLexer lexer = { (unsigned char)text[0], 0, forward, mark, finished };
+    bool valid[] = { true, true, true, false, false };
+    bool found = tree_sitter_sable_external_scanner_scan(NULL, &lexer, valid);
+    printf("%d %d\\n", found ? lexer.result_symbol : -1, (int)(marked ? end : at));
+  }
+  return 0;
+}
+`);
+  const program = path.join(work, process.platform === "win32" ? "scan.exe" : "scan");
+  const built = cp.spawnSync("clang", ["-I", work, path.join(work, "main.c"), "-o", program], { encoding: "utf8" });
+  assert.equal(built.status, 0, built.stderr);
+  const [comment, raw] = [1, 2];
+  // Each text, its token and how much of it that is; a directive is none of them.
+  const cases = [
+    ["/* a /* b */ c */ x", comment, 17],
+    ["/* /* */ */", comment, 11],
+    ["/**/ x", comment, 4],
+    ["/* a /* b */ c", -1],
+    ['##"a "# b"## + 1', raw, 12],
+    ['#"say "hi""# + 1', raw, 12],
+    ['#""# x', raw, 4],
+    ['#"""# x', raw, 5],
+    ['#"""\na "# b\n"""# x', raw, 16],
+    ["#if os(linux)", -1],
+    ["#else", -1],
+  ];
+  const ran = cp.spawnSync(program, cases.map(([text]) => String(text)), { encoding: "utf8" });
+  const said = ran.stdout.trim().split(/\r?\n/).map((line) => line.split(" ").map(Number));
+  assert.deepEqual(said.map(([token, length], i) => (token < 0 ? [cases[i][0], token] : [cases[i][0], token, length])), cases);
+  fs.rmSync(work, { recursive: true });
 });
 
 test("the tree-sitter grammar has the syntax added since it was written", () => {
@@ -706,6 +778,8 @@ test(
     fs.cpSync(path.join(editors, "tree-sitter-sable"), work, { recursive: true });
     const generate = cp.spawnSync("tree-sitter", ["generate"], { cwd: work, encoding: "utf8" });
     assert.equal(generate.status, 0, generate.stderr);
+    const tokens = cp.spawnSync("tree-sitter", ["test"], { cwd: work, encoding: "utf8" });
+    assert.equal(tokens.status, 0, tokens.stdout + tokens.stderr);
     const corpus = path.join(editors, "..", "tests", "corpus");
     const constructs = path.join(__dirname, "constructs.sb");
     const files = fs.readdirSync(corpus).filter((f) => f.endsWith(".sb")).map((f) => path.join(corpus, f));

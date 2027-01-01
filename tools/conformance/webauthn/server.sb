@@ -108,6 +108,18 @@ final class FidoServer: Sendable {
         }
     }
 
+    /// The reply to a POST of the bytes to the path.
+    async fn handle(_ path: String, bytes: U8[]) -> Reply {
+        var body = ""
+        do {
+            body = try utf8(bytes)
+        } catch {
+            return Reply(status: 400, json: failed(error.message))
+        }
+
+        return await handle(path, body)
+    }
+
     /// The reply to a POST of the body to the path.
     async fn handle(_ path: String, _ body: String) -> Reply {
         do {
@@ -733,6 +745,9 @@ struct Settings {
     var blobRoot: String? = none
     var tlsCertificate: String? = none
     var tlsKey: String? = none
+
+    /// Whether the origin's TLS is not the server's to do.
+    var wantsProxy: Bool => origin.lowercased().hasPrefix("https://") && tlsCertificate == none
 }
 
 fn usage() -> String {
@@ -767,6 +782,26 @@ fn settings(_ arguments: String[]) throws(Failure) -> Settings {
         i += 2
     }
 
+    if read.tlsCertificate != none && read.tlsKey == none {
+        throw Failure("--tls-certificate wants --tls-key\n\(usage())")
+    }
+
+    if read.tlsKey != none && read.tlsCertificate == none {
+        throw Failure("--tls-key wants --tls-certificate\n\(usage())")
+    }
+
+    if !read.blobs.isEmpty && read.blobRoot == none {
+        throw Failure("--mds wants --mds-root: the Metadata Service's root certificate\n\(usage())")
+    }
+
+    if read.blobRoot != none && read.blobs.isEmpty {
+        throw Failure("--mds-root wants --mds: the BLOB it is the root of\n\(usage())")
+    }
+
+    if read.wantsProxy && read.listen == none {
+        throw Failure("an https:// origin wants --tls-certificate and --tls-key, or --listen where a proxy that does the TLS reaches the server\n\(usage())")
+    }
+
     return read
 }
 
@@ -797,8 +832,7 @@ async fn application(_ server: FidoServer, _ endpoints: ServerEndpoint[]) async 
     let app = try await builder.build()
     for path in ["/attestation/options", "/attestation/result", "/assertion/options", "/assertion/result"] {
         app.post(path) { (context: RequestContext) in
-            let body = try String.fromUtf8(try await context.request.body.bytes())
-            let reply = await server.handle(path, body)
+            let reply = await server.handle(path, bytes: try await context.request.body.bytes())
             return TypedResults.text(reply.json, contentType: "application/json", status: HttpStatus(code: reply.status))
         }
     }
@@ -815,8 +849,6 @@ fn main() async throws {
         var root = TrustStore([])
         if let path = given.blobRoot {
             root = TrustStore(try certificates(path))
-        } else if !given.blobs.isEmpty {
-            throw Failure("--mds wants --mds-root: the Metadata Service's root certificate")
         }
 
         // The tool registers authenticators of no attestation too.
@@ -830,16 +862,16 @@ fn main() async throws {
     let server = FidoServer(site: site, clock: SystemClock())
     let port = origin.port ?? (origin.scheme == "https" ? 443 : 80)
     var endpoint = ServerEndpoint(try SocketAddress.parse(given.listen ?? "127.0.0.1:\(port)"))
-    if let certificatePath = given.tlsCertificate {
-        guard let keyPath = given.tlsKey else {
-            throw Failure("--tls-certificate wants --tls-key")
-        }
-
+    if let certificatePath = given.tlsCertificate, let keyPath = given.tlsKey {
         let key = try PrivateKey.parse(pem: try File.read(keyPath))
         endpoint = endpoint.tls(TlsServerOptions(certificateChain: try certificates(certificatePath), privateKey: key))
     }
 
     let app = try await application(server, [endpoint])
+    if given.wantsProxy {
+        print("\(endpoint.address) is plain HTTP: a proxy must do the TLS of \(given.origin)")
+    }
+
     print("serving the relying party \(id) for \(given.origin): give the tool that URL")
     try await app.run()
 }

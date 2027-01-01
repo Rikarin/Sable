@@ -13,7 +13,8 @@ module Sable.Core
 /// A word is mixed in with one 64-by-64-bit multiply whose two halves are
 /// folded together, under the seed — fast for the integers most keys are,
 /// and unpredictable without the seed. A string's bytes are hashed under
-/// the seed the same way, sixteen to a multiply, and the result mixed in.
+/// the seed the same way, sixteen to a multiply, and the result mixed in; so
+/// are an array's, of elements that are equal when their bytes are.
 ///
 /// ```sable
 /// var a = Hasher(seed: 7)
@@ -60,26 +61,18 @@ public struct Hasher {
         state = Hasher.fold(state ^ word, multiplier)
     }
 
-    /// Mixes in the bytes, eight to a word, then how many there were — so
+    /// Mixes in the bytes, sixteen to a multiply, and how many there are — so
     /// that `[1]` then `[2, 3]` hashes differently from `[1, 2]` then `[3]`.
     public mutating fn write(_ bytes: U8[:]) {
-        var word: U64 = 0
-        var shift: U64 = 0
-        for byte in bytes {
-            word = word | (U64(byte) << shift)
-            shift = shift + 8
-            if shift == 64 {
-                write(word)
-                word = 0
-                shift = 0
-            }
-        }
+        write(bytesOf: bytes, 1)
+    }
 
-        if shift > 0 {
-            write(word)
+    /// Mixes in the bytes of the elements, each of that many bytes.
+    mutating fn write<T>(bytesOf elements: T[:], _ stride: Int) {
+        unsafe {
+            write(hashOfBytes(RawMemory.sliceAddress(elements), elements.count &* stride, key))
+            RawMemory.sliceEnd(elements)
         }
-
-        write(U64(bytes.count))
     }
 
     /// Mixes in a string's UTF-8 bytes, hashed under this hasher's seed.
@@ -107,4 +100,49 @@ public struct Hasher {
         let product = U128(a) * U128(b)
         return (product unchecked as U64) ^ ((product >> 64) unchecked as U64)
     }
+}
+
+/// The hash of 'length' bytes at the address under a key, as a string's are
+/// hashed ('hash(utf8From:to:key:)'): sixteen to a folded multiply, and up to
+/// sixteen with one over two loads that meet or overlap, the length mixed in
+/// first.
+@inline(never)
+fn hashOfBytes(_ address: Int, _ length: Int, _ key: U64) -> U64 {
+    let k1 = (key << 32 | key >> 32) ^ 0x9E37_79B9_7F4A_7C15
+    var acc = key ^ (U64.truncating(length) &* 0xD6E8_FEB8_6659_FD93)
+    unsafe {
+        var at = address
+        let end = address &+ length
+        while end &- at > 16 {
+            let x: U64 = RawMemory.loadUnaligned(at)
+            let y: U64 = RawMemory.loadUnaligned(at &+ 8)
+            acc = Hasher.fold(x ^ acc, y ^ k1)
+            at &+= 16
+        }
+
+        var a: U64 = 0
+        var b: U64 = 0
+        if length >= 16 {
+            a = RawMemory.loadUnaligned(end &- 16)
+            b = RawMemory.loadUnaligned(end &- 8)
+        } else if length >= 8 {
+            a = RawMemory.loadUnaligned(at)
+            b = RawMemory.loadUnaligned(end &- 8)
+        } else if length >= 4 {
+            let x: U32 = RawMemory.loadUnaligned(at)
+            let y: U32 = RawMemory.loadUnaligned(end &- 4)
+            a = U64(x)
+            b = U64(y)
+        } else if length > 0 {
+            let x: U8 = RawMemory.load(at)
+            let y: U8 = RawMemory.load(at &+ (length >> 1))
+            let z: U8 = RawMemory.load(end &- 1)
+            a = U64(x)
+            b = U64(y) << 8 | U64(z)
+        }
+
+        acc = Hasher.fold(a ^ acc, b ^ k1)
+    }
+
+    return Hasher.fold(acc, k1 ^ 0x2D35_8DCC_AA6C_78A5)
 }

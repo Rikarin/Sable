@@ -19,7 +19,7 @@ public enum HealthStatus: Sendable {
         case .Healthy   => "Healthy"
     }
 
-    /// Its rank: 0 for unhealthy, 2 for healthy.
+    /// Its rank, which it is compared by: 0 for unhealthy, 2 for healthy.
     public var rank: Int => match self {
         case .Unhealthy => 0
         case .Degraded  => 1
@@ -27,11 +27,21 @@ public enum HealthStatus: Sendable {
     }
 }
 
+/// By rank: the worse is the less.
+///
+/// ```sable
+/// let found: HealthStatus[] = [.Healthy, .Unhealthy, .Degraded]
+/// assert(found.min() == .Unhealthy && HealthStatus.Degraded < .Healthy)
+/// ```
+extension HealthStatus: Comparable {
+    public operator < (a: HealthStatus, b: HealthStatus) -> Bool => a.rank < b.rank
+}
+
 /// What a check found: ASP.NET Core's `HealthCheckResult`.
 ///
 /// ```sable
-/// let result = HealthCheckResult.degraded("slow replies")
-/// assert(result.status == .Degraded && result.description == "slow replies")
+/// let result = HealthCheckResult.degraded("slow replies", data: ["p99": "2.1s"])
+/// assert(result.status == .Degraded && result.description == "slow replies" && result.data["p99"] == "2.1s")
 /// ```
 public struct HealthCheckResult: Sendable {
     public var status: HealthStatus
@@ -41,24 +51,25 @@ public struct HealthCheckResult: Sendable {
     public var error: String?
 
     /// What else the check reports, by name.
-    public var data: Dictionary<String, String> = Dictionary()
+    public var data: [String: String]
 
-    public init(_ status: HealthStatus, description: String? = none, error: String? = none) {
+    public init(_ status: HealthStatus, description: String? = none, error: String? = none, data: [String: String] = [:]) {
         self.status = status
         self.description = description
         self.error = error
+        self.data = data
     }
 
-    public static fn healthy(_ description: String? = none) -> HealthCheckResult {
-        return HealthCheckResult(.Healthy, description: description)
+    public static fn healthy(_ description: String? = none, data: [String: String] = [:]) -> HealthCheckResult {
+        return HealthCheckResult(.Healthy, description: description, data: data)
     }
 
-    public static fn degraded(_ description: String? = none) -> HealthCheckResult {
-        return HealthCheckResult(.Degraded, description: description)
+    public static fn degraded(_ description: String? = none, data: [String: String] = [:]) -> HealthCheckResult {
+        return HealthCheckResult(.Degraded, description: description, data: data)
     }
 
-    public static fn unhealthy(_ description: String? = none, error: String? = none) -> HealthCheckResult {
-        return HealthCheckResult(.Unhealthy, description: description, error: error)
+    public static fn unhealthy(_ description: String? = none, error: String? = none, data: [String: String] = [:]) -> HealthCheckResult {
+        return HealthCheckResult(.Unhealthy, description: description, error: error, data: data)
     }
 }
 
@@ -109,15 +120,16 @@ public struct HealthCheckRegistration: Sendable {
 }
 
 /// One check's part of a report.
-@derive(Serializable)
 public struct HealthReportEntry: Sendable {
     public var name: String
-    public var status: String
+    public var status: HealthStatus
     public var description: String?
-    public var durationMilliseconds: F64
+
+    /// How long the check took.
+    public var duration: Duration
     public var error: String?
     public var tags: String[]
-    public var data: Dictionary<String, String>
+    public var data: [String: String]
 }
 
 /// What the checks found: the worst status of them, and each one's.
@@ -129,7 +141,7 @@ public struct HealthReport: Sendable {
 
     /// The report as JSON: `{"status":"Healthy","totalDurationMilliseconds":…,"entries":[…]}`.
     public fn json() -> String {
-        let shown = HealthReportJson(status: status.name, totalDurationMilliseconds: totalDuration.inMilliseconds, entries: entries)
+        let shown = HealthReportJson(status: status.name, totalDurationMilliseconds: totalDuration.inMilliseconds, entries: entries.map { HealthReportEntryJson($0) })
         return (try? Json.encode(shown)) ?? "{\"status\":\"\(status.name)\"}"
     }
 }
@@ -138,7 +150,28 @@ public struct HealthReport: Sendable {
 struct HealthReportJson {
     var status: String
     var totalDurationMilliseconds: F64
-    var entries: HealthReportEntry[]
+    var entries: HealthReportEntryJson[]
+}
+
+@derive(Serializable)
+struct HealthReportEntryJson {
+    var name: String
+    var status: String
+    var description: String?
+    var durationMilliseconds: F64
+    var error: String?
+    var tags: String[]
+    var data: [String: String]
+
+    init(_ entry: HealthReportEntry) {
+        name = entry.name
+        status = entry.status.name
+        description = entry.description
+        durationMilliseconds = entry.duration.inMilliseconds
+        error = entry.error
+        tags = entry.tags
+        data = entry.data
+    }
 }
 
 /// The application's health checks: ASP.NET Core's `HealthCheckService`.
@@ -170,14 +203,31 @@ public final class HealthChecks: Sendable {
         self.init(clock: MonotonicClock())
     }
 
-    /// The check added.
+    /// The check added. Its name is its own, which a report is read by: a
+    /// second one of the name traps.
     public fn add(_ registration: HealthCheckRegistration) {
-        registrations.withLock { $0.append(RegisteredCheck { registration: registration, attempts: Attempts() }) }
+        let isNew = registrations.withLock { all in
+            if all.contains(where: { $0.registration.name == registration.name }) {
+                return false
+            }
+
+            all.append(RegisteredCheck { registration: registration, attempts: Attempts() })
+            return true
+        }
+
+        precondition(isNew, "there is a health check named '\(registration.name)' already")
     }
 
-    /// The closure added as a check.
-    public fn add(_ name: String, tags: String[] = [], timeout: Duration? = none, _ body: @escaping @Sendable async () throws -> HealthCheckResult) {
-        add(HealthCheckRegistration(name, ClosureHealthCheck(body), tags: tags, timeout: timeout))
+    /// The closure added as a check, whose failure counts as
+    /// `failureStatus`. A second check of the name traps.
+    ///
+    /// ```sable
+    /// let checks = HealthChecks()
+    /// checks.add("mirror", failureStatus: .Degraded) { throw TimeoutError(.seconds(1)) }
+    /// assert((await checks.report()).status == .Degraded)
+    /// ```
+    public fn add(_ name: String, tags: String[] = [], timeout: Duration? = none, failureStatus: HealthStatus = .Unhealthy, _ body: @escaping @Sendable async () throws -> HealthCheckResult) {
+        add(HealthCheckRegistration(name, ClosureHealthCheck(body), tags: tags, timeout: timeout, failureStatus: failureStatus))
     }
 
     /// The checks there are.
@@ -226,23 +276,7 @@ public final class HealthChecks: Sendable {
             return all
         }
 
-        var status = HealthStatus.Healthy
-        for entry in entries {
-            let each = HealthChecks.status(entry.status)
-            if each.rank < status.rank {
-                status = each
-            }
-        }
-
-        return HealthReport(status: status, entries: entries, totalDuration: clock.now() - start)
-    }
-
-    static fn status(_ name: String) -> HealthStatus {
-        return match name {
-            case "Healthy"  => .Healthy
-            case "Degraded" => .Degraded
-            default         => .Unhealthy
-        }
+        return HealthReport(status: entries.map({ $0.status }).min() ?? .Healthy, entries: entries, totalDuration: clock.now() - start)
     }
 
     // One check run, within its timeout.
@@ -258,7 +292,7 @@ public final class HealthChecks: Sendable {
         }
 
         return HealthReportEntry(
-            name: registration.name, status: result.status.name, description: result.description, durationMilliseconds: (clock.now() - start).inMilliseconds,
+            name: registration.name, status: result.status, description: result.description, duration: clock.now() - start,
             error: result.error, tags: registration.tags, data: result.data)
     }
 

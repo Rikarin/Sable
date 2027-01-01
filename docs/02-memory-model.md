@@ -532,7 +532,9 @@ Anywhere else `&expr` makes a reference value, root-checked like any other:
 
 An argument for a `T&` parameter that is no place (`peek(n + 1)`, `peek(xs[1])`)
 is a value the call holds in a temporary for as long as it takes, whether a
-function is called by its name or as a value.
+function is called by its name or as a value. So is an index of a subscript
+(`shelf[Item("a")] += 1`, held for the read and the write), and an operand of an
+operator that takes a `T&`.
 
 A `@noncopy` value an `inout` parameter refers to may be read, called on and
 passed on to what borrows it, and replaced, but not moved out: the caller

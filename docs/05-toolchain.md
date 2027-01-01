@@ -3297,9 +3297,12 @@ function reads, calls and makes is kept beside the interfaces
 (`interfaces/*.order`, `OrderRecord`, `KeptReferences`, #6670), under the hash
 of every file's text without its bodies and comments, and with the files it was
 read from: a build after an edit inside some bodies reads the functions of the
-files edited alone, and every one where a declaration changed, or a body
-declares a type that inherits or conforms. `--timings` counts the `functions
-followed for the globals` and those `followed before`. The
+files edited alone, and every one where a declaration changed, one of a type in
+a body that inherits or conforms among them. The order is kept with them, and
+is taken as it was where each of those functions reads and calls what it did
+(`SilGen.keptOrder`); `SABLE_CHECK_FRONT=1` works it out all the same, and holds
+the two to each other. `--timings` counts the `functions followed for the
+globals` and those `followed before`. The
 units are lowered each after those it depends on, and a unit's checks and
 stack promotion take a call to another's function as the whole program's
 would (#1057, #996): beside its object (`<key>.roots`, a library's in its

@@ -1080,3 +1080,138 @@ fn aPowerIsItsProduct() {
         }
     }
 }
+
+/// base^exponent modulo m, by nothing but products and remainders.
+fn powModByRemainders(_ base: BigInt, _ exponent: BigInt, _ m: BigInt) -> BigInt {
+    var result = BigInt(1) % m
+    var bit = exponent.bitLength - 1
+    while bit >= 0 {
+        result = result * result % m
+        if !((exponent >> bit) & BigInt(1)).isZero {
+            result = result * base % m
+        }
+
+        bit = bit - 1
+    }
+
+    return result < .zero ? result + m : result
+}
+
+@test(arguments: [1, 2, 63, 64, 65, 128, 129, 200, 512, 1024, 3100])
+fn powModIsTheRemainderOfEachProduct(_ bits: Int) {
+    var generator = SeededRandomNumberGenerator(seed: 4716)
+    for round in 0..<8 {
+        // An odd modulus is reduced by Montgomery's way, an even one divided.
+        let m = round < 4 ? randomBits(bits, &generator) | BigInt(1) : randomBits(bits, &generator)
+        let base = round % 2 == 0 ? randomBits(bits + 70, &generator) : -randomBits(bits, &generator)
+        for exponentBits in [1, 5, 24, 25, 60, 81, 241] {
+            let exponent = randomBits(exponentBits, &generator)
+            expect(base.powMod(exponent, m) == powModByRemainders(base, exponent, m))
+        }
+    }
+}
+
+// Window sizes change with the exponent's length, and a run of zeros or of
+// ones in it is where a window ends.
+@test
+fn powModTakesExponentsOfEveryShape() {
+    var generator = SeededRandomNumberGenerator(seed: 4717)
+    let odd = randomBits(192, &generator) | BigInt(1)
+    for m in [odd, odd + BigInt(1)] {
+        let base = randomBits(190, &generator)
+        for bits in [23, 24, 25, 79, 80, 81, 82, 239, 240, 241, 242, 1023, 1024, 1025, 1026] {
+            let top = BigInt(1) << (bits - 1)
+            for exponent in [top, top + BigInt(1), (top << 1) - BigInt(1), randomBits(bits, &generator)] {
+                expect(base.powMod(exponent, m) == powModByRemainders(base, exponent, m))
+            }
+        }
+    }
+}
+
+// Past 240 limbs a division is the recursive one, and past 300 an odd modulus
+// is divided by too.
+@test(arguments: [239, 240, 241, 263, 299, 300, 301])
+fn powModByALongModulusIsTheRemainderOfEachProduct(_ limbs: Int) {
+    var generator = SeededRandomNumberGenerator(seed: 4718)
+    let odd = randomBits(limbs * 64 - 7, &generator) | BigInt(1)
+    for m in [odd, odd - BigInt(1), (BigInt(1) << (limbs * 64)) - BigInt(1), BigInt(1) << (limbs * 64 - 1)] {
+        for base in [randomBits(limbs * 64 - 9, &generator), m - BigInt(1)] {
+            let exponent = BigInt(0b1011001)
+            expect(base.powMod(exponent, m) == powModByRemainders(base, exponent, m))
+        }
+    }
+}
+
+@test
+fn powModAllocatesAsOftenForALongExponentAsForAShortOne() {
+    var generator = SeededRandomNumberGenerator(seed: 4719)
+    for bits in [256, 1024] {
+        let odd = randomBits(bits, &generator) | BigInt(1)
+        for m in [odd, odd - BigInt(1)] {
+            let base = m - BigInt(5)
+            let short = randomBits(70, &generator)
+            let long = randomBits(bits, &generator)
+            let few = allocations(during: { _ = base.powMod(short, m) })
+            expect(few < 10)
+            expect(allocations(during: { _ = base.powMod(long, m) }) == few)
+        }
+    }
+
+    let exponent = randomBits(1000, &generator)
+    assertNoAllocations({ _ = BigInt(12345).powMod(exponent, BigInt(1000003)) })
+}
+
+// A value an I64 holds is not made an array to meet a larger one: the sum, the
+// product or the bits are all that is allocated.
+@test
+fn aSmallAndALargeOperandAllocateTheirResultAlone() {
+    let large = BigInt(7) << 250 | BigInt(12345)
+    let negative = -large
+    let other = BigInt(5) << 240 | BigInt(99)
+    let two = BigInt(2)
+    let few = BigInt(-7)
+    for make in [{ () in large + two }, { () in two + large }, { () in large - two }, { () in two - large }, { () in large * few }, { () in few * large }, { () in large & other }, { () in negative & other }, { () in negative | other }, { () in large ^ negative }, { () in large / few }, { () in large % other }] {
+        var made = BigInt.zero
+        expect(allocations(during: { made = make() }) <= 2)
+        expect(!made.isZero)
+    }
+
+    expect(allocations(during: { _ = large + two }) == 1)
+    expect(allocations(during: { _ = large * few }) == 1)
+    expect(allocations(during: { _ = large & other }) == 1)
+    expect(allocations(during: { _ = negative & other }) == 1)
+    assertNoAllocations({
+        _ = large % few
+        _ = two % large
+        _ = two / large
+        _ = large < two
+        _ = two > negative
+        _ = negative.bitLength
+    })
+}
+
+// At the ends of an I64 and of a limb, where a value goes from one form to the
+// other: against I128, which has room for all of them.
+@test
+fn smallAndLargeOperandsMeetAtTheEndsOfAnI64() {
+    let edges: I128[] = [0, 1, -1, 2, -2, 7, -7, 9223372036854775807, -9223372036854775807, -9223372036854775808, 9223372036854775808, -9223372036854775809, 18446744073709551615, 18446744073709551616, -18446744073709551615, -18446744073709551616, 36893488147419103231]
+    for a in edges {
+        let x = BigInt(a)
+        expect(I128.exactly(x) == a && x.bitLength == 128 - (a < 0 ? ~a : a).leadingZeroCount)
+        for b in edges {
+            let y = BigInt(b)
+            expect(x + y == BigInt(a + b) && x - y == BigInt(a - b))
+            expect((x < y) == (a < b) && (x == y) == (a == b))
+            expect((x & y) == BigInt(a & b) && (x | y) == BigInt(a | b) && (x ^ y) == BigInt(a ^ b))
+            if let product = a.checkedMul(b) {
+                expect(x * y == BigInt(product))
+            }
+
+            if b != 0 {
+                let (quotient, remainder) = x.divRem(y)
+                expect(quotient == BigInt(a / b) && remainder == BigInt(a % b))
+                expect(x / y == quotient && x % y == remainder)
+            }
+        }
+    }
+}

@@ -1,0 +1,219 @@
+module Sable.Math
+
+// A power modulo a number, in one run of limbs made once: the modulus, the
+// odd powers a window of the exponent's bits picks from, two products that
+// take turns, and the scratch they and their reductions need. However long
+// the exponent is, no step allocates.
+//
+// A product is reduced by Montgomery's method where the modulus is odd
+// ("Modular Multiplication Without Trial Division", 1985): what is worked on is
+// x · 2^(64n) for x, and the multiple of the modulus that is added to a
+// product to make its low half zeros is found a limb at a time, with no
+// estimate to put right. Of an even modulus, which has no inverse modulo 2⁶⁴,
+// and of one so long that the recursive division is faster than that, n²
+// steps, the product is divided.
+//
+// How long it takes depends on the exponent and the base: it is not for a
+// secret, whose arithmetic Sable.Crypto has of its own.
+
+/// From this many limbs in an odd modulus, division rather than Montgomery's
+/// reduction.
+let MONTGOMERY_LIMIT = 300
+
+/// How residues of n limbs are multiplied and reduced in a run of limbs,
+/// which starts with the modulus.
+struct ModularWork {
+    /// How many limbs a residue has: those of the modulus, or as many more as
+    /// its recursive division asks for.
+    let n: Int
+
+    /// Whether products are reduced by Montgomery's method, and then the
+    /// modulus's inverse modulo 2⁶⁴, negated.
+    let isMontgomery: Bool
+    let inverse: U64
+
+    /// How far the modulus lies moved up, for a division: to its top bit.
+    let up: Int
+
+    /// Where a division's quotient goes, and the scratch from there on.
+    let quotient: Int
+    let scratch: Int
+
+    /// The residues at x and y multiplied in the 2n limbs at r: where there
+    /// their product's residue is. At one place they are squared.
+    fn multiply(_ work: inout U64[], _ r: Int, _ x: Int, _ y: Int) -> Int {
+        if x == y {
+            squareAt(&work, r, x, n, scratch)
+        } else {
+            mulAt(&work, r, x, n, y, n, scratch)
+        }
+
+        return reduce(&work, r)
+    }
+
+    /// The product of 2n limbs at t reduced in its place: where its residue is.
+    fn reduce(_ work: inout U64[], _ t: Int) -> Int {
+        if isMontgomery {
+            return reduceMontgomery(&work, t)
+        }
+
+        // Less than the modulus's square, and so, moved up as it is, less
+        // than it moved up to the top of its limbs.
+        shiftUpAt(&work, t, 2 * n, up)
+        divide2n1nAt(&work, quotient, t, 0, n, scratch)
+        shiftRightAt(&work, t, n, up)
+        return t
+    }
+
+    /// The product at t, and a multiple of the modulus that makes its low n
+    /// limbs zeros, over 2^(64n): left in its high n.
+    fn reduceMontgomery(_ work: inout U64[], _ t: Int) -> Int {
+        var top: U64 = 0
+        var i = t
+        while i < t + n {
+            let factor = U128(work[i] &* inverse)
+            var carry: U64 = 0
+            var j = 0
+            var k = i
+            while j < n {
+                let sum = U128(work[j]) &* factor &+ U128(work[k]) &+ U128(carry)
+                work[k] = sum unchecked as U64
+                carry = (sum >> 64) unchecked as U64
+                j = j + 1
+                k = k + 1
+            }
+
+            let sum = U128(work[k]) &+ U128(carry) &+ U128(top)
+            work[k] = sum unchecked as U64
+            top = (sum >> 64) unchecked as U64
+            i = i + 1
+        }
+
+        // Less than twice the modulus.
+        if top != 0 || !lessAt(work, t + n, 0, n) {
+            _ = subtractBoundedAt(&work, t + n, n, 0, n)
+        }
+
+        return t + n
+    }
+}
+
+/// How many of the exponent's bits a step takes at once: each of more asks for
+/// twice the powers made before the first.
+fn powerWindow(_ bits: Int) -> Int => bits > 1024 ? 6 : bits > 240 ? 5 : bits > 80 ? 4 : bits > 24 ? 3 : 1
+
+/// base^exponent modulo a modulus of two limbs or more: the base less than it,
+/// the exponent more than 0.
+fn powerLimbs(_ base: U64[:], _ exponent: BigInt, _ modulus: U64[:]) -> U64[] {
+    let isMontgomery = (modulus[0] & 1) == 1 && modulus.count < MONTGOMERY_LIMIT
+    let n = isMontgomery ? modulus.count : blockedCount(modulus.count)
+    let up = isMontgomery ? 0 : n * 64 - limbBitLength(of: modulus)
+    let bits = exponent.bitLength
+    let window = powerWindow(bits)
+    let powers = 1 << (window - 1)
+
+    // The modulus, the powers, the two products, a quotient, the scratch.
+    let first = n + powers * n
+    let second = first + 2 * n
+    let quotient = second + 2 * n
+    let scratch = quotient + (isMontgomery ? 0 : n)
+    let product = mulScratch(n, n).max(other: squareScratch(n))
+    let most = isMontgomery ? product : product.max(other: divScratch(n))
+    var work = zeroLimbs(scratch + most)
+    writeShifted(&work, 0, modulus, up)
+    let modular = ModularWork { n: n, isMontgomery: isMontgomery, inverse: isMontgomery ? 0 &- inverseModuloLimb(modulus[0]) : 0, up: up, quotient: quotient, scratch: scratch }
+    if isMontgomery {
+        var division: U64[] = []
+        let found = divRemInto(shiftLimbsLeft(base, 0, limbs: n), modulus, &division)
+        writeShifted(&work, n, division.slice(from: found.remainder, to: found.remainder + found.remainderCount), 0)
+    } else {
+        writeShifted(&work, n, base, 0)
+    }
+
+    // The base's odd powers: each the last times the square.
+    if powers > 1 {
+        let square = modular.multiply(&work, first, n, n)
+        for i in 1..<powers {
+            let power = modular.multiply(&work, second, i * n, square)
+            copyAt(&work, n + i * n, n, power, n)
+        }
+    }
+
+    // From the top bit down: a square a bit, and a product for each run of at
+    // most a window's bits from a set one to a set one.
+    var found = -1
+    var (free, taken) = (first, second)
+    var high = bits - 1
+    while high >= 0 {
+        var low = high
+        if exponent.hasBit(high) {
+            low = high - window + 1 > 0 ? high - window + 1 : 0
+            while !exponent.hasBit(low) {
+                low = low + 1
+            }
+        }
+
+        var run = 0
+        for bit in (low...high).reversed() {
+            run = 2 * run + (exponent.hasBit(bit) ? 1 : 0)
+            if found >= 0 {
+                found = modular.multiply(&work, free, found, found)
+                (free, taken) = (taken, free)
+            }
+        }
+
+        if run != 0 {
+            let power = n + run / 2 * n
+            if found >= 0 {
+                found = modular.multiply(&work, free, found, power)
+                (free, taken) = (taken, free)
+            } else {
+                found = power
+            }
+        }
+
+        high = low - 1
+    }
+
+    if isMontgomery {
+        // Out of the form: times one.
+        copyAt(&work, free, 2 * n, found, n)
+        found = modular.reduce(&work, free)
+    }
+
+    return work.slice(from: found, to: found + n).toArray()
+}
+
+/// base^exponent modulo a modulus of one limb, the base less than it, with
+/// nothing allocated.
+fn powerLimb(_ base: U64, _ exponent: BigInt, _ modulus: U64) -> U64 {
+    let up = U64(modulus.leadingZeroCount)
+    let divisor = modulus << up
+    let inverse = inverseLimb(divisor)
+    var result = 1 % modulus
+    var bit = exponent.bitLength - 1
+    while bit >= 0 {
+        // Each product, moved up as the divisor is, is less than it times 2⁶⁴.
+        let square = (U128(result) &* U128(result)) << U128(up)
+        result = divideWide((square >> 64) unchecked as U64, square unchecked as U64, divisor, inverse).1 >> up
+        if exponent.hasBit(bit) {
+            let product = (U128(result) &* U128(base)) << U128(up)
+            result = divideWide((product >> 64) unchecked as U64, product unchecked as U64, divisor, inverse).1 >> up
+        }
+
+        bit = bit - 1
+    }
+
+    return result
+}
+
+/// The inverse of an odd limb modulo 2⁶⁴, by Newton's steps: each makes twice
+/// as many of its low bits right, of which the first guess has five.
+fn inverseModuloLimb(_ limb: U64) -> U64 {
+    var inverse = limb &* 3 ^ 2
+    for _ in 0..<4 {
+        inverse = inverse &* (2 &- limb &* inverse)
+    }
+
+    return inverse
+}

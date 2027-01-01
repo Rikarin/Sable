@@ -55,7 +55,7 @@ public struct BigInt {
     }
 
     /// The value from a sign and a magnitude, held as an I64 where it fits.
-    static fn make(_ negative: Bool, _ magnitude: U64[]) -> BigInt {
+    static fn make(_ negative: Bool, _ magnitude: consuming U64[]) -> BigInt {
         let n = significantCount(magnitude)
         if n == 0 {
             return .zero
@@ -72,7 +72,7 @@ public struct BigInt {
             }
         }
 
-        var limbs = magnitude
+        var limbs = move magnitude
         if n < limbs.count {
             limbs.removeLast(limbs.count - n)
         }
@@ -131,8 +131,63 @@ public struct BigInt {
         }
     }
 
+    /// Its magnitude where that is one limb, or zero.
+    var onlyLimb: U64? => large.isEmpty ? small.magnitude : large.count == 1 ? large[0] : none
+
+    /// The magnitude's limb at an index, 0 past its last: what limbView has
+    /// there, with no array made of a value an I64 holds.
+    @inline(always)
+    fn limb(_ index: Int) -> U64 => index < large.count ? large[index] : index == 0 && large.isEmpty ? small.magnitude : 0
+
+    /// Whether the magnitude's bit at a place from the lowest, 0, is set.
+    fn hasBit(_ index: Int) -> Bool => ((limb(index / 64) >> U64(index % 64)) & 1) == 1
+
     /// How many limbs its magnitude takes: 0 for zero.
     var limbCount: Int => large.isEmpty ? (small == 0 ? 0 : 1) : large.count
+
+    /// The sum of two values of which one is past an I64, the second's sign
+    /// given apart: a difference's is the other one.
+    static fn sum(_ a: BigInt, _ b: BigInt, negative bNegative: Bool) -> BigInt {
+        if b.large.isEmpty {
+            return .signedSum(a.negative, a.large, bNegative, b.small.magnitude)
+        }
+
+        if a.large.isEmpty {
+            return .signedSum(bNegative, b.large, a.negative, a.small.magnitude)
+        }
+
+        return .signedSum(a.negative, a.large, bNegative, b.large)
+    }
+
+    /// The sum of a signed magnitude past an I64 and one of an I64, which is
+    /// no greater.
+    static fn signedSum(_ aNegative: Bool, _ a: U64[], _ bNegative: Bool, _ b: U64) -> BigInt {
+        var sum = a
+        var i = 0
+        if aNegative == bNegative {
+            var carry = b
+            while carry != 0 && i < sum.count {
+                let (limb, carried) = sum[i].overflowingAdd(carry)
+                sum[i] = limb
+                carry = carried ? 1 : 0
+                i = i + 1
+            }
+
+            if carry != 0 {
+                sum.append(carry)
+            }
+        } else {
+            var borrow = b
+            while borrow != 0 {
+                let (limb, borrowed) = sum[i].overflowingSub(borrow)
+                sum[i] = limb
+                borrow = borrowed ? 1 : 0
+                i = i + 1
+            }
+        }
+
+        return .make(aNegative, move sum)
+    }
 
     /// The sum of two signed magnitudes.
     static fn signedSum(_ aNegative: Bool, _ a: U64[:], _ bNegative: Bool, _ b: U64[:]) -> BigInt {
@@ -195,9 +250,11 @@ extension BigInt: SignedInteger {
             if !overflowed {
                 return BigInt { small: sum, large: [] }
             }
+
+            return .fromWideBitPattern((I128(lhs.small) + I128(rhs.small)).wideBitPattern)
         }
 
-        return .signedSum(lhs.negative, lhs.limbView, rhs.negative, rhs.limbView)
+        return .sum(lhs, rhs, negative: rhs.negative)
     }
 
     /// The difference.
@@ -207,9 +264,11 @@ extension BigInt: SignedInteger {
             if !overflowed {
                 return BigInt { small: difference, large: [] }
             }
+
+            return .fromWideBitPattern((I128(lhs.small) - I128(rhs.small)).wideBitPattern)
         }
 
-        return .signedSum(lhs.negative, lhs.limbView, !rhs.negative, rhs.limbView)
+        return .sum(lhs, rhs, negative: !rhs.negative)
     }
 
     /// The product.
@@ -224,13 +283,20 @@ extension BigInt: SignedInteger {
             if !overflowed {
                 return BigInt { small: product, large: [] }
             }
+
+            return .fromWideBitPattern((I128(lhs.small) * I128(rhs.small)).wideBitPattern)
         }
 
-        if lhs.isZero || rhs.isZero {
-            return .zero
+        let negative = lhs.negative != rhs.negative
+        if rhs.large.isEmpty {
+            return rhs.small == 0 ? .zero : .make(negative, mulAddSmall(lhs.large, rhs.small.magnitude, 0))
         }
 
-        return .make(lhs.negative != rhs.negative, mulLimbs(lhs.limbView, rhs.limbView))
+        if lhs.large.isEmpty {
+            return lhs.small == 0 ? .zero : .make(negative, mulAddSmall(rhs.large, lhs.small.magnitude, 0))
+        }
+
+        return .make(negative, mulLimbs(lhs.large, rhs.large))
     }
 
     /// The quotient, rounded toward zero. Dividing by zero traps.
@@ -239,8 +305,22 @@ extension BigInt: SignedInteger {
     /// assert(BigInt(-7) / BigInt(2) == BigInt(-3))
     /// ```
     public operator / (lhs: BigInt, rhs: BigInt) -> BigInt {
-        let (quotient, _) = lhs.divRem(rhs)
-        return quotient
+        if lhs.large.isEmpty {
+            return lhs.smallDivRem(rhs).0
+        }
+
+        let negative = lhs.negative != rhs.negative
+        guard let divisor = rhs.onlyLimb else {
+            return .make(negative, quotientLimbs(lhs.large, rhs.large))
+        }
+
+        var quotient = lhs.large
+        if divisor == 0 {
+            preconditionFailure("division by zero")
+        }
+
+        _ = divideSmallAt(&quotient, 0, quotient.count, divisor)
+        return .make(negative, move quotient)
     }
 
     /// The remainder of '/', with the dividend's sign. By zero it traps.
@@ -249,8 +329,20 @@ extension BigInt: SignedInteger {
     /// assert(BigInt(-7) % BigInt(2) == BigInt(-1))
     /// ```
     public operator % (lhs: BigInt, rhs: BigInt) -> BigInt {
-        let (_, remainder) = lhs.divRem(rhs)
-        return remainder
+        if lhs.large.isEmpty {
+            return lhs.smallDivRem(rhs).1
+        }
+
+        guard let divisor = rhs.onlyLimb else {
+            return .make(lhs.negative, remainderLimbs(lhs.large, rhs.large))
+        }
+
+        if divisor == 0 {
+            preconditionFailure("division by zero")
+        }
+
+        let remainder = BigInt.fromMagnitude(U128(remainderSmall(lhs.large, divisor)))
+        return lhs.negative ? -remainder : remainder
     }
 
     /// The quotient and the remainder of '/' and '%', at once: one
@@ -261,20 +353,40 @@ extension BigInt: SignedInteger {
     /// assert(q * BigInt(7) + r == BigInt(10).pow(30) && r == BigInt(1))
     /// ```
     public fn divRem(_ divisor: BigInt) -> (BigInt, BigInt) {
+        if large.isEmpty {
+            return smallDivRem(divisor)
+        }
+
+        guard let limb = divisor.onlyLimb else {
+            let (quotient, remainder) = divRemLimbs(large, divisor.large)
+            return (.make(negative != divisor.negative, quotient), .make(negative, remainder))
+        }
+
+        if limb == 0 {
+            preconditionFailure("division by zero")
+        }
+
+        var quotient = large
+        let remainder = BigInt.fromMagnitude(U128(divideSmallAt(&quotient, 0, quotient.count, limb)))
+        return (.make(negative != divisor.negative, move quotient), negative ? -remainder : remainder)
+    }
+
+    /// The quotient and the remainder of a value an I64 holds.
+    fn smallDivRem(_ divisor: BigInt) -> (BigInt, BigInt) {
         if divisor.isZero {
             preconditionFailure("division by zero")
         }
 
-        if large.isEmpty && divisor.large.isEmpty {
-            if small == .min && divisor.small == -1 {
-                return (.make(false, [9223372036854775808]), .zero)
-            }
-
-            return (BigInt { small: small / divisor.small, large: [] }, BigInt { small: small % divisor.small, large: [] })
+        if !divisor.large.isEmpty {
+            // Further from zero, but for 2⁶³, as far as the least I64.
+            return small == .min && divisor.large.count == 1 && divisor.large[0] == 9223372036854775808 ? (BigInt(-1), .zero) : (.zero, self)
         }
 
-        let (quotient, remainder) = divRemLimbs(limbView, divisor.limbView)
-        return (.make(negative != divisor.negative, quotient), .make(negative, remainder))
+        if small == .min && divisor.small == -1 {
+            return (.make(false, [9223372036854775808]), .zero)
+        }
+
+        return (BigInt { small: small / divisor.small, large: [] }, BigInt { small: small % divisor.small, large: [] })
     }
 
     /// The value with its sign turned over: never trapping.
@@ -319,8 +431,9 @@ extension BigInt: SignedInteger {
             return lhs.negative ? -1 : 1
         }
 
-        // The same sign: the greater magnitude is further from zero.
-        let order = compareLimbs(lhs.limbView, rhs.limbView)
+        // The same sign: the greater magnitude is further from zero. One past
+        // an I64 is greater than one of an I64 of its sign.
+        let order = lhs.large.isEmpty ? -1 : rhs.large.isEmpty ? 1 : compareLimbs(lhs.large, rhs.large)
         return lhs.negative ? 0 - order : order
     }
 

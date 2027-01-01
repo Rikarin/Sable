@@ -3,43 +3,41 @@ module Sable.Math
 // BigInt's bits: the bitwise operators and shifts, as on an infinite two's
 // complement — a negative value has ones without end above its bits — and
 // the value as bytes. A value is held as a sign and a magnitude; the
-// operators that mix bits make each side's two's complement, one limb
-// wider than either magnitude so its top bit is the sign, and read the
-// result back.
+// operators that mix bits take each side's two's complement a limb at a
+// time, to one limb past either magnitude, whose top bit is the sign, and
+// read the result back.
 
 extension BigInt {
-    /// The value's two's complement in that many limbs, which must be more
-    /// than its magnitude takes.
-    fn twosComplement(_ count: Int) -> U64[] {
-        var limbs = limbView
-        if limbs.count < count {
-            limbs.append(repeating: 0, count: count - limbs.count)
-        }
-
-        if negative {
-            // -m is ~m + 1.
-            var carry: U64 = 1
+    /// The index of the magnitude's lowest limb that is not zero; 0 of zero.
+    var lowestLimb: Int {
+        get {
             var i = 0
-            while i < count {
-                let t = U128(~limbs[i]) &+ U128(carry)
-                limbs[i] = t unchecked as U64
-                carry = (t >> 64) unchecked as U64
+            while i < large.count && large[i] == 0 {
                 i = i + 1
             }
-        }
 
-        return limbs
+            return i
+        }
+    }
+
+    /// The limb at an index of the value's two's complement, which has no
+    /// end, given its lowestLimb: -m is ~m + 1, whose carry goes through m's
+    /// low zeros and stops at the first limb that is not.
+    @inline(always)
+    fn complementLimb(_ index: Int, _ lowest: Int) -> U64 {
+        let limb = limb(index)
+        return !negative ? limb : index > lowest ? ~limb : 0 &- limb
     }
 
     /// The value whose two's complement the limbs are: negative when the
     /// top limb's top bit is set.
-    static fn fromTwosComplement(_ limbs: U64[]) -> BigInt {
+    static fn fromTwosComplement(_ limbs: consuming U64[]) -> BigInt {
         let count = limbs.count
         if count == 0 || limbs[count - 1] >> 63 == 0 {
-            return .make(false, limbs)
+            return .make(false, move limbs)
         }
 
-        var magnitude = limbs
+        var magnitude = move limbs
         var carry: U64 = 1
         var i = 0
         while i < count {
@@ -49,23 +47,23 @@ extension BigInt {
             i = i + 1
         }
 
-        return .make(true, magnitude)
+        return .make(true, move magnitude)
     }
 
     /// The two values' two's complements, limb by limb, through the operation.
     static fn bitwise(_ lhs: BigInt, _ rhs: BigInt, _ operation: (U64, U64) -> U64) -> BigInt {
         let count = (lhs.limbCount > rhs.limbCount ? lhs.limbCount : rhs.limbCount) + 1
-        let a = lhs.twosComplement(count)
-        let b = rhs.twosComplement(count)
+        let aLowest = lhs.lowestLimb
+        let bLowest = rhs.lowestLimb
         var result: U64[] = []
         result.reserveCapacity(count)
         var i = 0
         while i < count {
-            result.append(operation(a[i], b[i]))
+            result.append(operation(lhs.complementLimb(i, aLowest), rhs.complementLimb(i, bLowest)))
             i = i + 1
         }
 
-        return .fromTwosComplement(result)
+        return .fromTwosComplement(move result)
     }
 
     /// How many bits the value takes in two's complement, its sign bit not
@@ -87,8 +85,11 @@ extension BigInt {
                 return limbBitLength(of: large)
             }
 
-            // -m takes as many bits as m - 1 does.
-            return limbBitLength(of: subLimbs(large, [1]))
+            // -m takes as many bits as m - 1 does: one fewer than m for a
+            // power of two.
+            let top = large[large.count - 1]
+            let isPowerOfTwo = (top & (top - 1)) == 0 && lowestLimb == large.count - 1
+            return limbBitLength(of: large) - (isPowerOfTwo ? 1 : 0)
         }
     }
 
@@ -277,11 +278,11 @@ extension BigInt {
             return
         }
 
-        let limbs = twosComplement(limbCount + 1)
+        let lowest = lowestLimb
         var i = 0
         while i < count {
             let index = endian == .Little ? i : count - 1 - i
-            bytes.append((limbs[index / 8] >> U64(index % 8 * 8)) unchecked as U8)
+            bytes.append((complementLimb(index / 8, lowest) >> U64(index % 8 * 8)) unchecked as U8)
             i = i + 1
         }
     }

@@ -1331,10 +1331,10 @@ fn fieldsOfEveryLengthFromEveryStartAreQuotedAsAByteAtATime() throws {
 
                 let first = before.prefix(start)
                 let field = before + raw + after
-                let shown = raw.isEmpty ? field : "\"" + before + written + after + "\""
+                let shown = raw.isEmpty && !field.isEmpty ? field : "\"" + before + written + after + "\""
                 let rows = [[first, field, "z"]]
                 let text = try Csv.encode(rows, dialect: noHeader)
-                expect(text == first + "," + shown + ",z\r\n", "\(start), \(n), \(written)")
+                expect(text == (first.isEmpty ? "\"\"" : first) + "," + shown + ",z\r\n", "\(start), \(n), \(written)")
                 expect(try Csv.decode(String[][].self, from: text, dialect: noHeader) == rows)
             }
         }
@@ -2382,4 +2382,49 @@ fn whatIsWrittenCanBeTakenAnywhere() {
     writer.endRecord()
     assertEqual(writer.takeBytes().toString(), "\"\"\n")
     assertEqual(whole.toString(), ",0\n,1\n,2\n,3\n,4\n,5\n")
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Noted {
+    var sku: String
+    var note: String?
+    var size: Int?
+}
+
+/// An empty text is quoted and none is not, so that each comes back.
+@test
+fn anEmptyTextAndNoneComeBackAsTheyWere() throws {
+    let all = [Noted { sku: "x", note: "", size: 1 }, Noted { sku: "", note: none, size: none }, Noted { sku: "y", note: "z", size: none }]
+    let text = try Csv.encode(all, dialect: CsvDialect(terminator: "\n"))
+    assertEqual(text, "sku,note,size\nx,\"\",1\n\"\",,\ny,z,\n")
+    for dialect in [CsvDialect(), CsvDialect(quoting: .Always), CsvDialect(delimiter: 0x09, quote: 0x27, trim: true), CsvDialect(skipsBlankLines: false)] {
+        assertEqual(try Csv.decode(Noted[].self, from: Csv.encode(all, dialect: dialect), dialect: dialect), all)
+    }
+
+    assertEqual(try Csv.encode(all, dialect: CsvDialect(quoting: .Always, terminator: "\n")), "\"sku\",\"note\",\"size\"\n\"x\",\"\",\"1\"\n\"\",,\n\"y\",\"z\",\n")
+    // With no quotes there is nothing to tell them apart by.
+    let bare = CsvDialect(quote: none, terminator: "\n")
+    assertEqual(try Csv.encode(all, dialect: bare), "sku,note,size\nx,,1\n,,\ny,z,\n")
+    expect(try Csv.decode(Noted[].self, from: "sku,note,size\nx,,1\n", dialect: bare)[0].note == none)
+    let never = CsvDialect(quoting: .Never, terminator: "\n")
+    assertEqual(try Csv.encode(all, dialect: never), "sku,note,size\nx,,1\n,,\ny,z,\n")
+}
+
+/// The one field of a record, empty, is quoted whichever it is, as the blank
+/// line would be passed over: it is none then, and not where it is not.
+@test
+fn theOneFieldOfARecordIsNoneWhereItIsEmpty() throws {
+    let rows: [String: String?][] = [["a": none], ["a": "b"]]
+    expect(try Csv.decode([String: String?][].self, from: Csv.encode(rows)) == rows)
+    let kept = CsvDialect(skipsBlankLines: false, terminator: "\n")
+    let more: [String: String?][] = [["a": ""], ["a": none]]
+    assertEqual(try Csv.encode(more, dialect: kept), "a\n\"\"\n\n")
+    expect(try Csv.decode([String: String?][].self, from: Csv.encode(more, dialect: kept), dialect: kept) == more)
+}
+
+/// A number that is an empty text is none only where it has no quotes.
+@test
+fn anEmptyQuotedFieldIsNoNumber() {
+    let error = expectThrows(SerializeError.self) { _ = try Csv.decode(Noted[].self, from: "sku,note,size\nx,y,\"\"\n") }
+    assertEqual(error?.description(), "$[0].size: expected an integer, found the field \"\"")
 }

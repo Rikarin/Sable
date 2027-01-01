@@ -1,0 +1,114 @@
+module Sable.Math
+
+// BigInt from the floats, named as the fixed-width integers' conversions are,
+// and random BigInts. A Decimal's are in Decimal+Conversions.sb.
+
+extension BigInt {
+    /// The integer the float is, however large, or none where it has a
+    /// fraction or is not finite.
+    ///
+    /// ```sable
+    /// assert(BigInt.exactly(-1e22) == -BigInt(10).pow(22))
+    /// assert(BigInt.exactly(F64.greatestFiniteMagnitude) == BigInt(2).pow(1024) - BigInt(2).pow(971))
+    /// assert(BigInt.exactly(2.5) == none)
+    /// ```
+    public static fn exactly<Source: BinaryFloatingPoint>(_ value: Source) -> BigInt? {
+        return value.wideValue.isInteger ? .truncating(value) : none
+    }
+
+    /// The float's integer part, toward zero, or none where it is not finite.
+    ///
+    /// ```sable
+    /// assert(BigInt.truncating(-2.9) == BigInt(-2))
+    /// assert(BigInt.truncating(1e300)?.toString().utf8Count == 301)
+    /// assert(BigInt.truncating(F64.infinity) == none)
+    /// ```
+    public static fn truncating<Source: BinaryFloatingPoint>(_ value: Source) -> BigInt? {
+        let wide = value.wideValue
+        if !wide.isFinite {
+            return none
+        }
+
+        if wide.abs() < 9223372036854775808.0 {
+            return BigInt(I64.clamping(wide))
+        }
+
+        // m × 2^e, e above 0 from 2^63 on.
+        let bits = wide.bits
+        let significand = BigInt((bits & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000)
+        let magnitude = significand << (Int((bits >> 52) & 0x7FF) - 1075)
+        return wide < 0.0 ? -magnitude : magnitude
+    }
+}
+
+extension BigInt: UniformRandom {
+    /// A random value from the range, every one in it as likely, drawn from
+    /// the generator. An empty range traps: it has nothing to give.
+    ///
+    /// ```sable
+    /// var generator = SeededRandomNumberGenerator(seed: 1)
+    /// let limit = BigInt(10).pow(40)
+    /// let n = BigInt.random(in: -limit..<limit, using: &generator)
+    /// assert(n >= -limit && n < limit)
+    /// ```
+    public static fn random<G: RandomNumberGenerator>(in range: Range<BigInt>, using generator: inout G) -> BigInt {
+        precondition(range.lowerBound < range.upperBound, "a random value of an empty range")
+        return range.lowerBound + .below(range.upperBound - range.lowerBound, &generator)
+    }
+
+    /// A random value from the range, both ends included, every one in it
+    /// as likely, drawn from the generator. A range whose upper bound is
+    /// below its lower one traps.
+    ///
+    /// ```sable
+    /// var generator = SeededRandomNumberGenerator(seed: 1)
+    /// let die = BigInt.random(in: BigInt(1)...BigInt(6), using: &generator)
+    /// assert(die >= BigInt(1) && die <= BigInt(6))
+    /// ```
+    public static fn random<G: RandomNumberGenerator>(in range: ClosedRange<BigInt>, using generator: inout G) -> BigInt {
+        precondition(range.lowerBound <= range.upperBound, "a random value of an empty range")
+        return range.lowerBound + .below(range.upperBound - range.lowerBound + .one, &generator)
+    }
+
+    /// A random value from the range, drawn from the thread's generator.
+    ///
+    /// ```sable
+    /// let n = BigInt.random(in: BigInt(0)..<BigInt(2).pow(100))
+    /// assert(n.bitLength <= 100)
+    /// ```
+    public static fn random(in range: Range<BigInt>) -> BigInt {
+        var random = ThreadRandomNumberGenerator()
+        return .random(in: range, using: &random)
+    }
+
+    /// A random value from the range, both ends included, drawn from the
+    /// thread's generator.
+    public static fn random(in range: ClosedRange<BigInt>) -> BigInt {
+        var random = ThreadRandomNumberGenerator()
+        return .random(in: range, using: &random)
+    }
+
+    /// A random value from 0 up to a limit above 0: as many random bits as the
+    /// greatest of them has, until they make one that is below it, which is
+    /// every second time at least.
+    static fn below<G: RandomNumberGenerator>(_ limit: BigInt, _ generator: inout G) -> BigInt {
+        let bits = (limit - .one).bitLength
+        let count = (bits + 63) / 64
+        while true {
+            var limbs: U64[] = []
+            limbs.reserveCapacity(count)
+            for _ in 0..<count {
+                limbs.append(generator.next())
+            }
+
+            if count > 0 {
+                limbs[count - 1] = limbs[count - 1] >> U64(count * 64 - bits)
+            }
+
+            let value = BigInt.make(false, move limbs)
+            if value < limit {
+                return value
+            }
+        }
+    }
+}

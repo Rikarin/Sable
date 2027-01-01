@@ -28,7 +28,7 @@ import Sable.Time
 /// ```
 @immutable
 public final class InMemoryFileSystem: FileSystem {
-    let entries: Mutex<[String: MemoryEntry]>
+    let entries: Mutex<MemoryTree>
     let now: @Sendable () -> UtcDateTime
 
     // What is watched, until it changes.
@@ -37,7 +37,7 @@ public final class InMemoryFileSystem: FileSystem {
     /// One holding the files given, by path, each with its directories.
     public init(_ files: [String: String] = [:], now: @escaping @Sendable () -> UtcDateTime = { UtcDateTime.unixEpoch }) {
         self.now = now
-        entries = Mutex(["": MemoryEntry(directory: true, bytes: [], modified: now(), permissions: 0o755)])
+        entries = Mutex(MemoryTree(made: now()))
         var paths: String[] = []
         for (path, _) in files {
             paths.append(path)
@@ -66,7 +66,7 @@ public final class InMemoryFileSystem: FileSystem {
     /// ```
     public init(embedded files: (path: String, bytes: U8[])[:], under root: String = "", now: @escaping @Sendable () -> UtcDateTime = { UtcDateTime.unixEpoch }) {
         self.now = now
-        entries = Mutex(["": MemoryEntry(directory: true, bytes: [], modified: now(), permissions: 0o755)])
+        entries = Mutex(MemoryTree(made: now()))
         for file in files {
             let path = root.isEmpty ? FilePath(file.path) : FilePath(root).appending(file.path)
             if let parent = InMemoryFileSystem.parent(InMemoryFileSystem.key(path)) {
@@ -82,7 +82,7 @@ public final class InMemoryFileSystem: FileSystem {
     public var paths: String[] {
         get {
             var all: String[] = []
-            for (key, _) in entries.withLock({ $0 }) {
+            for (key, _) in entries.withLock({ $0.all }) {
                 if !key.isEmpty {
                     all.append("/" + key)
                 }
@@ -161,7 +161,7 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     // That the key's directory is there, as one.
-    static fn checkParent(_ all: [String: MemoryEntry], _ key: String) throws(IoError) {
+    static fn checkParent(_ all: MemoryTree, _ key: String) throws(IoError) {
         guard let parent = parent(key) else {
             throw .IsDirectory(path: "/")
         }
@@ -205,7 +205,7 @@ public final class InMemoryFileSystem: FileSystem {
     fn store(_ path: FilePath, _ bytes: U8[:], appending: Bool, _ permissions: FilePermissions?, replacing: Bool = false) throws(IoError) {
         let key = try replacing ? InMemoryFileSystem.namedKey(path) : InMemoryFileSystem.givenKey(path)
         let time = now()
-        try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
+        try entries.withLock { (all: inout MemoryTree) throws(IoError) in
             try InMemoryFileSystem.checkParent(all, key)
             var mode = permissions?.mode ?? 0o644
             var grows = false
@@ -237,11 +237,11 @@ public final class InMemoryFileSystem: FileSystem {
                 // In its place, held by nothing else (not 'entry' above), so
                 // that the bytes grow with no copy of them. An array that
                 // was read before keeps its own.
-                all[key]!.append(bytes, at: time)
+                all.append(bytes, to: key, at: time)
                 return
             }
 
-            all[key] = MemoryEntry(directory: false, bytes: bytes.toArray(), modified: time, permissions: mode)
+            all.put(MemoryEntry(directory: false, bytes: bytes.toArray(), modified: time, permissions: mode), at: key)
         }
 
         changed([key])
@@ -279,14 +279,14 @@ public final class InMemoryFileSystem: FileSystem {
             changed(made)
         }
 
-        try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
+        try entries.withLock { (all: inout MemoryTree) throws(IoError) in
             if !recursive {
                 if all[key] != none {
                     throw .AlreadyExists(path: InMemoryFileSystem.shown(key))
                 }
 
                 try InMemoryFileSystem.checkParent(all, key)
-                all[key] = MemoryEntry(directory: true, bytes: [], modified: time, permissions: permissions.mode)
+                all.put(MemoryEntry(directory: true, bytes: [], modified: time, permissions: permissions.mode), at: key)
                 made.append(key)
                 return
             }
@@ -301,7 +301,7 @@ public final class InMemoryFileSystem: FileSystem {
                 } else {
                     // Those above it can be written in, as the disk's.
                     let mode = at == key ? permissions.mode : permissions.mode | 0o300
-                    all[at] = MemoryEntry(directory: true, bytes: [], modified: time, permissions: mode)
+                    all.put(MemoryEntry(directory: true, bytes: [], modified: time, permissions: mode), at: at)
                     made.append(at)
                 }
             }
@@ -314,21 +314,19 @@ public final class InMemoryFileSystem: FileSystem {
 
     public fn entries(_ path: some PathLike) throws(IoError) -> (name: String, kind: FileKind)[] {
         let key = try InMemoryFileSystem.givenKey(path.filePath)
-        let all = entries.withLock { $0 }
-        guard let entry = all[key] else {
-            throw .NotFound(path: InMemoryFileSystem.shown(key))
-        }
-
-        try InMemoryFileSystem.check(entry, readAs: path.filePath)
-        if !entry.directory {
-            throw .NotADirectory(path: InMemoryFileSystem.shown(key))
-        }
-
-        var found: (name: String, kind: FileKind)[] = []
-        for (other, held) in all {
-            if !other.isEmpty && InMemoryFileSystem.parent(other) == key {
-                found.append((name: other.splitLastOnce("/")?.1 ?? other, kind: held.directory ? .Directory : .File))
+        // Found under the lock, as what is held outside of it would be copied
+        // whole by the next write.
+        var found = try entries.withLock { (all: inout MemoryTree) throws(IoError) in
+            guard let entry = all[key] else {
+                throw .NotFound(path: InMemoryFileSystem.shown(key))
             }
+
+            try InMemoryFileSystem.check(entry, readAs: path.filePath)
+            if !entry.directory {
+                throw .NotADirectory(path: InMemoryFileSystem.shown(key))
+            }
+
+            return entry.names.map { (name: $0.0, kind: $0.1) }
         }
 
         found.sort(by: { $0.name < $1.name })
@@ -337,7 +335,7 @@ public final class InMemoryFileSystem: FileSystem {
 
     public fn removeFile(_ path: some PathLike) throws(IoError) {
         let key = try InMemoryFileSystem.namedKey(path.filePath)
-        try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
+        try entries.withLock { (all: inout MemoryTree) throws(IoError) in
             guard let entry = all[key] else {
                 throw .NotFound(path: InMemoryFileSystem.shown(key))
             }
@@ -346,7 +344,7 @@ public final class InMemoryFileSystem: FileSystem {
                 throw .IsDirectory(path: InMemoryFileSystem.shown(key))
             }
 
-            all[key] = none
+            all.remove(key)
         }
 
         changed([key])
@@ -354,7 +352,7 @@ public final class InMemoryFileSystem: FileSystem {
 
     public fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
         let key = try InMemoryFileSystem.namedKey(path.filePath)
-        let removed = try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
+        let removed = try entries.withLock { (all: inout MemoryTree) throws(IoError) in
             if key.isEmpty {
                 throw .InvalidInput(path: "/")
             }
@@ -367,16 +365,16 @@ public final class InMemoryFileSystem: FileSystem {
                 throw .NotADirectory(path: InMemoryFileSystem.shown(key))
             }
 
-            let inside = InMemoryFileSystem.within(all, key)
+            let inside = all.within(key)
             if !inside.isEmpty && !recursive {
                 throw .DirectoryNotEmpty(path: InMemoryFileSystem.shown(key))
             }
 
             for other in inside {
-                all[other] = none
+                all.remove(other)
             }
 
-            all[key] = none
+            all.remove(key)
             var removed = inside
             removed.append(key)
             return removed
@@ -385,22 +383,10 @@ public final class InMemoryFileSystem: FileSystem {
         changed(removed)
     }
 
-    // The keys of what is in the directory, at any depth.
-    static fn within(_ all: [String: MemoryEntry], _ key: String) -> String[] {
-        var found: String[] = []
-        for (other, _) in all {
-            if other.hasPrefix(key + "/") {
-                found.append(other)
-            }
-        }
-
-        return found
-    }
-
     public fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
         let from = try InMemoryFileSystem.namedKey(source.filePath)
         let to = try InMemoryFileSystem.namedKey(target.filePath)
-        let moved = try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
+        let moved = try entries.withLock { (all: inout MemoryTree) throws(IoError) in
             guard let entry = all[from] else {
                 throw .NotFound(path: InMemoryFileSystem.shown(from))
             }
@@ -423,20 +409,20 @@ public final class InMemoryFileSystem: FileSystem {
                     throw there.directory ? .IsDirectory(path: InMemoryFileSystem.shown(to)) : .NotADirectory(path: InMemoryFileSystem.shown(to))
                 }
 
-                if there.directory && !InMemoryFileSystem.within(all, to).isEmpty {
+                if there.directory && !there.names.isEmpty {
                     throw .DirectoryNotEmpty(path: InMemoryFileSystem.shown(to))
                 }
             }
 
-            let inside = InMemoryFileSystem.within(all, from)
-            all[from] = none
-            all[to] = entry
+            let inside = all.within(from)
+            all.remove(from)
+            all.put(entry.emptied(), at: to)
             var moved = [from, to]
             for other in inside {
                 let held = all[other]!
-                let now = to + other.slice(from: from.count, to: other.count)
-                all[other] = none
-                all[now] = held
+                let now = "\(to)\(other.dropFirst(from.count))"
+                all.remove(other)
+                all.put(held.emptied(), at: now)
                 moved.append(other)
                 moved.append(now)
             }
@@ -450,7 +436,7 @@ public final class InMemoryFileSystem: FileSystem {
     public fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
         let from = try InMemoryFileSystem.givenKey(source.filePath)
         let to = try InMemoryFileSystem.namedKey(target.filePath)
-        try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
+        try entries.withLock { (all: inout MemoryTree) throws(IoError) in
             guard let entry = all[from] else {
                 throw .NotFound(path: InMemoryFileSystem.shown(from))
             }
@@ -475,7 +461,7 @@ public final class InMemoryFileSystem: FileSystem {
                 throw .InvalidInput(path: InMemoryFileSystem.shown(to))
             }
 
-            all[to] = MemoryEntry(directory: false, bytes: entry.bytes, modified: entry.modified, permissions: entry.permissions)
+            all.put(MemoryEntry(directory: false, bytes: entry.bytes, modified: entry.modified, permissions: entry.permissions), at: to)
         }
 
         changed([to])
@@ -577,12 +563,78 @@ struct MemoryWatch: Sendable {
     }
 }
 
+// What an InMemoryFileSystem holds: each file and directory by its key, each
+// directory with the names of what is in it, so that nothing else is looked
+// at to list, move or remove it.
+struct MemoryTree {
+    private(set) var all: [String: MemoryEntry]
+
+    init(made now: UtcDateTime) {
+        all = ["": MemoryEntry(directory: true, bytes: [], modified: now, permissions: 0o755)]
+    }
+
+    subscript(_ key: String) -> MemoryEntry? => all[key]
+
+    static fn inside(_ directory: String, _ name: String) -> String => directory.isEmpty ? name : "\(directory)/\(name)"
+
+    // The key's directory, and its name there.
+    static fn parts(_ key: String) -> (String, String) => key.splitLastOnce("/") ?? ("", key)
+
+    // The entry at the key, whose directory is there: in the place of what
+    // was there, which is no directory with something in it.
+    mutating fn put(_ entry: MemoryEntry, at key: String) {
+        if all.updateValue(entry, forKey: key) == none {
+            let (directory, name) = MemoryTree.parts(key)
+            all[directory]!.names[name] = entry.directory ? .Directory : .File
+        }
+    }
+
+    mutating fn remove(_ key: String) {
+        all[key] = none
+        let (directory, name) = MemoryTree.parts(key)
+        // It may have gone before what is in it.
+        if all.contains(directory) {
+            all[directory]!.names[name] = none
+        }
+    }
+
+    mutating fn append(_ bytes: U8[:], to key: String, at time: UtcDateTime) {
+        all[key]!.append(bytes, at: time)
+    }
+
+    // The keys of what is in the directory, at any depth, each before what is
+    // in it.
+    fn within(_ key: String) -> String[] {
+        var found = all[key]!.names.keys.map { MemoryTree.inside(key, $0) }
+        var i = 0
+        while i < found.count {
+            for (name, _) in all[found[i]]!.names {
+                found.append(MemoryTree.inside(found[i], name))
+            }
+
+            i += 1
+        }
+
+        return found
+    }
+}
+
 // A file, or a directory, of an InMemoryFileSystem.
 struct MemoryEntry {
     let directory: Bool
+
+    // Of a directory, the names of what is in it, and what each is.
+    var names: [String: FileKind] = [:]
     var bytes: U8[]
     var modified: UtcDateTime
     let permissions: Int
+
+    // As it is moved, before what is in it.
+    fn emptied() -> MemoryEntry {
+        var entry = self
+        entry.names = [:]
+        return entry
+    }
 
     mutating fn append(_ more: U8[:], at time: UtcDateTime) {
         bytes.append(contentsOf: more)

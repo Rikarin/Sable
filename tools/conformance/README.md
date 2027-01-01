@@ -40,7 +40,7 @@ python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/time/fetch.py data/cldr
-python3 -I tools/conformance/time/run.py data/cldr [--table]
+python3 -I tools/conformance/time/run.py data/cldr [--table path/to/zoneinfo/tzdata.zi]
 python3 -I tools/conformance/openapi/fetch.py data/openapi
 python3 -I tools/conformance/openapi/run.py data/openapi
 python3 -I tools/conformance/tensors/numpy_cases.py > tests/lib/Sable.Math.Tensors/NumpyTests.sb

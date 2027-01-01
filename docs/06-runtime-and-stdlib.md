@@ -4565,11 +4565,14 @@ CLDR's windowsZones table, which the library compiles in
 (`WindowsZoneTable.sb`, about 20 kB of text, two string constants searched
 where they are, nothing built from them): a territory picks among a Windows
 id's zones, the world's (`001`) where it has none of its own, and an IANA
-id is looked up by any of its aliases (CLDR's `timezone.xml`). What
+id is looked up by any of its aliases (CLDR's `timezone.xml`, and the links
+of the IANA database that it does not list: `EST5EDT`, a link to
+America/New_York since 2024b). What
 converts to an IANA id is the name the database has the zone under now,
 `Asia/Kolkata`, where .NET gives CLDR's older one, `Asia/Calcutta`.
 `tools/conformance/time/fetch.py` downloads the two files of CLDR 49,
-`run.py --table` writes the table from them, and `run.py` asks every line
+`run.py --table` writes the table from them and the database's own
+`tzdata.zi`, and `run.py` asks every line
 of them of the library: all 1,472 answers agree.
 
 **Patterns.** `format(pattern:)` is .NET's custom and standard date and

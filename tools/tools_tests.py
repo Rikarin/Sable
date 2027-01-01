@@ -3197,6 +3197,24 @@ class TheIssuesACommitNames(unittest.TestCase):
             self.assertEqual(issues_of(message), (fixes, parts), message)
 
 
+class TheTagsOfAReleasesImage(unittest.TestCase):
+    """#6276: `latest` is the highest version released, whenever it was tagged."""
+
+    def test_an_older_line_leaves_latest_as_it_is(self):
+        tags = load("release/image_tags.py").tags
+        released = ["v0.25.0", "v0.24.1", "v0.9.3", "v1.0.0-rc.1", "nightly"]
+        for version, latest in (("0.24.1", False), ("0.25.0", True), ("0.25.1", True), ("0.100.0", True), ("0.9.3", False), ("1.0.0-rc.1", False), ("1.0.0", True)):
+            self.assertEqual(tags("ghcr.io/o/sable", version, released), [f"ghcr.io/o/sable:{version}", *(["ghcr.io/o/sable:latest"] if latest else [])])
+        self.assertEqual(tags("i", "0.1.0", []), ["i:0.1.0", "i:latest"])
+
+    def test_the_image_waits_for_the_release(self):
+        workflow = pathlib.Path(HERE).parent.joinpath(".github", "workflows", "release.yml").read_text(encoding="utf-8")
+        job = re.search(r"(?ms)^  image:\n.*?(?=^  \S|\Z)", workflow)[0]
+        needs = re.search(r"needs: \[(.*)\]", job)[1].split(", ")
+        self.assertIn("publish", needs)
+        self.assertNotIn(":latest\n", job)
+
+
 class AGeneratedWorkspace(unittest.TestCase):
     """#6113, #6114: incremental/genworkspace.py."""
 

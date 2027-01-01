@@ -155,7 +155,8 @@ build cache prewarmed and the LLVM library `tools/llvm/release.txt` pins
 beside `sable`), installs each package with `tools/release/install.sh`
 (`install.ps1` on Windows) and builds a program with it, and puts the
 archives, `SHA256SUMS`, `install.sh` and `install.ps1` on the GitHub release
-and the Linux archives as `ghcr.io/rikarin/sable:<version>` and `:latest`.
+and the Linux archives as `ghcr.io/rikarin/sable:<version>`,
+and as `:latest` where no higher version is released.
 The tag must match the version, or nothing is published. Dispatched on a
 branch (`gh workflow run release.yml --ref <branch>`), it does everything but
 publish.

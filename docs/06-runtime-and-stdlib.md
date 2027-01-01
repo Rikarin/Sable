@@ -7738,9 +7738,12 @@ table is indexed by a secret anywhere.
 - **Key formats.** `PublicKey` and `PrivateKey` are keys of any algorithm, and
   `AsymmetricPublicKey`'s and `AsymmetricPrivateKey`'s conformers those of
   one. DER is read by its own rules alone. Encrypted PKCS #8 is PBES2's
-  (PBKDF2 and AES) when written, and when read PBES2 with Triple DES and
-  PKCS #12's own schemes too, deciphered by `LegacyCiphers`, with a limit
-  on the iterations a file may ask for. Curves by their parameters are not
+  (PBKDF2, or scrypt by `PasswordEncryption(scrypt:)`, and AES) when written,
+  and when read PBES2 with Triple DES and PKCS #12's own schemes too,
+  deciphered by `LegacyCiphers`, with a limit on the iterations a file may
+  ask for, which bounds scrypt's work and memory too. PBKDF2 of HMAC-SHA-224
+  or HMAC-SHA-512/256, which OpenSSL writes only when told to, is not read,
+  as the library has neither hash. Curves by their parameters are not
   read, nor RSA keys without their primes, with ones that are none (Miller and
   Rabin's test of sixteen bases as a key is read, a few milliseconds of 2048
   bits), or with a private exponent not under the modulus. An RSA key of three to five primes

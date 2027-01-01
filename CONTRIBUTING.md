@@ -276,6 +276,9 @@ and with `agree: interpret` in the interpreter too. What keeps it quicker:
   which `--weigh` writes again from the times the shards upload), and the
   library's tests the same way (`tools/library-tests.py --shard`,
   [tools/ci/library-test-weights.txt](tools/ci/library-test-weights.txt)).
+  What has no weight counts as the median; a shard says how many that is,
+  and CI shows a warning where it is more than a tenth, or a line is of
+  what is gone.
 
 New diagnostics get a code in `compiler/src/Syntax/ErrorCodes.txt` and a page
 under `docs/diagnostics/`.

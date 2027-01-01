@@ -162,7 +162,7 @@ def run_unit(arguments, env, limit):
 def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sable = compiler_tests.default_sable()
-    shard, record, listing, planning, timeout = None, None, False, False, 120
+    shard, record, listing, planning, timeout = None, None, False, None, 120
     modes, names = list(MODES), []
     i = 0
     try:
@@ -187,6 +187,8 @@ def main(argv):
                 listing = True
             elif a == "--plan":
                 planning, i = int(argv[i + 1]), i + 1
+                if planning < 1:
+                    raise ValueError
             elif a == "--weigh":
                 return compiler_tests.weigh(argv[i + 1:], WEIGHTS, WEIGHTS_HEADER)
             elif a in ("-h", "--help"):
@@ -208,7 +210,7 @@ def main(argv):
         return 2
     units = [f"{m}:{mode}" for m in (names or known) for mode in modes]
 
-    if planning:
+    if planning is not None:
         plan, totals = compiler_tests.shard_plan(units, planning, WEIGHTS)
         for s in range(planning):
             print(f"shard {s + 1}: {totals[s]:.0f}s")
@@ -217,6 +219,9 @@ def main(argv):
                     print(f"    {unit}")
         return 0
     if shard is not None:
+        if not listing:
+            every = [f"{m}:{mode}" for m in known for mode in MODES]
+            compiler_tests.say_weights(units, every, WEIGHTS, "tools/library-tests.py --weigh", shard[0])
         plan, _ = compiler_tests.shard_plan(units, shard[1], WEIGHTS)
         units = [u for u in units if plan[u] == shard[0]]
     if listing:

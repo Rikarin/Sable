@@ -2728,6 +2728,33 @@ def shard_plan(tests, count, weights=WEIGHTS):
     return plan, totals
 
 
+# How much of what is split may weigh the median before CI warns of it.
+UNWEIGHED = 0.1
+
+
+def weights_told(names, every, weights, renew, warning):
+    """What is out of date in the weights, a line for each: how many of the
+    names split have none, and which lines are of none there is. GitHub shows
+    a line as a warning where it is asked to, and more than a tenth has no
+    weight or a line is of nothing."""
+    listed = read_weights([weights])
+    unweighed = [name for name in names if name not in listed]
+    gone = sorted(set(listed) - set(every))
+    told = []
+    if unweighed:
+        text = f"{len(unweighed)} of {len(names)} have no weight in {relative_to_root(weights)} and count as the median: {', '.join(unweighed[:5])}"
+        told.append((text + (", ..." if len(unweighed) > 5 else ""), len(unweighed) > UNWEIGHED * len(names)))
+    if gone:
+        told.append((f"{len(gone)} lines of {relative_to_root(weights)} are of nothing there is: {', '.join(gone[:5])}" + (", ..." if len(gone) > 5 else ""), True))
+    return [f"::warning::{text}; {renew} renews it" if late and warning else f"{text}; {renew} renews it" for text, late in told]
+
+
+def say_weights(names, every, weights, renew, shard):
+    # Each shard has the same to say: the first one's line is the warning.
+    for line in weights_told(names, every, weights, renew, shard == 1 and os.environ.get("GITHUB_ACTIONS") == "true"):
+        print(line, flush=True)
+
+
 WEIGHTS_HEADER = (
     "# Seconds each test file's cases took in CI (their runs added up), the\n"
     "# most of any OS, by which tools/compiler-tests.py --shard balances the\n"
@@ -2841,6 +2868,10 @@ def main(argv):
     try:
         tests = test_files(paths or DEFAULT_PATHS)
         if shard is not None:
+            if not listing:
+                # A file from outside the repository is none that is weighed.
+                every = test_files(DEFAULT_PATHS)
+                say_weights([test for test in tests if test in every], every, WEIGHTS, "tools/compiler-tests.py --weigh", shard[0])
             plan, _ = shard_plan(tests, shard[1])
             tests = [test for test in tests if plan[test] == shard[0]]
     except BadTest as e:

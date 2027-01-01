@@ -737,6 +737,30 @@ class TheShardsWeights(unittest.TestCase):
             with open(out, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "2 tests/compiler/a.sb\n")
 
+    def test_what_they_do_not_weigh_is_told(self):
+        """#6014: a file with none weighed the median, and nothing said so."""
+        with tempfile.TemporaryDirectory() as directory:
+            weights = os.path.join(directory, "weights.txt")
+            with open(weights, "w", encoding="utf-8") as f:
+                f.writelines(f"{n} {n}.sb\n" for n in range(1, 11))
+            there = [f"{n}.sb" for n in range(1, 11)]
+            told = lambda names, every, warning=True: compiler_tests.weights_told(names, every, weights, "--weigh", warning)
+            self.assertEqual(told(there, there), [])
+            # One in eleven is no warning, two in twelve are.
+            line, = told([*there, "new.sb"], [*there, "new.sb"])
+            self.assertRegex(line, r"^1 of 11 have no weight in .*weights.txt and count as the median: new.sb; --weigh renews it$")
+            line, = told([*there, "a.sb", "b.sb"], [*there, "a.sb", "b.sb"])
+            self.assertRegex(line, "^::warning::2 of 12 ")
+            self.assertRegex(told([*there, "a.sb", "b.sb"], [*there, "a.sb", "b.sb"], False)[0], "^2 of 12 ")
+            line, = told(there[:3], there[:-1])
+            self.assertRegex(line, "^::warning::1 lines of .*weights.txt are of nothing there is: 10.sb;")
+
+    def test_none_is_of_what_is_gone(self):
+        tests = set(compiler_tests.test_files(compiler_tests.DEFAULT_PATHS))
+        self.assertLessEqual(set(compiler_tests.read_weights([compiler_tests.WEIGHTS])), tests)
+        units = {f"{module}:{mode}" for module in library_tests.modules() for mode in library_tests.MODES}
+        self.assertLessEqual(set(compiler_tests.read_weights([library_tests.WEIGHTS])), units)
+
 
 class AProgramAndWhatItStarted(unittest.TestCase):
     """#6007: tools/process_tree.py, which runs the cases' programs."""

@@ -126,3 +126,53 @@ fn aLatchCountsUpAndIsReset() {
     latch.wait()
     expect(latch.isSet)
 }
+
+// The closure run after a phase reads the barrier, and adds and takes away its
+// threads, for the phase after (#4731).
+@test(timeout: .seconds(60))
+fn theClosureAfterAPhaseUsesTheBarrier() {
+    let held = Mutex<Barrier?>(none)
+    let seen = Mutex<String[]>([])
+    let barrier = Barrier(count: 2, afterPhase: { n in
+        let it = held.withLock { $0 }!
+        seen.withLock { $0.append("\(n): \(it.phase) of \(it.participantCount), \(it.participantsRemaining) left") }
+        if n == 0 {
+            seen.withLock { $0.append("joins \(it.addParticipants(2))") }
+        } else if n == 1 {
+            it.removeParticipants(3)
+        }
+    })
+
+    held.withLock { $0 = barrier }
+    let other = Thread.spawn {
+        _ = barrier.wait()
+        _ = barrier.wait()
+    }
+
+    _ = barrier.wait()
+    let more = Thread.spawn { barrier.wait() }
+    let most = Thread.spawn { barrier.wait() }
+    _ = barrier.wait()
+    other.join()
+    more.join()
+    most.join()
+    // One is left, which waits for no other.
+    expect(barrier.wait())
+    assertEqual(barrier.participantCount, 1)
+    assertEqual(barrier.phase, 3)
+    assertEqual(seen.withLock { $0 }, ["0: 0 of 2, 0 left", "joins 1", "1: 1 of 4, 0 left", "2: 2 of 1, 0 left"])
+    held.withLock { $0 = none }
+}
+
+@test
+fn aBarrierWaitedAtByItsOwnClosureTraps() {
+    expectPanic("waited at by the closure it runs") {
+        let held = Mutex<Barrier?>(none)
+        let barrier = Barrier(count: 1, afterPhase: { _ in
+            _ = held.withLock { $0 }!.wait()
+        })
+
+        held.withLock { $0 = barrier }
+        _ = barrier.wait()
+    }
+}

@@ -6,6 +6,12 @@ module Sable.Concurrency
 /// given may run between phases, on the thread that arrived last, before
 /// the others go on; threads may join and leave between and during phases.
 ///
+/// The closure may use the barrier: what it reads is the phase that ends, in
+/// which every thread has arrived, and the threads it adds or takes away are
+/// the next one's. So are those another thread adds or takes away while it
+/// runs, and a thread that comes to wait then arrives in the next phase, once
+/// the closure is done. Waiting at the barrier in the closure itself traps.
+///
 /// ```sable
 /// let one = Barrier(count: 1)
 /// assert(one.wait())
@@ -18,6 +24,10 @@ public final class Barrier {
     let participants: Atomic<Int>
     let arrived: Atomic<Int>
     let round: Atomic<Int>
+
+    // The index of the thread that runs the closure now, and one; 0 for none.
+    // The lock is not held meanwhile, so that the closure may use the barrier.
+    let ending: Atomic<Int>
     let afterPhase: @Sendable (Int) -> Void
 
     /// A barrier for so many threads.
@@ -27,7 +37,8 @@ public final class Barrier {
 
     /// A barrier for so many threads, that runs the closure each time they
     /// have all arrived, given the number of the phase that ends, before
-    /// any of them goes on: .NET's post-phase action.
+    /// any of them goes on: .NET's post-phase action. It may take away the
+    /// threads that are done, as .NET's may not.
     ///
     /// ```sable
     /// let ended = Atomic(-1)
@@ -36,6 +47,8 @@ public final class Barrier {
     /// _ = barrier.wait()
     /// assert(ended.load() == 1)
     /// ```
+    ///
+    /// It waits at the barrier itself never: that traps.
     public init(count: Int, afterPhase: @escaping @Sendable (Int) -> Void) {
         precondition(count > 0, "a barrier for \(count) threads")
         lock = Runtime.lockNew()
@@ -43,6 +56,7 @@ public final class Barrier {
         participants = Atomic(count)
         arrived = Atomic(0)
         round = Atomic(0)
+        ending = Atomic(0)
         self.afterPhase = afterPhase
     }
 
@@ -57,7 +71,8 @@ public final class Barrier {
     public var participantsRemaining: Int {
         get {
             Runtime.lockAcquire(lock)
-            let remaining = participants.load(ordering: .Relaxed) - arrived.load(ordering: .Relaxed)
+            let isEnding = ending.load(ordering: .Relaxed) != 0
+            let remaining = isEnding ? 0 : participants.load(ordering: .Relaxed) - arrived.load(ordering: .Relaxed)
             Runtime.lockRelease(lock)
             return remaining
         }
@@ -67,9 +82,19 @@ public final class Barrier {
     public var phase: Int => round.load()
 
     /// Waits for the rest to arrive: true for the one that arrived last,
-    /// which lets the others go — Rust's 'is_leader'.
+    /// which lets the others go — Rust's 'is_leader'. Traps in the closure
+    /// run between phases, which would wait for itself.
     public fn wait() -> Bool {
         Runtime.lockAcquire(lock)
+        while ending.load(ordering: .Relaxed) != 0 {
+            if ending.load(ordering: .Relaxed) == Runtime.threadIndex() + 1 {
+                Runtime.lockRelease(lock)
+                fatalError("a barrier is waited at by the closure it runs after a phase")
+            }
+
+            Runtime.conditionWait(passed.handle, lock, until: -1)
+        }
+
         let mine = round.load(ordering: .Relaxed)
         if arrived.add(1, ordering: .Relaxed) + 1 == participants.load(ordering: .Relaxed) {
             finishPhase()
@@ -85,8 +110,9 @@ public final class Barrier {
         return false
     }
 
-    /// Makes the barrier wait for so many more threads, from this phase on:
-    /// the number of the phase they join.
+    /// Makes the barrier wait for so many more threads, from this phase on,
+    /// or from the next where this one is ending: the number of the phase they
+    /// join.
     ///
     /// ```sable
     /// let barrier = Barrier(count: 1)
@@ -98,14 +124,15 @@ public final class Barrier {
         precondition(count > 0, "cannot add \(count) participants")
         Runtime.lockAcquire(lock)
         participants.add(count, ordering: .Relaxed)
-        let joined = round.load(ordering: .Relaxed)
+        let joined = round.load(ordering: .Relaxed) + (ending.load(ordering: .Relaxed) == 0 ? 0 : 1)
         Runtime.lockRelease(lock)
         return joined
     }
 
-    /// Makes the barrier wait for so many fewer threads, from this phase
-    /// on. If every thread left has arrived already, the phase ends now.
-    /// Traps if fewer would be left than have arrived, or none at all.
+    /// Makes the barrier wait for so many fewer threads, from this phase on,
+    /// or from the next where this one is ending. If every thread left has
+    /// arrived already, the phase ends now. Traps if fewer would be left than
+    /// have arrived, or none at all.
     ///
     /// ```sable
     /// let barrier = Barrier(count: 3)
@@ -116,7 +143,8 @@ public final class Barrier {
         precondition(count > 0, "cannot remove \(count) participants")
         Runtime.lockAcquire(lock)
         let left = participants.load(ordering: .Relaxed) - count
-        let came = arrived.load(ordering: .Relaxed)
+        // Those of a phase that is ending go on from it, whoever leaves.
+        let came = ending.load(ordering: .Relaxed) == 0 ? arrived.load(ordering: .Relaxed) : 0
         if left < 1 || left < came {
             Runtime.lockRelease(lock)
             preconditionFailure("a barrier with \(came) threads arrived cannot be left with \(left)")
@@ -130,10 +158,16 @@ public final class Barrier {
         Runtime.lockRelease(lock)
     }
 
-    // The phase ended, the lock held: the closure run, and the threads
-    // waiting let go.
+    // The phase ended: the lock, which the caller holds, let go of while the
+    // closure runs, and then the threads waiting. None passes or arrives
+    // meanwhile.
     fn finishPhase() {
-        afterPhase(round.load(ordering: .Relaxed))
+        let phase = round.load(ordering: .Relaxed)
+        ending.store(Runtime.threadIndex() + 1, ordering: .Relaxed)
+        Runtime.lockRelease(lock)
+        afterPhase(phase)
+        Runtime.lockAcquire(lock)
+        ending.store(0, ordering: .Relaxed)
         arrived.store(0, ordering: .Relaxed)
         round.add(1, ordering: .Relaxed)
         passed.notifyAll()

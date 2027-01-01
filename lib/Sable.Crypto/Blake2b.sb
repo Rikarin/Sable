@@ -14,8 +14,7 @@ public struct Blake2b: HashFunction {
     // The state's 64 bytes, then a block's room.
     var box: SecretBox
     let size: Int
-    var buffered: Int
-    var compressed: U64
+    var part: Blake2bPart
 
     // The memory as it began, when there is a key in it, to begin again from.
     let keyed: SecretMemory?
@@ -53,22 +52,26 @@ public struct Blake2b: HashFunction {
         assert(key.count <= 64)
         let memory = SecretMemory(count: 192)
         size = digestByteCount
-        compressed = 0
-        buffered = !key.isEmpty ? 128 : 0
+        part = Blake2bPart(buffered: !key.isEmpty ? 128 : 0)
         box = SecretBox(memory: memory)
         keyed = !key.isEmpty ? memory : none
         unsafe {
-            var i = 0
-            while i < 8 {
-                store64(load64(blake2bConstants &+ 8 &* i), memory.address &+ 8 &* i)
-                i += 1
-            }
-
-            let parameters = 0x0101_0000 | key.count << 8 | digestByteCount
-            store64(load64(memory.address) ^ (parameters unchecked as U64), memory.address)
-            // A key is a block of its own, before the message.
-            store(key, at: memory.address + 64)
+            Blake2b.begin(memory.address, digestByteCount: digestByteCount, key: key)
         }
+    }
+
+    /// The state at an address, zeros before, as it begins.
+    unsafe static fn begin(_ state: Int, digestByteCount: Int, key: U8[:]) {
+        var i = 0
+        while i < 8 {
+            store64(load64(blake2bConstants &+ 8 &* i), state &+ 8 &* i)
+            i += 1
+        }
+
+        let parameters = 0x0101_0000 | key.count << 8 | digestByteCount
+        store64(load64(state) ^ (parameters unchecked as U64), state)
+        // A key is a block of its own, before the message.
+        store(key, at: state + 64)
     }
 
     /// The code of the bytes under a key of up to 64, of so many bytes, at
@@ -126,58 +129,136 @@ public struct Blake2b: HashFunction {
     public static var blockByteCount: Int => 128
 
     public mutating fn update(_ bytes: U8[:]) {
-        if bytes.isEmpty {
-            return
+        if !bytes.isEmpty {
+            unsafe {
+                part.update(box.mutableAddress(), bytes)
+            }
+        }
+    }
+
+    /// The digest of the bytes, at once, with no state of its own.
+    ///
+    /// ```sable
+    /// var hash = Blake2b()
+    /// hash.update([1, 2, 3])
+    /// assert(Blake2b.hash([1, 2, 3]) == hash.finalize())
+    /// ```
+    public static fn hash(_ bytes: U8[:]) -> Digest {
+        var digest = U8[](repeating: 0, count: 64)
+        Blake2b.hash(bytes, [], into: &digest)
+        return Digest(taking: digest)
+    }
+
+    /// The 64 bytes of one run of bytes and then another, written into all of
+    /// 'digest': the state in the thread's work memory, zeroed after, and
+    /// nothing allocated.
+    static fn hash(_ first: U8[:], _ second: U8[:], into digest: inout U8[:]) {
+        let work = WorkMemory(count: 192)
+        defer {
+            work.done()
         }
 
+        var part = Blake2bPart()
+        unsafe {
+            Blake2b.begin(work.address, digestByteCount: 64, key: [])
+            part.update(work.address, first)
+            part.update(work.address, second)
+            part.end(work.address)
+            NativeMemory.copy(from: RawPtr(address: work.address), to: &digest, at: 0, byteCount: digest.count)
+        }
+    }
+
+    public static fn hmac(keyBlock: inout U8[:], _ message: U8[:], into code: inout U8[:]) {
+        var inner: U8[..64] = []
+        inner.append(repeating: 0, count: 64)
+        xorAll(&keyBlock, 0x36)
+        Blake2b.hash(keyBlock, message, into: &inner)
+        xorAll(&keyBlock, 0x36 ^ 0x5C)
+        Blake2b.hash(keyBlock, inner, into: &code[0..<64])
+        inner.zeroSecurely()
+    }
+
+    public fn finalize() -> Digest {
+        var digest = U8[](repeating: 0, count: size)
+        let work = WorkMemory(count: 192)
+        defer {
+            work.done()
+        }
+
+        unsafe {
+            NativeMemory.copy(from: RawPtr<U8>(address: box.memory.address), to: RawPtr<U8>(address: work.address), byteCount: 192)
+            part.end(work.address)
+            NativeMemory.copy(from: RawPtr(address: work.address), to: &digest, at: 0, byteCount: size)
+        }
+
+        return Digest(taking: digest)
+    }
+
+    /// The digest of every byte given so far, after which nothing has been:
+    /// what is hashed next has the same length of digest, and the same key.
+    public mutating fn finalizeAndReset() -> Digest {
+        var digest = U8[](repeating: 0, count: size)
+        self.endAndRestart(into: &digest)
+        return Digest(taking: digest)
+    }
+
+    /// As `finalizeAndReset()`, the digest written into the first bytes of
+    /// 'digest', as many as it has (64, or what the function was made for).
+    public mutating fn finalizeAndReset(into digest: inout U8[:]) {
+        self.endAndRestart(into: &digest[0..<size])
+    }
+
+    mutating fn endAndRestart(into digest: inout U8[:]) {
         let state = box.mutableAddress()
+        unsafe {
+            part.end(state)
+            NativeMemory.copy(from: RawPtr(address: state), to: &digest, at: 0, byteCount: size)
+            if let start = keyed {
+                NativeMemory.copy(from: RawPtr<U8>(address: start.address), to: RawPtr<U8>(address: state), byteCount: 192)
+                part = Blake2bPart(buffered: 128)
+            } else {
+                Native.zero(state, 192)
+                Blake2b.begin(state, digestByteCount: size, key: [])
+                part = Blake2bPart()
+            }
+        }
+    }
+}
+
+/// How far a BLAKE2b is through its message, its state being in memory of
+/// whoever has this: 64 bytes, then a block's room.
+struct Blake2bPart: Sendable {
+    var buffered: Int
+    var compressed: U64
+
+    init(buffered: Int = 0) {
+        self.buffered = buffered
+        compressed = 0
+    }
+
+    unsafe mutating fn update(_ state: Int, _ bytes: U8[:]) {
         var at = 0
         // A full block waits until there are more bytes: the last is
         // compressed otherwise.
         while at < bytes.count {
             if buffered == 128 {
                 compressed = compressed &+ 128
-                unsafe {
-                    compressBlake2b(state, state + 64, compressed, last: false)
-                }
-
+                compressBlake2b(state, state + 64, compressed, last: false)
                 buffered = 0
             }
 
             let wanted = bytes.count - at
             let taken = 128 - buffered < wanted ? 128 - buffered : wanted
-            unsafe {
-                store(bytes[at..<at + taken], at: state + 64 + buffered)
-            }
-
+            store(bytes[at..<at + taken], at: state + 64 + buffered)
             buffered += taken
             at += taken
         }
     }
 
-    public fn finalize() -> Digest {
-        let end = box.memory.copy()
-        unsafe {
-            Native.zero(end.address + 64 + buffered, 128 - buffered)
-            compressBlake2b(end.address, end.address + 64, compressed &+ (buffered unchecked as U64), last: true)
-        }
-
-        return Digest(taking: end.bytes(from: 0, count: size))
-    }
-
-    /// The digest of every byte given so far, after which nothing has been:
-    /// what is hashed next has the same length of digest, and the same key.
-    public mutating fn finalizeAndReset() -> Digest {
-        let digest = self.finalize()
-        if let start = keyed {
-            box = SecretBox(memory: start)
-            buffered = 128
-            compressed = 0
-        } else {
-            self = Blake2b(digestByteCount: size)
-        }
-
-        return digest
+    /// The last block compressed: the digest is the first of the state.
+    unsafe fn end(_ state: Int) {
+        Native.zero(state + 64 + buffered, 128 - buffered)
+        compressBlake2b(state, state + 64, compressed &+ (buffered unchecked as U64), last: true)
     }
 }
 

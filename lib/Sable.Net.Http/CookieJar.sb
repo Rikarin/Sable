@@ -194,29 +194,62 @@ public final class CookieJar {
         kept.withLock { $0 = KeptCookies() }
     }
 
-    /// The cookie kept, in the place of one of its name, domain and path;
-    /// not one of more bytes than the jar takes.
-    public fn add(_ cookie: Cookie) {
-        put(cookie, overCleartext: false)
+    /// The cookie kept, in the place of one of its name, domain and path:
+    /// whether it was. Its domain is taken in any case, with or without a dot
+    /// before it, as `store` takes one.
+    ///
+    /// One that no request could carry, or not as it is, is not kept: of an
+    /// empty name, or one with a '=', of a ';' or a control character but a
+    /// tab in its name or value, of no domain, or of a path that does not
+    /// begin with '/'. Nor is one of more bytes than the jar takes, nor one
+    /// that has expired, which removes the one it names.
+    ///
+    /// ```sable
+    /// let jar = CookieJar()
+    /// assert(jar.add(Cookie(name: "a", value: "1", domain: ".Example.com", hostOnly: false)))
+    /// assert(!jar.add(Cookie(name: "b", value: "1; c=2", domain: "example.com")))
+    /// assert(jar.header(for: try! Url.parse("https://www.example.com/")) == "a=1")
+    /// ```
+    @discardable
+    public fn add(_ cookie: Cookie) -> Bool {
+        var made = cookie
+        made.domain = CookieJar.domain(cookie.domain)
+        if made.name.trimmed().isEmpty || made.name.contains("=") || made.name.contains(";") || made.value.contains(";") {
+            return false
+        }
+
+        if !HttpHeaders.isFieldValue(made.name) || !HttpHeaders.isFieldValue(made.value) || made.domain.isEmpty || !made.path.hasPrefix("/") {
+            return false
+        }
+
+        return put(made, overCleartext: false)
+    }
+
+    /// A domain as cookies and hosts are compared by it: in lower case, and
+    /// without a dot before it (RFC 6265 §5.2.3).
+    static fn domain(_ text: String) -> String {
+        let lowered = text.asciiLowercased()
+        return lowered.hasPrefix(".") ? lowered.dropFirst(1).toString() : lowered
     }
 
     /// The cookie in the place of one of its name, domain and path, which it
     /// removes alone where it has expired. One that came over cleartext is
-    /// let be where it would hide a Secure one.
-    fn put(_ cookie: Cookie, overCleartext: Bool) {
+    /// let be where it would hide a Secure one. Whether it was kept.
+    @discardable
+    fn put(_ cookie: Cookie, overCleartext: Bool) -> Bool {
         if cookie.name.utf8Count + cookie.value.utf8Count > maxCookieBytes {
-            return
+            return false
         }
 
         let now = time()
-        kept.withLock { held in
+        return kept.withLock { held in
             held.dropExpired(now)
             var same: Int? = none
             var ofDomain = 0
             for i in 0..<held.all.count {
                 let other = held.all[i].cookie
                 if overCleartext && CookieJar.hides(cookie, other) {
-                    return
+                    return false
                 }
 
                 if other.domain == cookie.domain {
@@ -232,14 +265,14 @@ public final class CookieJar {
                     held.all.remove(at: at)
                 }
 
-                return
+                return false
             }
 
             held.uses += 1
             let made = KeptCookie(cookie: cookie, used: held.uses)
             if let at = same {
                 held.all[at] = made
-                return
+                return true
             }
 
             held.all.append(made)
@@ -250,6 +283,8 @@ public final class CookieJar {
             if held.all.count > maxCookies {
                 held.evict(ofDomain: none)
             }
+
+            return true
         }
     }
 
@@ -334,11 +369,7 @@ public final class CookieJar {
 
             match key.asciiLowercased() {
                 case "domain" => {
-                    var domain = argument.asciiLowercased()
-                    if domain.hasPrefix(".") {
-                        domain = domain[domain.index(after: domain.startIndex)...].toString()
-                    }
-
+                    let domain = CookieJar.domain(argument)
                     if !domain.isEmpty {
                         givenDomain = domain
                     }

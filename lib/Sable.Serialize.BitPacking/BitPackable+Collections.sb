@@ -2,7 +2,8 @@ module Sable.Serialize.BitPacking
 
 // Optional and the growable array: an optional as a bit for whether it
 // holds a value, and then the value; an array as its count, a
-// variable-length integer, and then its elements.
+// variable-length integer, and then its elements, or what of them is not the
+// baseline's.
 
 extension Optional: BitPackable where Wrapped: BitPackable {
     public fn pack(into writer: inout BitWriter) {
@@ -89,32 +90,91 @@ extension<Element: BitPackable> Element[]: BitPackable {
         return all
     }
 
-    /// A bit for whether it has as many elements as the baseline: if it
-    /// has, each element against the baseline's; if not, the whole array.
+    /// A bit for whether it has as many elements as the baseline, and its count
+    /// if it has not; then the elements both have, sixteen at a time: a bit for
+    /// whether they pack as the baseline's do, and if they do not each
+    /// against the baseline's; then those the baseline has not, in full. So a
+    /// thousand elements that did not change are 64 bits, and one that is
+    /// added takes its own and the count's.
+    ///
+    /// An element is compared with the one in its place: removing the first
+    /// of a list changes all of them. Things that come and go are better kept
+    /// by slot, as an array of optionals in which each keeps its place.
+    ///
+    /// ```sable
+    /// let units: I32[] = (0..<1000).map { I32($0) }
+    /// var more = units
+    /// more.append(7)
+    /// var writer = BitWriter()
+    /// more.pack(into: &writer, against: units)
+    /// assert(writer.bitCount == 1 + 16 + 63 + 32)
+    /// var reader = BitReader(writer.takeBytes())
+    /// assert(try! I32[].unpack(from: &reader, against: units) == more)
+    /// ```
     public fn pack(into writer: inout BitWriter, against baseline: Element[]) {
         writer.write(self.count == baseline.count)
         if self.count != baseline.count {
-            self.pack(into: &writer)
-            return
+            writer.writeVarUInt(U64(self.count))
         }
 
-        for i in 0..<self.count {
-            self[i].pack(into: &writer, against: baseline[i])
+        let both = self.count.min(other: baseline.count)
+        var ours = BitWriter()
+        var theirs = BitWriter()
+        var start = 0
+        while start < both {
+            let end = (start + bitPackingBlock).min(other: both)
+            var isSame = true
+            var i = start
+            while isSame && i < end {
+                // In full, which says it once whatever an element holds:
+                // against itself, an array in an array would be packed
+                // twice as often at each level.
+                ours.reset()
+                theirs.reset()
+                self[i].pack(into: &ours)
+                baseline[i].pack(into: &theirs)
+                isSame = ours.holdsSameBits(as: theirs)
+                i += 1
+            }
+
+            writer.write(isSame)
+            if !isSame {
+                for i in start..<end {
+                    self[i].pack(into: &writer, against: baseline[i])
+                }
+            }
+
+            start = end
+        }
+
+        for i in both..<self.count {
+            self[i].pack(into: &writer)
         }
     }
 
     public static fn unpack(from reader: inout BitReader, against baseline: Element[]) throws(BitReadError) -> Element[] {
         let start = reader.position
-        let isAsLong = try reader.readBool()
         do {
-            if !isAsLong {
-                return try Self.unpack(from: &reader)
+            let count = try reader.readBool() ? baseline.count : try reader.readCount()
+            let both = count.min(other: baseline.count)
+            var all: Element[] = []
+            all.reserveCapacity(both + (count - both).min(other: reader.remaining))
+            while all.count < both {
+                let end = (all.count + bitPackingBlock).min(other: both)
+                if try reader.readBool() {
+                    all.append(contentsOf: baseline[all.count..<end])
+                    continue
+                }
+
+                for i in all.count..<end {
+                    all.append(try Element.unpack(from: &reader, against: baseline[i]))
+                }
             }
 
-            var all: Element[] = []
-            all.reserveCapacity(baseline.count)
-            for before in baseline {
-                all.append(try Element.unpack(from: &reader, against: before))
+            for _ in both..<count {
+                let before = reader.position
+                all.append(try Element.unpack(from: &reader))
+                try reader.countElement(from: before, ofArrayAt: start)
             }
 
             return all
@@ -123,3 +183,6 @@ extension<Element: BitPackable> Element[]: BitPackable {
         }
     }
 }
+
+// How many elements of an array a bit says are the baseline's.
+let bitPackingBlock = 16

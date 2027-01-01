@@ -8608,7 +8608,8 @@ struct Player {
 
 It makes `pack(into:)`, `static unpack(from:)`, and the two against a
 baseline, `pack(into:against:)` and `static unpack(from:against:)`, which
-send each field against the baseline's: a bit for one that packs alike.
+send each field against the baseline's: a bit for one that packs alike,
+and one for sixteen elements of an array that do.
 
 Conformances defined outside the standard library are written by source
 generators (docs/08). A package declares a `@generator("name")` function, and

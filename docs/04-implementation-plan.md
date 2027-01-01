@@ -3855,7 +3855,7 @@ in the program and write nothing to it (#1174, #1187):
   Sable's do: two types do not mix, and what would trap is an error. What
   would need the program's code (a call, a computed property, an `==` of its
   own), and what is not there to read (a local before its declaration, `none`
-  unwrapped, a key past a dictionary's first 4,096 entries), is
+  unwrapped), is
   `{"expression", "error"}`, which says why. On the line that declares a
   local, what a `for` or an `if let` declares is read in a call of its body, and
   what a statement does is not, until the line is done or the debug information

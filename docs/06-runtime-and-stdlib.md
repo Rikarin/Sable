@@ -5070,7 +5070,8 @@ parts; "No" is not done, and "—" does not apply.
   redacted as a `Logger` does it: erased, or by `LoggerConfiguration.redactor`.
 - **One of a name.** An event, as a record of `Sable.Diagnostics`' loggers,
   has each name once: the value given last, a call's over its scopes', the
-  inner one's over the outer one's, and those over the logger's.
+  inner one's over the outer one's, and those over the logger's. So has a
+  destructured structure, where a map flattened into it names a field of its.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
   context; `FilterExpression` is the part of Serilog.Expressions' language a

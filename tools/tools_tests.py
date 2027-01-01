@@ -14,6 +14,7 @@ tools/conformance/http/run.py makes of a report with nothing in it; which events
 tools/conformance/clef/run.py takes for its own; which generators
 tools/conformance/random/run.py passes;
 where tools/conformance/pkcs12/make.py runs OpenSSL;
+what tools/conformance/publickey/run.py says of a type of test it does not know;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
 of a file whose bytes no command says, and
 the conformance scripts of data that is not there;
@@ -1992,6 +1993,26 @@ class WhereOpenSslRuns(unittest.TestCase):
     def test_a_bare_name_is_left_to_the_path(self):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(self.runs("openssl", root)[0], "openssl")
+
+
+class AKindOfTestTheScriptDoesNotKnow(unittest.TestCase):
+    """#6168: conformance/publickey/run.py said nothing of a type it did not
+    know, as of the symmetric ones, which others have."""
+
+    def test_it_is_named(self):
+        script = pathlib.Path(HERE, "conformance", "publickey", "run.py")
+        with tempfile.TemporaryDirectory() as directory:
+            data = pathlib.Path(directory, "testvectors_v1")
+            data.mkdir()
+            groups = [{"type": kind, "tests": [{"tcId": 1}]} for kind in ("XdhCompNew", "HpkeTest", "AeadTest")]
+            (data / "x_test.json").write_text(json.dumps({"testGroups": groups}), encoding="utf-8")
+            said = io.StringIO()
+            with (mock.patch.object(common, "build", lambda program: program), mock.patch.object(common, "ask", lambda program, lines: []),
+                  mock.patch.object(sys, "argv", [str(script), directory]), contextlib.redirect_stdout(said), self.assertRaises(SystemExit)):
+                load("conformance/publickey/run.py")
+        self.assertRegex(said.getvalue(), r"XdhCompNew .* 1 skipped  \(1 not known to this script\)")
+        self.assertRegex(said.getvalue(), r"HpkeTest .* 1 skipped  \(1 HPKE\)")
+        self.assertNotIn("AeadTest", said.getvalue())
 
 
 if __name__ == "__main__":

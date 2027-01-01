@@ -7098,7 +7098,10 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   day, as soon as a gap that skipped it is over and the first time in a
   fold; any other follows the clock as it goes. It is computed from the
   zone's transitions, between which local time and elapsed time go together,
-  not by trying times. Missed times are not made up for. A clock set back
+  not by trying times. `CronExpression.previous(before:in:)` and
+  `matches(_:in:)` are answered from the same times, and two expressions are
+  equal, and hash the same, where they match the same. Missed times are not
+  made up for. A clock set back
   by up to an hour loses a job no run and gives it none twice: it waits for
   the same time again; one set back further starts it anew. A run that falls due during another is
   skipped, queued or run beside it (`OverlapPolicy`). A job's closure is given

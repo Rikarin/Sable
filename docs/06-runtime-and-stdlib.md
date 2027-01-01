@@ -4647,7 +4647,9 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   also counts as a change. `InMemoryFileSystem` watches its own changes,
   including writes to files loaded from embedded resources.
   `CompositeFileSystem` links the tokens from all its layers, so a match
-  in any layer cancels the token. Call `watch` again for the next change.
+  in any layer cancels the token; of a layer without the directory the
+  nearest above it is watched, for it to be made. Call `watch` again for the
+  next change.
   A cache entry can expire on that token (`CacheEntryOptions.expiresWhen`).
 
 ### Processes and signals

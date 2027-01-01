@@ -195,7 +195,12 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     /// A token canceled the first time something the filter matches
-    /// changes in any layer.
+    /// changes in any layer. Where a layer has not the directory the filter's
+    /// first parts name, which the disk must have to be watched, the nearest
+    /// above it is watched for the next one's being made: the token is then
+    /// canceled by that, which may be before anything the filter matches is
+    /// there. A layer that cannot be watched is passed over as long as another
+    /// can; where none can, the first's error is thrown.
     ///
     /// ```sable
     /// let site = InMemoryFileSystem(["www/index.html": "mine"])
@@ -205,12 +210,64 @@ public final class CompositeFileSystem: FileSystem {
     /// assert(changed.isCancellationRequested)
     /// ```
     public fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        // What is wrong with the filter is not a layer's error.
+        _ = try WatchFilter(filter)
         var tokens: CancellationToken[] = []
+        var failure: IoError? = none
         for layer in layers {
-            tokens.append(try layer.watch(filter))
+            do {
+                tokens.append(try CompositeFileSystem.watch(layer, filter))
+            } catch {
+                failure = failure ?? error
+            }
+        }
+
+        if let error = failure {
+            if tokens.isEmpty {
+                throw error
+            }
         }
 
         return CancellationTokenSource.linked(tokens).token
+    }
+
+    // The layer watched, or the nearest directory above the filter's that it
+    // has, for the one below to be made in it.
+    static fn watch(_ layer: any FileSystem, _ filter: String) throws(IoError) -> CancellationToken {
+        var asked = filter
+        var tries = 0
+        while true {
+            do {
+                let token = try layer.watch(asked)
+                if asked == filter || !layer.directoryExists(asked) {
+                    return token
+                }
+
+                // Made before it was watched for: from the start, unless it
+                // comes and goes.
+                tries += 1
+                if tries == 8 {
+                    return token
+                }
+
+                asked = filter
+            } catch .NotFound(let path) {
+                asked = try CompositeFileSystem.directory(of: asked, or: .NotFound(path: path))
+            } catch .NotADirectory(let path) {
+                asked = try CompositeFileSystem.directory(of: asked, or: .NotADirectory(path: path))
+            }
+        }
+    }
+
+    // The directory the filter is watched in, as a filter for itself, or the
+    // error where none is above it: '.', '/' and Windows' 'C:/'.
+    static fn directory(of filter: String, or error: IoError) throws(IoError) -> String {
+        let directory = (try WatchFilter(filter)).directory
+        if directory == "." || directory.hasSuffix("/") {
+            throw error
+        }
+
+        return directory
     }
 
     // The first layer that has something at the path.

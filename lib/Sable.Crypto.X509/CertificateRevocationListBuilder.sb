@@ -34,8 +34,12 @@ public struct CertificateRevocationListBuilder {
     /// after that.
     public var nextUpdate: UtcDateTime
 
-    /// The certificates.
-    public var revoked: RevokedCertificate[] = []
+    /// The certificates, each of them once, as `revoke` and `restore` have
+    /// them.
+    public private(set) var revoked: RevokedCertificate[] = []
+
+    // Where the entry of a serial number is.
+    var places: [U8[]: Int] = [:]
 
     /// Which certificates it is of, where it is not of all its issuer's.
     public var issuingDistributionPoint: IssuingDistributionPoint? = none
@@ -60,21 +64,46 @@ public struct CertificateRevocationListBuilder {
         }
 
         revoked = list.revoked
+        places = list.bySerial
         issuingDistributionPoint = list.issuingDistributionPoint
     }
 
     /// The certificate holds no longer, from the time on. One already in the
     /// list has its entry replaced.
     public mutating fn revoke(_ certificate: Certificate, reason: RevocationReason? = none, at time: UtcDateTime = UtcDateTime.now()) {
-        self.restore(certificate)
-        revoked.append(RevokedCertificate(serialNumber: certificate.serialNumber, date: .fromUnix(time.secondsSinceEpoch), reason: reason))
+        self.revoke(RevokedCertificate(serialNumber: certificate.serialNumber, date: .fromUnix(time.secondsSinceEpoch), reason: reason))
+    }
+
+    /// The same of an entry made by hand, of a certificate that is not there,
+    /// or that has an invalidity date.
+    ///
+    /// ```sable
+    /// var builder = CertificateRevocationListBuilder(number: 1)
+    /// builder.revoke(RevokedCertificate(serialNumber: [7], date: .fromUnix(1_800_000_000), reason: .KeyCompromise, invalidityDate: .fromUnix(1_700_000_000)))
+    /// assert(builder.revoked.count == 1)
+    /// ```
+    public mutating fn revoke(_ entry: RevokedCertificate) {
+        if let place = places[entry.serialNumber] {
+            revoked[place] = entry
+        } else {
+            places[entry.serialNumber] = revoked.count
+            revoked.append(entry)
+        }
     }
 
     /// The certificate is taken out of the list, if it is there: one that
-    /// was on hold, or that has expired.
+    /// was on hold, or that has expired. The list's last entry takes its
+    /// place.
     public mutating fn restore(_ certificate: Certificate) {
-        let serial = certificate.serialNumber.toArray()
-        revoked = revoked.filter { $0.serialNumber != serial }
+        guard let place = places.remove(certificate.serialNumber.toArray()) else {
+            return
+        }
+
+        let last = revoked.removeLast()
+        if place < revoked.count {
+            revoked[place] = last
+            places[last.serialNumber] = place
+        }
     }
 
     /// The list, issued by an authority, whose own key is the one to sign

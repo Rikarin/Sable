@@ -204,8 +204,9 @@ final class TestCookies: HttpHandler {
 /// An application made for a test as the program makes it, with what the
 /// test changes: services replaced, configuration added. ASP.NET Core's
 /// `WebApplicationFactory`. Its requests go through a `TestServer` in
-/// memory; `listen()` serves it on a port of loopback too, for a client of
-/// real sockets.
+/// memory: as soon as it is built, without its hosted services, or with them
+/// once `start()` returns. `listen()` serves it on a port of loopback too, for
+/// a client of real sockets. `stop()` waits until all of it has ended.
 ///
 /// ```sable
 /// fn configure(_ builder: WebApplicationBuilder) {
@@ -221,14 +222,28 @@ final class TestCookies: HttpHandler {
 ///     services.addSingleton(String.self, value: "the test's")
 /// }, routes: routes)
 /// assert(try! await test.client().getText("/") == "the test's")
+/// try! await test.stop()
 /// ```
 public final class TestApplication {
     public let app: WebApplication
     public let server: TestServer
 
+    /// Whether its host has the server listen.
+    let isServed: Atomic<Bool>?
+
+    /// Its host's run, once begun, and whether what went wrong in it has been
+    /// thrown.
+    let running: Mutex<Task<(any Error)?>?> = Mutex(none)
+    let isToldOf: Atomic<Bool> = Atomic(false)
+
     /// The application, its requests answered in memory.
-    public init(_ app: WebApplication) {
+    public convenience init(_ app: WebApplication) {
+        self.init(app, none)
+    }
+
+    init(_ app: WebApplication, _ isServed: Atomic<Bool>?) {
         self.app = app
+        self.isServed = isServed
         server = TestServer(app)
     }
 
@@ -252,7 +267,7 @@ public final class TestApplication {
         builder.services = services
         let app = try await builder.build()
         try routes(app)
-        return TestApplication(app)
+        return TestApplication(app, builder.isServed)
     }
 
     /// A client of the application in memory.
@@ -265,36 +280,91 @@ public final class TestApplication {
         return try await server.webSocket(path, options: options)
     }
 
+    /// The application's host run, its server not: its hosted services have
+    /// started once this returns, and its requests are answered in memory.
+    /// `WebApplicationError.NoHost` for an application of no host; throws why
+    /// the application did not start. A host is run once: `listen()` throws
+    /// after this.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    ///
+    /// let price = Mutex(0)
+    /// let test = try! await TestApplication.build({ builder in
+    ///     builder.host.services.addWorker("prices") { _, cancellation in
+    ///         price.withLock { $0 = 7 }
+    ///         _ = await cancellation.cancellationRequested()
+    ///     }
+    /// }, routes: { app in app.get("/up") { () in "up" } })
+    /// try! await test.start()
+    /// assert(try! await test.client().getText("/up") == "up")
+    /// try! await test.stop()
+    /// assert(price.withLock { $0 } == 7)
+    /// ```
+    public fn start() async throws {
+        isServed?.store(false)
+        try await run()
+    }
+
     /// The application's host run, and its server serving a port of
     /// loopback (an application built by `build`; nothing for one of no
     /// host): the base of its URLs, once it listens. Throws why the
     /// application did not start, two routes alike or a port in use.
     public fn listen() async throws -> String {
+        try await run()
+        return "http://127.0.0.1:\(app.ports[0])"
+    }
+
+    fn run() async throws {
         guard let host = app.host else {
             throw WebApplicationError.NoHost
+        }
+
+        if running.withLock({ $0 != none }) {
+            throw WebApplicationError.AlreadyRun
         }
 
         // Whichever comes first: that it has started, or its end.
         let started = Promise<Bool, any Error>()
         _ = host.lifetime.started.register { started.succeed(true) }
         let app = self.app
-        unsafe {
-            _ = Task.detached {
+        let task = unsafe {
+            Task.detached { () -> (any Error)? in
                 do {
                     try await app.run()
                     started.fail(HttpError.InvalidRequest("the application stopped before it had started"))
+                    return none
                 } catch {
                     started.fail(error)
+                    return error
                 }
             }
         }
 
-        _ = try await started.value()
-        return "http://127.0.0.1:\(app.ports[0])"
+        running.withLock { $0 = task }
+        do {
+            _ = try await started.value()
+        } catch {
+            // Said here: `stop` has nothing to add.
+            isToldOf.store(true)
+            throw error
+        }
     }
 
-    /// The host stopped, if it runs.
-    public fn stop() {
+    /// The host stopped, and waited for: once this returns its port can be
+    /// listened on again, its tasks have ended, and the singletons of its
+    /// services are disposed, as they are where it never ran. Throws what went
+    /// wrong as it ran, a hosted service's error or one that did not stop in
+    /// time. Stopping twice does nothing more.
+    public fn stop() async throws {
         app.stop()
+        guard let task = running.withLock({ $0 }) else {
+            await app.host?.disposeAsync()
+            return
+        }
+
+        if let error = await task.value, !isToldOf.exchange(true) {
+            throw error
+        }
     }
 }

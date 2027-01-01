@@ -7314,8 +7314,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   as the program's own `configure` and `routes` do, with the test's
   configuration over the program's and its changes to the services made
   last (ASP.NET Core's `WebApplicationFactory`); its client keeps cookies,
-  its WebSockets run over pipes, and `listen()` serves it on a port of
-  loopback too. A test's user is a `Principal` it makes
+  its WebSockets run over pipes. `start()` runs its hosted services without
+  its server, `listen()` runs both, on a port of loopback, and `stop()` waits
+  until all of it has ended and throws what went wrong. A test's user is a `Principal` it makes
   (`Principal.authenticated("ada", roles: ["admin"])`), given to requests by a
   middleware or a scheme of the test's.
 - **Controllers.** ASP.NET Core MVC's, found as the program is compiled

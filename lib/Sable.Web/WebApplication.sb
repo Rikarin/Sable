@@ -224,10 +224,14 @@ public enum WebApplicationError: Error {
     /// It was made by `WebApplication()`, with no host and no server.
     NoHost
 
+    /// It runs already, or has run: a host is run once.
+    AlreadyRun
+
     /// What went wrong.
     public fn description() -> String {
         return match self {
-            case .NoHost => "the application has no host to run it: make it by WebApplication.builder() and the builder's build()"
+            case .AlreadyRun => "the application runs already, or has run, and a host is run once: build another"
+            case .NoHost     => "the application has no host to run it: make it by WebApplication.builder() and the builder's build()"
         }
     }
 }
@@ -252,6 +256,10 @@ public final class WebApplicationBuilder {
     /// `https` one among them, are an error of `build`.
     public var server: HttpServerOptions = HttpServerOptions()
 
+    /// Whether its host has its server listen, once it runs: not where a test
+    /// starts it in memory (`TestApplication.start`).
+    let isServed: Atomic<Bool> = Atomic(true)
+
     public init(arguments: String[] = []) {
         host = ApplicationBuilder(arguments: arguments)
     }
@@ -271,6 +279,7 @@ public final class WebApplicationBuilder {
         let core = AppCore()
         let options = server
         let made = Mutex<HttpServer?>(none)
+        let isServed = self.isServed
         host.services.add("web", make: { context in
             core.give(context.container)
             var given = options
@@ -284,7 +293,7 @@ public final class WebApplicationBuilder {
 
             let server = HttpServer(options: given, app: core, clock: context.clock)
             made.withLock { $0 = server }
-            return ServerService(server, context.logging.factory)
+            return ServerService(server, context.logging.factory, isServed)
         })
 
         let built = try await host.build()
@@ -373,13 +382,19 @@ public final class WebApplicationBuilder {
 final class ServerService: HostedService {
     let server: HttpServer
     let log: LoggerFactory
+    let isServed: Atomic<Bool>
 
-    init(_ server: HttpServer, _ log: LoggerFactory) {
+    init(_ server: HttpServer, _ log: LoggerFactory, _ isServed: Atomic<Bool>) {
         self.server = server
         self.log = log
+        self.isServed = isServed
     }
 
     async fn start(cancellation: CancellationToken) throws {
+        if !isServed.load() {
+            return
+        }
+
         try await server.start(cancellation: cancellation)
         let logger = log.logger("Sable.Web")
         for address in server.addresses {
@@ -388,6 +403,11 @@ final class ServerService: HostedService {
     }
 
     async fn run(cancellation: CancellationToken) throws {
+        if !isServed.load() {
+            _ = await cancellation.cancellationRequested()
+            return
+        }
+
         try await server.run(cancellation: cancellation)
     }
 

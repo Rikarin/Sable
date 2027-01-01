@@ -809,13 +809,27 @@ static void process_wait(const PlatformProcess *process) {
 #if defined(__APPLE__)
     // macOS's waitid is not to be relied on to leave a child unreaped; its
     // kqueue says when one has ended, and that one already has (ESRCH).
-    int queue;
-    while ((queue = kqueue()) < 0) {
+    while (true) {
+        int queue = kqueue();
+        if (queue >= 0) {
+            fcntl(queue, F_SETFD, FD_CLOEXEC);
+            struct kevent ended, reported = { 0 };
+            EV_SET(&ended, (uintptr_t)process->id, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+            int told;
+            while ((told = kevent(queue, &ended, 1, &reported, 1, NULL)) < 0 && errno == EINTR) {
+            }
+
+            close(queue);
+            if (told > 0 && ((reported.flags & EV_ERROR) == 0 || reported.data == ESRCH)) {
+                return;
+            }
+        }
+
 #if !SABLE_IOS
-        // The program may open no more descriptors: asked now and then
-        // instead. To return would have the child reaped, under its lock,
-        // before it has ended, and no signal could end it (#3066). One that
-        // has ended is not found, or is a zombie.
+        // The program may open no more descriptors, or the system watch no
+        // more: asked now and then instead. To return would have the child
+        // reaped, under its lock, before it has ended, and no signal could
+        // end it (#3066). One that has ended is not found, or is a zombie.
         struct proc_bsdshortinfo info;
         if (proc_pidinfo((int)process->id, PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof info) != (int)sizeof info || info.pbsi_status == SZOMB) {
             return;
@@ -825,14 +839,6 @@ static void process_wait(const PlatformProcess *process) {
         struct timespec pause = { 0, 10 * 1000 * 1000 };
         nanosleep(&pause, NULL);
     }
-
-    fcntl(queue, F_SETFD, FD_CLOEXEC);
-    struct kevent ended, reported;
-    EV_SET(&ended, (uintptr_t)process->id, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-    while (kevent(queue, &ended, 1, &reported, 1, NULL) < 0 && errno == EINTR) {
-    }
-
-    close(queue);
 #else
     siginfo_t info;
     while (waitid(P_PID, (id_t)process->id, &info, WEXITED | WNOWAIT) < 0 && errno == EINTR) {

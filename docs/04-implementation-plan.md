@@ -4289,7 +4289,7 @@ from those before it. A type's conformances are every protocol it
 indexes into the spans the request kept, so `output.error(_, at:)` lands on a
 field, a case or a parameter. A package generator (`fn (_: Package, into:)`)
 gets one request with all its declarations and the manifest's
-`[generators] inputs`. With `always: true` it runs with none, and its files go
+`generatorInputs`. With `always: true` it runs with none, and its files go
 beside the package's first file with a module, or into `inModule:`.
 `sable test` runs `generators/tests/<case>/` first (`GeneratorSnapshots`): it
 generates, compiles the case with the output, and compares both with

@@ -312,7 +312,7 @@ pass (most corpus files have no entry point and give the C#'s error for
 it). Constants are computed by the ported SIL interpreter, and the
 library's source generators (`compiler/src/Driver`) run on it. A
 package's own generators (`generators/`, `Packages/PackageGenerators.sb`)
-and their inputs (`[generators] inputs`) run before its build, their output
+and their inputs (`generatorInputs`) run before its build, their output
 kept under `target/generated/` and their runs under the cache's
 `generated/` (`Generators/GeneratorRuns.sb`); the library's generator runs
 are kept there too. `sable test` runs a package's generator snapshot cases

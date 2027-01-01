@@ -3,11 +3,13 @@ module Sable.Core
 // Looking a String key up by a piece of a text: a Substring equals, and
 // hashes as, the String of its bytes, so the table is probed with the
 // piece's own hash and its entries' keys compared with its bytes where
-// they lie. A word cut from a line finds its count without being copied.
+// they lie. A word cut from a line finds its count without being copied, and
+// is made a String only where it is a new key.
 
 extension Dictionary where Key == String {
     /// The value of the key the piece spells, or none: found by the piece's
-    /// bytes, with no String made of them.
+    /// bytes, with no String made of them. Setting a value makes one where
+    /// the key is new; setting none removes it.
     ///
     /// ```sable
     /// let ports = ["http": 80, "https": 443]
@@ -24,11 +26,54 @@ extension Dictionary where Key == String {
 
             return entries[position(at)].value
         }
+        set {
+            guard let value = newValue else {
+                remove(key)
+                return
+            }
+
+            assignValue(value, piece: key)
+        }
     }
 
     /// The value of the key the piece spells, or the fallback when it has
+    /// none; setting it sets the key's value. Changing it in place probes
+    /// once, and makes a String of the piece only where the key is new.
+    ///
+    /// ```sable
+    /// var counts: [String: Int] = [:]
+    /// let line = "a b a"
+    /// for word in line[line.startIndex...].split(" ") {
+    ///     counts[word, default: 0] += 1
+    /// }
+    /// assert(counts == ["a": 2, "b": 1])
+    /// ```
+    public subscript(key: Substring, default fallback: Value) -> Value {
+        get => self[key] ?? fallback
+        set { assignValue(newValue, piece: key) }
+        modify {
+            let hash = Dictionary.hashOf(piece: key)
+            let found = place(piece: key, hash)
+            let index = found >= 0 ? found : add(-1 &- found, key.toString(), fallback, hash)
+
+            return &entries[index].value
+        }
+    }
+
+    /// The value of the key the piece spells, taken out: none when it had
     /// none.
-    public subscript(key: Substring, default fallback: Value) -> Value => self[key] ?? fallback
+    ///
+    /// ```sable
+    /// var ports = ["http": 80, "https": 443]
+    /// let text = "http, https"
+    /// assert(ports.remove(text[text.startIndex...].split(", ")[0]) == 80)
+    /// assert(ports.count == 1)
+    /// ```
+    @discardable
+    public mutating fn remove(_ key: Substring) -> Value? {
+        let at = find(piece: key)
+        return at < 0 ? none : removeEntry((position(at) << 32) | at).value
+    }
 
     /// Whether the key the piece spells has a value.
     public fn contains(_ key: Substring) -> Bool {
@@ -42,9 +87,7 @@ extension Dictionary where Key == String {
             return -1
         }
 
-        var hasher = Hasher()
-        piece.hash(into: &hasher)
-        let hash = Dictionary.narrow(hasher.finalize())
+        let hash = Dictionary.hashOf(piece: piece)
         let mask = slotCount &- 1
         let tagMask = -1 ^ indexMask
         let tag = Dictionary.tagOf(hash) & tagMask
@@ -58,6 +101,56 @@ extension Dictionary where Key == String {
 
             if (slot & tagMask) == tag && piece == entries[slot & indexMask].key {
                 return at
+            }
+
+            at = (at &+ 1) & mask
+        }
+    }
+
+    /// Sets the value of the key the piece spells.
+    mutating fn assignValue(_ value: Value, piece key: Substring) {
+        let hash = Dictionary.hashOf(piece: key)
+        let found = place(piece: key, hash)
+        if found >= 0 {
+            entries[found].value = value
+        } else {
+            _ = add(-1 &- found, key.toString(), value, hash)
+        }
+    }
+
+    /// The hash of the key the piece spells, as the table keeps it.
+    static fn hashOf(piece: Substring) -> Int {
+        var hasher = Hasher()
+        piece.hash(into: &hasher)
+        return Dictionary.narrow(hasher.finalize())
+    }
+
+    /// The position of the entry of the key the piece spells, or when it has
+    /// none the slot to add it in, as -1 less it: `place` with the piece's
+    /// hash and bytes.
+    mutating fn place(piece: Substring, _ hash: Int) -> Int {
+        let size = slotCount
+        if size == 0 {
+            return grow(placing: hash)
+        }
+
+        let mask = size &- 1
+        let indexMask = mask >> 1
+        let tagMask = -1 ^ indexMask
+        let tag = Dictionary.tagOf(hash) & tagMask
+        var at = hash & mask
+        while true {
+            let slot = Int(table.element(inBounds: at))
+            if slot == -1 {
+                if entries.count >= size >> 1 && tally < 4294967296 {
+                    return grow(placing: hash)
+                }
+
+                return -1 &- at
+            }
+
+            if (slot & tagMask) == tag && piece == entries[slot & indexMask].key {
+                return slot & indexMask
             }
 
             at = (at &+ 1) & mask

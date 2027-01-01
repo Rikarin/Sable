@@ -3493,11 +3493,14 @@ System.Numerics.Tensors 11.0's TensorPrimitives, steady state (87 ms with 9.0). 
 its exponentials out a vector at a time too (`VectorExponential.sb`), within
 two units in the last place rather than as libm's.
 
-Beyond those, `TensorPrimitives` has every one of .NET's (System.Numerics.Tensors
+Beyond those, `TensorPrimitives` does all that .NET's does (System.Numerics.Tensors
 10's 171 names, and the two more of its build for .NET 9, `ConvertToInteger`
 and `ConvertToIntegerNative`: 173, counting as one the overloads that differ
-only in which operand is a number), under the 169 names of the table below,
-each into a destination or to a number as .NET's. Each is generic over the
+only in which operand is a number), under the 159 names of the table below,
+each into a destination or to a number as .NET's. Left out are the nine whose
+answer no element of an integer or a real float changes: `IsCanonical`, which
+is true of each, and `IsComplexNumber` and `IsImaginaryNumber`, false of each,
+with their `...All` and `...Any`. Each is generic over the
 protocol its operation needs, as .NET's are over theirs, and excludes what
 theirs does: arithmetic and the folds over `SIMDScalar` (every integer of
 every width, F16, BF16, F32 and F64; `negate`, `abs` and `signum` the signed
@@ -3571,11 +3574,11 @@ and one name stands for one operation, as the scalar's name for it is:
 | `Cbrt` | `cbrt` |  |
 | `Ceiling` | `ceiling` |  |
 | `Clamp` | `clamp` |  |
-| `ConvertChecked` | `convertChecked` | traps where .NET throws |
-| `ConvertSaturating` | `convertClamping` | as the scalar `clamping` |
+| `ConvertChecked` | `convertChecked` | traps where .NET throws; to a float, `convert` |
+| `ConvertSaturating` | `convertClamping` | as the scalar `clamping`; of a float, or to one, `convert` |
 | `ConvertToHalf` | `convert` | one name for a conversion that rounds |
-| `ConvertToInteger` | `convertClamping` | a float to an integer, held to its bounds |
-| `ConvertToIntegerNative` | `convertClamping` | the same bits on every processor |
+| `ConvertToInteger` | `convert` | a float to an integer, held to its bounds |
+| `ConvertToIntegerNative` | `convert` | the same bits on every processor |
 | `ConvertToSingle` | `convert` |  |
 | `ConvertTruncating` | `convert` | as `SIMD.converting` |
 | `CopySign` | `copySign` |  |
@@ -3607,21 +3610,12 @@ and one name stands for one operation, as the scalar's name for it is:
 | `IndexOfMaxMagnitude` | `argmaxMagnitude` |  |
 | `IndexOfMin` | `argmin` |  |
 | `IndexOfMinMagnitude` | `argminMagnitude` |  |
-| `IsCanonical` | `isCanonical` |  |
-| `IsCanonicalAll` | `allCanonical` | true of no elements |
-| `IsCanonicalAny` | `anyCanonical` |  |
-| `IsComplexNumber` | `isComplexNumber` |  |
-| `IsComplexNumberAll` | `allComplexNumbers` | true of no elements |
-| `IsComplexNumberAny` | `anyComplexNumber` |  |
 | `IsEvenInteger` | `isEvenInteger` |  |
 | `IsEvenIntegerAll` | `allEvenIntegers` | true of no elements |
 | `IsEvenIntegerAny` | `anyEvenInteger` |  |
 | `IsFinite` | `isFinite` |  |
 | `IsFiniteAll` | `allFinite` | true of no elements |
 | `IsFiniteAny` | `anyFinite` |  |
-| `IsImaginaryNumber` | `isImaginaryNumber` |  |
-| `IsImaginaryNumberAll` | `allImaginaryNumbers` | true of no elements |
-| `IsImaginaryNumberAny` | `anyImaginaryNumber` |  |
 | `IsInfinity` | `isInfinite` |  |
 | `IsInfinityAll` | `allInfinite` | true of no elements |
 | `IsInfinityAny` | `anyInfinite` |  |
@@ -3679,7 +3673,7 @@ and one name stands for one operation, as the scalar's name for it is:
 | `MinNumber` | `min` | a NaN passed over, as the scalar `min` |
 | `Multiply` | `multiply` |  |
 | `MultiplyAdd` | `multiplyAdd` | rounded twice |
-| `MultiplyAddEstimate` | `multiplyAddEstimate` | rounded twice on every processor |
+| `MultiplyAddEstimate` | `multiplyAdd` | rounded twice on every processor |
 | `Negate` | `negate` |  |
 | `Norm` | `norm` |  |
 | `OnesComplement` | `onesComplement` |  |

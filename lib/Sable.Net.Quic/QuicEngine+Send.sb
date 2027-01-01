@@ -58,7 +58,7 @@ extension QuicEngine {
                 return none
             }
 
-            if isClient && spaces[1].cryptoOut.hasPending, let packet = buildPacket(1, room: maxDatagramSize, now, &datagram) {
+            if isClient && spaces[1].cryptoOut.hasPending, let packet = buildPacket(1, room: maxDatagramSize, after: 0, now, &datagram) {
                 // A client closed as its handshake completed, before its
                 // Finished went: the Finished goes first, in a datagram of
                 // its own, so that the server completes its handshake and
@@ -113,7 +113,8 @@ extension QuicEngine {
         packets.removeAll(keepingCapacity: true)
         validatesPath = false
         for index in 0..<3 {
-            if let packet = buildPacket(index, room: room - (datagram.count - start), now, &datagram) {
+            let used = datagram.count - start
+            if let packet = buildPacket(index, room: room - used, after: used, now, &datagram) {
                 packets.append(packet)
             }
         }
@@ -187,6 +188,15 @@ extension QuicEngine {
     /// be begun.
     static var leastRoom: Int => 48
     static var leastPayload: Int => 24
+
+    /// How much of the congestion window a datagram that begins with a
+    /// packet of the space is begun with: as much as it is padded to, where
+    /// it is (RFC 9000 §14.1, §8.2.1), and else so much of a small window as
+    /// lets two go.
+    fn leastWindow(_ index: Int) -> Int {
+        let isPadded = index == 0 || (index == 2 && (pathChallengePending || !pathAnswers.isEmpty))
+        return isPadded ? QuicEngine.datagramSize : QuicEngine.datagramSize.min(other: congestion.window / 4)
+    }
 
     /// Whether a packet of the space may go now, as far as its keys and what
     /// a server may send to an address not validated say: where it may not,
@@ -344,8 +354,9 @@ extension QuicEngine {
 
     /// The next packet of the space, in so many bytes at most, if it has
     /// anything to send: put together at the end of the datagram, which
-    /// is left as it was if not.
-    mutating fn buildPacket(_ index: Int, room: Int, _ now: Instant, _ datagram: inout U8[]) -> PlainPacket? {
+    /// is left as it was if not. So many bytes of the datagram are other
+    /// packets, not yet counted as sent.
+    mutating fn buildPacket(_ index: Int, room: Int, after used: Int, _ now: Instant, _ datagram: inout U8[]) -> PlainPacket? {
         // 1-RTT packets go once the handshake has keys for them and, for a
         // client, once it is complete; till then, a client's 0-RTT packets,
         // if it offered early data and has its session's limits.
@@ -369,7 +380,11 @@ extension QuicEngine {
         let headerCount = datagram.count - start
         var left = room - headerCount - 16
         let isProbe = spaces[index].probes > 0
-        var canSend = isProbe || congestion.canSend(headerCount + 16 + 64)
+        // All but a probe is held to the congestion window (RFC 9002 §7),
+        // of which so much must be left for a datagram to be begun: a small
+        // one for each bit of it would cost more than it carries.
+        let window = congestion.window - congestion.bytesInFlight - used
+        var canSend = isProbe || window >= (used == 0 ? leastWindow(index) : headerCount + 16 + 64)
         let ackDue = spaces[index].ackPending && spaces[index].ackDeadline != none && !(now < spaces[index].ackDeadline!)
         var wantsToSend = left >= QuicEngine.leastPayload && hasSomethingToSend(index)
         if wantsToSend && !canSend {
@@ -396,7 +411,8 @@ extension QuicEngine {
         }
 
         if canSend {
-            eliciting = fill(index, &datagram, &frames, left: left)
+            let allowed = window - (datagram.count - start) - 16
+            eliciting = fill(index, &datagram, &frames, left: isProbe || left < allowed ? left : allowed)
         }
 
         if isProbe && !eliciting {

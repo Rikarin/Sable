@@ -616,11 +616,9 @@ public final class HttpServer: HostedService {
         if tls != none {
             http2 = connection.applicationProtocol == "h2" || (!endpoint.protocols.http1 && connection.applicationProtocol == none)
         } else if endpoint.protocols.http2 {
-            http2 = !endpoint.protocols.http1
-            if endpoint.protocols.http1 {
-                timer.expire(after: options.limits.keepAliveTimeout)
-                http2 = await HttpServer.startsWithPreface(transport)
-            }
+            timer.expire(after: options.limits.keepAliveTimeout)
+            let isPreface = await HttpServer.startsWithPreface(transport, within: options.limits.requestHeadersTimeout)
+            http2 = isPreface || !endpoint.protocols.http1
         }
 
         if http2 {
@@ -634,6 +632,7 @@ public final class HttpServer: HostedService {
         } else {
             let served = Http1ServerConnection(self, transport, timer, connection)
             served.altSvc = altSvc
+            served.hasBegun = transport.hasGivenBack
             if register(id, served) {
                 await served.run()
             } else {
@@ -643,8 +642,10 @@ public final class HttpServer: HostedService {
     }
 
     /// Whether what the client sends first is HTTP/2's preface: bytes are
-    /// read until they are, or are not, and given back to be read again.
-    static fn startsWithPreface(_ transport: ServerTransport) async -> Bool {
+    /// read until they are, or are not, and given back to be read again. The
+    /// first of them, which may begin a request of HTTP/1.1 as well, begins
+    /// the time a head has.
+    static fn startsWithPreface(_ transport: ServerTransport, within headTime: Duration) async -> Bool {
         let preface = Http2Frame.clientPreface
         var seen: U8[] = []
         while seen.count < preface.count {
@@ -657,6 +658,10 @@ public final class HttpServer: HostedService {
 
             if more.isEmpty {
                 break
+            }
+
+            if seen.isEmpty {
+                transport.timer.expire(after: headTime)
             }
 
             seen.append(contentsOf: more)

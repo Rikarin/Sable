@@ -331,7 +331,13 @@ public struct TlsServerConnection: Sendable {
                     throw .Failed(.unexpectedMessage, reason: "a handshake message of type \(type) where a Certificate should be")
                 }
 
-                let certificates = try readCertificateMessage(&body)
+                let (certificates, extensions) = try readCertificateMessage(&body)
+                // The request has signature_algorithms and may have
+                // certificate_authorities, neither of them a certificate's.
+                if let type = extensions.first {
+                    throw .Failed(type == 13 || type == 47 ? .illegalParameter : .unsupportedExtension, reason: "a certificate's extension \(type) that was not asked for")
+                }
+
                 transcript.append(contentsOf: message)
                 if certificates.isEmpty {
                     if case .Required(_) = options.clientAuthentication {
@@ -1071,21 +1077,13 @@ struct ClientHello {
             throw .Failed(.illegalParameter, reason: "a ClientHello that does not offer to go without compression")
         }
 
-        var extensions = try body.reader(2, "ClientHello's extensions")
+        var extensions = TlsExtensions(try body.reader(2, "ClientHello's extensions"), "a ClientHello extension")
         try body.finish()
-        var seen: Int[] = []
         var sawVersions = false
-        while !extensions.isAtEnd {
-            let type = try extensions.number(2)
-            if seen.contains(type) {
-                throw .Failed(.illegalParameter, reason: "a ClientHello with two extensions \(type)")
-            }
-
-            seen.append(type)
-            var data = try extensions.reader(2, "a ClientHello extension")
+        while let type = try extensions.next() {
             match type {
                 case 0 => {
-                    var names = try data.reader(2, "server_name")
+                    var names = try extensions.data.reader(2, "server_name")
                     while !names.isAtEnd {
                         let kind = try names.number(1)
                         let name = try names.vector(2)
@@ -1100,13 +1098,13 @@ struct ClientHello {
                 }
                 case 13 => {
                     hello.hasSignatureAlgorithms = true
-                    var schemes = try data.reader(2, "signature_algorithms")
+                    var schemes = try extensions.data.reader(2, "signature_algorithms")
                     while !schemes.isAtEnd {
                         hello.signatureSchemes.append(try schemes.number(2))
                     }
                 }
                 case 16 => {
-                    var names = try data.reader(2, "application_layer_protocol_negotiation")
+                    var names = try extensions.data.reader(2, "application_layer_protocol_negotiation")
                     while !names.isAtEnd {
                         let name = try names.vector(1)
                         if let text = Runtime.decodeUtf8(bytes: name) {
@@ -1116,43 +1114,43 @@ struct ClientHello {
                 }
                 case 43 => {
                     sawVersions = true
-                    var versions = try data.reader(1, "supported_versions")
+                    var versions = try extensions.data.reader(1, "supported_versions")
                     while !versions.isAtEnd {
                         hello.versions.append(try versions.number(2))
                     }
                 }
                 case 57 => {
-                    hello.quicParameters = try data.take(data.remaining)
+                    hello.quicParameters = try extensions.data.take(extensions.data.remaining)
                 }
                 case 42 => {
                     hello.offersEarlyData = true
                 }
                 case 10 => {
-                    var groups = try data.reader(2, "supported_groups")
+                    var groups = try extensions.data.reader(2, "supported_groups")
                     while !groups.isAtEnd {
                         hello.groups.append(try groups.number(2))
                     }
                 }
                 case 45 => {
-                    var modes = try data.reader(1, "psk_key_exchange_modes")
+                    var modes = try extensions.data.reader(1, "psk_key_exchange_modes")
                     while !modes.isAtEnd {
                         hello.pskModes.append(try modes.number(1))
                     }
                 }
                 case 41 => {
-                    var identities = try data.reader(2, "pre_shared_key's identities")
+                    var identities = try extensions.data.reader(2, "pre_shared_key's identities")
                     while !identities.isAtEnd {
                         hello.identities.append(try identities.vector(2))
                         hello.ages.append(try identities.number(4))
                     }
 
-                    let start = data.at
-                    var binders = try data.reader(2, "pre_shared_key's binders")
+                    let start = extensions.data.at
+                    var binders = try extensions.data.reader(2, "pre_shared_key's binders")
                     while !binders.isAtEnd {
                         hello.binders.append(try binders.vector(1))
                     }
 
-                    hello.bindersByteCount = data.at - start
+                    hello.bindersByteCount = extensions.data.at - start
                     if !extensions.isAtEnd {
                         throw .Failed(.illegalParameter, reason: "a pre_shared_key that is not the last extension")
                     }
@@ -1166,23 +1164,23 @@ struct ClientHello {
                 }
                 case 11 => {
                     hello.hasPointFormats = true
-                    try data.skip(data.remaining)
+                    try extensions.data.skip(extensions.data.remaining)
                 }
                 case 0xFF01 => {
-                    hello.renegotiationInfo = try data.vector(1)
+                    hello.renegotiationInfo = try extensions.data.vector(1)
                 }
                 case 51 => {
                     hello.hasKeyShare = true
-                    var shares = try data.reader(2, "key_share")
+                    var shares = try extensions.data.reader(2, "key_share")
                     while !shares.isAtEnd {
                         let group = try shares.number(2)
                         hello.keyShares.append((group, try shares.vector(2)))
                     }
                 }
-                default => try data.skip(data.remaining)
+                default => try extensions.data.skip(extensions.data.remaining)
             }
 
-            try data.finish()
+            try extensions.data.finish()
         }
 
         // A client of TLS 1.2 or older says its most in legacy_version

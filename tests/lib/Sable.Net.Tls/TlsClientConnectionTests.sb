@@ -786,3 +786,120 @@ fn aCookieTooLongToSendBackIsRefused(_ count: Int) throws {
         expect(error?.alert == .illegalParameter, "\(error:?)")
     }
 }
+
+/// A client that has read a server's ServerHello, and what seals records as
+/// that server.
+fn helloRead(_ pki: TestPki, _ options: TlsClientOptions) throws -> (TlsClientConnection, TlsRecordCipher) {
+    let secrets = Secrets()
+    var serverOptions = pki.serverOptions()
+    serverOptions.cipherSuites = [.Aes128GcmSha256]
+    serverOptions.keyLog = TlsKeyLog(secrets)
+    var client = TlsClientConnection(host: "localhost", options: options)
+    var server = TlsServerConnection(options: serverOptions)
+    try server.receive(client.takeOutgoing())
+    let sent = server.takeOutgoing()
+    try client.receive(sent[0..<5 + (Int(sent[3]) << 8 | Int(sent[4]))])
+    return (client, TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secrets.secret("SERVER_HANDSHAKE_TRAFFIC_SECRET")))
+}
+
+/// The bytes after their count in two.
+fn counted(_ bytes: U8[]) -> U8[] {
+    return joined([U8(bytes.count >> 8), U8(bytes.count & 0xFF)], bytes)
+}
+
+/// An extension the client did not offer is unsupported_extension, one of
+/// another message illegal_parameter, and so is a second of a type (RFC 8446
+/// §4.2), in EncryptedExtensions and by a certificate.
+@test(arguments: [
+    // quic_transport_parameters without QUIC (RFC 9001 §8.2).
+    ([0, 57, 0, 0], 110, 110),
+    ([0x12, 0x34, 0, 1, 9], 110, 110),
+    // A cookie, a pre-shared key and a status_request, none of which the
+    // client sent.
+    ([0, 44, 0, 3, 0, 1, 9], 110, 110),
+    ([0, 41, 0, 2, 0, 0], 110, 110),
+    ([0, 5, 0, 0], 110, 110),
+    // ALPN, once and twice.
+    ([0, 16, 0, 5, 0, 3, 2, 0x68, 0x32], 0, 47),
+    ([0, 16, 0, 5, 0, 3, 2, 0x68, 0x32, 0, 16, 0, 5, 0, 3, 2, 0x68, 0x33], 47, 47),
+    // Two of one nobody has, which has two faults: what it is is looked at
+    // as it is read, and for a certificate once all are.
+    ([0x12, 0x34, 0, 0, 0x12, 0x34, 0, 0], 110, 47),
+    // supported_versions, key_share and signature_algorithms, which are
+    // other messages', and TLS 1.2's extended_master_secret.
+    ([0, 43, 0, 2, 3, 4], 47, 47),
+    ([0, 51, 0, 2, 0, 0x1D], 47, 47),
+    ([0, 13, 0, 4, 0, 2, 8, 4], 47, 47),
+    ([0, 23, 0, 0], 47, 47),
+    // The name taken, and the groups the server would rather have.
+    ([0, 0, 0, 0, 0, 10, 0, 4, 0, 2, 0, 0x1D], 0, 47),
+    ([0, 0, 0, 0, 0, 0, 0, 0], 47, 47),
+] as (U8[], Int, Int)[])
+fn theServersExtensionsAreThoseAskedForInTheirPlace(_ extensions: U8[], _ code: Int, _ atCertificate: Int) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var options = pki.clientOptions()
+    options.applicationProtocols = ["h2", "h3"]
+    var (client, writer) = try helloRead(pki, options)
+    let encrypted = try writer.seal(message(8, counted(extensions)), type: .Handshake)
+    if code == 0 {
+        try client.receive(encrypted)
+        expect(client.applicationProtocol == (extensions[1] == 16 ? "h2" : none))
+    } else {
+        let error = expectThrows(TlsError.self) { try client.receive(encrypted) }
+        expect(error?.alert == TlsAlert(code: code), "\(error:?)")
+    }
+
+    (client, writer) = try helloRead(pki, options)
+    try client.receive(try writer.seal(message(8, [0, 0]), type: .Handshake))
+    let entry = joined(joined([0], counted(pki.leaf.der)), counted(extensions))
+    let list = joined([0, 0], counted(entry))
+    let error = expectThrows(TlsError.self) { try client.receive(try! writer.seal(message(11, list), type: .Handshake)) }
+    expect(error?.alert == TlsAlert(code: atCertificate), "\(error:?)")
+}
+
+/// A client's certificate has no extension the CertificateRequest did not
+/// ask for (RFC 8446 §4.4.2), which asks for none.
+@test(arguments: [([0, 5, 0, 0], 110), ([0x12, 0x34, 0, 0], 110), ([0, 13, 0, 0], 47), ([0, 47, 0, 0], 47)] as (U8[], Int)[])
+fn aClientsCertificateHasNoExtensionNotAskedFor(_ extensions: U8[], _ code: Int) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let secrets = Secrets()
+    var options = pki.verifyingServerOptions()
+    options.cipherSuites = [.Aes128GcmSha256]
+    options.keyLog = TlsKeyLog(secrets)
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    var server = TlsServerConnection(options: options)
+    try server.receive(client.takeOutgoing())
+    var writer = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secrets.secret("CLIENT_HANDSHAKE_TRAFFIC_SECRET"))
+    let entry = joined(joined([0], counted(pki.clientCertificate("alice", key: pki.key).der)), counted(extensions))
+    let record = try writer.seal(message(11, joined([0, 0], counted(entry))), type: .Handshake)
+    let error = expectThrows(TlsError.self) { try server.receive(record) }
+    expect(error?.alert == TlsAlert(code: code), "\(error:?)")
+}
+
+@test
+fn aHelloRetryRequestOrTicketWithTwoOfAnExtensionIsRefused() throws {
+    // key_share of P-256 and then of P-384.
+    var request = retryRequest(group: 0x17, cookie: false)
+    request.append(contentsOf: [0, 51, 0, 2, 0, 0x18])
+    request[4] += 6
+    request[8] += 6
+    request[5 + 4 + 2 + 32 + 1 + 2 + 1 + 1] += 6
+    var client = TlsClientConnection(host: "localhost", options: TlsClientOptions(trust: .Pinned([])))
+    _ = client.takeOutgoing()
+    let error = expectThrows(TlsError.self) { try client.receive(request) }
+    expect(error?.alert == .illegalParameter && client.takeOutgoing().count == 7, "\(error:?)")
+
+    // The trace's ticket has an early_data of its own, and then another.
+    client = traceClient(pinned())
+    _ = client.takeOutgoing()
+    try client.receive(joined(Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord))
+    var ticket = traceTicket()
+    ticket[2] = U8((ticket.count - 4 + 8) >> 8)
+    ticket[3] = U8((ticket.count - 4 + 8) & 0xFF)
+    let at = ticket.count - 8 - 2
+    expect(ticket[at..<at + 6] == [0, 8, 0, 42, 0, 4], "\(ticket[at..<at + 6])")
+    ticket[at + 1] = 16
+    ticket.append(contentsOf: [0, 42, 0, 4, 0, 0, 4, 0])
+    let second = expectThrows(TlsError.self) { try client.receive(serverRecords([(.Handshake, ticket)])[0]) }
+    expect(second?.alert == .illegalParameter, "\(second:?)")
+}

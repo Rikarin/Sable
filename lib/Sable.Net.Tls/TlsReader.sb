@@ -9,7 +9,7 @@ module Sable.Net.Tls
 struct TlsReader {
     let bytes: U8[]
     var at: Int = 0
-    let end: Int
+    var end: Int
     let what: String
 
     init(_ bytes: U8[:], _ what: String) {
@@ -85,6 +85,61 @@ struct TlsReader {
         if !isAtEnd {
             throw .Failed(.decodeError, reason: "\(what) has bytes after its end")
         }
+    }
+}
+
+/// The extensions of a message, read one after another, each of a type once
+/// in the block (RFC 8446 §4.2): a second is an illegal_parameter.
+struct TlsExtensions {
+    var block: TlsReader
+
+    /// The data of the one 'next' gave the type of.
+    var data: TlsReader
+
+    /// The types read: a bit for each below 64, as most are, whether
+    /// renegotiation_info is, which every hello of TLS 1.2 may have, and the
+    /// others, so that nothing is made for most messages.
+    var low: U64 = 0
+    var hasRenegotiationInfo = false
+    var others: [Int: Bool] = [Int: Bool]()
+
+    /// Those of the block, each called 'what' where it is refused: "a
+    /// ServerHello extension".
+    init(_ block: TlsReader, _ what: String) {
+        self.block = block
+        data = TlsReader(sharing: block.bytes, from: block.at, to: block.at, what)
+    }
+
+    var isAtEnd: Bool => block.isAtEnd
+
+    /// The next one's type, its data ready to be read; none after the last.
+    mutating fn next() throws(TlsError) -> Int? {
+        if block.isAtEnd {
+            return none
+        }
+
+        let type = try block.number(2)
+        var isSecond = false
+        if type < 64 {
+            isSecond = ((low >> U64(type)) & 1) == 1
+            low |= 1 << U64(type)
+        } else if type == 0xFF01 {
+            isSecond = hasRenegotiationInfo
+            hasRenegotiationInfo = true
+        } else {
+            isSecond = others[type] != none
+            others[type] = true
+        }
+
+        if isSecond {
+            throw .Failed(.illegalParameter, reason: "\(data.what) \(type) that is there twice")
+        }
+
+        let count = try block.number(2)
+        data.at = block.at
+        try block.skip(count)
+        data.end = block.at
+        return type
     }
 }
 

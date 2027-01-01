@@ -62,6 +62,9 @@ public struct TlsClientConnection: Sendable {
     /// over.
     var resumptionSecret: SymmetricKey? = none
 
+    /// Where the last ClientHello is in the transcript.
+    var helloAt: Int = 0
+
     /// What keying material is exported of, once the handshake is over:
     /// TLS 1.3's exporter master secret, or TLS 1.2's master secret and
     /// both randoms.
@@ -406,7 +409,17 @@ public struct TlsClientConnection: Sendable {
                 }
 
                 try expect(type, 11, "Certificate")
-                let certificates = try readCertificateMessage(&body)
+                let (certificates, extensions) = try readCertificateMessage(&body)
+                for type in extensions {
+                    let isElsewhere = match type {
+                        // Those of EncryptedExtensions.
+                        case 0 | 1 | 10 | 14 | 15 | 16 | 19 | 20 | 28 | 42 | 57 => true
+                        default                                                 => TlsClientConnection.isNoAnswer(type)
+                    }
+
+                    try checkAnswers(type, "a certificate's extension", isElsewhere: isElsewhere)
+                }
+
                 if certificates.isEmpty {
                     throw .Failed(.decodeError, reason: "a server with no certificate")
                 }
@@ -496,32 +509,30 @@ public struct TlsClientConnection: Sendable {
             throw .Failed(.illegalParameter, reason: "a ServerHello with compression")
         }
 
-        var extensions = try body.reader(2, "ServerHello's extensions")
+        var extensions = TlsExtensions(try body.reader(2, "ServerHello's extensions"), "a ServerHello extension")
         try body.finish()
         var version = 0
         var share: (Int, U8[])? = none
         var cookie: U8[]? = none
         var tookSession = false
-        while !extensions.isAtEnd {
-            let type = try extensions.number(2)
-            var data = try extensions.reader(2, "a ServerHello extension")
+        while let type = try extensions.next() {
             match type {
                 case 43 => {
-                    version = try data.number(2)
+                    version = try extensions.data.number(2)
                 }
                 case 51 => {
-                    let group = try data.number(2)
-                    share = (group, isRetry ? [] : try data.vector(2))
+                    let group = try extensions.data.number(2)
+                    share = (group, isRetry ? [] : try extensions.data.vector(2))
                 }
                 case 44 => {
                     if !isRetry {
                         throw .Failed(.unsupportedExtension, reason: "a cookie in a ServerHello")
                     }
 
-                    cookie = try data.take(data.remaining)
+                    cookie = try extensions.data.take(extensions.data.remaining)
                 }
                 case 41 => {
-                    let selected = try data.number(2)
+                    let selected = try extensions.data.number(2)
                     if isRetry || offeredSession == none || selected != 0 {
                         throw .Failed(.illegalParameter, reason: "a pre_shared_key that was not offered")
                     }
@@ -531,7 +542,7 @@ public struct TlsClientConnection: Sendable {
                 default => throw .Failed(.unsupportedExtension, reason: "a ServerHello extension \(type) that was not asked for")
             }
 
-            try data.finish()
+            try extensions.data.finish()
         }
 
         if version != 0x0304 {
@@ -636,11 +647,9 @@ public struct TlsClientConnection: Sendable {
         appendVector(&body, try first.vector(1), 1)
         appendVector(&body, try first.vector(2), 2)
         appendVector(&body, try first.vector(1), 1)
-        var extensions = try first.reader(2, "the first ClientHello's extensions")
+        var extensions = TlsExtensions(try first.reader(2, "the first ClientHello's extensions"), "a ClientHello extension")
         var written: U8[] = []
-        while !extensions.isAtEnd {
-            let type = try extensions.number(2)
-            let data = try extensions.vector(2)
+        while let type = try extensions.next() {
             // Nor early data, after a HelloRetryRequest (§4.2.10).
             if type == 41 || type == 42 {
                 continue
@@ -655,7 +664,7 @@ public struct TlsClientConnection: Sendable {
                 appendVector(&list, shares, 2)
                 appendExtension(&written, 51, list)
             } else {
-                appendExtension(&written, type, data)
+                appendExtension(&written, type, try extensions.data.take(extensions.data.remaining))
             }
         }
 
@@ -687,6 +696,7 @@ public struct TlsClientConnection: Sendable {
         }
 
         transcript = earlier
+        helloAt = transcript.count
         transcript.append(contentsOf: hello)
         try records.send(hello)
     }
@@ -719,23 +729,21 @@ public struct TlsClientConnection: Sendable {
         let ageAdd = try body.number(4)
         let nonce = try body.vector(1)
         let ticket = try body.vector(2)
-        var extensions = try body.reader(2, "NewSessionTicket's extensions")
+        var extensions = TlsExtensions(try body.reader(2, "NewSessionTicket's extensions"), "a NewSessionTicket extension")
         try body.finish()
         var maxEarlyData = 0
-        while !extensions.isAtEnd {
-            let type = try extensions.number(2)
-            var data = try extensions.reader(2, "a NewSessionTicket extension")
+        while let type = try extensions.next() {
             if type == 42 {
-                maxEarlyData = try data.number(4)
+                maxEarlyData = try extensions.data.number(4)
                 // Over QUIC, all or none (RFC 9001 §4.6.1).
                 if records.quic != none && maxEarlyData != 0xFFFF_FFFF {
                     throw .Failed(.illegalParameter, reason: "a ticket's max_early_data_size other than 0xffffffff over QUIC")
                 }
             } else {
-                try data.skip(data.remaining)
+                try extensions.data.skip(extensions.data.remaining)
             }
 
-            try data.finish()
+            try extensions.data.finish()
         }
 
         if lifetime > 604800 {
@@ -765,18 +773,60 @@ public struct TlsClientConnection: Sendable {
         records.useKeys(own: own, peer: peer)
     }
 
+    /// Whether the last ClientHello has the extension.
+    fn offers(extension type: Int) -> Bool {
+        var hello = TlsReader(sharing: transcript, from: helloAt, to: transcript.count, "the ClientHello")
+        do {
+            try hello.skip(4 + 2 + 32)
+            try hello.skip(try hello.number(1))
+            try hello.skip(try hello.number(2))
+            try hello.skip(try hello.number(1))
+            var extensions = try hello.reader(2, "the ClientHello's extensions")
+            while !extensions.isAtEnd {
+                let each = try extensions.number(2)
+                try extensions.skip(try extensions.number(2))
+                if each == type {
+                    return true
+                }
+            }
+        } catch {
+            return false
+        }
+
+        return false
+    }
+
+    /// An extension of the server's that none of its own reads, in its
+    /// EncryptedExtensions or by a certificate: unsupported_extension where
+    /// the hello has none of the type, which is asked for by it, and
+    /// illegal_parameter for one of another message's (RFC 8446 §4.2).
+    fn checkAnswers(_ type: Int, _ what: String, isElsewhere: Bool) throws(TlsError) {
+        if !offers(extension: type) {
+            throw .Failed(.unsupportedExtension, reason: "\(what) \(type) that was not asked for")
+        }
+
+        if isElsewhere {
+            throw .Failed(.illegalParameter, reason: "\(what) \(type) that belongs in another message")
+        }
+    }
+
+    /// Whether the extension is neither EncryptedExtensions' nor a
+    /// certificate's (§4.2's table): it is of hellos alone, or of TLS 1.2.
+    static fn isNoAnswer(_ type: Int) -> Bool {
+        return match type {
+            case 11 | 13 | 21 | 23 | 41 | 43 | 44 | 45 | 47 | 49 | 50 | 51 | 0xFF01 => true
+            default                                                                 => false
+        }
+    }
+
     mutating fn readEncryptedExtensions(_ body: inout TlsReader) throws(TlsError) {
-        var extensions = try body.reader(2, "EncryptedExtensions")
+        var extensions = TlsExtensions(try body.reader(2, "EncryptedExtensions"), "an EncryptedExtensions extension")
         try body.finish()
-        while !extensions.isAtEnd {
-            let type = try extensions.number(2)
-            var data = try extensions.reader(2, "an EncryptedExtensions extension")
+        while let type = try extensions.next() {
             if type == 57 && records.quic != none {
-                records.quic!.peerParameters = try data.take(data.remaining)
-            } else if type == 16 {
-                applicationProtocol = try readChosenProtocol(&data)
-            } else if type == 43 || type == 51 {
-                throw .Failed(.illegalParameter, reason: "an extension \(type) that belongs in the ServerHello")
+                records.quic!.peerParameters = try extensions.data.take(extensions.data.remaining)
+            } else if type == 16 && offers(extension: 16) {
+                applicationProtocol = try readChosenProtocol(&extensions.data)
             } else if type == 42 {
                 if !offersEarlyData || retriedSuite != none || !isResumed {
                     throw .Failed(.unsupportedExtension, reason: "early data taken that was not offered")
@@ -784,10 +834,15 @@ public struct TlsClientConnection: Sendable {
 
                 isEarlyDataAccepted = true
             } else {
-                try data.skip(data.remaining)
+                // What of these the hello has may be answered here: a server
+                // name taken, the groups the server would rather have, or
+                // one of a hello of the caller's own.
+                let isElsewhere = type == 5 || type == 18 || TlsClientConnection.isNoAnswer(type)
+                try checkAnswers(type, "an EncryptedExtensions extension", isElsewhere: isElsewhere)
+                try extensions.data.skip(extensions.data.remaining)
             }
 
-            try data.finish()
+            try extensions.data.finish()
         }
 
         // Early data is of the session's protocol (RFC 8446 §4.2.10).
@@ -829,14 +884,12 @@ public struct TlsClientConnection: Sendable {
     /// not asked.
     mutating fn readCertificateRequest(_ body: inout TlsReader) throws(TlsError) {
         let context = try body.vector(1)
-        var extensions = try body.reader(2, "CertificateRequest's extensions")
+        var extensions = TlsExtensions(try body.reader(2, "CertificateRequest's extensions"), "a CertificateRequest extension")
         try body.finish()
         var schemes: Int[]? = none
-        while !extensions.isAtEnd {
-            let type = try extensions.number(2)
-            var data = try extensions.reader(2, "a CertificateRequest extension")
+        while let type = try extensions.next() {
             if type == 13 {
-                var list = try data.reader(2, "signature_algorithms")
+                var list = try extensions.data.reader(2, "signature_algorithms")
                 var read: Int[] = []
                 while !list.isAtEnd {
                     read.append(try list.number(2))
@@ -844,10 +897,10 @@ public struct TlsClientConnection: Sendable {
 
                 schemes = read
             } else {
-                try data.skip(data.remaining)
+                try extensions.data.skip(extensions.data.remaining)
             }
 
-            try data.finish()
+            try extensions.data.finish()
         }
 
         guard let taken = schemes else {

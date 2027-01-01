@@ -12,32 +12,60 @@ import Sable.Text
 /// A JSONPath query (RFC 9535), parsed and checked once, to run against
 /// any number of documents: .NET's `JsonPath` of JsonEverything, Rust's
 /// `serde_json_path`. `query` gives the values selected, `locate` each
-/// with its normalized path; a query that can select at most one node
-/// (`$.a[0]`) is singular, and `first` reads it.
+/// with its normalized path, `first` the first of them alone; `replacing` and
+/// `removing` change what is selected.
 ///
 /// The pattern of `match` and `search` is an I-Regexp (RFC 9485), with `^` and
 /// `$` as the start and the end of the text; any other matches nothing, one
 /// from the document too.
 ///
+/// A few characters of a query can select very many nodes of a small
+/// document (`$..*..*..*`, `$[0,0][0,0][0,0]`), so a run stops with an error
+/// past the nodes that `nodeLimit` lets it look at.
+///
 /// ```sable
 /// let store = try! JsonValue.parse("{\"book\": [{\"title\": \"A\", \"price\": 8}, {\"title\": \"B\", \"price\": 23}]}")
 /// let cheap = try! JsonPath("$.book[?@.price < 10].title")
-/// assert(JsonValue.Array(items: cheap.query(store)).text() == "[\"A\"]")
+/// assert(try! cheap.query(store) == [.Text(value: "A")])
 /// let all = try! JsonPath("$..price")
-/// assert(all.locate(store).map({ n in n.path }) == ["$['book'][0]['price']", "$['book'][1]['price']"])
+/// assert((try! all.locate(store)).map({ n in n.path }) == ["$['book'][0]['price']", "$['book'][1]['price']"])
 /// assert(try! JsonPath("$.book[-1].title").first(store)?.string == "B")
 /// ```
-public struct JsonPath {
+public struct JsonPath: Equatable {
     /// The query, as written.
     public let text: String
 
+    /// How many nodes of the document one run may look at before it ends in
+    /// `JsonPathError.TooManyNodes`, or none for as many as it takes. Each
+    /// counts that a selector selects, a filter is tried on or `..` goes
+    /// through, in the filters' own queries too, as often as it is come to; a
+    /// long string or a large value that is matched or compared, and an object
+    /// of many members that one is looked for in, count as several.
+    ///
+    /// ```sable
+    /// let doubling = try! JsonPath("$" + "[0,0]".repeated(20), nodeLimit: 1000)
+    /// do {
+    ///     _ = try doubling.query(JsonValue.parse("[".repeated(20) + "]".repeated(20)))
+    /// } catch {
+    ///     assert(error.description() == "the query looks at more than 1000 nodes")
+    /// }
+    /// ```
+    public let nodeLimit: Int?
+
     let root: PathQuery
 
-    /// The query the text is, or why it is none.
-    public init(_ text: String) throws(JsonPathError) {
+    /// The query the text is, or why it is none. Give `nodeLimit` none only to
+    /// a query of the program's own.
+    public init(_ text: String, nodeLimit: Int? = 10_000_000) throws(JsonPathError) {
         let parser = PathParser(text)
         self.text = text
+        self.nodeLimit = nodeLimit
         self.root = try parser.parseWhole()
+    }
+
+    /// Whether the two are the same text with the same limit.
+    public operator == (lhs: JsonPath, rhs: JsonPath) -> Bool {
+        return lhs.text == rhs.text && lhs.nodeLimit == rhs.nodeLimit
     }
 
     /// Whether the query selects at most one node, whatever the document:
@@ -46,29 +74,63 @@ public struct JsonPath {
 
     /// The values the query selects from the document, in the order RFC 9535
     /// gives them.
-    public fn query(_ document: JsonValue) -> JsonValue[] {
-        var found: JsonValue[] = []
-        for node in select(root, document, document, withPaths: false) {
-            found.append(node.value)
-        }
-
-        return found
+    public fn query(_ document: JsonValue) throws(JsonPathError) -> JsonValue[] {
+        var found = PathFound(.Values)
+        try run(document, &found)
+        return found.values
     }
 
     /// The nodes the query selects, each with its normalized path.
-    public fn locate(_ document: JsonValue) -> JsonPathNode[] {
-        var found: JsonPathNode[] = []
-        for node in select(root, document, document, withPaths: true) {
-            found.append(JsonPathNode { path: node.path, value: node.value })
-        }
-
-        return found
+    public fn locate(_ document: JsonValue) throws(JsonPathError) -> JsonPathNode[] {
+        var found = PathFound(.Nodes)
+        try run(document, &found)
+        return found.nodes
     }
 
-    /// The first value the query selects, or none.
-    public fn first(_ document: JsonValue) -> JsonValue? {
-        let found = select(root, document, document, withPaths: false)
-        return found.isEmpty ? none : found[0].value
+    /// The first value the query selects, or none: nothing past it is looked at.
+    public fn first(_ document: JsonValue) throws(JsonPathError) -> JsonValue? {
+        var found = PathFound(.Values, most: 1)
+        try run(document, &found)
+        return found.values.first
+    }
+
+    /// A copy of the document with each value the query selects changed, once
+    /// however often it is selected. Of one in another, the inner is changed
+    /// first, as `transform` does it.
+    ///
+    /// ```sable
+    /// let value = try! JsonValue.parse("{\"user\": \"ann\", \"to\": [{\"user\": \"bob\"}]}")
+    /// let hidden = try! JsonPath("$..user").replacing(in: value) { _ in JsonValue.Text(value: "?") }
+    /// assert(hidden.text() == "{\"user\":\"?\",\"to\":[{\"user\":\"?\"}]}")
+    /// ```
+    public fn replacing(in document: JsonValue, _ change: (JsonValue) -> JsonValue) throws(JsonPathError) -> JsonValue {
+        return changed(document, try marked(document), change)
+    }
+
+    /// A copy of the document without what the query selects; where that is the
+    /// document itself (`$`), null.
+    ///
+    /// ```sable
+    /// let value = try! JsonValue.parse("[1, 20, 3, 40]")
+    /// assert(try! JsonPath("$[?@ > 9]").removing(from: value).text() == "[1,3]")
+    /// ```
+    public fn removing(from document: JsonValue) throws(JsonPathError) -> JsonValue {
+        return removed(document, try marked(document)) ?? .Null
+    }
+
+    // Where the selected nodes are, as a tree of the steps to them.
+    fn marked(_ document: JsonValue) throws(JsonPathError) -> PathMark {
+        var found = PathFound(.Marks)
+        try run(document, &found)
+        return found.marks!
+    }
+
+    fn run(_ document: JsonValue, _ found: inout PathFound) throws(JsonPathError) {
+        let run = PathRun(document, limit: nodeLimit ?? .max, keepsWay: found.keeps == .Nodes || found.keeps == .Marks)
+        _ = walk(root.segments, 0, document, run, &found)
+        if run.left < 0 {
+            throw .TooManyNodes(limit: nodeLimit ?? .max)
+        }
     }
 }
 
@@ -101,25 +163,14 @@ struct PathQuery {
     let absolute: Bool
     let segments: PathSegment[]
 
+    // Whether each segment is one name or index.
+    let isSingular: Bool
+
     init(absolute: Bool, segments: PathSegment[]) {
         self.absolute = absolute
         self.segments = segments
-    }
-
-    var isSingular: Bool {
-        get {
-            for segment in segments {
-                if segment.descendant || segment.selectors.count != 1 {
-                    return false
-                }
-
-                let kind = segment.selectors[0].kind
-                if kind != selectName && kind != selectIndex {
-                    return false
-                }
-            }
-
-            return true
+        self.isSingular = segments.allSatisfy { segment in
+            !segment.descendant && segment.selectors.count == 1 && (segment.selectors[0].kind == selectName || segment.selectors[0].kind == selectIndex)
         }
     }
 }
@@ -158,11 +209,16 @@ struct PathCall {
     let regex: Regex?
     let literalPattern: Bool
 
-    init(function: Int, arguments: PathOperand[], regex: Regex?, literalPattern: Bool) {
+    // Of a pattern that is none, where a run keeps the last it was: how many
+    // such calls come before this one in the query.
+    let slot: Int
+
+    init(function: Int, arguments: PathOperand[], regex: Regex?, literalPattern: Bool, slot: Int) {
         self.function = function
         self.arguments = arguments
         self.regex = regex
         self.literalPattern = literalPattern
+        self.slot = slot
     }
 
     var resultType: Int => function == functionMatch || function == functionSearch ? typeLogical : typeValue
@@ -212,6 +268,9 @@ final class PathParser {
     // How many parentheses, filters and functions what is read is in.
     var depth = 0
 
+    // How many calls have a pattern that is no literal.
+    var patterns = 0
+
     init(_ text: String) {
         for c in text {
             codes.append(c.codePoint)
@@ -219,7 +278,7 @@ final class PathParser {
     }
 
     fn fail(_ reason: String) -> JsonPathError {
-        return JsonPathError(at: at, reason)
+        return .Syntax(reason: reason, at: at)
     }
 
     fn peek(_ ahead: Int = 0) -> Int {
@@ -829,10 +888,12 @@ final class PathParser {
                 if let text = pattern.literal.string {
                     regex = iRegexp(text, whole: function == functionMatch)
                 }
+            } else {
+                patterns += 1
             }
         }
 
-        return PathCall(function: function, arguments: arguments, regex: regex, literalPattern: literalPattern)
+        return PathCall(function: function, arguments: arguments, regex: regex, literalPattern: literalPattern, slot: patterns - 1)
     }
 
     // Whether the argument is of the type the parameter takes (§2.4.3).
@@ -894,140 +955,417 @@ fn describeCode(_ code: Int) -> String {
 
 // ---- Selecting -------------------------------------------------------------------
 
-struct SelectedNode {
-    let value: JsonValue
-    let path: String
+// A step from a node to one in it: the element's index, or the member's, whose
+// key it has too, as an object may have one twice.
+struct PathStep {
+    let index: Int
+    let key: String?
 }
 
-fn select(_ query: PathQuery, _ start: JsonValue, _ root: JsonValue, withPaths: Bool) -> SelectedNode[] {
-    var nodes = [SelectedNode { value: start, path: "$" }]
-    for segment in query.segments {
-        var next: SelectedNode[] = []
-        for node in nodes {
-            if segment.descendant {
-                descend(node, segment.selectors, root, withPaths, &next)
-            } else {
-                apply(segment.selectors, node, root, withPaths, &next)
-            }
+// A run of a query over a document, its filters' queries too.
+final class PathRun {
+    let root: JsonValue
+
+    // How many more nodes it may look at; less than zero once it was to look
+    // at one more, which ends it.
+    var left: Int
+
+    // The steps from the root to the node it is at, where they are asked for.
+    let keepsWay: Bool
+    var way: PathStep[] = []
+
+    // Of each call whose pattern the document has, the last and its regex.
+    var patterns: (String, Regex?)?[] = []
+
+    init(_ root: JsonValue, limit: Int, keepsWay: Bool) {
+        self.root = root
+        self.left = limit < 0 ? 0 : limit
+        self.keepsWay = keepsWay
+    }
+
+    // Whether that many nodes more may be looked at.
+    @inline(always)
+    fn look(_ count: Int = 1) -> Bool {
+        if left < count {
+            left = -1
+            return false
         }
 
-        nodes = next
-        if nodes.isEmpty {
-            break
+        left -= count
+        return true
+    }
+
+    // The regex of the call's pattern, which the document has: made again only
+    // where it is not the one before.
+    fn regex(of pattern: String, in call: PathCall) -> Regex? {
+        while patterns.count <= call.slot {
+            patterns.append(none)
+        }
+
+        if let last = patterns[call.slot], last.0 == pattern {
+            return last.1
+        }
+
+        if !look(pattern.utf8Count >> 6) {
+            return none
+        }
+
+        let made = iRegexp(pattern, whole: call.function == functionMatch)
+        patterns[call.slot] = (pattern, made)
+        return made
+    }
+}
+
+// What is kept of the nodes that a run finds.
+enum PathKeeps {
+    Count
+    Values
+    Nodes
+    Marks
+}
+
+struct PathFound {
+    let keeps: PathKeeps
+
+    // How many are wanted: the run ends with the last.
+    let most: Int
+    var count = 0
+    var values: JsonValue[] = []
+    var nodes: JsonPathNode[] = []
+    let marks: PathMark?
+
+    init(_ keeps: PathKeeps, most: Int = .max) {
+        self.keeps = keeps
+        self.most = most
+        self.marks = keeps == .Marks ? PathMark() : none
+    }
+
+    // The node is one the query selects: whether more are wanted.
+    mutating fn add(_ value: JsonValue, _ run: PathRun) -> Bool {
+        count += 1
+        match keeps {
+            case .Count  => { }
+            case .Values => values.append(value)
+            case .Nodes  => nodes.append(JsonPathNode(path: normalizedPath(run.way), value: value))
+            case .Marks  => marks!.add(run.way)
+        }
+
+        return count < most
+    }
+}
+
+fn normalizedPath(_ way: PathStep[]) -> String {
+    var path = "$"
+    for step in way {
+        if let key = step.key {
+            path += jsonPathName(key)
+        } else {
+            path += "[\(step.index)]"
         }
     }
 
-    return nodes
+    return path
 }
 
-// The selectors applied to the node, then to each of its descendants in
-// document order.
-fn descend(_ node: SelectedNode, _ selectors: PathSelector[], _ root: JsonValue, _ withPaths: Bool, _ into: inout SelectedNode[]) {
-    apply(selectors, node, root, withPaths, &into)
-    match node.value {
+// The rest of a query, from that segment on, run from the node: whether it is
+// to go on, which it is not once what is wanted is found or too much was
+// looked at. What a segment selects is followed to the query's end before the
+// next, which gives the nodes in the order of RFC 9535 §2.1.2 with none of
+// them kept on the way.
+fn walk(_ segments: PathSegment[], _ at: Int, _ node: JsonValue, _ run: PathRun, _ found: inout PathFound) -> Bool {
+    if at == segments.count {
+        return found.add(node, run)
+    }
+
+    return segments[at].descendant ? descend(segments, at, node, run, &found) : apply(segments, at, node, run, &found)
+}
+
+// The segment's selectors applied to the node, then to each of its descendants
+// in document order.
+fn descend(_ segments: PathSegment[], _ at: Int, _ node: JsonValue, _ run: PathRun, _ found: inout PathFound) -> Bool {
+    if !run.look() {
+        return false
+    }
+
+    match node {
         case .Array(let items) => {
+            if !apply(segments, at, node, run, &found) {
+                return false
+            }
+
             for i in 0..<items.count {
-                descend(SelectedNode { value: items[i], path: withPaths ? node.path + "[\(i)]" : "" }, selectors, root, withPaths, &into)
+                if run.keepsWay {
+                    run.way.append(PathStep { index: i, key: none })
+                }
+
+                if !descend(segments, at, items[i], run, &found) {
+                    return false
+                }
+
+                if run.keepsWay {
+                    run.way.removeLast()
+                }
             }
         }
         case .Object(let members) => {
-            for m in members {
-                descend(SelectedNode { value: m.value, path: withPaths ? node.path + jsonPathName(m.key) : "" }, selectors, root, withPaths, &into)
+            if !apply(segments, at, node, run, &found) {
+                return false
+            }
+
+            for i in 0..<members.count {
+                if run.keepsWay {
+                    run.way.append(PathStep { index: i, key: members[i].key })
+                }
+
+                if !descend(segments, at, members[i].value, run, &found) {
+                    return false
+                }
+
+                if run.keepsWay {
+                    run.way.removeLast()
+                }
             }
         }
         default => { }
     }
+
+    return true
 }
 
-fn apply(_ selectors: PathSelector[], _ node: SelectedNode, _ root: JsonValue, _ withPaths: Bool, _ into: inout SelectedNode[]) {
-    for selector in selectors {
-        applyOne(selector, node, root, withPaths, &into)
-    }
-}
-
-fn applyOne(_ selector: PathSelector, _ node: SelectedNode, _ root: JsonValue, _ withPaths: Bool, _ into: inout SelectedNode[]) {
-    match node.value {
+fn apply(_ segments: PathSegment[], _ at: Int, _ node: JsonValue, _ run: PathRun, _ found: inout PathFound) -> Bool {
+    match node {
         case .Object(let members) => {
-            if selector.kind == selectName {
-                if let i = lastMember(members, selector.name) {
-                    into.append(SelectedNode { value: members[i].value, path: withPaths ? node.path + jsonPathName(selector.name) : "" })
-                }
-            } else if selector.kind == selectWildcard || selector.kind == selectFilter {
-                for m in members {
-                    if selector.kind == selectWildcard || holds(selector.filter!, m.value, root) {
-                        into.append(SelectedNode { value: m.value, path: withPaths ? node.path + jsonPathName(m.key) : "" })
+            for selector in segments[at].selectors {
+                let kind = selector.kind
+                if kind == selectName {
+                    if !run.look(members.count >> 4) {
+                        return false
+                    }
+
+                    if let i = lastMember(members, selector.name) {
+                        if !follow(segments, at, members, i, run, &found) {
+                            return false
+                        }
+                    }
+                } else if kind == selectWildcard || kind == selectFilter {
+                    for i in 0..<members.count {
+                        if let filter = selector.filter, !passes(filter, members[i].value, run) {
+                            if run.left < 0 {
+                                return false
+                            }
+                        } else if !follow(segments, at, members, i, run, &found) {
+                            return false
+                        }
                     }
                 }
             }
         }
         case .Array(let items) => {
             let count = items.count
-            if selector.kind == selectIndex {
-                let i = selector.index < 0 ? count + selector.index : selector.index
-                if i >= 0 && i < count {
-                    into.append(SelectedNode { value: items[i], path: withPaths ? node.path + "[\(i)]" : "" })
-                }
-            } else if selector.kind == selectWildcard || selector.kind == selectFilter {
-                for i in 0..<count {
-                    if selector.kind == selectWildcard || holds(selector.filter!, items[i], root) {
-                        into.append(SelectedNode { value: items[i], path: withPaths ? node.path + "[\(i)]" : "" })
+            for selector in segments[at].selectors {
+                let kind = selector.kind
+                if kind == selectIndex {
+                    let i = selector.index < 0 ? count + selector.index : selector.index
+                    if i >= 0 && i < count && !follow(segments, at, items, i, run, &found) {
+                        return false
                     }
-                }
-            } else if selector.kind == selectSlice {
-                for i in sliceIndexes(selector.start, selector.end, selector.step, count) {
-                    into.append(SelectedNode { value: items[i], path: withPaths ? node.path + "[\(i)]" : "" })
+                } else if kind == selectWildcard || kind == selectFilter {
+                    for i in 0..<count {
+                        if let filter = selector.filter, !passes(filter, items[i], run) {
+                            if run.left < 0 {
+                                return false
+                            }
+                        } else if !follow(segments, at, items, i, run, &found) {
+                            return false
+                        }
+                    }
+                } else if kind == selectSlice {
+                    let slice = sliceBounds(selector.start, selector.end, selector.step, count)
+                    var i = slice.first
+                    while slice.step > 0 ? i < slice.last : i > slice.last {
+                        if !follow(segments, at, items, i, run, &found) {
+                            return false
+                        }
+
+                        i += slice.step
+                    }
                 }
             }
         }
         default => { }
     }
+
+    return true
 }
 
-// The indexes a slice selects of an array of that many elements (§2.3.4.2.2).
-fn sliceIndexes(_ start: Int?, _ end: Int?, _ step: Int?, _ count: Int) -> Int[] {
-    let by = step ?? 1
-    var indexes: Int[] = []
+// The rest of the query after the segment, from the member it selects.
+fn follow(_ segments: PathSegment[], _ at: Int, _ members: Member[], _ i: Int, _ run: PathRun, _ found: inout PathFound) -> Bool {
+    if !run.look() {
+        return false
+    }
+
+    if run.keepsWay {
+        run.way.append(PathStep { index: i, key: members[i].key })
+    }
+
+    let more = walk(segments, at + 1, members[i].value, run, &found)
+    if run.keepsWay {
+        run.way.removeLast()
+    }
+
+    return more
+}
+
+// The same, from the element it selects.
+fn follow(_ segments: PathSegment[], _ at: Int, _ items: JsonValue[], _ i: Int, _ run: PathRun, _ found: inout PathFound) -> Bool {
+    if !run.look() {
+        return false
+    }
+
+    if run.keepsWay {
+        run.way.append(PathStep { index: i, key: none })
+    }
+
+    let more = walk(segments, at + 1, items[i], run, &found)
+    if run.keepsWay {
+        run.way.removeLast()
+    }
+
+    return more
+}
+
+// The elements a slice selects of an array of that many (§2.3.4.2.2): from
+// the first on, a step at a time, up to the last, which is none of them. No
+// step is past the array's ends by more than one, so that adding it cannot
+// overflow.
+fn sliceBounds(_ start: Int?, _ end: Int?, _ step: Int?, _ count: Int) -> (first: Int, last: Int, step: Int) {
+    let by = (step ?? 1).clamped(to: -count - 1...count + 1)
     if by == 0 {
-        return indexes
+        return (0, 0, 1)
     }
 
     if by > 0 {
-        let first = clamp(normalizeIndex(start ?? 0, count), 0, count)
-        let last = clamp(normalizeIndex(end ?? count, count), 0, count)
-        var i = first
-        while i < last {
-            indexes.append(i)
-            i += by
-        }
-    } else {
-        let upper = clamp(normalizeIndex(start ?? count - 1, count), -1, count - 1)
-        let lower = clamp(normalizeIndex(end ?? -count - 1, count), -1, count - 1)
-        var i = upper
-        while lower < i {
-            indexes.append(i)
-            i += by
-        }
+        return (normalizeIndex(start ?? 0, count).clamped(to: 0...count), normalizeIndex(end ?? count, count).clamped(to: 0...count), by)
     }
 
-    return indexes
+    return (
+        normalizeIndex(start ?? count - 1, count).clamped(to: -1...count - 1), normalizeIndex(end ?? -count - 1, count).clamped(to: -1...count - 1), by
+    )
 }
 
 fn normalizeIndex(_ index: Int, _ count: Int) -> Int {
     return index >= 0 ? index : count + index
 }
 
-fn clamp(_ value: Int, _ low: Int, _ high: Int) -> Int {
-    return value < low ? low : value > high ? high : value
+// ---- What a run marked ------------------------------------------------------------
+
+// A node of the document with something selected in it, or itself selected,
+// and by their places those in it that are such nodes too.
+final class PathMark {
+    var isSelected = false
+    var inner: [Int: PathMark] = [:]
+
+    fn add(_ way: PathStep[]) {
+        var mark = self
+        for step in way {
+            if let known = mark.inner[step.index] {
+                mark = known
+            } else {
+                let new = PathMark()
+                mark.inner[step.index] = new
+                mark = new
+            }
+        }
+
+        mark.isSelected = true
+    }
+
+    // Where there are marks, in the document's order.
+    var places: Int[] => inner.keys.toArray().sorted()
+}
+
+fn changed(_ value: JsonValue, _ mark: PathMark, _ change: (JsonValue) -> JsonValue) -> JsonValue {
+    var result = value
+    if !mark.inner.isEmpty {
+        match value {
+            case .Array(let items) => {
+                var all = items
+                for i in mark.places {
+                    all[i] = changed(items[i], mark.inner[i]!, change)
+                }
+
+                result = .Array(items: all)
+            }
+            case .Object(let members) => {
+                var all = members
+                for i in mark.places {
+                    all[i].value = changed(members[i].value, mark.inner[i]!, change)
+                }
+
+                result = .Object(members: all)
+            }
+            default => { }
+        }
+    }
+
+    return mark.isSelected ? change(result) : result
+}
+
+// What is left of the value, or none where it is selected itself.
+fn removed(_ value: JsonValue, _ mark: PathMark) -> JsonValue? {
+    if mark.isSelected {
+        return none
+    }
+
+    match value {
+        case .Array(let items) => {
+            var all: JsonValue[] = []
+            for (i, item) in items.enumerated() {
+                if let inner = mark.inner[i] {
+                    if let left = removed(item, inner) {
+                        all.append(left)
+                    }
+                } else {
+                    all.append(item)
+                }
+            }
+
+            return .Array(items: all)
+        }
+        case .Object(let members) => {
+            var all: Member[] = []
+            for (i, member) in members.enumerated() {
+                if let inner = mark.inner[i] {
+                    if let left = removed(member.value, inner) {
+                        all.append(Member(member.key, left))
+                    }
+                } else {
+                    all.append(member)
+                }
+            }
+
+            return .Object(members: all)
+        }
+        default => {
+            return value
+        }
+    }
 }
 
 // ---- Filters ---------------------------------------------------------------------
 
-// Whether the filter holds of the current node.
-fn holds(_ filter: PathFilter, _ current: JsonValue, _ root: JsonValue) -> Bool {
+// Whether the filter holds of a node that a selector tries it on.
+fn passes(_ filter: PathFilter, _ node: JsonValue, _ run: PathRun) -> Bool {
+    return run.look() && holds(filter, node, run)
+}
+
+// Whether the filter holds of the current node. What it says once the run is
+// over its limit counts for nothing.
+fn holds(_ filter: PathFilter, _ current: JsonValue, _ run: PathRun) -> Bool {
     let kind = filter.kind
     if kind == filterOr {
         for operand in filter.operands {
-            if holds(operand, current, root) {
+            if holds(operand, current, run) {
                 return true
             }
         }
@@ -1037,7 +1375,7 @@ fn holds(_ filter: PathFilter, _ current: JsonValue, _ root: JsonValue) -> Bool 
 
     if kind == filterAnd {
         for operand in filter.operands {
-            if !holds(operand, current, root) {
+            if !holds(operand, current, run) {
                 return false
             }
         }
@@ -1046,84 +1384,183 @@ fn holds(_ filter: PathFilter, _ current: JsonValue, _ root: JsonValue) -> Bool 
     }
 
     if kind == filterNot {
-        return !holds(filter.operands[0], current, root)
+        return !holds(filter.operands[0], current, run)
     }
 
     if kind == filterExists {
-        return !nodesOf(filter.left!.query!, current, root).isEmpty
+        return nodeCount(filter.left!.query!, current, run, most: 1) > 0
     }
 
     if kind == filterTest {
-        return logical(filter.left!.call!, current, root)
+        return logical(filter.left!.call!, current, run)
     }
 
-    let left = valueOf(filter.left!, current, root)
-    let right = valueOf(filter.right!, current, root)
+    let left = valueOf(filter.left!, current, run)
+    let right = valueOf(filter.right!, current, run)
+    if let a = left, let b = right, !run.look(comparing(a, b, atMost: run.left)) {
+        return false
+    }
+
     return compare(filter.comparison, left, right)
 }
 
-fn nodesOf(_ query: PathQuery, _ current: JsonValue, _ root: JsonValue) -> SelectedNode[] {
-    return select(query, query.absolute ? root : current, root, withPaths: false)
+// How many nodes comparing the two counts as: none where it is over at once.
+fn comparing(_ a: JsonValue, _ b: JsonValue, atMost most: Int) -> Int {
+    if case .Text(let x) = a, case .Text(let y) = b {
+        return x.utf8Count.min(y.utf8Count) >> 6
+    }
+
+    return a.count > 0 && a.count == b.count ? weight(a, atMost: most) : 0
+}
+
+// How many nodes are in the value, or more than the most.
+fn weight(_ value: JsonValue, atMost most: Int) -> Int {
+    match value {
+        case .Text(let text) => {
+            return text.utf8Count >> 6
+        }
+        case .Array(let items) => {
+            var sum = items.count
+            for item in items {
+                if sum > most {
+                    break
+                }
+
+                sum += weight(item, atMost: most - sum)
+            }
+
+            return sum
+        }
+        case .Object(let members) => {
+            var sum = members.count
+            for member in members {
+                if sum > most {
+                    break
+                }
+
+                sum += weight(member.value, atMost: most - sum)
+            }
+
+            return sum
+        }
+        default => {
+            return 0
+        }
+    }
+}
+
+// How many nodes the query selects, counted up to the most wanted.
+fn nodeCount(_ query: PathQuery, _ current: JsonValue, _ run: PathRun, most: Int) -> Int {
+    if query.isSingular {
+        return single(query, current, run) == none ? 0 : 1
+    }
+
+    var found = PathFound(.Count, most: most)
+    _ = walk(query.segments, 0, query.absolute ? run.root : current, run, &found)
+    return found.count
+}
+
+// The value of the one node the query selects, or none for none and for more.
+fn onlyValue(_ query: PathQuery, _ current: JsonValue, _ run: PathRun) -> JsonValue? {
+    if query.isSingular {
+        return single(query, current, run)
+    }
+
+    var found = PathFound(.Values, most: 2)
+    _ = walk(query.segments, 0, query.absolute ? run.root : current, run, &found)
+    return found.count == 1 ? found.values[0] : none
+}
+
+// What a query of names and indexes alone selects.
+fn single(_ query: PathQuery, _ current: JsonValue, _ run: PathRun) -> JsonValue? {
+    var node = query.absolute ? run.root : current
+    for segment in query.segments {
+        let selector = segment.selectors[0]
+        var next: JsonValue? = none
+        if selector.kind == selectName {
+            if !run.look(1 + node.count >> 4) {
+                return none
+            }
+
+            next = node[selector.name]
+        } else if run.look() {
+            next = node[selector.index < 0 ? node.count + selector.index : selector.index]
+        }
+
+        guard let found = next else {
+            return none
+        }
+
+        node = found
+    }
+
+    return node
 }
 
 // An operand's value, or none for Nothing.
-fn valueOf(_ operand: PathOperand, _ current: JsonValue, _ root: JsonValue) -> JsonValue? {
+fn valueOf(_ operand: PathOperand, _ current: JsonValue, _ run: PathRun) -> JsonValue? {
     if operand.kind == operandLiteral {
         return operand.literal
     }
 
     if operand.kind == operandQuery {
-        let nodes = nodesOf(operand.query!, current, root)
-        return nodes.count == 1 ? nodes[0].value : none
+        return onlyValue(operand.query!, current, run)
     }
 
     let call = operand.call!
     let function = call.function
     if function == functionLength {
-        guard let argument = valueOf(call.arguments[0], current, root) else {
+        guard let argument = valueOf(call.arguments[0], current, run) else {
             return none
         }
 
-        return match argument {
-            case .Text(let t)         => .Number(value: t.count as F64)
-            case .Array(let items)    => .Number(value: items.count as F64)
-            case .Object(let members) => .Number(value: members.count as F64)
-            default                   => none
+        match argument {
+            case .Text(let text) => {
+                return run.look(text.utf8Count >> 6) ? .Number(value: text.count as F64) : none
+            }
+            case .Array(let items) => {
+                return .Number(value: items.count as F64)
+            }
+            case .Object(let members) => {
+                return .Number(value: members.count as F64)
+            }
+            default => {
+                return none
+            }
         }
     }
 
     if function == functionCount {
-        return .Number(value: nodesOf(call.arguments[0].query!, current, root).count as F64)
+        return .Number(value: nodeCount(call.arguments[0].query!, current, run, most: .max) as F64)
     }
 
     if function == functionValue {
-        let nodes = nodesOf(call.arguments[0].query!, current, root)
-        return nodes.count == 1 ? nodes[0].value : none
+        return onlyValue(call.arguments[0].query!, current, run)
     }
 
-    return .Bool(value: logical(call, current, root))
+    return .Bool(value: logical(call, current, run))
 }
 
 // What match or search gives.
-fn logical(_ call: PathCall, _ current: JsonValue, _ root: JsonValue) -> Bool {
-    guard let subject = valueOf(call.arguments[0], current, root)?.string else {
+fn logical(_ call: PathCall, _ current: JsonValue, _ run: PathRun) -> Bool {
+    guard let subject = valueOf(call.arguments[0], current, run)?.string else {
         return false
     }
 
     var regex = call.regex
     if !call.literalPattern {
-        guard let pattern = valueOf(call.arguments[1], current, root)?.string else {
+        guard let pattern = valueOf(call.arguments[1], current, run)?.string else {
             return false
         }
 
-        regex = iRegexp(pattern, whole: call.function == functionMatch)
+        regex = run.regex(of: pattern, in: call)
     }
 
     guard let compiled = regex else {
         return false
     }
 
-    return compiled.isMatch(subject)
+    return run.look(subject.utf8Count >> 6) && compiled.isMatch(subject)
 }
 
 fn compare(_ comparison: Int, _ left: JsonValue?, _ right: JsonValue?) -> Bool {

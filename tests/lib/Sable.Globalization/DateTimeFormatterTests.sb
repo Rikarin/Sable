@@ -728,3 +728,61 @@ fn aUtcMomentIsWrittenAsOneOfNoOffset() {
     assertEqual(moment.format(date: .Long, time: .Long, locale: Locale.of("en")!), "November 18, 2026 at 11:06:40\u{202F}AM GMT")
     assertEqual(moment.format(date: .Medium, time: .Short, locale: Locale.of("de")!), "18.11.2026, 11:06")
 }
+
+// ---- What writing and reading allocate (#5708, #5743) -----------------------
+
+@test(arguments: ["en", "de", "fr", "cs", "ar-EG", "fa", "hi", "zh-Hant"])
+fn aFormatterMakesOnlyTheTextItWrites(_ tag: String) {
+    let locale = Locale.of(tag)!
+    for formatter in [DateTimeFormatter(date: .Short, locale: locale), DateTimeFormatter(date: .Medium, locale: locale)] {
+        _ = formatter.format(moment().date)
+        let made = allocations(during: { _ = formatter.format(moment().date) })
+        // One longer than forty bytes grows in a buffer.
+        expect(made <= (formatter.format(moment().date).utf8.count > 40 ? 3 : 1), "\(formatter.pattern): \(made)")
+    }
+
+    let time = DateTimeFormatter(time: .Medium, locale: locale)
+    _ = time.format(moment().time)
+    expect(allocations(during: { _ = time.format(moment().time) }) == 1, time.pattern)
+}
+
+@test(arguments: ["en", "de", "fr", "cs", "ar-EG", "fa", "hi", "zh-Hant", "ja-u-ca-japanese", "th-u-ca-buddhist"])
+fn aFormatterReadsADateWithoutAnAllocation(_ tag: String) {
+    let locale = Locale.of(tag)!
+    let formatter = DateTimeFormatter(date: .Full, locale: locale)
+    let text = formatter.format(moment().date)
+    var read = try! formatter.parseDate(text)
+    assertNoAllocations { read = try! formatter.parseDate(text) }
+    assertEqual(read, moment().date, text)
+}
+
+@test(arguments: [
+    // Marks of the way text runs, and spaces, are passed over, and counted.
+    ("\u{200E}17\u{200F}.\u{200E} November 2026", 0), ("17.   NOVEMBER\u{A0}2026\u{200E}", 0),
+    ("\u{200E}17. \u{200F}Novembre 2026", 9), ("\u{200E}17. \u{200F}Növember 2026", 6), ("17. November 2026\u{200E} x", 19),
+    ("\u{200E}\u{200E}17. November", 14),
+])
+fn aTextIsReadACharacterAtATime(_ text: String, _ at: Int) {
+    let formatter = DateTimeFormatter(date: .Long, locale: Locale.of("de")!)
+    if at == 0 {
+        assertEqual(try! formatter.parseDate(text).toString(), "2026-11-17")
+        return
+    }
+
+    do {
+        _ = try formatter.parseDate(text)
+        fail("\(text) was read")
+    } catch {
+        assertEqual(error, at == 9 || at == 14 ? .InvalidDigit(at: at) : .Invalid(at: at))
+    }
+}
+
+// Digits of four bytes each.
+@test
+fn digitsPastTheFirstPlaneAreWrittenAndRead() {
+    let formatter = DateTimeFormatter(pattern: "d.M.y HH:mm z", locale: Locale.of("en-u-nu-adlm")!)
+    let at = moment().truncated(to: .minutes(1)).withOffset(.hours(5))
+    let text = formatter.format(at)
+    assertEqual(text, "𞥗.𞥑𞥑.𞥒𞥐𞥒𞥖 𞥑𞥓:𞥐𞥕 GMT+𞥕")
+    assertEqual(try! formatter.parseOffsetDateTime(text), at)
+}

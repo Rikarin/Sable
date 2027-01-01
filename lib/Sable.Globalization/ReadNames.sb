@@ -1,0 +1,116 @@
+module Sable.Globalization
+
+// The names a date or a time is read by, as the reader compares them, kept
+// for each record and calendar once one was read by them.
+
+/// Which names.
+enum NameSet {
+    Eras,
+    Years,
+    Months,
+    Weekdays,
+    Halves,
+    Parts,
+
+    static var count: Int => 6
+
+    var place: Int => match self {
+        case .Eras     => 0
+        case .Years    => 1
+        case .Months   => 2
+        case .Weekdays => 3
+        case .Halves   => 4
+        case .Parts    => 5
+    }
+}
+
+/// Names as `plainChar` has their characters, folded, and the place of each
+/// in its list: the long forms and the short ones, one after another.
+@immutable
+final class ReadNames {
+    /// Every name's letters, and where each name's begin: one place more than
+    /// there are names.
+    let letters: Char[]
+    let starts: Int[]
+    let places: Int[]
+
+    /// How many of them, the first, are no leap month's.
+    let plain: Int
+
+    /// The lists, those from the one at 'leap' on of leap months.
+    init(_ lists: String[][], leap: Int = .max) {
+        var letters: Char[] = []
+        var starts = [0]
+        var places: Int[] = []
+        var plain = 0
+        for l in 0..<lists.count {
+            for i in 0..<lists[l].count {
+                for c in lists[l][i] {
+                    if let wanted = plainChar(c) {
+                        letters.append(wanted.caseFolded)
+                    }
+                }
+
+                // One with nothing to read is not there.
+                if letters.count > starts.last! {
+                    starts.append(letters.count)
+                    places.append(i)
+                }
+            }
+
+            if l < leap {
+                plain = places.count
+            }
+        }
+
+        self.letters = letters
+        self.starts = starts
+        self.places = places
+        self.plain = plain
+    }
+
+    var isEmpty: Bool => places.isEmpty
+}
+
+/// The names of each record, by the calendar and the set.
+static let namesOfRecords: OnceSlots<OnceSlots<ReadNames>> = OnceSlots(count: localeRecordCount + 1)
+static let calendarPlaces: Calendar[] = Calendar.all
+
+/// The days of a Chinese month.
+static let haniDayNames: ReadNames = ReadNames([(1...30).map { haniDay($0) }.toArray()])
+
+/// The names of the set in the record and calendar; those of no calendar's
+/// are the Gregorian's.
+fn readNames(_ data: LocaleData, _ calendar: Calendar, _ set: NameSet) -> ReadNames {
+    let slots = namesOfRecords.getOrInit(data.place) { OnceSlots(count: calendarPlaces.count * NameSet.count) }
+    let place = calendar == .Gregorian ? 0 : calendarPlaces.firstIndex(of: calendar)!
+    return slots.getOrInit(place * NameSet.count + set.place) { makeNames(data, calendar, set) }
+}
+
+fn makeNames(_ data: LocaleData, _ calendar: Calendar, _ set: NameSet) -> ReadNames {
+    match set {
+        case .Eras => return ReadNames([eraNames(data, calendar, "era"), eraNames(data, calendar, "era.wide"), eraNames(data, calendar, "era.narrow")])
+        case .Years => {
+            let names = calendarItems(data, calendar, "years")
+            return ReadNames(names.isEmpty ? [] : [names, calendarItems(data, calendar, "years.wide")])
+        }
+        case .Months => {
+            var lists = [calendarItems(data, calendar, "months"), calendarItems(data, calendar, "months.alone"), calendarItems(data, calendar, "months.short"), calendarItems(data, calendar, "months.alone.short")]
+            let plain = lists.count
+            if calendar.isChinese {
+                // The leap months, after the plain ones.
+                let leap = calendarItems(data, calendar, "leap")
+                for i in 0..<plain {
+                    let form = leap[i == 2 ? 1 : (i == 3 ? 4 : (i == 1 ? 3 : 0))]
+                    lists.append(lists[i].map { form.replacing("{0}", with: $0) })
+                }
+            }
+
+            return ReadNames(lists, leap: plain)
+        }
+        case .Weekdays => return ReadNames([data.items("days"), data.items("days.alone"), data.items("days.short"), data.items("days.alone.short"),
+            weekdayItems(data, "days.shorter"), weekdayItems(data, "days.alone.shorter")])
+        case .Halves => return ReadNames([data.items("ampm"), ["AM", "PM"]])
+        case .Parts  => return ReadNames([data.items("parts")])
+    }
+}

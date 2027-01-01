@@ -46,10 +46,14 @@ public struct DateTimeFormatter {
     /// The CLDR pattern they are written by.
     public let pattern: String
     let tokens: DateToken[]
-    let digits: Char[]
+
+    /// For each token, the digits it writes its number in.
+    let digits: Char[][]
 
     /// For each token, the names it writes (the leap month's pattern after a
-    /// Chinese calendar's months); empty for one that writes a number.
+    /// Chinese calendar's months, the two halves of the day or what each
+    /// hour's part of it is called) or an offset's forms; empty for one that
+    /// writes a number.
     let names: String[][]
 
     /// For each token, the numbering system the pattern has it written in
@@ -131,14 +135,18 @@ public struct DateTimeFormatter {
         self.pattern = pattern
         let tokens = dateTokens(pattern)
         self.tokens = tokens
-        self.digits = locale.numbers.digits
+        let localeDigits = locale.numbers.digits
+        var digits: Char[][] = []
         var names: String[][] = []
         var systems: String[] = []
         for token in tokens {
             names.append(tokenNames(token, data, calendar))
-            systems.append(numberingOf(numbering, token.letter))
+            let system = numberingOf(numbering, token.letter)
+            systems.append(system)
+            digits.append(system.isEmpty ? localeDigits : listed(numberingSystems, system)?.toArray() ?? localeDigits)
         }
 
+        self.digits = digits
         self.names = names
         self.systems = systems
     }
@@ -174,24 +182,19 @@ public struct DateTimeFormatter {
     }
 
     fn write(_ date: Date?, _ time: TimeOfDay?, _ offset: UtcOffset?) -> String {
-        let data = locale.data
-        var text = ""
-        // Whether an offset was left built just before: the bracket and the
+        var text = DateTimeText()
+        // Whether an offset was left out just before: the bracket and the
         // space it had go with it.
         var skipped = false
         var counted: CalendarDate? = none
-        var i = 0
-        for token in tokens {
-            var piece = ""
+        for i in 0..<tokens.count {
+            let token = tokens[i]
             match token.letter {
                 case ' ' => {
-                    piece = token.text
-                    if skipped && piece.hasPrefix(")") {
-                        piece = piece.slice(from: 1, to: piece.count)
-                    }
-
-                    if skipped && text.isEmpty {
-                        piece = piece.trimmedStart()
+                    if offset == none && (skipped || i + 1 < tokens.count && isOffset(tokens[i + 1])) {
+                        text.add(besideOffset(token.text, after: skipped, isFirst: text.isEmpty, before: i + 1 < tokens.count && isOffset(tokens[i + 1])))
+                    } else {
+                        text.add(token.text)
                     }
                 }
                 case 'G', 'y', 'u', 'U', 'r', 'M', 'L', 'E', 'e', 'c', 'd', 'D' => {
@@ -203,15 +206,13 @@ public struct DateTimeFormatter {
                         counted = calendar.date(d)
                     }
 
-                    piece = dateField(token, i, d, counted!)
+                    dateField(token, i, d, counted!, &text)
                 }
                 case 'z', 'Z', 'O', 'x', 'X', 'v', 'V' => {
                     if let o = offset {
-                        piece = offsetField(token, o, data)
+                        offsetField(token, i, o, &text)
                     } else {
                         skipped = true
-                        text = beforeOffset(text)
-                        i += 1
                         continue
                     }
                 }
@@ -220,63 +221,89 @@ public struct DateTimeFormatter {
                         preconditionFailure("the pattern '\(pattern)' writes a time, and a date has none")
                     }
 
-                    piece = timeField(token, t, data)
+                    timeField(token, i, t, &text)
                 }
             }
 
             skipped = false
-            text += piece
-            i += 1
         }
 
-        return text
+        return text.toString()
     }
 
-    fn number(_ value: Int, _ width: Int) -> String {
-        return localDigits("\(value)".paddedStart(toWidth: width, with: '0'), digits)
+    /// The pattern's text beside an offset that is left out: without the
+    /// bracket and the space after it, and without what goes before one.
+    fn besideOffset(_ own: String, after: Bool, isFirst: Bool, before: Bool) -> String {
+        var piece = own
+        if after {
+            piece = piece.trimmingPrefix(")").toString()
+            if isFirst {
+                piece = piece.trimmedStart()
+            }
+        }
+
+        return before ? beforeOffset(piece) : piece
+    }
+
+    /// The number in the token's digits.
+    fn number(_ value: Int, _ width: Int, _ at: Int, _ text: inout DateTimeText) {
+        text.addDigits(value.magnitude, width, digits[at])
     }
 
     /// The number in the token's numbering system.
-    fn numeral(_ value: Int, _ width: Int, _ at: Int) -> String {
+    fn numeral(_ value: Int, _ width: Int, _ at: Int, _ text: inout DateTimeText) {
+        let system = systems[at]
         if value < 0 {
             // A year before a calendar's first: the sign, and the magnitude
             // as wide as any. Hebrew letters have ICU's minus sign.
-            return (systems[at] == "hebr" ? "\u{2212}" : "-") + numeral(0 - value, width, at)
+            text.add(system == "hebr" ? "\u{2212}" : "-")
+            numeral(0 - value, width, at, &text)
+            return
         }
 
-        return match systems[at] {
-            case ""         => number(value, width)
-            case "jpanyear" => value == 1 ? "元" : number(value, width)
-            case "hanidays" => haniDay(value)
-            case "hebr"     => hebrewNumeral(tokens[at].letter == 'y' && value > 5000 && value < 6000 ? value - 5000 : value)
-            case _          => localDigits("\(value)".paddedStart(toWidth: width, with: '0'), (listed(numberingSystems, systems[at]) ?? "0123456789").toArray())
+        if system.isEmpty {
+            number(value, width, at, &text)
+            return
+        }
+
+        match system {
+            case "jpanyear" where value == 1 => text.add("元")
+            case "hanidays"                  => text.add(haniDay(value))
+            case "hebr"                      => text.add(hebrewNumeral(tokens[at].letter == 'y' && value > 5000 && value < 6000 ? value - 5000 : value))
+            case _                           => number(value, width, at, &text)
         }
     }
 
-    fn dateField(_ token: DateToken, _ at: Int, _ date: Date, _ day: CalendarDate) -> String {
+    fn dateField(_ token: DateToken, _ at: Int, _ date: Date, _ day: CalendarDate, _ text: inout DateTimeText) {
         let n = token.count
-        let names = self.names[at]
-        let letter = token.letter
-        if (letter == 'e' || letter == 'c') && n <= 2 {
+        match token.letter {
             // The weekday's number in the locale's week.
-            return numeral(locale.firstDayOfWeek.daysUntil(date.weekday) + 1, n, at)
-        }
-
-        return match letter {
-            case 'G'      => calendar.isChinese || names.isEmpty ? numeral(day.era, 1, at) : names[eraPlace(calendar, day.era)]
-            case 'y'      => n == 2 ? numeral(day.year % 100, 2, at) : numeral(day.year, n, at)
-            case 'u'      => numeral(day.extendedYear, n, at)
-            case 'U'      => names.isEmpty ? numeral(day.year, n, at) : names[day.year - 1]
-            case 'r'      => numeral(day.relatedYear, n, at)
-            case 'M', 'L' => monthField(token, at, day)
-            case 'd'      => numeral(day.day, n, at)
-            case 'D'      => numeral(day.dayOfYear, n, at)
-            case _        => names[date.weekday.number - 1]
+            case 'e', 'c' where n <= 2 => numeral(locale.firstDayOfWeek.daysUntil(date.weekday) + 1, n, at, &text)
+            case 'G' => {
+                if calendar.isChinese || names[at].isEmpty {
+                    numeral(day.era, 1, at, &text)
+                } else {
+                    text.add(names[at][eraPlace(calendar, day.era)])
+                }
+            }
+            case 'y' => numeral(n == 2 ? day.year % 100 : day.year, n, at, &text)
+            case 'u' => numeral(day.extendedYear, n, at, &text)
+            case 'U' => {
+                if names[at].isEmpty {
+                    numeral(day.year, n, at, &text)
+                } else {
+                    text.add(names[at][day.year - 1])
+                }
+            }
+            case 'r'      => numeral(day.relatedYear, n, at, &text)
+            case 'M', 'L' => monthField(token, at, day, &text)
+            case 'd'      => numeral(day.day, n, at, &text)
+            case 'D'      => numeral(day.dayOfYear, n, at, &text)
+            case _        => text.add(names[at][date.weekday.number - 1])
         }
     }
 
-    fn monthField(_ token: DateToken, _ at: Int, _ day: CalendarDate) -> String {
-        let names = self.names[at]
+    fn monthField(_ token: DateToken, _ at: Int, _ day: CalendarDate, _ text: inout DateTimeText) {
         if token.count < 3 {
             var month = day.month
             // The Hebrew months are counted in order of the year: in a
@@ -285,40 +312,64 @@ public struct DateTimeFormatter {
                 month -= 1
             }
 
-            let written = numeral(month, token.count, at)
-            return day.isLeapMonth && !names.isEmpty ? names[0].replacing("{0}", with: written) : written
+            if day.isLeapMonth && !names[at].isEmpty {
+                if let (before, after) = names[at][0].splitOnce("{0}") {
+                    text.add(before.toString())
+                    numeral(month, token.count, at, &text)
+                    text.add(after.toString())
+                    return
+                }
+            }
+
+            numeral(month, token.count, at, &text)
+            return
         }
 
-        if calendar == .Hebrew && day.month == 7 && hebrewIsLeap(day.year) && names.count > 13 {
+        if calendar == .Hebrew && day.month == 7 && hebrewIsLeap(day.year) && names[at].count > 13 {
             // Adar II.
-            return names[13]
+            text.add(names[at][13])
+        } else if day.isLeapMonth {
+            text.add(names[at][names[at].count - 1].replacing("{0}", with: names[at][day.month - 1]))
+        } else {
+            text.add(names[at][day.month - 1])
         }
-
-        let name = names[day.month - 1]
-        return day.isLeapMonth ? names[names.count - 1].replacing("{0}", with: name) : name
     }
 
-    fn timeField(_ token: DateToken, _ time: TimeOfDay, _ data: LocaleData) -> String {
+    fn timeField(_ token: DateToken, _ at: Int, _ time: TimeOfDay, _ text: inout DateTimeText) {
         let n = token.count
-        return match token.letter {
-            case 'B'      => data.fields["parts"] == none ? data.items("ampm")[time.hour < 12 ? 0 : 1] : data.items("parts")[time.hour]
-            case 'a', 'b' => data.items("ampm")[time.hour < 12 ? 0 : 1]
-            case 'h'      => number(time.hour % 12 == 0 ? 12 : time.hour % 12, n)
-            case 'H'      => number(time.hour, n)
-            case 'K'      => number(time.hour % 12, n)
-            case 'k'      => number(time.hour == 0 ? 24 : time.hour, n)
-            case 'm'      => number(time.minute, n)
-            case 's'      => number(time.second, n)
-            case _        => localDigits("\(time.nanosecond)".paddedStart(toWidth: 9, with: '0').paddedEnd(toWidth: n, with: '0').slice(from: 0, to: n), digits)
+        match token.letter {
+            // The halves of the day, or what each hour's part of it is.
+            case 'a', 'b', 'B' => text.add(names[at][names[at].count == 2 ? time.hour / 12 : time.hour])
+            case 'h'           => number(time.hour % 12 == 0 ? 12 : time.hour % 12, n, at, &text)
+            case 'H'           => number(time.hour, n, at, &text)
+            case 'K'           => number(time.hour % 12, n, at, &text)
+            case 'k'           => number(time.hour == 0 ? 24 : time.hour, n, at, &text)
+            case 'm'           => number(time.minute, n, at, &text)
+            case 's'           => number(time.second, n, at, &text)
+            case _ => {
+                // The first digits of the nanoseconds' nine, and zeros past
+                // them.
+                var digits = time.nanosecond
+                var places = 9
+                while places > n {
+                    digits = digits / 10
+                    places -= 1
+                }
+
+                number(digits, places, at, &text)
+                if n > 9 {
+                    number(0, n - 9, at, &text)
+                }
+            }
         }
     }
 
     /// The offset as the letters say (UTS #35's table of fields). Its seconds
     /// are written where it has some and the field has a place for them, and
     /// one of zeros alone as it is written has no minus.
-    fn offsetField(_ token: DateToken, _ offset: UtcOffset, _ data: LocaleData) -> String {
+    fn offsetField(_ token: DateToken, _ at: Int, _ offset: UtcOffset, _ text: inout DateTimeText) {
         let n = token.count
-        let magnitude = offset.totalSeconds.abs()
+        let magnitude = offset.totalSeconds.magnitude
         let hours = magnitude / 3600
         let minutes = magnitude / 60 % 60
         let seconds = magnitude % 60
@@ -329,47 +380,100 @@ public struct DateTimeFormatter {
             let hasSeconds = seconds != 0 && (n >= 4 || letter == 'Z')
             let isZero = hours == 0 && minutes == 0 && !hasSeconds
             if isZero && (letter == 'X' || letter == 'Z' && n == 5) {
-                return "Z"
+                text.add("Z")
+                return
             }
 
-            let sign = offset.totalSeconds < 0 && !isZero ? "-" : "+"
             let between = n == 3 && letter != 'Z' || n == 5 ? ":" : ""
-            var text = sign + "\(hours:>02)"
+            text.add(offset.totalSeconds < 0 && !isZero ? "-" : "+")
+            text.addDigits(hours, 2)
             if n > 1 || letter == 'Z' || minutes != 0 {
-                text += between + "\(minutes:>02)"
+                text.add(between)
+                text.addDigits(minutes, 2)
             }
 
-            return hasSeconds ? text + between + "\(seconds:>02)" : text
+            if hasSeconds {
+                text.add(between)
+                text.addDigits(seconds, 2)
+            }
+
+            return
         }
 
         // The locale's: "GMT+1", or "GMT+01:00" at length.
-        let formats = data.items("gmt")
+        let formats = names[at]
         if magnitude == 0 {
-            return formats[1]
+            text.add(formats[1])
+            return
         }
 
-        let signs = formats[2].split(';')
-        let pattern = offset.totalSeconds < 0 ? signs[1] : signs[0]
-        let at = pattern.indexOf('m') ?? pattern.count
-        let between = pattern.slice(from: at - 1, to: at)
-        var text = pattern.slice(from: 0, to: at - 1)
-        // Two digits of the hours at length and as few as do in short, however
-        // many the pattern has ("+H.mm", in Finnish).
-        text = text.replacing("HH", with: "H").replacing("H", with: number(hours, n >= 4 ? 2 : 1))
-        if n >= 4 || minutes != 0 || seconds != 0 {
-            text += between + number(minutes, 2)
+        guard let (start, end) = formats[0].splitOnce("{0}"), let (plus, minus) = formats[2].splitOnce(';') else {
+            return
         }
 
-        if seconds != 0 {
-            text += between + number(seconds, 2)
+        text.add(start.toString())
+        // The sign, 'H' once or twice, what is between, 'mm', and in Hebrew
+        // a mark of the way it runs. Two digits of the hours at length and as
+        // few as do in short, however many the pattern has ("+H.mm", in
+        // Finnish).
+        let pattern = offset.totalSeconds < 0 ? minus : plus
+        let isLong = n >= 4 || minutes != 0 || seconds != 0
+        var isPastHours = false
+        var isPastMinutes = false
+        var between = ""
+        for c in pattern {
+            if c == 'H' {
+                if !isPastHours {
+                    text.addDigits(hours, n >= 4 ? 2 : 1, digits[at])
+                }
+
+                isPastHours = true
+            } else if c == 'm' {
+                if isLong && !isPastMinutes {
+                    text.add(between)
+                    text.addDigits(minutes, 2, digits[at])
+                    if seconds != 0 {
+                        text.add(between)
+                        text.addDigits(seconds, 2, digits[at])
+                    }
+                }
+
+                isPastMinutes = true
+            } else if isPastHours && !isPastMinutes {
+                between = .fromChar(c)
+            } else if !isPastHours || isLong {
+                text.addCharacter(c)
+            }
         }
 
-        if n >= 4 || minutes != 0 || seconds != 0 {
-            // A mark of the way it runs, in Hebrew.
-            text += pattern.slice(from: at + 2, to: pattern.count)
+        text.add(end.toString())
+    }
+}
+
+extension DateTimeText {
+    /// The number in at least so many of the digits, zeros before it.
+    mutating fn addDigits(_ n: UInt, _ width: Int, _ digits: Char[]) {
+        if digits[0] == '0' {
+            addDigits(n, width)
+            return
         }
 
-        return formats[0].replacing("{0}", with: text)
+        var unit: UInt = 1
+        var places = 1
+        while n / unit >= 10 {
+            unit *= 10
+            places += 1
+        }
+
+        while places < width {
+            addCharacter(digits[0])
+            places += 1
+        }
+
+        while unit > 0 {
+            addCharacter(digits[Int(n / unit % 10)])
+            unit /= 10
+        }
     }
 }
 
@@ -465,7 +569,8 @@ fn dateTokens(_ pattern: String) -> DateToken[] {
 const dateLetters = "GyuUrMLEecdDabBhHKkmsSzZOxXvV"
 
 /// The names a token writes in the calendar: eras, months (and the leap
-/// month's pattern after them), weekdays, years of the cycle.
+/// month's pattern after them), weekdays, years of the cycle, halves and
+/// parts of the day; and an offset's forms.
 fn tokenNames(_ token: DateToken, _ data: LocaleData, _ calendar: Calendar) -> String[] {
     let n = token.count
     let letter = token.letter
@@ -485,11 +590,14 @@ fn tokenNames(_ token: DateToken, _ data: LocaleData, _ calendar: Calendar) -> S
     }
 
     return match letter {
-        case 'G'      => eraNames(data, calendar, n <= 3 ? "era" : (n == 4 ? "era.wide" : "era.narrow"))
-        case 'U'      => calendar.isChinese ? calendarItems(data, calendar, n <= 3 ? "years" : (n == 4 ? "years.wide" : "years.narrow")) : []
-        case 'E'      => weekdayItems(data, dayKey(n, alone: false))
-        case 'e', 'c' => n <= 2 ? [] : weekdayItems(data, dayKey(n, alone: letter == 'c'))
-        case _        => []
+        case 'G'                               => eraNames(data, calendar, n <= 3 ? "era" : (n == 4 ? "era.wide" : "era.narrow"))
+        case 'U'                               => calendar.isChinese ? calendarItems(data, calendar, n <= 3 ? "years" : (n == 4 ? "years.wide" : "years.narrow")) : []
+        case 'E'                               => weekdayItems(data, dayKey(n, alone: false))
+        case 'e', 'c'                          => n <= 2 ? [] : weekdayItems(data, dayKey(n, alone: letter == 'c'))
+        case 'B'                               => data.items(data.fields["parts"] == none ? "ampm" : "parts")
+        case 'a', 'b'                          => data.items("ampm")
+        case 'z', 'Z', 'O', 'x', 'X', 'v', 'V' => data.items("gmt")
+        case _                                 => []
     }
 }
 

@@ -19,6 +19,21 @@ public struct ProtoJsonOptions {
     /// and a repeated or map field when it is empty.
     public var emitDefaults: Bool = false
 
+    /// Whether an enum's value is written by its number, rather than its
+    /// name; either is read. A NullValue is null all the same.
+    public var enumsAsNumbers: Bool = false
+
+    /// How the JSON is laid out and escaped. Fields are written in the order
+    /// of the message and a map's in its own, whatever `sortKeys` says.
+    ///
+    /// ```sable
+    /// import Sable.Serialize.Json
+    ///
+    /// let list = ProtoListValue([ProtoStructValue(.NumberValue(1))])
+    /// assert(try! list.jsonString(options: ProtoJsonOptions(print: pretty(2))) == "[\n  1.0\n]")
+    /// ```
+    public var print: PrintOptions = compact()
+
     /// How deep JSON's arrays and objects may nest when read, and messages
     /// when written, those an Any holds counted with the ones around it.
     ///
@@ -51,16 +66,39 @@ public struct ProtoJsonOptions {
 /// assert(try! ProtoJson.write(message) == json)
 /// ```
 public struct ProtoJson {
-    /// The message as JSON on one line.
+    /// The message as JSON, on one line unless `options.print` lays it out.
     public static fn write(_ message: ProtoMessage, options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> String {
         var printer = ProtoJsonPrinter(options: options)
         try printer.message(message)
         return printer.writer.toString()
     }
 
+    /// The same in UTF-8, as a file or an HTTP body has it.
+    public static fn writeBytes(_ message: ProtoMessage, options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> U8[] {
+        var printer = ProtoJsonPrinter(options: options)
+        try printer.message(message)
+        return printer.writer.takeBytes()
+    }
+
     /// The message of the type the JSON is.
     public static fn read(_ text: String, as descriptor: ProtoMessageDescriptor, registry: ProtoRegistry = ProtoRegistry(), options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> ProtoMessage {
-        let node = try protoJsonTree(text, options.maximumDepth)
+        return try read(protoJsonReader(text, options), descriptor, registry, options)
+    }
+
+    /// The same of JSON's bytes, which are UTF-8 or an error.
+    ///
+    /// ```sable
+    /// let type = ProtoMessageDescriptor("demo.Note", fields: [ProtoField(number: 1, name: "text", type: .String)])
+    /// let message = try! ProtoJson.read(fromBytes: "{\"text\":\"é\"}".utf8Bytes(), as: type)
+    /// assert(message.value("text").text == "é")
+    /// assert(try! ProtoJson.writeBytes(message) == "{\"text\":\"é\"}".utf8Bytes())
+    /// ```
+    public static fn read(fromBytes bytes: U8[:], as descriptor: ProtoMessageDescriptor, registry: ProtoRegistry = ProtoRegistry(), options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> ProtoMessage {
+        return try read(protoJsonReader(bytes, options), descriptor, registry, options)
+    }
+
+    static fn read(_ reader: consuming JsonReader, _ descriptor: ProtoMessageDescriptor, _ registry: ProtoRegistry, _ options: ProtoJsonOptions) throws(ProtoError) -> ProtoMessage {
+        let node = try protoJsonTree(reader)
         let message = ProtoMessage(descriptor, registry: registry)
         let reading = ProtoJsonParser(options: options, registry: registry)
         do {
@@ -117,7 +155,7 @@ struct ProtoJsonTypes {
 // ---- Writing ---------------------------------------------------------------------
 
 struct ProtoJsonPrinter {
-    var writer: JsonWriter = JsonWriter()
+    var writer: JsonWriter
     let options: ProtoJsonOptions
 
     // The messages open that are written as an object or an array. An
@@ -127,6 +165,7 @@ struct ProtoJsonPrinter {
     var types: ProtoJsonTypes
 
     init(options: ProtoJsonOptions, types: ProtoJsonTypes = ProtoJsonTypes(none)) {
+        writer = JsonWriter(options: options.print)
         self.options = options
         self.types = types
     }
@@ -271,6 +310,8 @@ struct ProtoJsonPrinter {
             case .Enum => {
                 if protoBareName(field.typeName) == "google.protobuf.NullValue" {
                     writer.writeNull()
+                } else if options.enumsAsNumbers {
+                    writer.writeInt(held.int)
                 } else if let name = registry.enumeration(field.typeName)?.name(of: held.int) {
                     writer.writeString(name)
                 } else {
@@ -412,8 +453,16 @@ struct ProtoJsonMember {
     var value: ProtoJsonNode
 }
 
-fn protoJsonTree(_ text: String, _ maximumDepth: Int) throws(ProtoError) -> ProtoJsonNode {
-    var reader = JsonReader(text, options: ParseOptions(maxDepth: maximumDepth))
+fn protoJsonReader(_ text: String, _ options: ProtoJsonOptions) -> JsonReader {
+    return JsonReader(text, options: ParseOptions(maxDepth: options.maximumDepth))
+}
+
+fn protoJsonReader(_ bytes: U8[:], _ options: ProtoJsonOptions) -> JsonReader {
+    return JsonReader(bytes, options: ParseOptions(maxDepth: options.maximumDepth))
+}
+
+fn protoJsonTree(_ given: consuming JsonReader) throws(ProtoError) -> ProtoJsonNode {
+    var reader = given
     do {
         guard let first = try reader.next() else {
             throw JsonError.UnexpectedEnd(at: Position(offset: 0, line: 1, column: 1), expected: "a value")

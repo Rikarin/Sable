@@ -2237,7 +2237,8 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     well-known types (Any, Timestamp, Duration, FieldMask,
                     Struct, Value, ListValue, the wrappers, Empty; an Any's
                     type from the registry given, or the outermost
-                    message's own); a ProtoMessage is compared,
+                    message's own), from and to bytes, laid out and with
+                    enums as numbers if asked; a ProtoMessage is compared,
                     copied and shown by its fields;
                     ProtoCodable, a message type's own code, which
                     `@protobuf(file:)` (or `source:`) generates from a

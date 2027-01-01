@@ -7916,8 +7916,8 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   the store says why (`TrustStore.whyEmpty`), and so does what a verifier
   then throws (`CertificateError.NoRoots`, in a TLS client's error);
   `TrustStore.parse(contentsOf:)` throws it for a file of one's own.
-- **The system's other stores** (`TrustStore.system(_:)`, read, never
-  changed): Personal, Intermediate, Root and Distrusted are Windows' MY, CA,
+- **The system's other stores** (`SystemCertificateStore.certificates()`,
+  read, never changed, and no `TrustStore`, which trusts what is in it): Personal, Intermediate, Root and Distrusted are Windows' MY, CA,
   ROOT and Disallowed, and on macOS the keychains' identities, every
   certificate of the keychains, the anchors, and what the trust settings
   distrust

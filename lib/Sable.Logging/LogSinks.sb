@@ -512,6 +512,41 @@ public enum SyslogTransport: Sendable {
     Tcp
 }
 
+/// What kind of program a syslog message is from, by RFC 5424's numbers
+/// (§6.2.1), in their order: `Kernel` is 0, and `Local0` to `Local7`, which are
+/// a site's own, 16 to 23.
+///
+/// ```sable
+/// assert(SyslogFacility.Local0 as Int == 16 && SyslogFacility.cases().count == 24)
+/// ```
+@derive(Equatable, Hashable, Debug, CaseIterable)
+public enum SyslogFacility: Sendable {
+    Kernel
+    User
+    Mail
+    Daemon
+    Auth
+    Syslog
+    Lpr
+    News
+    Uucp
+    Cron
+    AuthPriv
+    Ftp
+    Ntp
+    Audit
+    Alert
+    Clock
+    Local0
+    Local1
+    Local2
+    Local3
+    Local4
+    Local5
+    Local6
+    Local7
+}
+
 // Why a batch was not sent; none where it was.
 struct SyslogFailure: Sendable {
     let error: LogSinkError?
@@ -542,14 +577,14 @@ struct SyslogFailure: Sendable {
 /// ```sable
 /// let event = LogEvent(level: .Warning, template: "Disk {Name} low", properties: [LogProperty("Name", .Text("sda"))],
 ///     timestamp: .fromUnix(0))
-/// let line = SyslogSink.message(event, facility: 16, host: "db1", application: "orders", process: 42)
+/// let line = SyslogSink.message(event, facility: .Local0, host: "db1", application: "orders", process: 42)
 /// assert(line == "<132>1 1970-01-01T00:00:00Z db1 orders 42 45ef08c6 [meta@32473 Name=\"sda\"] Disk sda low")
 /// ```
 @immutable
 public final class SyslogSink: LogEventSink {
     public let server: SocketAddress
     public let transport: SyslogTransport
-    public let facility: Int
+    public let facility: SyslogFacility
     public let application: String
 
     /// How long a batch may take; none for as long as it does.
@@ -559,16 +594,17 @@ public final class SyslogSink: LogEventSink {
     let connection: Mutex<TcpStream?> = Mutex(none)
     let sleep: any LogSleeper
 
-    /// To the server; facility 16 is local0, the default of most daemons.
+    /// To the server; `Local0` is the default of most daemons.
     public init(
-        _ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable", timeout: Duration? = Duration.seconds(10)
+        _ server: SocketAddress, transport: SyslogTransport = .Udp, facility: SyslogFacility = .Local0, application: String = "sable",
+        timeout: Duration? = Duration.seconds(10)
     ) {
         self.init(server, transport: transport, facility: facility, application: application, timeout: timeout, clock: MonotonicClock())
     }
 
     /// To the server, the timeout measured on the clock.
     public init<C: Clock>(
-        _ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable",
+        _ server: SocketAddress, transport: SyslogTransport = .Udp, facility: SyslogFacility = .Local0, application: String = "sable",
         timeout: Duration? = Duration.seconds(10), clock: C
     ) {
         self.server = server
@@ -721,13 +757,14 @@ public final class SyslogSink: LogEventSink {
         connection.withLock { $0 = stream }
     }
 
-    /// The RFC 5424 message of the event.
-    public static fn message(_ event: LogEvent, facility: Int, host: String, application: String, process: Int) -> String {
+    /// The RFC 5424 message of the event. Of the host 255 characters are
+    /// kept, and of the application 48, the most a server has to take (§6).
+    public static fn message(_ event: LogEvent, facility: SyslogFacility, host: String, application: String, process: Int) -> String {
         return SyslogSink.head(event, facility: facility, host: host, application: application, process: process, data: true) + SyslogSink.text(event)
     }
 
     // What is before the message's text, its structured data in it or not.
-    static fn head(_ event: LogEvent, facility: Int, host: String, application: String, process: Int, data isGiven: Bool) -> String {
+    static fn head(_ event: LogEvent, facility: SyslogFacility, host: String, application: String, process: Int, data isGiven: Bool) -> String {
         let severity = match event.level {
             case .Trace    => 7
             case .Debug    => 7
@@ -753,7 +790,8 @@ public final class SyslogSink: LogEventSink {
             data.append("-")
         }
 
-        let text = TextBuilder("<\(facility * 8 + severity)>1 " + SyslogSink.time(event.timestamp) + " " + SyslogSink.field(host) + " " + SyslogSink.field(application))
+        let text = TextBuilder("<\(facility as Int * 8 + severity)>1 " + SyslogSink.time(event.timestamp) + " " + SyslogSink.field(host, most: 255) + " "
+            + SyslogSink.field(application, most: 48))
         text.append(" \(process) " + ClefFormatter.eventId(event.template.text) + " " + data.build() + " ")
         return text.build()
     }
@@ -790,15 +828,15 @@ public final class SyslogSink: LogEventSink {
         return digits.isEmpty ? seconds + "Z" : seconds + "." + digits + "Z"
     }
 
-    // A header field: printable ASCII, '-' for none.
-    static fn field(_ text: String) -> String {
+    // A header field: printable ASCII, so many characters at most, '-' for none.
+    static fn field(_ text: String, most: Int) -> String {
         if text.isEmpty {
             return "-"
         }
 
         let buffer = TextBuilder()
         for c in text {
-            if c.codePoint > 32 && c.codePoint < 127 {
+            if c.codePoint > 32 && c.codePoint < 127 && buffer.utf8Count < most {
                 buffer.append(c)
             }
         }

@@ -30,39 +30,43 @@ import Sable.Serialize
 /// }
 /// ```
 public struct TomlTable {
-    var names: String[] = []
-    var values: TomlValue[] = []
-    var places: Dictionary<String, Int> = Dictionary()
+    // Each key with its value, in order, and where each key is. A key taken
+    // out leaves a hole, so that the others need not move: an entry its key
+    // does not lead to. An OrderedDictionary closes up at once, and a
+    // Dictionary fills the hole with the next new key.
+    var stored: TomlEntry[] = []
+    var places: [String: Int] = [:]
 
     /// A table of nothing.
     public init() { }
 
     /// How many values the table has.
-    public var count: Int => names.count
+    public var count: Int => places.count
 
-    public var isEmpty: Bool => names.isEmpty
+    public var isEmpty: Bool => places.isEmpty
 
     /// The keys, in order.
-    public var keys: String[] => names
+    public var keys: String[] => entries.map { $0.key }
 
     /// The table's entries, in order.
     public var entries: TomlEntry[] {
         get {
-            var all: TomlEntry[] = []
-            for i in 0..<names.count {
-                all.append(TomlEntry { key: names[i], value: values[i] })
+            if stored.count == places.count {
+                return stored
             }
 
-            return all
+            var closed = self
+            closed.closeUp()
+            return closed.stored
         }
     }
 
     /// The value of the key; none when there is none, and storing none takes
-    /// it out. A new key goes last.
+    /// it out, which takes no longer of a larger table. A new key goes last.
     public subscript(key: String) -> TomlValue? {
         get {
             if let place = places[key] {
-                return values[place]
+                return stored[place].value
             }
 
             return none
@@ -73,59 +77,76 @@ public struct TomlTable {
                 return
             }
 
+            let entry = TomlEntry { key: key, value: value }
             if let place = places[key] {
-                values[place] = value
+                stored[place] = entry
                 return
             }
 
-            places[key] = names.count
-            names.append(key)
-            values.append(value)
+            places[key] = stored.count
+            stored.append(entry)
         }
     }
 
     mutating fn remove(_ key: String) {
-        guard let place = places[key] else {
+        guard let place = places.remove(key) else {
             return
         }
 
-        var keptNames: String[] = []
-        var keptValues: TomlValue[] = []
-        places = Dictionary()
-        for i in 0..<names.count {
-            if i != place {
-                places[names[i]] = keptNames.count
-                keptNames.append(names[i])
-                keptValues.append(values[i])
-            }
+        if place == stored.count - 1 {
+            stored.removeLast()
+        } else {
+            stored[place] = TomlEntry { key: "", value: .Bool(value: false) }
         }
 
-        names = keptNames
-        values = keptValues
+        // Once most are holes they are closed: for each of those removed, one
+        // place at most is gone over.
+        if stored.count > places.count * 2 {
+            closeUp()
+        }
+    }
+
+    mutating fn closeUp() {
+        var kept = 0
+        for i in 0..<stored.count {
+            if places[stored[i].key] != i {
+                continue
+            }
+
+            if kept < i {
+                stored.swapAt(kept, i)
+                places[stored[kept].key] = kept
+            }
+
+            kept += 1
+        }
+
+        stored.removeLast(stored.count - kept)
     }
 }
 
 extension TomlTable: Sequence {
     /// An iterator over the entries, in order.
     public fn makeIterator() -> TomlTableIterator {
-        return TomlTableIterator { names: names, values: values }
+        return TomlTableIterator { entries: entries }
     }
+
+    public var underestimatedCount: Int => count
 }
 
 /// Goes through a `TomlTable`'s entries, in order.
 public struct TomlTableIterator: Iterator {
-    let names: String[]
-    let values: TomlValue[]
+    let entries: TomlEntry[]
     var at: Int = 0
 
     /// The next entry, or none after the last.
     public mutating fn next() -> TomlEntry? {
-        if at >= names.count {
+        if at >= entries.count {
             return none
         }
 
         at += 1
-        return TomlEntry { key: names[at - 1], value: values[at - 1] }
+        return entries[at - 1]
     }
 }
 
@@ -150,12 +171,8 @@ extension TomlTable: Equatable {
             return false
         }
 
-        for i in 0..<a.names.count {
-            guard let other = b[a.names[i]] else {
-                return false
-            }
-
-            if a.values[i] != other {
+        for entry in a {
+            guard let other = b[entry.key], entry.value == other else {
                 return false
             }
         }

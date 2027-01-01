@@ -41,7 +41,8 @@ public struct KeyEvent {
     /// escape alone the Escape key. What is not UTF-8, a character written in
     /// more bytes than it needs among it, is U+FFFD; a sequence of a number
     /// greater than any code point, or longer than any key's, is one key,
-    /// Unrecognized.
+    /// Unrecognized, and so is what a terminal answers a question with, as
+    /// where the cursor is.
     public static fn decode(_ bytes: U8[]) -> KeyEvent[] {
         return KeyEvent.decode(bytes, complete: true).keys
     }
@@ -86,8 +87,9 @@ public struct KeyEvent {
             return (KeyEvent(.Character(KeyEvent.scalar(first))), 1)
         }
 
-        // UTF-8: the bytes after a lead, as many as it says.
-        let length = first >= 0xF0 && first < 0xF8 ? 4 : first >= 0xE0 ? 3 : first >= 0xC0 ? 2 : 1
+        // UTF-8: the bytes after a lead, as many as it says. From 0xF8 on a
+        // byte is none.
+        let length = first >= 0xF8 ? 1 : first >= 0xF0 ? 4 : first >= 0xE0 ? 3 : first >= 0xC0 ? 2 : 1
         if at + length > bytes.count {
             if !complete {
                 return none
@@ -226,6 +228,16 @@ public struct KeyEvent {
         return .fromUtf8Lossy(bytes[from..<(from + count)])
     }
 
+    // An ESC [ whose last byte did not come: Alt with '[' where nothing of a
+    // sequence came after it, else what came is unrecognized.
+    static fn cut(_ bytes: U8[], _ at: Int, to end: Int) -> (KeyEvent, Int) {
+        if end == at + 2 {
+            return (KeyEvent(.Character('['), modifiers: .alt), 2)
+        }
+
+        return (KeyEvent(.Unrecognized(KeyEvent.text(bytes, at + 1, end - at - 1))), end - at)
+    }
+
     // ESC [, its parameters (digits, ';' and ':'), and a last byte.
     static fn csi(_ bytes: U8[], _ at: Int, complete: Bool) -> (KeyEvent, Int)? {
         var i = at + 2
@@ -242,6 +254,9 @@ public struct KeyEvent {
 
         var parameters = [0]
         var sub = false
+        // Whether it has one of '<', '=', '>' and '?', as only a terminal's
+        // answers and reports do.
+        var isPrivate = false
         while i < bytes.count {
             let b = Int(bytes[i])
             if b >= 0x40 && b <= 0x7E {
@@ -258,22 +273,24 @@ public struct KeyEvent {
                 sub = false
             } else if b == 0x3A {
                 sub = true
+            } else if b >= 0x3C && b <= 0x3F {
+                isPrivate = true
             } else if b < 0x20 || b > 0x3F {
-                // Not a sequence after all: what came so far is unrecognized.
-                return (KeyEvent(.Unrecognized(KeyEvent.text(bytes, at + 1, i - at - 1))), i - at)
+                // Not a sequence after all.
+                return KeyEvent.cut(bytes, at, to: i)
             }
 
             i += 1
         }
 
         if i >= bytes.count {
-            return complete ? (KeyEvent(.Unrecognized(KeyEvent.text(bytes, at + 1, i - at - 1))), i - at) : none
+            return complete ? KeyEvent.cut(bytes, at, to: i) : none
         }
 
         let length = i - at + 1
         let last = Int(bytes[i])
         let whole = KeyEvent.text(bytes, at + 1, length - 1)
-        if length > KeyEvent.longest || (parameters.contains { $0 > KeyEvent.greatest }) {
+        if isPrivate || length > KeyEvent.longest || (parameters.contains { $0 > KeyEvent.greatest }) {
             return (KeyEvent(.Unrecognized(whole)), length)
         }
 
@@ -329,7 +346,9 @@ public struct KeyEvent {
             return (KeyEvent(key, modifiers: modifiers), length)
         }
 
-        if let key = KeyEvent.keyEnding(last) {
+        // Another first number than 1 is no key's: 'ESC [ 12 ; 40 R' says where
+        // the cursor is.
+        if let key = KeyEvent.keyEnding(last), parameters[0] <= 1 {
             return (KeyEvent(key, modifiers: modifiers), length)
         }
 

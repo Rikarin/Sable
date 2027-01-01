@@ -15,6 +15,7 @@ import Sable.Generators
 import Sable.IO
 import Sable.Syntax
 import Sable.Text
+import Sable.Time
 
 struct LibraryGenerators {
     /// A module's generators, made once, by whichever thread asks first; read
@@ -263,28 +264,55 @@ struct LibraryGenerators {
         return at
     }
 
-    /// A diagnostic in a span a generator mapped to its input (docs/08
-    /// §8.4), written as where it came from (SourceLocation.mappedLineSpan):
-    /// the input's line, with a caret under what the span is there. None
-    /// outside every mapping, or where the input cannot be read.
-    static fn formatMapped(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ given: SourceMapping[], among files: SourceFile[]) -> String? {
-        var mappings = given
-        mappings.sort(by: { $0.start < $1.start })
-        let text = SourceText(tree.text, mappings: mappings)
-        let end = diagnostic.span.end < text.length ? diagnostic.span.end : text.length
-        let start = diagnostic.span.start < end ? diagnostic.span.start : end
-        let location = SourceLocation(tree.path, TextSpan(start: start, length: end - start), text)
-        guard location.isMapped, let input = try? File.read(location.mappedLineSpan.path) else {
+    /// The lines of a generator's input as it was read, and the file as it
+    /// was then.
+    static let inputsRead: Mutex<Dictionary<String, (size: Int, modified: UtcDateTime, lines: String[])>> = Mutex([:])
+
+    /// How many inputs were read, for the tests.
+    static let inputReads: Atomic<Int> = Atomic(0)
+
+    /// The lines of a generator's input, read and split once for all that is
+    /// said in it, and again only where the file has changed since; none
+    /// where it cannot be read.
+    static fn inputLines(_ path: String) -> String[]? {
+        guard let file = try? File.metadata(path) else {
             return none
         }
 
-        let place = location.mappedLineSpan
-        let path = PackageGenerators.inputName(place.path)
+        if let known = LibraryGenerators.inputsRead.withLock({ $0[path] }), known.size == file.size && known.modified == file.modified {
+            return known.lines
+        }
+
+        guard let input = try? File.read(path) else {
+            return none
+        }
+
+        LibraryGenerators.inputReads.add(1)
         var lines: String[] = []
         for line in input.split("\n", omittingEmpty: false) {
             lines.append(line.hasSuffix("\r") ? line.slice(from: 0, to: line.count - 1) : String(line))
         }
 
+        let read = lines
+        LibraryGenerators.inputsRead.withLock({ $0[path] = (size: file.size, modified: file.modified, lines: read) })
+        return lines
+    }
+
+    /// A diagnostic in a span a generator mapped to its input (docs/08
+    /// §8.4), written as where it came from (SourceLocation.mappedLineSpan):
+    /// the input's line, with a caret under what the span is there. None
+    /// outside every mapping, or where the input cannot be read.
+    static fn formatMapped(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ given: SourceMapping[], among files: SourceFile[]) -> String? {
+        let text = tree.mapped(given)
+        let end = diagnostic.span.end < text.length ? diagnostic.span.end : text.length
+        let start = diagnostic.span.start < end ? diagnostic.span.start : end
+        let location = SourceLocation(tree.path, TextSpan(start: start, length: end - start), text)
+        guard location.isMapped, let lines = LibraryGenerators.inputLines(location.mappedLineSpan.path) else {
+            return none
+        }
+
+        let place = location.mappedLineSpan
+        let path = PackageGenerators.inputName(place.path)
         let at = place.span.start
         let lineText = at.line < lines.count ? lines[at.line] : ""
         let from = LibraryGenerators.byteOffset(lineText, at.character)

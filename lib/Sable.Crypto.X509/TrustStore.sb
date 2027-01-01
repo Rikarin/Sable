@@ -2,6 +2,7 @@ module Sable.Crypto.X509
 
 import Sable.Crypto
 import Sable.IO
+import Sable.Serialize.Asn1
 import Sable.Time
 
 /// Certificates that are trusted for what they are, and not for who issued
@@ -225,23 +226,90 @@ public struct TrustStore: Sendable {
     /// library cannot read is left out, whether its Base64 is damaged or what
     /// that stands for; a block that does not end is `Malformed`, as what is
     /// after it may be a part of it.
+    ///
+    /// A `TRUSTED CERTIFICATE`, which OpenSSL writes, has what it is trusted
+    /// for after it, and is taken as a root for servers: one that is trusted
+    /// for other purposes only is left out, and one that is rejected for
+    /// servers, or for any purpose, is `distrusted`.
     public static fn parse(bundle: String) throws(CertificateError) -> TrustStore {
+        return (try read(bundle: bundle)).0
+    }
+
+    /// The store of a text in PEM, and whether a certificate of it is not
+    /// trusted for servers.
+    static fn read(bundle: String) throws(CertificateError) -> (TrustStore, Bool) {
         var all: Certificate[] = []
+        var distrusted: Certificate[] = []
+        var hasOthers = false
         do {
             try PemBlock.read(bundle, leavingOutDamaged: true) { (label, bytes) in
                 // Taken out, as no secret: what is left here is zeroed, and the
                 // certificate would keep a copy.
                 let der = bytes
                 bytes = []
-                if label == "CERTIFICATE" || label == "TRUSTED CERTIFICATE", let certificate = try? Certificate.parse(der: der) {
+                if label == "CERTIFICATE", let certificate = try? Certificate.parse(der: der) {
                     all.append(certificate)
+                }
+
+                if label == "TRUSTED CERTIFICATE", let (certificate, verdict) = try? TrustStore.readTrusted(der) {
+                    match verdict {
+                        case .Some(true)  => all.append(certificate)
+                        case .Some(false) => distrusted.append(certificate)
+                        case .None        => hasOthers = true
+                    }
                 }
             }
         } catch {
             throw .Malformed(reason: error.description())
         }
 
-        return TrustStore(all)
+        return (.sifted(all, lastIssues: [:], whyEmpty: none, distrusted: distrusted), hasOthers || !distrusted.isEmpty)
+    }
+
+    /// The certificate of a `TRUSTED CERTIFICATE`, and whether it is trusted
+    /// for servers: false where it is rejected, and none where it is trusted
+    /// for other purposes only. What is after the certificate is OpenSSL's
+    /// X509_CERT_AUX: the purposes it is trusted for, if they are limited,
+    /// those it is rejected for, [0], and its name and more, which say
+    /// nothing of trust.
+    static fn readTrusted(_ der: U8[]) throws -> (Certificate, Bool?) {
+        var reader = AsnReader(der, rules: .Der)
+        let certificate = try Certificate.parse(der: try reader.readEncoded())
+        if reader.isAtEnd {
+            return (certificate, true)
+        }
+
+        var settings = try reader.readSequence()
+        try reader.finish()
+        var isTrusted = true
+        if settings.isNext(.sequence) {
+            var purposes = try settings.readSequence()
+            isTrusted = try hasServers(&purposes)
+        }
+
+        if settings.isNext(.context(0)) {
+            var purposes = try settings.readSequence(tag: .context(0))
+            if try hasServers(&purposes) {
+                return (certificate, false)
+            }
+        }
+
+        while !settings.isAtEnd {
+            _ = try settings.readEncoded()
+        }
+
+        return (certificate, isTrusted ? true : none)
+    }
+
+    /// Whether one of the purposes is a server's, or any.
+    static fn hasServers(_ purposes: inout AsnReader) throws(AsnError) -> Bool {
+        var found = false
+        while !purposes.isAtEnd {
+            let purpose = KeyPurpose(try purposes.readObjectIdentifier())
+            found = found || purpose == .serverAuth || purpose == .anyPurpose
+        }
+
+        return found
     }
 
     /// The certificates of a file in PEM, as `parse(bundle:)` reads them.

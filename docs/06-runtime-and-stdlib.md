@@ -7751,7 +7751,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   every system, as OpenSSL reads them: the certificates of both are trusted,
   and SSL_CERT_DIR names directories with a `:` between them, or a `;` on
   Windows. A certificate of a bundle that cannot be read, its Base64 or its DER, is left
-  out and the rest taken. Where that leaves none, or the file cannot be read,
+  out and the rest taken. A `TRUSTED CERTIFICATE` of OpenSSL's is a root if
+  it is trusted for servers, and is distrusted if it is rejected for them or
+  for any purpose. Where that leaves none, or the file cannot be read,
   the store says why (`TrustStore.whyEmpty`), and so does what a verifier
   then throws (`CertificateError.NoRoots`, in a TLS client's error);
   `TrustStore.parse(contentsOf:)` throws it for a file of one's own.

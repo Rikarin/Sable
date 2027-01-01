@@ -70,7 +70,7 @@ extension TrustStore {
         }
 
         let found = readDirectory("/etc/ssl/certs")
-        return TrustStore(found.certificates, lastIssues: [:], whyEmpty: problem ?? "the system has no bundle of certificates where one is looked for, and \(found.whyEmpty ?? "")")
+        return TrustStore(found.certificates, lastIssues: [:], whyEmpty: problem ?? "the system has no bundle of certificates where one is looked for, and \(found.whyEmpty ?? "")", distrusted: found.distrusted)
     }
 
     /// The certificates of the file and of the directories that the
@@ -100,10 +100,11 @@ extension TrustStore {
         return stores.isEmpty ? TrustStore([], lastIssues: [:], whyEmpty: "SSL_CERT_DIR names no directory") : together(stores)
     }
 
-    /// The certificates of every store, each once; where there is none, why
-    /// of each.
+    /// The certificates of every store, each once, but for those that one of
+    /// them distrusts; where there is none, why of each.
     static fn together(_ stores: TrustStore[]) -> TrustStore {
         var all: Certificate[] = []
+        var distrusted: Certificate[] = []
         var reasons: String[] = []
         for store in stores {
             for certificate in store.certificates {
@@ -112,12 +113,18 @@ extension TrustStore {
                 }
             }
 
+            for certificate in store.distrusted {
+                if !TrustStore.isAmong(distrusted, certificate) {
+                    distrusted.append(certificate)
+                }
+            }
+
             if let reason = store.whyEmpty {
                 reasons.append(reason)
             }
         }
 
-        return TrustStore(all, lastIssues: [:], whyEmpty: reasons.joined(separator: ", and "))
+        return .sifted(all, lastIssues: [:], whyEmpty: reasons.isEmpty ? none : reasons.joined(separator: ", and "), distrusted: distrusted)
     }
 
     /// The certificates of a file in PEM; where it has none, why.
@@ -130,14 +137,13 @@ extension TrustStore {
             return TrustStore([], lastIssues: [:], whyEmpty: "'\(name)' cannot be read: \(error.description())")
         }
 
-        let store: TrustStore
         do {
-            store = try .parse(bundle: text)
+            let (store, hasOthers) = try read(bundle: text)
+            let why = hasOthers ? "has no certificate that is trusted for servers" : "has no certificate that can be read"
+            return TrustStore(store.certificates, lastIssues: [:], whyEmpty: "'\(name)' \(why)", distrusted: store.distrusted)
         } catch {
             return TrustStore([], lastIssues: [:], whyEmpty: "'\(name)' cannot be read: \(error.description())")
         }
-
-        return store.certificates.isEmpty ? TrustStore([], lastIssues: [:], whyEmpty: "'\(name)' has no certificate that can be read") : store
     }
 
     static fn readDirectory(_ path: String) -> TrustStore {
@@ -150,7 +156,7 @@ extension TrustStore {
 
         // A directory has each by its name and by its hash.
         let found = together(names.map { readFile(pathInside(path, $0)) })
-        return TrustStore(found.certificates, lastIssues: [:], whyEmpty: "no file of '\(path)' has a certificate that can be read")
+        return TrustStore(found.certificates, lastIssues: [:], whyEmpty: "no file of '\(path)' has a certificate that can be read", distrusted: found.distrusted)
     }
 
     /// The runtime's, if it has any: what is trusted and not distrusted, and

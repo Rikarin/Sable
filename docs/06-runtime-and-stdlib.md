@@ -7397,7 +7397,8 @@ the usage of the command it was made in and a pointer to that one's
   the provider unless a switch of its mappings is written so.
 - **Fallbacks.** An option not given is its environment variable's value,
   then its default; `isRequired` makes it an error to have neither.
-  `choices` limits its values.
+  `choices` limits its values. A flag's variable is on (`1`, `true`, `yes`,
+  `on`, `y`), off (`0`, `false`, `no`, `off`, `n`, empty) or an error.
 - **What goes together.** `alone("list", with: ["json"])` refuses anything
   of the command's beside an option but those named, `excluding(["lib",
   "bin"])` two of a set (or, `with:` another, one of each), and `requiring("lcov", oneOf: ["coverage"])` an
@@ -7405,7 +7406,9 @@ the usage of the command it was made in and a pointer to that one's
   `requires`. The error names both, as they were given on the command line;
   defaults and the environment do not count.
 - **Errors.** An unknown option or command suggests the nearest by edits,
-  aliases too, within a third of its length.
+  aliases too, within a third of its length. A value that cannot be read is
+  said to be of `--port`, `<file>` or, from the environment,
+  `PORT (--port)`, whether the parser or a typed `value(_:as:)` finds it.
 - **Response files.** With `responseFiles()`, `@path` is the file's words,
   split at spaces outside quotes, `#` lines left out, as .NET reads them.
 - **Progress.** `ProgressBar` is indicatif's (#711): a line redrawn in
@@ -7430,7 +7433,8 @@ the usage of the command it was made in and a pointer to that one's
   `isHidden` (`hidden()`) is taken but neither shown, completed nor
   suggested. `action(_:)` is what a command does, and `run()` parses and
   does the action of the command given, or its nearest parent's, giving
-  the status. Help written by `parseOrExit` or `run` to a terminal is
+  the status; an `ArgumentParseError` the action throws is answered as the
+  parser's own. Help written by `parseOrExit` or `run` to a terminal is
   styled as clap's (headings bold and underlined, names bold).
 - **Derived.** `@commandLine` on a struct (a library generator, docs/08,
   so the library's interface is kept: what it writes is source in the

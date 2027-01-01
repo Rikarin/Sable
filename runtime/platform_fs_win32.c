@@ -692,6 +692,59 @@ static int replaced_kind(const wchar_t *path) {
     return (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !link ? FILE_KIND_DIRECTORY : FILE_KIND_FILE;
 }
 
+// The whole name of what is at the path, a link itself and not what it leads
+// to unless 'follow', as the file system has it: two of them are compared as
+// they are, case and all. NULL where it cannot be opened.
+static wchar_t *settled_name(const wchar_t *path, bool follow) {
+    HANDLE handle = fs_open(path, FILE_READ_ATTRIBUTES, SHARE_ALL, follow);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+
+    DWORD size = GetFinalPathNameByHandleW(handle, NULL, 0, FILE_NAME_NORMALIZED);
+    wchar_t *name = size == 0 ? NULL : calloc((size_t)size + 1, sizeof(wchar_t));
+    DWORD length = name == NULL ? 0 : GetFinalPathNameByHandleW(handle, name, size + 1, FILE_NAME_NORMALIZED);
+    CloseHandle(handle);
+    if (length == 0 || length > size) {
+        free(name);
+        return NULL;
+    }
+
+    return name;
+}
+
+// Whether the new name would be within what is renamed, at any depth: where
+// it is to be, which need not be told by its text alone, is in it or is it.
+static bool renamed_into_itself(const wchar_t *source, const wchar_t *target) {
+    wchar_t *parent = _wcsdup(target);
+    if (parent == NULL) {
+        sable_trap("out of memory");
+    }
+
+    size_t length = wcslen(parent);
+    while (length > 0 && (parent[length - 1] == L'\\' || parent[length - 1] == L'/')) {
+        length--;
+    }
+
+    while (length > 0 && parent[length - 1] != L'\\' && parent[length - 1] != L'/') {
+        length--;
+    }
+
+    parent[length] = L'\0';
+    wchar_t *above = settled_name(length == 0 ? L"." : parent, true);
+    wchar_t *whole = settled_name(source, false);
+    bool inside = false;
+    if (above != NULL && whole != NULL) {
+        length = wcslen(whole);
+        inside = wcsncmp(above, whole, length) == 0 && (above[length] == L'\0' || above[length] == L'\\');
+    }
+
+    free(whole);
+    free(above);
+    free(parent);
+    return inside;
+}
+
 static bool fs_rename(const char *from, const char *to, bool replace, FileError *error) {
     wchar_t *source = to_wide_path(from);
     wchar_t *target = to_wide_path(to);
@@ -702,6 +755,11 @@ static bool fs_rename(const char *from, const char *to, bool replace, FileError 
     if (moved >= 0 && moved != there) {
         error->kind = there == FILE_KIND_DIRECTORY ? FILE_ERROR_IS_DIRECTORY : FILE_ERROR_NOT_DIRECTORY;
         error->code = ERROR_DIRECTORY;
+        if (moved == FILE_KIND_DIRECTORY && renamed_into_itself(source, target)) {
+            error->kind = FILE_ERROR_INVALID;
+            error->code = ERROR_INVALID_PARAMETER;
+        }
+
         free(source);
         free(target);
         return false;
@@ -710,6 +768,12 @@ static bool fs_rename(const char *from, const char *to, bool replace, FileError 
     bool renamed = (replace && rename_over(source, target)) || MoveFileExW(source, target, replace ? MOVEFILE_REPLACE_EXISTING : 0) != FALSE;
     if (!renamed) {
         file_failed(error);
+        // Of a directory to be within itself it says that it is in use, or
+        // that access is denied, but for a name right in it.
+        if ((error->code == ERROR_ACCESS_DENIED || error->code == ERROR_SHARING_VIOLATION) && renamed_into_itself(source, target)) {
+            error->kind = FILE_ERROR_INVALID;
+            error->code = ERROR_INVALID_PARAMETER;
+        }
     }
 
     free(source);

@@ -1,5 +1,7 @@
 module Sable.Syntax
 
+import Sable.Text
+
 extension SyntaxTree {
     /// The tree of a new text, parsed again by the language's parser with
     /// what it may keep of this tree (SyntaxReuse, over the changes the new
@@ -24,7 +26,9 @@ extension SyntaxTree {
     /// What changed from an older tree to this one, in the older one's
     /// positions, found by comparing the trees: what they share (a reparse
     /// keeps the green nodes no change reached) is passed over whole, and
-    /// made the same text by the changes: Roslyn's `GetChanges`.
+    /// made the same text by the changes: Roslyn's `GetChanges`. A change is of
+    /// the text: where the same text is a node or a missing token of another
+    /// kind there is none, and two trees of one text have none at all.
     ///
     /// ```sable
     /// let space = GreenNode.trivia(9, " ")
@@ -35,19 +39,38 @@ extension SyntaxTree {
     /// assert(new.changedSpans(since: old) == [TextSpan(start: 2, length: 2)])
     /// ```
     public fn changes(since old: SyntaxTree) -> TextChange[] {
+        let before = old.text.text
+        if before == text.text {
+            return []
+        }
+
         var all: TextChange[] = []
         SyntaxTreeDiff.compare(old.root.green, 0, root.green, into: &all)
-        // Changes that meet are one.
+        all.removeAll(where: { SyntaxTreeDiff.isNone($0, of: before) })
+        // Changes that meet are one, its text put together once.
         var merged: TextChange[] = []
-        for change in all {
-            if let last = merged.last {
-                if last.span.end == change.span.start {
-                    merged[merged.count - 1] = TextChange(TextSpan(from: last.span.start, to: change.span.end), last.newText + change.newText)
-                    continue
+        var first = 0
+        while first < all.count {
+            var last = first
+            while last + 1 < all.count && all[last].span.end == all[last + 1].span.start {
+                last += 1
+            }
+
+            if last == first {
+                merged.append(all[first])
+            } else {
+                let builder = TextBuilder()
+                for change in all[first...last] {
+                    builder.append(change.newText)
+                }
+
+                let change = TextChange(TextSpan(from: all[first].span.start, to: all[last].span.end), builder.build())
+                if !SyntaxTreeDiff.isNone(change, of: before) {
+                    merged.append(change)
                 }
             }
 
-            merged.append(change)
+            first = last + 1
         }
 
         return merged
@@ -69,6 +92,11 @@ extension SyntaxTree {
 
 // Two green trees compared, what they share passed over.
 enum SyntaxTreeDiff {
+    // Whether a change puts there what is there.
+    static fn isNone(_ change: TextChange, of text: String) -> Bool {
+        return change.newText.utf8Count == change.span.length && text[String.Index(utf8Offset: change.span.start)..<String.Index(utf8Offset: change.span.end)] == change.newText
+    }
+
     // What is still to compare, or a change found that waits its turn.
     union Step {
         Compare(GreenNode, Int, GreenNode)

@@ -7759,6 +7759,11 @@ table is indexed by a secret anywhere.
   each mebibyte and in a child after a fork (pthread_atfork, and a page
   MADV_WIPEONFORK wipes). Without AES in the processor, getrandom each time
   (again on EINTR). When the system's source fails the program traps.
+- **`isValid` answers, `verify` throws.** A check whose wrong input is an
+  ordinary answer gives a Bool and is called `isValid`: of a code, a
+  signature, a password (`PasswordHash`). One that throws when what it
+  checks is wrong is called `verify`, and gives nothing or what it found: of
+  a certificate, a CMS message, a JWS, a COSE one.
 - **Verifying** a code (`isValid` of `Hmac` and the KMACs) takes the bytes,
   what was given to `update` so far, or a reader's bytes to its end, where
   the task may suspend; `.NET`'s `...AndReset` is a copy kept of the value.

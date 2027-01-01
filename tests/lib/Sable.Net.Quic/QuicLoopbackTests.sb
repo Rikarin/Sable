@@ -1251,3 +1251,144 @@ fn anEndHasWhatCameJoinedToOthersBeforeItGivesUpAsIdle() async throws {
         await writing.value
     }
 }
+
+// ---- What a program learns of a stream it neither reads nor writes --------------------
+
+@test(timeout: .seconds(60))
+fn aStreamSaysThatThePeerStoppedOrResetIt() async throws {
+    let (listener, client, server) = try await connected()
+    let near = try await client.openStream(bidirectional: true)
+    try await near.write([1])
+    let far = try await server.acceptStream()
+    let stopped = Task.spawn { try! await far.stopped() }
+    let reset = Task.spawn { try! await far.wasReset() }
+    near.abortRead(errorCode: 7)
+    expect(await stopped.value == 7)
+    near.abortWrite(errorCode: 8)
+    expect(await reset.value == 8)
+    // And again, also once a read was told of it and the stream is over.
+    expect(try await far.stopped() == 7)
+    await expectThrows(IoError.self) { _ = try await far.read(upTo: 1) }
+    expect(same(far.error, .StreamAborted(8)))
+    expect(try await far.wasReset() == 8)
+    // This end stopped and aborted it itself.
+    await expectThrows(IoError.self) { _ = try await near.stopped() }
+    expect(same(near.error, .Closed))
+    await expectThrows(IoError.self) { _ = try await near.wasReset() }
+    expect(same(near.error, .Closed))
+    await client.close(errorCode: 0)
+    await listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aStreamSaysThatItCameToItsEnd() async throws {
+    let (listener, client, server) = try await connected()
+    let near = try await client.openStream(bidirectional: false)
+    let acknowledged = Task.spawn { try! await near.stopped() }
+    try await near.write([1, 2])
+    let far = try await server.acceptStream()
+    let came = Task.spawn { try! await far.wasReset() }
+    near.finishWriting()
+    expect(await acknowledged.value == none)
+    expect(await came.value == none)
+    // Nothing of it was read for that.
+    expect(try await far.readToEnd() == [1, 2])
+    expect(try await far.wasReset() == none)
+    // A side that is not this end's.
+    await expectThrows(IoError.self) { _ = try await near.wasReset() }
+    await expectThrows(IoError.self) { _ = try await far.stopped() }
+    await client.close(errorCode: 0)
+    await listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn whatWaitsForAStreamsEndEndsWithTheConnection() async throws {
+    let (listener, client, server) = try await connected()
+    let near = try await client.openStream(bidirectional: true)
+    try await near.write([1])
+    let far = try await server.acceptStream()
+    let stopped = Task.spawn { await expectThrows(IoError.self) { _ = try await far.stopped() } }
+    let reset = Task.spawn { await expectThrows(IoError.self) { _ = try await far.wasReset() } }
+    await client.close(errorCode: 9)
+    expect(await stopped.value != none)
+    expect(await reset.value != none)
+    expect(far.error?.code == 9)
+    await listener.close()
+}
+
+// ---- A client's handshake and its counters ----------------------------------------
+
+@test(timeout: .seconds(60))
+fn aClientNoOneAnswersIsToldOnItsOwnClock() async throws {
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let address = silent.localAddress
+    let clock = TestClock<Instant>()
+    var options = QuicTestIdentity().clientOptions()
+    options.connection = QuicConnectionOptions(clock: clock)
+    let given = options
+    let isOver = Atomic(false)
+    let connecting = Task.spawn {
+        let error = await expectThrows(QuicError.self) { _ = try await QuicConnection.connect(to: address, host: "localhost", options: given) }
+        isOver.store(true)
+        return error
+    }
+
+    _ = try await silent.receive()
+    while clock.now() < Instant.origin + Duration.seconds(14) {
+        await clock.advance(by: .seconds(1))
+    }
+
+    expect(!isOver.load())
+    await clock.advance(by: .seconds(1))
+    expect(same(await connecting.value, .IdleTimeout))
+    silent.close()
+}
+
+@test(timeout: .seconds(60))
+fn aConnectionsCountersSayWhatItSentAndLost() async throws {
+    // A socket between the ends that drops the client's datagrams as long as
+    // it is told to, some of a window.
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let between = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let address = listener.localAddress
+    let drops = Atomic(0)
+    unsafe {
+        _ = Task.detached {
+            var near: SocketAddress? = none
+            while let got = try? await between.receive() {
+                if got.source != address {
+                    near = got.source
+                    if drops.load() > 0 {
+                        drops.subtract(1)
+                        continue
+                    }
+                }
+
+                _ = try? await between.send(got.bytes, to: got.source == address ? near! : address)
+            }
+        }
+    }
+
+    let client = try await QuicConnection.connect(to: between.localAddress, host: "localhost", options: identity.clientOptions())
+    let server = try await listener.accept()
+    let stream = try await client.openStream(bidirectional: false)
+    try await stream.write([1])
+    try await stream.flush()
+    let before = client.statistics
+    expect(before.packetsSent > 0 && before.packetsReceived > 0 && before.openStreamCount == 1)
+    expect(before.maxDatagramSize >= 1200 && before.congestionWindow >= 2 * before.maxDatagramSize)
+    expect(before.smoothedRtt > Duration.zero)
+    drops.store(2)
+    try await stream.write(pattern(100_000))
+    try await stream.flush()
+    let after = client.statistics
+    expect(after.packetsLost > before.packetsLost)
+    expect(after.packetsSent - before.packetsSent >= 100_000 / after.maxDatagramSize)
+    expect(server.statistics.packetsReceived > 0)
+    between.close()
+    let closing = Task.spawn { await client.close(errorCode: 0) }
+    await closing.value
+    await server.close(errorCode: 0)
+    await listener.close()
+}

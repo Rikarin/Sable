@@ -2086,7 +2086,11 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     close tells each connection's peer. The tokens it
                     makes, those of stateless resets too, outlive it and
                     are other servers' as well where they are given the
-                    same key (tokenKey). QuicEngine is the same with no
+                    same key (tokenKey). A client gives up a handshake
+                    after 15 s (QuicClientOptions.handshakeTimeout).
+                    QuicStream.stopped and wasReset wait for the peer to
+                    give a stream up, and QuicConnection.statistics has
+                    the counters. QuicEngine is the same with no
                     I/O, driven by hand with a clock of its own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives (I128, U128 and F16 too), String and

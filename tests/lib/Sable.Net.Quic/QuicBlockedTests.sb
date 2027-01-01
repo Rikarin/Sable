@@ -1,0 +1,197 @@
+module QuicBlockedTests
+
+// A sender that flow control holds back tells its peer so (RFC 9000 §4.1,
+// §4.6): once for each limit, and again where that was lost.
+
+import QuicSupport
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// The frames that say a sender is held back, of a server's trace of what
+/// came to it, each with what follows its type.
+@immutable
+final class Blocked: QuicQlogSink {
+    let frames: Mutex<String[]> = Mutex([])
+
+    fn write(_ record: String, connection id: String) {
+        guard record.contains("transport:packet_received") else {
+            return
+        }
+
+        for part in record.split("{\"frame_type\":\"").dropFirst(1) {
+            let frame = part.split("}")[0]
+            if frame.contains("blocked") {
+                frames.withLock { $0.append(frame.toString().replacing("\"", with: "")) }
+            }
+        }
+    }
+
+    /// Those since it was last asked.
+    fn take() -> String[] {
+        return frames.withLock { all in
+            let taken = all
+            all = []
+            return taken
+        }
+    }
+}
+
+/// A client and a server with the limits given, past the handshake and the
+/// search for the path's MTU.
+fn held(_ blocked: Blocked, stream: Int = 1 << 20, connection: Int = 1 << 22, streams: Int = 10) -> QuicPair {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.connection.streamReceiveWindow = stream
+    options.connection.connectionReceiveWindow = connection
+    options.connection.maxInboundUnidirectionalStreams = streams
+    options.connection.maxInboundBidirectionalStreams = streams
+    options.connection.qlog = blocked
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: options)
+    pair.exchange()
+    pair.advance(.seconds(5))
+    return pair
+}
+
+@test
+fn aStreamHeldBackByItsWindowSaysSoOnceForEachLimit() throws {
+    let blocked = Blocked()
+    var pair = held(blocked, stream: 10_000)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(10_000))
+    pair.advance(.seconds(1))
+    // All the window, and nothing that waits.
+    expect(blocked.take() == [])
+    try pair.client.write(id, pattern(5000))
+    pair.advance(.seconds(1))
+    try pair.client.write(id, pattern(7000))
+    pair.advance(.seconds(1))
+    expect(blocked.take() == ["stream_data_blocked,stream_id:\(id),limit:10000"])
+    // The next limit holds back 2,000 bytes.
+    expect(try pair.server.read(id, upTo: 10_000).count == 10_000)
+    pair.advance(.seconds(1))
+    expect(blocked.take() == ["stream_data_blocked,stream_id:\(id),limit:20000"])
+    expect(try pair.server.read(id, upTo: 10_000).count == 10_000)
+    pair.advance(.seconds(1))
+    expect(try pair.server.read(id, upTo: 10_000).count == 2000)
+    expect(blocked.take() == [])
+}
+
+@test
+fn aStreamThatIsResetIsHeldBackByNothing() throws {
+    let blocked = Blocked()
+    var pair = held(blocked, stream: 10_000)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(10_000))
+    pair.advance(.seconds(1))
+    try pair.client.write(id, [1])
+    pair.client.abortWrite(id, errorCode: 1)
+    pair.advance(.seconds(1))
+    expect(blocked.take() == [])
+}
+
+@test
+fn aConnectionHeldBackByItsWindowSaysSoWhereverAPacketEnds() throws {
+    // The last of the credit fills a packet to its last byte with one of
+    // these, and leaves room with the others; two streams share it.
+    for window in 6000..<7500 where window % 5 == 0 || window > 7300 {
+        let blocked = Blocked()
+        var pair = held(blocked, connection: window)
+        let first = try require(pair.client.openStream(bidirectional: false))
+        let second = try require(pair.client.openStream(bidirectional: false))
+        try pair.client.write(first, pattern(4000))
+        try pair.client.write(second, pattern(4000))
+        pair.advance(.seconds(1))
+        let frames = blocked.take()
+        require(frames == ["data_blocked,limit:\(window)"], "\(window): \(frames)")
+    }
+}
+
+@test
+fn whatIsWrittenOnceTheWindowIsUsedUpSaysSoToo() throws {
+    let blocked = Blocked()
+    var pair = held(blocked, connection: 6000)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(6000))
+    pair.advance(.seconds(1))
+    expect(blocked.take() == [])
+    try pair.client.write(id, [1])
+    pair.advance(.seconds(1))
+    expect(blocked.take() == ["data_blocked,limit:6000"])
+}
+
+@test(arguments: [true, false])
+fn anEndThatMayOpenNoMoreStreamsSaysSoOnceForEachLimit(bidirectional: Bool) throws {
+    let blocked = Blocked()
+    var pair = held(blocked, streams: 2)
+    let kind = bidirectional ? "bidirectional" : "unidirectional"
+    let first = try require(pair.client.openStream(bidirectional: bidirectional))
+    _ = try require(pair.client.openStream(bidirectional: bidirectional))
+    pair.advance(.seconds(1))
+    expect(blocked.take() == [])
+    for _ in 0..<3 {
+        expect(try pair.client.openStream(bidirectional: bidirectional) == none)
+        pair.advance(.seconds(1))
+    }
+
+    expect(blocked.take() == ["streams_blocked,stream_type:\(kind),limit:2"])
+    // One that is over lets another open, and one only.
+    try pair.client.finish(first)
+    pair.advance(.seconds(1))
+    _ = try pair.server.read(first, upTo: 1)
+    try? pair.server.finish(first)
+    pair.advance(.seconds(1))
+    _ = try? pair.client.read(first, upTo: 1)
+    pair.advance(.seconds(1))
+    _ = try require(pair.client.openStream(bidirectional: bidirectional))
+    expect(try pair.client.openStream(bidirectional: bidirectional) == none)
+    pair.advance(.seconds(1))
+    expect(blocked.take() == ["streams_blocked,stream_type:\(kind),limit:3"])
+}
+
+@test(arguments: ["stream", "connection", "streams"])
+fn aLostWordOfWhatHoldsBackIsSentAgain(what: String) throws {
+    for which in 0..<8 {
+        let blocked = Blocked()
+        var pair = held(blocked, stream: what == "stream" ? 5000 : 1 << 20, connection: what == "connection" ? 5000 : 1 << 22, streams: 1)
+        let id = try require(pair.client.openStream(bidirectional: false))
+        let sent = pair.clientSent
+        pair.lose = { (isClient, number) in isClient && number == sent + which }
+        try pair.client.write(id, pattern(what == "streams" ? 1000 : 6000))
+        expect(try pair.client.openStream(bidirectional: false) == none || what != "streams")
+        pair.exchange()
+        pair.advance(.seconds(3))
+        let frames = blocked.take().filter { $0.contains("streams_blocked") == (what == "streams") }
+        // Twice or three times where the probes for it carry it, too, before
+        // it is known to be lost (RFC 9002 §6.2.4).
+        require(frames.count >= 1 && frames.count <= 3, "\(which): \(frames)")
+    }
+}
+
+@test(timeout: .seconds(60))
+fn aCallThatWaitsToOpenAStreamTellsThePeer() async throws {
+    let identity = QuicTestIdentity()
+    let blocked = Blocked()
+    var options = identity.serverOptions()
+    options.connection.maxInboundUnidirectionalStreams = 1
+    options.connection.qlog = blocked
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    let server = try await listener.accept()
+    let first = try await client.openStream(bidirectional: false)
+    let second = Task.spawn { try! await client.openStream(bidirectional: false).id }
+    // The server's task has seen nothing else of the client's that waits:
+    // what it is told comes with no other word.
+    while blocked.frames.withLock({ $0.isEmpty }) {
+        await Task.yield()
+    }
+
+    first.finishWriting()
+    _ = try await (try await server.acceptStream()).readToEnd()
+    expect(await second.value == 6)
+    expect(blocked.take() == ["streams_blocked,stream_type:unidirectional,limit:1"])
+    await client.close(errorCode: 0)
+    await listener.close()
+}

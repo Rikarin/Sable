@@ -261,9 +261,31 @@ extension QuicEngine {
 
         if most > stream.sendLimit {
             stream.sendLimit = most
+            stream.isBlockedTold = false
+            stream.blockedPending = false
+            noteBlocked(&stream)
         }
 
         putBack(id, stream)
+    }
+
+    /// What is written to the stream and a limit holds back noted, for the
+    /// peer to be told of (RFC 9000 §4.1), once for each limit: the
+    /// stream's own, or, where that leaves room, the connection's.
+    mutating fn noteBlocked(_ stream: inout QuicStreamRecord) {
+        if stream.resetCode != none || stream.send!.written <= stream.sentHighest {
+            return
+        }
+
+        if stream.sentHighest >= stream.sendLimit {
+            if !stream.isBlockedTold {
+                stream.isBlockedTold = true
+                stream.blockedPending = true
+            }
+        } else if sentTotal >= sendLimit && dataBlockedAt != sendLimit {
+            dataBlockedAt = sendLimit
+            dataBlockedPending = true
+        }
     }
 
     /// The bytes of the stream that are done with credited to the
@@ -301,6 +323,7 @@ extension QuicEngine {
         }
 
         if !mayOpenStream(bidirectional: bidirectional) {
+            noteStreamsBlocked(bidirectional: bidirectional)
             return none
         }
 
@@ -326,6 +349,22 @@ extension QuicEngine {
         return bidirectional ? openedBidi < peerMaxBidi : openedUni < peerMaxUni
     }
 
+    /// A stream that the peer's limit keeps from opening noted, for the
+    /// peer to be told of (RFC 9000 §4.6), once for each limit.
+    mutating fn noteStreamsBlocked(bidirectional: Bool) {
+        if peerParameters == none {
+            return
+        }
+
+        if bidirectional && openedBidi >= peerMaxBidi && bidiBlockedAt != peerMaxBidi {
+            bidiBlockedAt = peerMaxBidi
+            bidiBlockedPending = true
+        } else if !bidirectional && openedUni >= peerMaxUni && uniBlockedAt != peerMaxUni {
+            uniBlockedAt = peerMaxUni
+            uniBlockedPending = true
+        }
+    }
+
     /// The next stream the peer opened that is not yet accepted, if any.
     public mutating fn acceptStream() -> Int? {
         if incoming.isEmpty {
@@ -345,6 +384,7 @@ extension QuicEngine {
         try checkSending(id)
         var stream = streams.remove(id)!
         stream.send!.write(bytes)
+        noteBlocked(&stream)
         keep(id, stream)
     }
 
@@ -510,6 +550,64 @@ extension QuicEngine {
         return buffer.readable > 0 || buffer.isFinished || stream.peerResetCode != none || stream.stopSendingCode != none
     }
 
+    /// What came of the sending of the stream, once something has: the
+    /// peer's code, where it asked it to stop, or none, where it has
+    /// acknowledged everything, and the end. Closed where this end aborted
+    /// it, or never sends on it.
+    fn sendOutcome(_ id: Int) throws(QuicError) -> QuicStreamOutcome? {
+        if isLocal(id) || isBidirectional(id) {
+            guard let stream = streams[id] else {
+                let cut = cutStreams[id]
+                if let code = cut?.stoppedCode {
+                    return QuicStreamOutcome { code: code }
+                }
+
+                if cut?.cutCode != none {
+                    throw .Closed
+                }
+
+                return QuicStreamOutcome { code: none }
+            }
+
+            if let code = stream.stoppedCode {
+                return QuicStreamOutcome { code: code }
+            }
+
+            if stream.resetCode == none {
+                return stream.send!.isAllAcked ? QuicStreamOutcome { code: none } : none
+            }
+        }
+
+        throw .Closed
+    }
+
+    /// What came of the receiving of the stream, once something has: the
+    /// peer's code, where it reset it, or none, where all of it has come.
+    /// Closed where this end stopped reading it, or never receives on it.
+    fn receiveOutcome(_ id: Int) throws(QuicError) -> QuicStreamOutcome? {
+        if isLocal(id) && !isBidirectional(id) {
+            throw .Closed
+        }
+
+        guard let stream = streams[id] else {
+            return QuicStreamOutcome { code: none }
+        }
+
+        if stream.stopSendingCode != none {
+            throw .Closed
+        }
+
+        if let code = stream.peerResetCode {
+            return QuicStreamOutcome { code: code }
+        }
+
+        guard let size = stream.receive!.finalSize, stream.receive!.readOffset + stream.receive!.readable == size else {
+            return none
+        }
+
+        return QuicStreamOutcome { code: none }
+    }
+
     /// Whether the peer reset the stream, or asked this end to stop.
     fn isAborted(_ id: Int) -> Bool {
         guard let stream = streams[id] else {
@@ -600,19 +698,21 @@ extension QuicEngine {
 
     // ---- Datagrams ----------------------------------------------------------------
 
-    /// An unreliable datagram (RFC 9221) queued to send: QuicError.Closed if
-    /// the peer takes none, or it is too large (`maxDatagramPayload`).
+    /// An unreliable datagram (RFC 9221) queued to send.
+    /// QuicError.DatagramTooLarge if it is larger than `maxDatagramPayload`,
+    /// DatagramsNotSupported where that is none, and why the connection
+    /// ended, or Closed, once it is closing.
     public mutating fn sendDatagram(_ bytes: U8[:]) throws(QuicError) {
         if isClosing {
             throw error ?? QuicError.Closed
         }
 
         guard let most = maxDatagramPayload else {
-            throw .Closed
+            throw .DatagramsNotSupported
         }
 
         if bytes.count > most {
-            throw .Closed
+            throw .DatagramTooLarge(max: most)
         }
 
         if datagramsOut.count >= 128 {

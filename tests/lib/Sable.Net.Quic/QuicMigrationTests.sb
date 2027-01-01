@@ -656,3 +656,33 @@ fn migrationsAtOnceGoOneAfterTheOther() async throws {
     await down.value
     await listener.close()
 }
+
+@test
+fn aClientMovesToTheSocketItIsGiven() async throws {
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let canMove = CanMove()
+    var options = identity.clientOptions()
+    options.connection.qlog = canMove
+    let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
+    let server = try await listener.accept()
+    _ = await canMove.ready.receive()
+    let own = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let address = own.localAddress
+    expect(try await client.migrate(over: own))
+    expect(client.localAddress == address)
+    let stream = try await client.openStream(bidirectional: false)
+    try await stream.write([1])
+    expect(try await (try await server.acceptStream()).read(upTo: 1) == [1])
+    expect(server.remoteAddress == address)
+    // A server's end does not move, and keeps no socket.
+    let other = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    expect(try await server.migrate(over: other) == false)
+    await expectThrows { _ = try await other.receive() }
+    await client.close(errorCode: 0)
+    // Nor one that is over.
+    let last = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    expect(try await client.migrate(over: last) == false)
+    await expectThrows { _ = try await last.receive() }
+    await listener.close()
+}

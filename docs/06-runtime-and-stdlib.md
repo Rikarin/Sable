@@ -7447,7 +7447,8 @@ into a `Configuration`.
   format. No reflection.
 - **Versions.** The values are an immutable tree, replaced as a whole when
   `reload` finds a provider's values changed; `changes` gives the versions
-  (a `Watch`), and `watch` reloads after a provider's files change
+  (a `Watch`; a reload that gives the same values is none, though
+  `debugView` then says whose they are since), and `watch` reloads after a provider's files change
   (`FileWatcher`), or are made, in a directory that is there, or anything
   in the directory of one that is a link (a Kubernetes config map's), or in a directory one is made of
   (`KeyPerFileConfigurationProvider`), the delay after a change waited out on any `Clock`, so

@@ -2881,7 +2881,8 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   `setName(_:)`, or a property of that name, the writes are
   `on.setName_(_:)`; one with a property `recorder` or a method `recorder()` cannot be mocked. A loose mock (the default)
   answers what no stub does with the empty value of its type, where it has
-  one; `.Strict` fails the test. A mock is `@immutable`, so Sendable, and may
+  one (none, 0, false, `""`, an empty array, slice, dictionary or set, a tuple
+  of such values, and nothing of `Void`); `.Strict` fails the test. A mock is `@immutable`, so Sendable, and may
   be called from any task, by several at once: each call is kept and
   answered once, a stub's answers going to the calls in the order they are
   made, and its body and the matchers are run by the caller, outside any

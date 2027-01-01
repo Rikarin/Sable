@@ -266,7 +266,7 @@ compiler resolved it to:
 | `text` | The whole type, as the compiler writes it |
 | `arguments` | Its generic arguments; an optional's or an array's element; a dictionary's key and value; a function's parameters, then its result |
 | `qualifiedName` | Its name with those of the types it is in: `Outer.Inner` |
-| `suffix` | An array's brackets, `[]` or `[:]`; a function's `async` and `throws` |
+| `suffix` | An array's brackets, `[]` or `[:]`, or `[4]` or `[..4]` of one held inline; a function's `async` and `throws` |
 | `argumentMarks` | What it says of each of its `arguments`: a tuple's label, or a function parameter's `inout`, `@escaping` and `@Sendable`; else `""` |
 | `thrown` | The one type a function says that it throws; empty for `throws` alone |
 | `isPublic`, `isFinal` | Whether it and all it is made of is public, and whether nothing derives from it |

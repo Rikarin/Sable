@@ -12,7 +12,8 @@ in Docker.
   `martenseemann/quic-network-simulator-endpoint`, built by the pinned
   released `sable` from this checkout's `lib/` and `runtime/`.
 - `results.py`: the runner's results (its `-j` files) as a Markdown
-  table of each pair Sable is one side of, failing unless every case asked
+  table of each pair Sable is one side of, with the rate of a measurement
+  (goodput, crosstraffic), failing unless every case asked
   for passed both ways with each peer, but for those it explains (below).
 - `run.py self`: the endpoint against itself over loopback, without
   Docker, for each case below: the files fetched whole, and what the case

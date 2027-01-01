@@ -14,7 +14,7 @@ tools/conformance/http/run.py makes of a report with nothing in it; which events
 tools/conformance/clef/run.py takes for its own; which generators
 tools/conformance/random/run.py passes;
 where tools/conformance/pkcs12/make.py runs OpenSSL;
-what tools/conformance/quic/run.py reads of its cases;
+what tools/conformance/quic/run.py reads of its cases, and results.py of a measurement;
 what tools/conformance/publickey/run.py says of a type of test it does not know;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
 of a file whose bytes no command says, and
@@ -2015,6 +2015,36 @@ class AKindOfTestTheScriptDoesNotKnow(unittest.TestCase):
         self.assertRegex(said.getvalue(), r"XdhCompNew .* 1 skipped  \(1 not known to this script\)")
         self.assertRegex(said.getvalue(), r"HpkeTest .* 1 skipped  \(1 HPKE\)")
         self.assertNotIn("AeadTest", said.getvalue())
+
+
+class AQuicMeasurement(unittest.TestCase):
+    """#6167: conformance/quic/results.py said that one was not run."""
+
+    def table(self, cases, **results):
+        script, said = load("conformance/quic/results.py"), io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for server, client in (("sable", "quinn"), ("quinn", "sable")):
+                paths.append(str(pathlib.Path(directory, f"{server}.json")))
+                tests = {"G": {"name": "goodput"}, "H": {"name": "handshake"}}
+                pathlib.Path(paths[-1]).write_text(json.dumps({"clients": [client], "servers": [server], "tests": tests, **results}), encoding="utf-8")
+            with mock.patch.object(sys, "argv", ["results.py", "--cases", cases, "--peers", "quinn", *paths]), contextlib.redirect_stdout(said):
+                return script.main(), said.getvalue()
+
+    def test_it_is_shown_with_its_rate(self):
+        goodput = {"name": "goodput", "abbr": "G", "result": "succeeded", "details": "9000 (± 10) kbps"}
+        handshake = {"name": "handshake", "abbr": "H", "result": "succeeded"}
+        code, said = self.table("handshake,goodput", results=[[handshake]], measurements=[[goodput]])
+        self.assertEqual(code, 0)
+        self.assertIn("| sable | quinn | passed | passed, 9000 (± 10) kbps |\n| quinn | sable | passed | passed,", said)
+
+    def test_one_that_failed_or_has_no_result_fails(self):
+        failed = {"name": "goodput", "abbr": "G", "result": "failed", "details": ""}
+        for measurements, mark in (([[failed]], "**failed**"), ([[]], "**not run**")):
+            code, said = self.table("goodput", results=[[]], measurements=measurements)
+            self.assertEqual(code, 1)
+            self.assertIn(f"| sable | quinn | {mark} |", said)
+        self.assertIn("| sable | quinn | **not run** |", self.table("goodput", results=[[]])[1])
 
 
 def quic_packet(kind, payload, token=b""):

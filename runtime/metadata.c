@@ -124,14 +124,16 @@ SableString *sable_metadata_field_name(const SableTypeMetadata *type, int64_t in
     return metadata_text(field_name(metadata_field(type, index)));
 }
 
+// -1 for a case with no payload, which has no type either.
 int64_t sable_metadata_field_offset(const SableTypeMetadata *type, int64_t index) {
-    return metadata_field(type, index)->offset;
+    const SableField *field = metadata_field(type, index);
+    return field_type(field) == NULL ? -1 : field->offset;
 }
 
 const SableTypeMetadata *sable_metadata_field_type(const SableTypeMetadata *type, int64_t index) {
     const SableTypeMetadata *field = field_type(metadata_field(type, index));
     if (field == NULL) {
-        sable_trap("the metadata has no field types");
+        sable_trap("the field has no type");
     }
 
     return field;

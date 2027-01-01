@@ -16,8 +16,11 @@ public struct Blake2b: HashFunction {
     let size: Int
     var part: Blake2bPart
 
-    // The memory as it began, when there is a key in it, to begin again from.
-    let keyed: SecretMemory?
+    // The memory as it began, when there is a key, a salt or a
+    // personalization in it, to begin again from, and how much of its block
+    // is used.
+    let start: SecretMemory?
+    let startBuffered: Int
 
     /// A 64-byte digest, with no key.
     public init() {
@@ -30,8 +33,41 @@ public struct Blake2b: HashFunction {
         self.init(digestByteCount: digestByteCount, key: [])
     }
 
+    /// A digest of that many bytes, 1 to 64, with a salt and a
+    /// personalization of up to 16 bytes each, zeros after a shorter one;
+    /// longer ones are an `InvalidParameter` error. Each is part of what is
+    /// hashed: the personalization, text of the program's own, makes the
+    /// digests of one use no good for another, as KMAC's customization does.
+    /// As libsodium, Zcash and Python's `hashlib.blake2b` (`salt`, `person`)
+    /// have them.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// var hash = try! Blake2b(digestByteCount: 32, personalization: "ZcashPrevoutHash".utf8Bytes())
+    /// hash.update(utf8: "abc")
+    /// assert("\(hash.finalize())" == "8382ae6e7b437cb42fc0746376450b7730e3b4e4da7f1d40fbd71d26797f2377")
+    /// ```
+    public init(digestByteCount: Int = 64, salt: U8[:] = [], personalization: U8[:]) throws(CryptoError) {
+        try Blake2b.check(salt, personalization)
+        self.init(digestByteCount: digestByteCount, key: [], salt: salt, personalization: personalization)
+    }
+
+    /// The same of a salt alone.
+    public init(digestByteCount: Int = 64, salt: U8[:]) throws(CryptoError) {
+        try self.init(digestByteCount: digestByteCount, salt: salt, personalization: [])
+    }
+
+    static fn check(_ salt: U8[:], _ personalization: U8[:]) throws(CryptoError) {
+        if salt.count > 16 || personalization.count > 16 {
+            throw .InvalidParameter(reason: "BLAKE2b's salt and personalization have at most 16 bytes each, not \(salt.count) and \(personalization.count)")
+        }
+    }
+
     /// A message authentication code of that many bytes, 1 to 64, under a
-    /// key of up to 64; a longer key is an `InvalidParameter` error.
+    /// key of up to 64, and with a salt and a personalization of up to 16
+    /// each, zeros after a shorter one; longer ones are an
+    /// `InvalidParameter` error.
     ///
     /// ```sable
     /// let key = SymmetricKey.random(byteCount: 32)
@@ -39,29 +75,31 @@ public struct Blake2b: HashFunction {
     /// code.update([1, 2, 3])
     /// assert(code.isValid(try! Blake2b.authenticationCode(for: [1, 2, 3], using: key, digestByteCount: 32)))
     /// ```
-    public init(digestByteCount: Int = 64, key: SymmetricKey) throws(CryptoError) {
+    public init(digestByteCount: Int = 64, key: SymmetricKey, salt: U8[:] = [], personalization: U8[:] = []) throws(CryptoError) {
+        try Blake2b.check(salt, personalization)
         if key.byteCount > 64 {
             throw .InvalidParameter(reason: "a BLAKE2b key has at most 64 bytes, not \(key.byteCount)")
         }
 
-        self = key.withBytes { (secret) in Blake2b(digestByteCount: digestByteCount, key: secret) }
+        self = key.withBytes { (secret) in Blake2b(digestByteCount: digestByteCount, key: secret, salt: salt, personalization: personalization) }
     }
 
-    init(digestByteCount: Int, key: U8[:]) {
+    init(digestByteCount: Int, key: U8[:], salt: U8[:] = [], personalization: U8[:] = []) {
         precondition(digestByteCount >= 1 && digestByteCount <= 64, "a BLAKE2b digest has 1 to 64 bytes, not \(digestByteCount)")
         assert(key.count <= 64)
         let memory = SecretMemory(count: 192)
         size = digestByteCount
         part = Blake2bPart(buffered: !key.isEmpty ? 128 : 0)
         box = SecretBox(memory: memory)
-        keyed = !key.isEmpty ? memory : none
+        start = !key.isEmpty || !salt.isEmpty || !personalization.isEmpty ? memory : none
+        startBuffered = part.buffered
         unsafe {
-            Blake2b.begin(memory.address, digestByteCount: digestByteCount, key: key)
+            Blake2b.begin(memory.address, digestByteCount: digestByteCount, key: key, salt: salt, personalization: personalization)
         }
     }
 
     /// The state at an address, zeros before, as it begins.
-    unsafe static fn begin(_ state: Int, digestByteCount: Int, key: U8[:]) {
+    unsafe static fn begin(_ state: Int, digestByteCount: Int, key: U8[:], salt: U8[:] = [], personalization: U8[:] = []) {
         var i = 0
         while i < 8 {
             store64(load64(blake2bConstants &+ 8 &* i), state &+ 8 &* i)
@@ -70,6 +108,18 @@ public struct Blake2b: HashFunction {
 
         let parameters = 0x0101_0000 | key.count << 8 | digestByteCount
         store64(load64(state) ^ (parameters unchecked as U64), state)
+        i = 0
+        while i < salt.count {
+            store8(load8(state &+ 32 &+ i) ^ salt[i], state &+ 32 &+ i)
+            i += 1
+        }
+
+        i = 0
+        while i < personalization.count {
+            store8(load8(state &+ 48 &+ i) ^ personalization[i], state &+ 48 &+ i)
+            i += 1
+        }
+
         // A key is a block of its own, before the message.
         store(key, at: state + 64)
     }
@@ -195,7 +245,8 @@ public struct Blake2b: HashFunction {
     }
 
     /// The digest of every byte given so far, after which nothing has been:
-    /// what is hashed next has the same length of digest, and the same key.
+    /// what is hashed next has the same length of digest, the same key, salt
+    /// and personalization.
     public mutating fn finalizeAndReset() -> Digest {
         var digest = U8[](repeating: 0, count: size)
         self.endAndRestart(into: &digest)
@@ -213,9 +264,9 @@ public struct Blake2b: HashFunction {
         unsafe {
             part.end(state)
             NativeMemory.copy(from: RawPtr(address: state), to: &digest, at: 0, byteCount: size)
-            if let start = keyed {
+            if let start {
                 NativeMemory.copy(from: RawPtr<U8>(address: start.address), to: RawPtr<U8>(address: state), byteCount: 192)
-                part = Blake2bPart(buffered: 128)
+                part = Blake2bPart(buffered: startBuffered)
             } else {
                 Native.zero(state, 192)
                 Blake2b.begin(state, digestByteCount: size, key: [])

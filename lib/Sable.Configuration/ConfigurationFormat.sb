@@ -12,7 +12,8 @@ import Sable.Serialize.Yaml
 /// their positions: `[Servers]` of TOML with `hosts = ["a", "b"]` is
 /// `Servers:hosts:0` and `Servers:hosts:1`. Every value is text: a number
 /// as it is written, a Bool as "true" or "false", a null, an empty table or
-/// an empty array as "".
+/// an empty array as "". Of every format but `.env`, a key that is there
+/// twice in one document, however it is cased, is an error.
 ///
 /// ```sable
 /// let values = try! ConfigurationFormat.Json.parse("{\"Http\": {\"Port\": 80, \"Hosts\": [\"a\", \"b\"]}}")
@@ -33,15 +34,24 @@ public enum ConfigurationFormat: Sendable {
 
     /// A `.env` file: `NAME=value` a line, `export` before it or not, a
     /// value bare (a `#` after white space begins a comment), in single
-    /// quotes as it is, or in double quotes with `\n`, `\t`, `\"` and `\\`.
-    /// A name's `__` is a path's ':', as an environment variable's is.
+    /// quotes as it is, or in double quotes with `\n`, `\r`, `\t`, `\"` and
+    /// `\\`; a backslash before any other character is itself, as in
+    /// `"\d+"`. After the closing quote there may only be a comment. A name's
+    /// `__` is a path's ':', as an environment variable's is. Of a name that
+    /// is there twice the last value is taken, as a shell that reads the
+    /// file has it.
+    ///
+    /// ```sable
+    /// let values = try! ConfigurationFormat.DotEnv.parse("export PATTERN=\"\\d+\" # digits\nLEVEL=1\nLEVEL=2\n")
+    /// assert(values.value("pattern") == "\\d+" && values.value("Level") == "2")
+    /// ```
     DotEnv
 
     /// An INI file, as .NET's IniConfigurationProvider reads one: a
     /// `[Section]` line is the path the keys after it are under, a line
     /// `key=value` a value — its white space trimmed, and a pair of double
     /// quotes around it taken off — and a line that starts with `;`, `#`
-    /// or `/` a comment. A key twice is an error.
+    /// or `/` a comment.
     ///
     /// ```sable
     /// let text = "; the database\n[Database:Primary]\nHost = db.local\nName = \" shop \"\n"
@@ -55,8 +65,8 @@ public enum ConfigurationFormat: Sendable {
     /// element is no part of a path; an element's name is, and an attribute
     /// `Name` (however cased) adds its value after it; an attribute and an
     /// element's text are values; elements of one name side by side are
-    /// keyed 0, 1, … after it. An element with nothing in it is "". A key
-    /// twice is an error, and so is a namespace's prefix.
+    /// keyed 0, 1, … after it. An element with nothing in it is "". A
+    /// namespace's prefix is an error.
     ///
     /// ```sable
     /// let text = "<settings Mode=\"live\"><Http Port=\"80\"><Host>a</Host><Host>b</Host></Http><Db Name=\"main\" Url=\"pg://x\"/></settings>"
@@ -150,7 +160,7 @@ fn flatten<D: Decoder>(_ decoder: D, _ path: String, _ values: inout Configurati
         case .Map => {
             let members = try decoder.decodeMap()
             if members.isEmpty && !path.isEmpty {
-                values.set(path, "")
+                try setOnce(&values, path, "")
             }
 
             for member in members {
@@ -160,7 +170,7 @@ fn flatten<D: Decoder>(_ decoder: D, _ path: String, _ values: inout Configurati
         case .Sequence => {
             let elements = try decoder.decodeSequence()
             if elements.isEmpty && !path.isEmpty {
-                values.set(path, "")
+                try setOnce(&values, path, "")
             }
 
             for (i, element) in elements.enumerated() {
@@ -168,7 +178,7 @@ fn flatten<D: Decoder>(_ decoder: D, _ path: String, _ values: inout Configurati
             }
         }
         case .Missing => { }
-        case _        => values.set(path, try scalarText(decoder))
+        case _        => try setOnce(&values, path, try scalarText(decoder))
     }
 }
 
@@ -209,10 +219,10 @@ fn parseIni(_ text: String, _ values: inout ConfigurationValues) throws(Serializ
     }
 }
 
-// A value at a key that has none yet.
-fn setOnce(_ values: inout ConfigurationValues, _ key: String, _ value: String, _ place: String) throws(SerializeError) {
+// A value at a key that has none yet; where it is, if that is known.
+fn setOnce(_ values: inout ConfigurationValues, _ key: String, _ value: String, _ place: String = "") throws(SerializeError) {
     if values.value(key) != none {
-        throw .Syntax(reason: "\(place): the key '\(key)' is there twice")
+        throw .Syntax(reason: "\(place)\(place.isEmpty ? "" : ": ")the key '\(key)' is there twice")
     }
 
     values.set(key, value)
@@ -307,8 +317,8 @@ fn parseDotEnv(_ text: String, _ values: inout ConfigurationValues) throws(Seria
             continue
         }
 
-        if line.hasPrefix("export ") {
-            line = line.trimmingPrefix("export ").trimmed()
+        if line.hasPrefix("export ") || line.hasPrefix("export\t") {
+            line = line.trimmingPrefix("export").trimmed()
         }
 
         guard let (name, rest) = line.splitOnce("=") else {
@@ -332,19 +342,20 @@ fn parseDotEnv(_ text: String, _ values: inout ConfigurationValues) throws(Seria
 fn dotEnvValue(_ text: String, _ line: Int, spaced before: Bool) throws(SerializeError) -> String {
     if text.hasPrefix("'") {
         let inside = text.trimmingPrefix("'")
-        guard let (value, _) = inside.splitOnce("'") else {
+        guard let (value, after) = inside.splitOnce("'") else {
             throw .Syntax(reason: "line \(line): a quote is not closed")
+        }
+
+        let rest = after.trimmedStart()
+        if !rest.isEmpty && !rest.hasPrefix("#") {
+            throw .Syntax(reason: "line \(line): \(textAfterQuote)")
         }
 
         return value
     }
 
     if text.hasPrefix("\"") {
-        guard let value = dotEnvUnescaped(text.trimmingPrefix("\"")) else {
-            throw .Syntax(reason: "line \(line): a quote is not closed")
-        }
-
-        return value
+        return try dotEnvUnescaped(text.trimmingPrefix("\""), line)
     }
 
     // A comment begins at a '#' after white space.
@@ -361,26 +372,54 @@ fn dotEnvValue(_ text: String, _ line: Int, spaced before: Bool) throws(Serializ
     return value.trimmed()
 }
 
-// The text up to the first quote that is not escaped, its escapes read;
-// none where there is no such quote. Written once, into room for all of it.
-fn dotEnvUnescaped(_ text: String) -> String? {
+// What is wrong there, and no more: the text may be of a secret.
+let textAfterQuote: String = "there is more after the closing quote than a comment"
+
+// The text up to the first quote that is not escaped, its escapes read.
+// Written once, into room for all of it.
+fn dotEnvUnescaped(_ text: String, _ line: Int) throws(SerializeError) -> String {
+    var problem = "a quote is not closed"
     unsafe {
         var value = StringWriter.allocate(capacity: text.utf8Count)
-        var escaped = false
+        var isEscaped = false
+        var isClosed = false
         for c in text {
-            if escaped {
-                value.append(codePoint: (c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c).codePoint)
-                escaped = false
+            if isClosed {
+                if c == '#' {
+                    break
+                }
+
+                if c != ' ' && c != '\t' {
+                    problem = textAfterQuote
+                    isClosed = false
+                    break
+                }
+            } else if isEscaped {
+                isEscaped = false
+                if c == 'n' || c == 'r' || c == 't' {
+                    value.append(codePoint: (c == 'n' ? '\n' : c == 't' ? '\t' : '\r').codePoint)
+                    continue
+                }
+
+                if c != '"' && c != '\\' {
+                    value.append(codePoint: '\\'.codePoint)
+                }
+
+                value.append(codePoint: c.codePoint)
             } else if c == '\\' {
-                escaped = true
+                isEscaped = true
             } else if c == '"' {
-                return value.finish()
+                isClosed = true
             } else {
                 value.append(codePoint: c.codePoint)
             }
         }
 
-        _ = value.finish()
-        return none
+        let read = value.finish()
+        if isClosed {
+            return read
+        }
     }
+
+    throw .Syntax(reason: "line \(line): \(problem)")
 }

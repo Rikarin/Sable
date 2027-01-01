@@ -7423,7 +7423,9 @@ into a `Configuration`.
   null is "" too, which an optional binds as none unless it is a value of
   what it wraps ("" of a `String?`, no elements of an `Int[]?`; .NET's
   binder has null of an empty value for a nullable type). So a later provider
-  takes a setting back by an empty value, but not the keys under one.
+  takes a setting back by an empty value, but not the keys under one. A
+  document that has a key twice, however cased, is an error; a `.env` file's
+  last is taken, as a shell takes it.
 - **Providers.** Files (`ConfigurationFormat`: TOML, JSON with comments,
   YAML, INI, XML, `.env`; its name says which, `.env.local` too, and one that
   says none, with none given, is an error rather than TOML), read through Sable.Serialize's decoders and flattened by a

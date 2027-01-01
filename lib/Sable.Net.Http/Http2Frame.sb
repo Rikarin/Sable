@@ -87,8 +87,16 @@ public struct Http2Frame: Sendable {
         return (flags & flag) != 0
     }
 
-    /// The frame as it is sent: its 9 bytes of head, then its payload.
+    /// The frame as it is sent: its 9 bytes of head, then its payload. What
+    /// the head has no room for (RFC 9113 §4.1) is a fault of the program's,
+    /// and ends it: a payload of 2^24 bytes or more, a type or flags past
+    /// 255, a stream past 2^31-1, or any of them negative. The peer takes no
+    /// more than its SETTINGS_MAX_FRAME_SIZE, 16384 unless it says so.
     public fn encoded() -> U8[] {
+        precondition(payload.count <= 0xFFFFFF, "an HTTP/2 frame's payload is of \(payload.count) bytes, and the most is 16777215")
+        precondition(type.code >= 0 && type.code <= 0xFF, "an HTTP/2 frame's type is \(type.code), and the most is 255")
+        precondition(flags >= 0 && flags <= 0xFF, "an HTTP/2 frame's flags are \(flags), and the most is 255")
+        precondition(streamId >= 0 && streamId <= 0x7FFFFFFF, "an HTTP/2 frame's stream is \(streamId), and the most is 2147483647")
         var sink: U8[] = []
         sink.reserveCapacity(9 + payload.count)
         Http2Frame.appendHead(&sink, type, flags, streamId, payload.count)
@@ -211,8 +219,15 @@ public struct Http2Settings: Sendable {
 
     public init() { }
 
-    /// A SETTINGS frame of every setting that is not its default.
+    /// A SETTINGS frame of every setting that is not its default. One of a
+    /// value RFC 9113 §6.5.2 does not have, which `apply` refuses or 32 bits
+    /// do not hold, is a fault of the program's, and ends it.
     public fn frame() -> Http2Frame {
+        Http2Settings.check("SETTINGS_HEADER_TABLE_SIZE", headerTableSize, 0, 0xFFFFFFFF)
+        Http2Settings.check("SETTINGS_MAX_CONCURRENT_STREAMS", maxConcurrentStreams ?? 0, 0, 0xFFFFFFFF)
+        Http2Settings.check("SETTINGS_INITIAL_WINDOW_SIZE", initialWindowSize, 0, 0x7FFFFFFF)
+        Http2Settings.check("SETTINGS_MAX_FRAME_SIZE", maxFrameSize, 16384, 16777215)
+        Http2Settings.check("SETTINGS_MAX_HEADER_LIST_SIZE", maxHeaderListSize ?? 0, 0, 0xFFFFFFFF)
         var payload: U8[] = []
         let defaults = Http2Settings()
         if headerTableSize != defaults.headerTableSize {
@@ -244,6 +259,10 @@ public struct Http2Settings: Sendable {
         }
 
         return Http2Frame(.settings, payload: payload)
+    }
+
+    static fn check(_ name: String, _ value: Int, _ least: Int, _ most: Int) {
+        precondition(value >= least && value <= most, "\(name) is \(value), and not from \(least) to \(most)")
     }
 
     static fn append(_ payload: inout U8[], _ id: Int, _ value: Int) {

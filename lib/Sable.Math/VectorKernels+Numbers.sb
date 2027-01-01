@@ -382,9 +382,24 @@ extension TensorPrimitives {
     /// ```
     @vectorized
     public static fn sumOfMagnitudes<T: SIMDScalar & SignedNumeric>(_ x: T[:]) -> T {
-        var magnitudes = x.toArray()
-        signedOf(x, &magnitudes, .Abs)
-        return foldOf(magnitudes, magnitudes, .Sum)
+        let count = x.count
+        var lanes = SIMD<T, 16>()
+        var i = 0
+        while i < count {
+            var a = SIMD<T, 16>()
+            if i + 16 <= count {
+                a = .load(from: x, at: i)
+            } else {
+                for j in i..<count {
+                    a[j - i] = x[j]
+                }
+            }
+
+            lanes = lanes + magnitudeLanes(a)
+            i += 16
+        }
+
+        return sumOfLanes(lanes)
     }
 
     /// The sum of the magnitudes of the elements, added in F64 and rounded once.
@@ -449,6 +464,7 @@ extension TensorPrimitives {
     /// ```sable
     /// assert(TensorPrimitives.argmax([3, 7, 7, -1] as I32[:]) == 1)
     /// ```
+    @vectorized
     public static fn argmax<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> Int => indexOfExtreme(x, least: false)
 
     /// The index of the greatest float, the first of equals, +0 over -0; of
@@ -457,6 +473,7 @@ extension TensorPrimitives {
     /// ```sable
     /// assert(TensorPrimitives.argmax([-0.0, 0.0] as F16[:]) == 1)
     /// ```
+    @vectorized
     public static fn argmax<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> Int => floatPlaceOf(x, maximum(x))
 
     /// The index of the least element, the first of equals (.NET's
@@ -465,6 +482,7 @@ extension TensorPrimitives {
     /// ```sable
     /// assert(TensorPrimitives.argmin([3, -1, 7, -1] as I8[:]) == 1)
     /// ```
+    @vectorized
     public static fn argmin<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> Int => indexOfExtreme(x, least: true)
 
     /// The index of the least float, the first of equals, -0 under +0; of
@@ -473,6 +491,7 @@ extension TensorPrimitives {
     /// ```sable
     /// assert(TensorPrimitives.argmin([0.0, -0.0] as BF16[:]) == 1)
     /// ```
+    @vectorized
     public static fn argmin<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> Int => floatPlaceOf(x, minimum(x))
 
     /// The mean of the elements, their sum over their count (.NET's
@@ -484,15 +503,17 @@ extension TensorPrimitives {
     /// assert(TensorPrimitives.mean([1.0, 2.0, 6.0] as F64[:]) == 3)
     /// ```
     @vectorized
-    public static fn mean<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T {
-        checkSome(x.count)
-        if isHalf(T.self) {
-            return T.rounding(wideValue: wideFoldOf(x, x, .Sum) / F64(x.count))
-        }
+    public static fn mean<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T => meanOf(x)
 
-        let sum = foldOf(x, x, .Sum)
-        return sum.isFinite ? sum / T.converting(x.count) : farMean(x)
-    }
+    /// The mean of the elements, their `sum` over their count, and a number
+    /// though the sum is past the greatest one. Traps on none.
+    @vectorized
+    public static fn mean(_ x: F32[:]) -> F32 => meanFrom(sumOf(x, SIMD<F32, f32Fold>()), x)
+
+    /// The mean of the elements, their `sum` over their count, and a number
+    /// though the sum is past the greatest one. Traps on none.
+    @vectorized
+    public static fn mean(_ x: F64[:]) -> F64 => meanFrom(sumOf(x, SIMD<F64, f64Fold>()), x)
 
     /// The standard deviation of the elements as a whole population (.NET's
     /// `StdDev`; Statistics' `standardDeviation(_:.Population)`): the root of
@@ -513,12 +534,27 @@ extension TensorPrimitives {
             return T.rounding(wideValue: (wideFoldOf(x, x, .SquaredDeviation, from: average) / count).squareRoot())
         }
 
-        let average = mean(x)
-        var differences = x.toArray()
-        pairOf(x, T.zero, x, average, &differences, .NumberSecond, .Subtract)
-        let variance = foldOf(differences, differences, .Dot) / T.converting(x.count)
+        let variance = foldOf(x, x, .SquaredDeviation, from: meanOf(x)) / T.converting(x.count)
         return keepsItsDigits(variance) ? variance.squareRoot() : farDeviation(x, variance)
     }
+}
+
+/// The mean of the elements, added in sixteen lanes.
+@inline(always)
+fn meanOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T {
+    if isHalf(T.self) {
+        checkSome(x.count)
+        return T.rounding(wideValue: wideFoldOf(x, x, .Sum) / F64(x.count))
+    }
+
+    return meanFrom(foldOf(x, x, .Sum), x)
+}
+
+/// The mean of the elements, which add up to the sum.
+@inline(always)
+fn meanFrom<T: SIMDScalar & BinaryFloatingPoint>(_ sum: T, _ x: T[:]) -> T {
+    checkSome(x.count)
+    return sum.isFinite ? sum / T.converting(x.count) : farMean(x)
 }
 
 /// The mean of elements whose sum is infinite or NaN: Statistics'.
@@ -569,10 +605,12 @@ fn arithmeticLanes<T: SIMDScalar, N: Int>(_ a: SIMD<T, N>, _ b: SIMD<T, N>, _ op
 /// every operation takes with any number.
 @inline(always)
 fn lanesFrom<T: SIMDScalar, N: Int>(_ x: T[:], _ number: T, _ isNumber: Bool, _ i: Int, _ count: Int) -> SIMD<T, N> {
-    if isNumber {
-        return SIMD(repeating: number)
-    }
+    return isNumber ? SIMD(repeating: number) : lanesFrom(x, i, count)
+}
 
+/// The lanes from i on, of an array: the last element in each past it.
+@inline(always)
+fn lanesFrom<T: SIMDScalar, N: Int>(_ x: T[:], _ i: Int, _ count: Int) -> SIMD<T, N> {
     if i + N <= count {
         return .load(from: x, at: i)
     }
@@ -604,9 +642,11 @@ fn storeLanes<T: SIMDScalar, N: Int>(_ lanes: SIMD<T, N>, _ destination: inout T
     }
 }
 
+/// The arithmetic of each pair; the first operand may be the destination's
+/// 'own' elements, x is not read then.
 @inline(always)
-fn pairOf<T: SIMDScalar>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ destination: inout T[:], _ form: Operands, _ op: Arithmetic) {
-    let count = form == .NumberFirst ? y.count : x.count
+fn pairOf<T: SIMDScalar>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ destination: inout T[:], _ form: Operands, _ op: Arithmetic, own: Bool = false) {
+    let count = own ? destination.count : form == .NumberFirst ? y.count : x.count
     if form == .Arrays {
         checkSameLength(count, y.count)
     }
@@ -614,7 +654,7 @@ fn pairOf<T: SIMDScalar>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ des
     checkRoom(destination.count, count)
     var i = 0
     while i < count {
-        let a: SIMD<T, 16> = lanesFrom(x, xNumber, form == .NumberFirst, i, count)
+        let a: SIMD<T, 16> = own ? lanesFrom(destination, i, count) : lanesFrom(x, xNumber, form == .NumberFirst, i, count)
         let b: SIMD<T, 16> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
         storeLanes(arithmeticLanes(a, b, op), &destination, i, count)
         i += 16
@@ -627,23 +667,30 @@ enum Signed {
     Abs
 }
 
+/// Each element of x, or of the destination's 'own', negated or made its
+/// magnitude.
 @inline(always)
-fn signedOf<T: SIMDScalar & SignedNumeric>(_ x: T[:], _ destination: inout T[:], _ op: Signed) {
-    let count = x.count
+fn signedOf<T: SIMDScalar & SignedNumeric>(_ x: T[:], _ destination: inout T[:], _ op: Signed, own: Bool = false) {
+    let count = own ? destination.count : x.count
     checkRoom(destination.count, count)
-    let zero = SIMD<T, 16>()
     var i = 0
     while i < count {
-        let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
-        let result = op == .Negate ? -a : a.abs()
-        // Only a signed integer's least value has a negative magnitude.
-        if op == .Abs && result.lanesLess(than: zero).anyTrue {
-            preconditionFailure("the magnitude of a signed integer's least value")
-        }
-
-        storeLanes(result, &destination, i, count)
+        let a: SIMD<T, 16> = own ? lanesFrom(destination, i, count) : lanesFrom(x, i, count)
+        storeLanes(op == .Negate ? -a : magnitudeLanes(a), &destination, i, count)
         i += 16
     }
+}
+
+/// Each lane's magnitude.
+@inline(always)
+fn magnitudeLanes<T: SIMDScalar & SignedNumeric, N: Int>(_ a: SIMD<T, N>) -> SIMD<T, N> {
+    let result = a.abs()
+    // Only a signed integer's least value has a negative magnitude.
+    if result.lanesLess(than: SIMD()).anyTrue {
+        preconditionFailure("the magnitude of a signed integer's least value")
+    }
+
+    return result
 }
 
 /// What a kernel of three operands of any element type does.
@@ -653,14 +700,16 @@ enum Triple {
     Clamp
 }
 
-/// numbers says which operands are numbers: 1 the first, 2 the second, 4 the third.
+/// numbers says which operands are numbers: 1 the first, 2 the second, 4 the
+/// third. The first may be the destination's 'own' elements, the others
+/// numbers then.
 @inline(always)
-fn tripleOf<T: SIMDScalar>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ z: T[:], _ zNumber: T, _ destination: inout T[:], numbers: Int, _ op: Triple) {
+fn tripleOf<T: SIMDScalar>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ z: T[:], _ zNumber: T, _ destination: inout T[:], numbers: Int, _ op: Triple, own: Bool = false) {
     let xIsNumber = (numbers & 1) != 0
     let yIsNumber = (numbers & 2) != 0
     let zIsNumber = (numbers & 4) != 0
-    let count = !xIsNumber ? x.count : !yIsNumber ? y.count : z.count
-    if !xIsNumber {
+    let count = own ? destination.count : !xIsNumber ? x.count : !yIsNumber ? y.count : z.count
+    if !xIsNumber && !own {
         checkSameLength(count, x.count)
     }
 
@@ -675,7 +724,7 @@ fn tripleOf<T: SIMDScalar>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ z
     checkRoom(destination.count, count)
     var i = 0
     while i < count {
-        let a: SIMD<T, 16> = lanesFrom(x, xNumber, xIsNumber, i, count)
+        let a: SIMD<T, 16> = own ? lanesFrom(destination, i, count) : lanesFrom(x, xNumber, xIsNumber, i, count)
         let b: SIMD<T, 16> = lanesFrom(y, yNumber, yIsNumber, i, count)
         let c: SIMD<T, 16> = lanesFrom(z, zNumber, zIsNumber, i, count)
         let result = match op {
@@ -696,19 +745,24 @@ enum Fold {
     Dot
     ProductOfSums
     ProductOfDifferences
+    SquaredDifference
+    SquaredDeviation
     Min
     Max
 }
 
+/// The fold of each pair of elements, or of each x and how far it is from a
+/// center. Of the pairs that are not summed, y's are not used.
 @inline(always)
-fn foldOf<T: SIMDScalar>(_ x: T[:], _ y: T[:], _ op: Fold) -> T {
+fn foldOf<T: SIMDScalar>(_ x: T[:], _ y: T[:], _ op: Fold, from center: T = T.zero) -> T {
     let count = x.count
     let multiplies = op == .Product || op == .ProductOfSums || op == .ProductOfDifferences
     let extreme = op == .Min || op == .Max
-    let padA = multiplies ? T.one : extreme ? x[0] : T.zero
+    let padA = multiplies ? T.one : extreme ? x[0] : center
     // What the lanes past the last element hold changes nothing.
     let padB = op == .ProductOfSums || op == .ProductOfDifferences ? T.zero : padA
-    var lanes = SIMD<T, 16>(repeating: padA)
+    let centers = SIMD<T, 16>(repeating: center)
+    var lanes = SIMD<T, 16>(repeating: multiplies || extreme ? padA : T.zero)
     var i = 0
     while i < count {
         var a = SIMD<T, 16>(repeating: padA)
@@ -729,6 +783,8 @@ fn foldOf<T: SIMDScalar>(_ x: T[:], _ y: T[:], _ op: Fold) -> T {
             case .Dot                  => lanes + a * b
             case .ProductOfSums        => lanes * (a + b)
             case .ProductOfDifferences => lanes * (a - b)
+            case .SquaredDifference    => lanes + (a - b) * (a - b)
+            case .SquaredDeviation     => lanes + (a - centers) * (a - centers)
             case .Min                  => lanes.min(a)
             case .Max                  => lanes.max(a)
         }
@@ -739,9 +795,7 @@ fn foldOf<T: SIMDScalar>(_ x: T[:], _ y: T[:], _ op: Fold) -> T {
     return match op {
         case .Min => lanes.reduceMin()
         case .Max => lanes.reduceMax()
-        case .Sum => sumOfLanes(lanes)
-        case .Dot => sumOfLanes(lanes)
-        case _    => productOfLanes(lanes)
+        case _    => multiplies ? productOfLanes(lanes) : sumOfLanes(lanes)
     }
 }
 
@@ -827,19 +881,46 @@ fn productOfLanes<T: SIMDScalar, N: Int>(_ lanes: SIMD<T, N>) -> T {
     return total
 }
 
-/// Where the least or greatest element is: the first NaN if there is one,
-/// else the first equal to the extreme.
+/// Where the first element is that is the least, or the greatest.
 @inline(always)
 fn indexOfExtreme<T: SIMDScalar>(_ x: T[:], least: Bool) -> Int {
     checkSome(x.count)
-    let best = foldOf(x, x, least ? .Min : .Max)
-    for i in 0..<x.count {
-        if x[i] == best {
-            return i
+    return firstPlace(x, foldOf(x, x, least ? .Min : .Max)) ?? 0
+}
+
+/// Where the first element equal to the value is, looked for a vector at a
+/// time; none of a NaN.
+@inline(always)
+fn firstPlace<T: SIMDScalar>(_ x: T[:], _ value: T) -> Int? {
+    let count = x.count
+    var i = 0
+    while fitsRegisters(T.self, 64) && i + 64 <= count {
+        let found = SIMD<T, 64>.load(from: x, at: i).lanesEqual(value)
+        if found.anyTrue {
+            return i + found.firstTrue
         }
+
+        i += 64
     }
 
-    return 0
+    while i + 16 <= count {
+        let found = SIMD<T, 16>.load(from: x, at: i).lanesEqual(value)
+        if found.anyTrue {
+            return i + found.firstTrue
+        }
+
+        i += 16
+    }
+
+    while i < count {
+        if x[i] == value {
+            return i
+        }
+
+        i += 1
+    }
+
+    return none
 }
 
 fn checkSome(_ count: Int) {

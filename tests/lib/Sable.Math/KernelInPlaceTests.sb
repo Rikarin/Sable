@@ -1,0 +1,127 @@
+module KernelInPlaceTests
+
+// TensorPrimitives' kernels that write over their first operand: each gives
+// the very elements its form with a destination does, at every length, and
+// allocates nothing.
+
+import Sable.Math
+import Sable.Testing
+import KernelAssertions
+
+let doubles: F64[] = [0.0, -0.0, 1.0, -1.0, 0.5, -2.5, 3.75, 1e-300, 5e-324, 700.5, -745.0, .infinity, -.infinity, .nan, 100.25, 0.1, -37.5]
+let singles: F32[] = [0.0, -0.0, 1.0, -1.0, 0.5, -2.5, 3.75, 1e-30, 1e-45, 88.5, -103.0, .infinity, -.infinity, .nan, 100.25, 0.1, -37.5]
+let halves: F16[] = [0.0, -0.0, 1.0, -1.0, 0.5, -2.5, 3.75, 0.001, 10.5, -11.0, .infinity, -.infinity, .nan, 100.25, 0.1, -7.5]
+let integers: I32[] = [0, 1, -1, 7, -40, 1000, 12, -12, 3, 30000]
+
+/// Runs the kernel over its first operand, in the middle of an array, and
+/// asks for the elements its form with a destination gives there, and for
+/// those on both sides as they were.
+fn checkInPlace<T: SIMDScalar>(_ name: String, _ pool: T[:], _ kernel: (inout T[:]) -> Void, _ reference: (T[:], inout T[:]) -> Void, _ equal: (T, T) -> Bool, least: Int = 0) {
+    for count in kernelLengths() {
+        if count < least {
+            continue
+        }
+
+        let x = cycled(pool, 1, count)
+        var expected = x
+        reference(x, &expected[..<count])
+        var whole = T[](repeating: T.one, count: count + 5)
+        for i in 0..<count {
+            whole[i + 2] = x[i]
+        }
+
+        kernel(&whole[2..<count + 2])
+        for i in 0..<whole.count {
+            let wanted = i < 2 || i >= count + 2 ? T.one : expected[i - 2]
+            if !equal(whole[i], wanted) {
+                recordFailure("\(name) in place gives \(whole[i]), not \(wanted): element \(i - 2) of \(count)")
+                return
+            }
+        }
+    }
+}
+
+fn arithmetic<T: SIMDScalar & SignedNumeric>(_ pool: T[:], _ equal: (T, T) -> Bool) {
+    let three = T.one + T.one + T.one
+    let ys = cycled([three, T.zero - T.one, T.one + T.one, three * three] as T[], 0, 140)
+    checkInPlace("add", pool, { TensorPrimitives.add(&$0, ys[..<$0.count]) }, { TensorPrimitives.add($0, ys[..<$0.count], into: &$1) }, equal)
+    checkInPlace("add a number", pool, { TensorPrimitives.add(&$0, three) }, { TensorPrimitives.add($0, three, into: &$1) }, equal)
+    checkInPlace("subtract", pool, { TensorPrimitives.subtract(&$0, ys[..<$0.count]) }, { TensorPrimitives.subtract($0, ys[..<$0.count], into: &$1) }, equal)
+    checkInPlace("subtract a number", pool, { TensorPrimitives.subtract(&$0, three) }, { TensorPrimitives.subtract($0, three, into: &$1) }, equal)
+    checkInPlace("multiply", pool, { TensorPrimitives.multiply(&$0, ys[..<$0.count]) }, { TensorPrimitives.multiply($0, ys[..<$0.count], into: &$1) }, equal)
+    checkInPlace("multiply by a number", pool, { TensorPrimitives.multiply(&$0, three) }, { TensorPrimitives.multiply($0, three, into: &$1) }, equal)
+    checkInPlace("divide", pool, { TensorPrimitives.divide(&$0, ys[..<$0.count]) }, { TensorPrimitives.divide($0, ys[..<$0.count], into: &$1) }, equal)
+    checkInPlace("divide by a number", pool, { TensorPrimitives.divide(&$0, three) }, { TensorPrimitives.divide($0, three, into: &$1) }, equal)
+    checkInPlace("min", pool, { TensorPrimitives.min(&$0, T.one) }, { TensorPrimitives.min($0, T.one, into: &$1) }, equal)
+    checkInPlace("max", pool, { TensorPrimitives.max(&$0, T.one) }, { TensorPrimitives.max($0, T.one, into: &$1) }, equal)
+    checkInPlace("clamp", pool, { TensorPrimitives.clamp(&$0, T.zero, three) }, { TensorPrimitives.clamp($0, T.zero, three, into: &$1) }, equal)
+    checkInPlace("negate", pool, { TensorPrimitives.negate(&$0) }, { TensorPrimitives.negate($0, into: &$1) }, equal)
+    checkInPlace("abs", pool, { TensorPrimitives.abs(&$0) }, { TensorPrimitives.abs($0, into: &$1) }, equal)
+}
+
+@test
+fn arithmeticInPlaceIsTheArithmeticIntoADestination() {
+    arithmetic(doubles, exactly)
+    arithmetic(singles, exactly)
+    arithmetic(halves, exactly)
+    arithmetic(integers, { $0 == $1 })
+    checkInPlace("minimum of integers", integers, { TensorPrimitives.minimum(&$0, 3) }, { TensorPrimitives.minimum($0, 3, into: &$1) }, { $0 == $1 })
+    checkInPlace("maximum of integers", integers, { TensorPrimitives.maximum(&$0, 3) }, { TensorPrimitives.maximum($0, 3, into: &$1) }, { $0 == $1 })
+}
+
+fn floats<T: SIMDScalar & BinaryFloatingPoint>(_ pool: T[:]) {
+    checkInPlace("minimum", pool, { TensorPrimitives.minimum(&$0, T.zero) }, { TensorPrimitives.minimum($0, T.zero, into: &$1) }, exactly)
+    checkInPlace("maximum", pool, { TensorPrimitives.maximum(&$0, T.zero) }, { TensorPrimitives.maximum($0, T.zero, into: &$1) }, exactly)
+    checkInPlace("squareRoot", pool, { TensorPrimitives.squareRoot(&$0) }, { TensorPrimitives.squareRoot($0, into: &$1) }, exactly)
+}
+
+@test
+fn floatsInPlaceAreTheOnesIntoADestination() {
+    floats(doubles)
+    floats(singles)
+    floats(halves)
+}
+
+@test
+fn functionsInPlaceAreTheOnesIntoADestination() {
+    checkInPlace("exp", doubles, { TensorPrimitives.exp(&$0) }, { TensorPrimitives.exp($0, into: &$1) }, exactly)
+    checkInPlace("log", doubles, { TensorPrimitives.log(&$0) }, { TensorPrimitives.log($0, into: &$1) }, exactly)
+    checkInPlace("tanh", doubles, { TensorPrimitives.tanh(&$0) }, { TensorPrimitives.tanh($0, into: &$1) }, exactly)
+    checkInPlace("sigmoid", doubles, { TensorPrimitives.sigmoid(&$0) }, { TensorPrimitives.sigmoid($0, into: &$1) }, exactly)
+    checkInPlace("exp", singles, { TensorPrimitives.exp(&$0) }, { TensorPrimitives.exp($0, into: &$1) }, exactly)
+    checkInPlace("log", singles, { TensorPrimitives.log(&$0) }, { TensorPrimitives.log($0, into: &$1) }, exactly)
+    checkInPlace("tanh", singles, { TensorPrimitives.tanh(&$0) }, { TensorPrimitives.tanh($0, into: &$1) }, exactly)
+    checkInPlace("sigmoid", singles, { TensorPrimitives.sigmoid(&$0) }, { TensorPrimitives.sigmoid($0, into: &$1) }, exactly)
+    checkInPlace("exp", halves, { TensorPrimitives.exp(&$0) }, { TensorPrimitives.exp($0, into: &$1) }, exactly)
+    checkInPlace("log", halves, { TensorPrimitives.log(&$0) }, { TensorPrimitives.log($0, into: &$1) }, exactly)
+    checkInPlace("tanh", halves, { TensorPrimitives.tanh(&$0) }, { TensorPrimitives.tanh($0, into: &$1) }, exactly)
+    checkInPlace("sigmoid", halves, { TensorPrimitives.sigmoid(&$0) }, { TensorPrimitives.sigmoid($0, into: &$1) }, exactly)
+    let scores = [0.5, -1.0, 2.0, 700.0, 3.25, -20.0]
+    checkInPlace("softmax", scores, { TensorPrimitives.softmax(&$0) }, { TensorPrimitives.softmax($0, into: &$1) }, exactly, least: 1)
+    checkInPlace("softmax", scores.map({ F32($0) }), { TensorPrimitives.softmax(&$0) }, { TensorPrimitives.softmax($0, into: &$1) }, exactly, least: 1)
+    checkInPlace("softmax", scores.map({ F16($0) }), { TensorPrimitives.softmax(&$0) }, { TensorPrimitives.softmax($0, into: &$1) }, exactly, least: 1)
+}
+
+/// A weight update, an activation and a softmax over one array: no memory.
+@test
+fn aChainInPlaceAllocatesNothing() {
+    var x = F32[](repeating: 0.25, count: 1000)
+    let gradient = F32[](repeating: 0.5, count: 1000)
+    let allocated = allocations {
+        TensorPrimitives.subtract(&x, gradient)
+        TensorPrimitives.multiply(&x, 0.1)
+        TensorPrimitives.maximum(&x, 0)
+        TensorPrimitives.tanh(&x)
+        TensorPrimitives.softmax(&x)
+        TensorPrimitives.add(&x[100..<200], 1)
+    }
+
+    expect(allocated == 0)
+    expect(x[150] > 1 && x[99] < 1 && x[200] < 1)
+}
+
+@test(traps: "an operation on 10 elements and 2")
+fn aSecondOperandOfAnotherLengthTraps() {
+    var x = F32[](repeating: 0, count: 10)
+    TensorPrimitives.add(&x, [1, 2])
+}

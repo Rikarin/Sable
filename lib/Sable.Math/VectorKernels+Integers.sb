@@ -250,6 +250,7 @@ extension TensorPrimitives {
     /// let y: F32[] = [1, 5, 3]
     /// assert(TensorPrimitives.hammingDistance(x, y) == 1)
     /// ```
+    @vectorized
     public static fn hammingDistance<T: Equatable>(_ x: T[:], _ y: T[:]) -> Int {
         checkSameLength(x.count, y.count)
         var total = 0
@@ -341,7 +342,7 @@ extension TensorPrimitives {
         let upper = SIMD<A, 16>(repeating: A.clamping(B.max))
         var i = 0
         while i < count {
-            let a: SIMD<A, 16> = lanesFrom(x, A.zero, false, i, count)
+            let a: SIMD<A, 16> = lanesFrom(x, i, count)
             storeLanes(SIMD<B, 16>.converting(a.clamped(lower: lower, upper: upper)), &destination, i, count)
             i += 16
         }
@@ -357,15 +358,23 @@ extension TensorPrimitives {
     /// TensorPrimitives.convertChecked([255, 0] as I32[:], into: &bytes)
     /// assert(bytes == [255, 0])
     /// ```
+    @vectorized
     public static fn convertChecked<A: SIMDScalar & FixedWidthInteger, B: SIMDScalar & FixedWidthInteger>(_ x: A[:], into destination: inout B[:]) {
         let count = x.count
         checkRoom(destination.count, count)
-        for i in 0..<count {
-            guard let value = B.exactly(x[i]) else {
-                preconditionFailure("\(x[i]) is out of the range of the destination's type")
+        // B's bounds as A, or A's own where B's are beyond them.
+        let least = SIMD<A, 16>(repeating: A.clamping(B.min))
+        let most = SIMD<A, 16>(repeating: A.clamping(B.max))
+        var i = 0
+        while i < count {
+            let a: SIMD<A, 16> = lanesFrom(x, i, count)
+            let outside = a.lanesLess(than: least) | a.lanesGreater(than: most)
+            if outside.anyTrue {
+                outOfRange(a[outside.firstTrue])
             }
 
-            destination[i] = value
+            storeLanes(SIMD<B, 16>.converting(a), &destination, i, count)
+            i += 16
         }
     }
 
@@ -379,17 +388,34 @@ extension TensorPrimitives {
     /// TensorPrimitives.convertChecked([2.9, -300.5] as F32[:], into: &whole)
     /// assert(whole == [2, -300])
     /// ```
+    @vectorized
     public static fn convertChecked<A: SIMDScalar & BinaryFloatingPoint, B: SIMDScalar & FixedWidthInteger>(_ x: A[:], into destination: inout B[:]) {
         let count = x.count
         checkRoom(destination.count, count)
-        for i in 0..<count {
-            guard let value = B.exactly(x[i].truncated()) else {
-                preconditionFailure("\(x[i]) is out of the range of the destination's type")
+        // B's least value is a float, and its greatest and 1, a power of two,
+        // is too: or an infinity, past an F16's greatest.
+        let least = SIMD<A, 16>(repeating: A.converting(B.min))
+        let past = SIMD<A, 16>(repeating: A.one.scaled(byPowerOfTwo: B.bitWidth - B.max.leadingZeroCount))
+        var i = 0
+        while i < count {
+            let a: SIMD<A, 16> = lanesFrom(x, i, count)
+            let whole = a.truncated()
+            // An infinity or a NaN less itself is a NaN.
+            let inside = whole.lanesGreaterOrEqual(to: least) & whole.lanesLess(than: past) & (a - a).lanesEqual(SIMD())
+            if !inside.allTrue {
+                outOfRange(a[(~inside).firstTrue])
             }
 
-            destination[i] = value
+            storeLanes(SIMD<B, 16>.converting(whole), &destination, i, count)
+            i += 16
         }
     }
+}
+
+/// Traps on an element that the type converted to cannot hold.
+@inline(never)
+fn outOfRange<A: SIMDScalar>(_ value: A) {
+    preconditionFailure("\(value) is out of the range of the destination's type")
 }
 
 /// What a bitwise kernel does to each pair.
@@ -447,7 +473,7 @@ fn bitsOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], _ yNumber: T,
     checkRoom(destination.count, count)
     var i = 0
     while i < count {
-        let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
+        let a: SIMD<T, 16> = lanesFrom(x, i, count)
         let b: SIMD<T, 16> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
         let result = match op {
             case .And => a & b
@@ -501,7 +527,7 @@ fn shiftsOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ shift: Int, _ destin
     }
 
     while i < count {
-        let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
+        let a: SIMD<T, 16> = lanesFrom(x, i, count)
         storeLanes(shiftLanes(a, shift, op), &destination, i, count)
         i += 16
     }

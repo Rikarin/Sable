@@ -430,7 +430,7 @@ extension TensorPrimitives {
     public static fn argmaxMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> Int => floatPlaceOf(x, maximumMagnitude(x))
 
     /// The index of the element of the greatest magnitude; of equal magnitudes the positive's. Traps on none.
-    public static fn argmaxMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> Int => integerPlaceOf(x, maximumMagnitude(x))
+    public static fn argmaxMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> Int => firstPlace(x, maximumMagnitude(x)) ?? 0
 
     /// The index of the element of the least magnitude, the first of equal
     /// elements (.NET's `IndexOfMinMagnitude`); of equal magnitudes the
@@ -442,7 +442,7 @@ extension TensorPrimitives {
     public static fn argminMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> Int => floatPlaceOf(x, minimumMagnitude(x))
 
     /// The index of the element of the least magnitude; of equal magnitudes the negative's. Traps on none.
-    public static fn argminMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> Int => integerPlaceOf(x, minimumMagnitude(x))
+    public static fn argminMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> Int => firstPlace(x, minimumMagnitude(x)) ?? 0
 
     // ---- Signs ----
 
@@ -496,7 +496,7 @@ extension TensorPrimitives {
         let one = SIMD<T, 16>(repeating: T.one)
         var i = 0
         while i < count {
-            let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
+            let a: SIMD<T, 16> = lanesFrom(x, i, count)
             let result = SIMD.select(a.lanesGreater(than: zero), one, .select(a.lanesLess(than: zero), zero - one, a))
             storeLanes(result, &destination, i, count)
             i += 16
@@ -646,14 +646,12 @@ extension TensorPrimitives {
     /// ```
     @vectorized
     public static fn distance<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:]) -> T {
+        checkSameLength(x.count, y.count)
         if isHalf(T.self) {
-            checkSameLength(x.count, y.count)
             return T.rounding(wideValue: wideFoldOf(x, y, .SquaredDifference).squareRoot())
         }
 
-        var differences = x.toArray()
-        pairOf(x, T.zero, y, T.zero, &differences, .Arrays, .Subtract)
-        let squares = foldOf(differences, differences, .Dot)
+        let squares = foldOf(x, y, .SquaredDifference)
         return keepsItsDigits(squares) ? squares.squareRoot() : farDistance(x, y, squares)
     }
 
@@ -667,16 +665,48 @@ extension TensorPrimitives {
     public static fn cosineSimilarity<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:]) -> T {
         checkSameLength(x.count, y.count)
         if isHalf(T.self) {
-            return T.rounding(wideValue: wideFoldOf(x, y, .Dot) / (wideFoldOf(x, x, .Dot).squareRoot() * wideFoldOf(y, y, .Dot).squareRoot()))
+            let (dot, xSquared, ySquared) = cosineFolds(x, y, in: F64.self)
+            return T.rounding(wideValue: dot / (xSquared.squareRoot() * ySquared.squareRoot()))
         }
 
-        let (xSquared, ySquared) = (foldOf(x, x, .Dot), foldOf(y, y, .Dot))
+        let (dot, xSquared, ySquared) = cosineFolds(x, y, in: T.self)
         if !keepsItsDigits(xSquared) || !keepsItsDigits(ySquared) {
             return farCosine(x, y, xSquared, ySquared)
         }
 
-        return foldOf(x, y, .Dot) / (xSquared.squareRoot() * ySquared.squareRoot())
+        return dot / (xSquared.squareRoot() * ySquared.squareRoot())
     }
+}
+
+/// The dot product and the sums of squares of two vectors, added in one pass
+/// in A: the elements' type, or F64 of halves, which hold few of the sums.
+@inline(always)
+fn cosineFolds<T: SIMDScalar & BinaryFloatingPoint, A: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], in _adding: A.Type) -> (dot: A, xSquared: A, ySquared: A) {
+    let count = x.count
+    var (products, xx, yy) = (SIMD<A, 16>(), SIMD<A, 16>(), SIMD<A, 16>())
+    var i = 0
+    while i < count {
+        var (first, second) = (SIMD<T, 16>(), SIMD<T, 16>())
+        if i + 16 <= count {
+            first = .load(from: x, at: i)
+            second = .load(from: y, at: i)
+        } else {
+            for j in i..<count {
+                first[j - i] = x[j]
+                second[j - i] = y[j]
+            }
+        }
+
+        // A half by way of F32, which processors convert halves to.
+        let a: SIMD<A, 16> = isHalf(T.self) ? .converting(SIMD<F32, 16>.converting(first)) : .converting(first)
+        let b: SIMD<A, 16> = isHalf(T.self) ? .converting(SIMD<F32, 16>.converting(second)) : .converting(second)
+        products = products + a * b
+        xx = xx + a * a
+        yy = yy + b * b
+        i += 16
+    }
+
+    return (dot: products.reduceAdd(), xSquared: xx.reduceAdd(), ySquared: yy.reduceAdd())
 }
 
 // ---- The drivers ----
@@ -694,23 +724,26 @@ enum FloatLanes {
     ReciprocalSquareRoot
 }
 
+/// The operation of each element of x, or of the destination's 'own'.
 @inline(always)
-fn floatLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ destination: inout T[:], _ op: FloatLanes) {
-    let count = x.count
+fn floatLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ destination: inout T[:], _ op: FloatLanes, own: Bool = false) {
+    let count = own ? destination.count : x.count
     checkRoom(destination.count, count)
     var i = 0
     while fitsRegisters(T.self, 64) && i + 64 <= count {
-        destination.store(floatLane(SIMD<T, 64>.load(from: x, at: i), op), at: i)
+        let a: SIMD<T, 64> = own ? .load(from: destination, at: i) : .load(from: x, at: i)
+        destination.store(floatLane(a, op), at: i)
         i += 64
     }
 
     while i + 32 <= count {
-        destination.store(floatLane(SIMD<T, 32>.load(from: x, at: i), op), at: i)
+        let a: SIMD<T, 32> = own ? .load(from: destination, at: i) : .load(from: x, at: i)
+        destination.store(floatLane(a, op), at: i)
         i += 32
     }
 
     while i < count {
-        let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
+        let a: SIMD<T, 16> = own ? lanesFrom(destination, i, count) : lanesFrom(x, i, count)
         storeLanes(floatLane(a, op), &destination, i, count)
         i += 16
     }
@@ -767,9 +800,11 @@ fn floatTripleOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ xNumber: T, _
     }
 }
 
+/// IEEE 754's minimum or maximum of each pair; the first operand may be the
+/// destination's 'own' elements.
 @inline(always)
-fn floatPairLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], _ yNumber: T, _ destination: inout T[:], _ form: Operands, least: Bool) {
-    let count = x.count
+fn floatPairLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], _ yNumber: T, _ destination: inout T[:], _ form: Operands, least: Bool, own: Bool = false) {
+    let count = own ? destination.count : x.count
     if form == .Arrays {
         checkSameLength(count, y.count)
     }
@@ -777,7 +812,7 @@ fn floatPairLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], _
     checkRoom(destination.count, count)
     var i = 0
     while i < count {
-        let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
+        let a: SIMD<T, 16> = own ? lanesFrom(destination, i, count) : lanesFrom(x, i, count)
         let b: SIMD<T, 16> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
         storeLanes(least ? a.minimum(b) : a.maximum(b), &destination, i, count)
         i += 16
@@ -792,15 +827,7 @@ fn floatExtremeOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], least: Bool) -
     var lanes = SIMD<T, 16>(repeating: x[0])
     var i = 0
     while i < count {
-        var a = SIMD<T, 16>(repeating: x[0])
-        if i + 16 <= count {
-            a = .load(from: x, at: i)
-        } else {
-            for j in i..<count {
-                a[j - i] = x[j]
-            }
-        }
-
+        let a: SIMD<T, 16> = lanesFrom(x, i, count)
         lanes = least ? lanes.minimum(a) : lanes.maximum(a)
         i += 16
     }
@@ -1007,12 +1034,23 @@ fn floatFoldOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ op: FloatPair) 
 }
 
 /// The index of the first NaN, or else of the first element that is the
-/// extreme, its sign included.
+/// extreme, its sign included, looked for a vector at a time.
+@inline(always)
 fn floatPlaceOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ best: T) -> Int {
-    for i in 0..<x.count {
-        if best != best ? x[i] != x[i] : x[i] == best && x[i].isSignMinus == best.isSignMinus {
-            return i
+    let count = x.count
+    let wanted = SIMD<T, 16>(repeating: best)
+    let signs = SIMD<T, 16>(repeating: T.one).copySign(best)
+    let one = SIMD<T, 16>(repeating: T.one)
+    var i = 0
+    while i < count {
+        let a: SIMD<T, 16> = lanesFrom(x, i, count)
+        let found = best != best ? a.lanesNotEqual(a) : a.lanesEqual(wanted) & one.copySign(a).lanesEqual(signs)
+        // A lane past the last element is that element's: the first is earlier.
+        if found.anyTrue {
+            return i + found.firstTrue
         }
+
+        i += 16
     }
 
     return 0
@@ -1071,16 +1109,6 @@ fn integerFoldOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ op: IntegerPair
     }
 
     return best
-}
-
-fn integerPlaceOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ best: T) -> Int {
-    for i in 0..<x.count {
-        if x[i] == best {
-            return i
-        }
-    }
-
-    return 0
 }
 
 /// Each x[i]'s magnitude with the sign of sign[i], or of the number.

@@ -3493,6 +3493,15 @@ System.Numerics.Tensors 11.0's TensorPrimitives, steady state (87 ms with 9.0). 
 its exponentials out a vector at a time too (`VectorExponential.sb`), within
 two units in the last place rather than as libm's.
 
+A kernel writes into an array or a part of one (`into: &rows[4..<8]`), and
+nothing beside it. A destination that is also an operand is copied first, as
+the operand keeps the elements it has; the arithmetic with an array or a
+number, `min`, `max`, `minimum`, `maximum` and `clamp` with numbers, `negate`,
+`abs`, `squareRoot`, `exp`, `log`, `tanh`, `sigmoid` and `softmax` have a form
+that writes over its first operand, which is then the `inout` one
+(`TensorPrimitives.add(&x, y)`, `VectorKernels+InPlace.sb`), gives the same
+numbers and allocates nothing.
+
 Beyond those, `TensorPrimitives` does all that .NET's does (System.Numerics.Tensors
 10's 171 names, and the two more of its build for .NET 9, `ConvertToInteger`
 and `ConvertToIntegerNative`: 173, counting as one the overloads that differ

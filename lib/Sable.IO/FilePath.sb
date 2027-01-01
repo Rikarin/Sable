@@ -60,49 +60,30 @@ public struct FilePath {
     // ---- Parsing -----------------------------------------------------------
 
     fn parse() -> ParsedPath {
-        let n = bytes.count
+        var walk = self.walk()
+        var spans: PathSpan[] = []
+        while let span = walk.next(self) {
+            spans.append(span)
+        }
+
+        return ParsedPath { leading: walk.leading, prefixEnd: walk.prefixEnd, physicalRoot: walk.physicalRoot, rootEnd: walk.rootEnd, rooted: walk.rooted, verbatim: walk.verbatim, spans: spans }
+    }
+
+    // The path's parts to be gone through where they lie, no list of them
+    // made.
+    fn walk() -> PathWalk {
         let (leading, end) = windowsPrefix()
         let verbatim = leading == .Verbatim || leading == .VerbatimUnc || leading == .VerbatimDisk
-        let physicalRoot = end < n && isSeparator(bytes[end], verbatim: verbatim)
-        let rootEnd = physicalRoot ? end + 1 : end
-        // A UNC share or a device is rooted without a separator after it.
-        let impliedRoot = leading == .Unc || leading == .DeviceNamespace
-        let rooted = physicalRoot || leading != none && leading != .Disk
-
-        var spans: PathSpan[] = []
-        if leading != none {
-            spans.append(PathSpan { kind: .Prefix, start: 0, end: end })
+        let physicalRoot = end < bytes.count && isSeparator(bytes[end], verbatim: verbatim)
+        return PathWalk {
+            leading: leading,
+            prefixEnd: end,
+            physicalRoot: physicalRoot,
+            rooted: physicalRoot || leading != none && leading != .Disk,
+            verbatim: verbatim,
+            stage: 0,
+            at: physicalRoot ? end + 1 : end
         }
-
-        if physicalRoot || impliedRoot {
-            spans.append(PathSpan { kind: .Root, start: end, end: rootEnd })
-        }
-
-        var i = rootEnd
-        while i < n {
-            if isSeparator(bytes[i], verbatim: verbatim) {
-                i += 1
-                continue
-            }
-
-            let start = i
-            let stop = nextSeparator(i, verbatim: verbatim)
-            let length = stop - start
-            if length == 1 && bytes[start] == pathDot {
-                // "." is kept only where it starts a path with no root.
-                if verbatim || !rooted && start == rootEnd {
-                    spans.append(PathSpan { kind: .CurrentDirectory, start: start, end: stop })
-                }
-            } else if length == 2 && bytes[start] == pathDot && bytes[start + 1] == pathDot {
-                spans.append(PathSpan { kind: .ParentDirectory, start: start, end: stop })
-            } else {
-                spans.append(PathSpan { kind: .Normal, start: start, end: stop })
-            }
-
-            i = stop
-        }
-
-        return ParsedPath { leading: leading, prefixEnd: end, physicalRoot: physicalRoot, rootEnd: rootEnd, rooted: rooted, verbatim: verbatim, spans: spans }
     }
 
     // Windows' prefix: what kind it is and where it ends; none, and 0, for
@@ -188,18 +169,18 @@ public struct FilePath {
     }
 
     /// The Windows prefix the path starts with, if any.
-    public var prefixKind: PathPrefixKind? => parse().leading
+    public var prefixKind: PathPrefixKind? => windowsPrefix().0
 
     /// Whether the path starts at a root: a separator, or a UNC share or a
     /// verbatim prefix, which are rooted by themselves.
-    public var hasRoot: Bool => parse().rooted
+    public var hasRoot: Bool => walk().rooted
 
     /// Whether the path names one place whatever the working directory: on
     /// POSIX one with a root, on Windows one with a prefix as well
     /// (`C:\a`, `\\server\share`; not `\a` or `C:a`).
     public var isAbsolute: Bool {
         get {
-            let parsed = parse()
+            let parsed = walk()
             return parsed.rooted && (style == .Posix || parsed.leading != none)
         }
     }
@@ -208,7 +189,7 @@ public struct FilePath {
     /// path with neither.
     public var root: FilePath? {
         get {
-            let parsed = parse()
+            let parsed = walk()
             return parsed.rootEnd > 0 ? piece(0, parsed.rootEnd) : none
         }
     }
@@ -224,18 +205,22 @@ public struct FilePath {
     /// ```
     public var parent: FilePath? {
         get {
-            let parsed = parse()
-            let spans = parsed.spans
-            let count = spans.count
-            if count == 0 || spans[count - 1].kind == .Root || spans[count - 1].kind == .Prefix {
+            var parsed = walk()
+            var last: PathSpan? = none
+            var beforeLast: PathSpan? = none
+            while let span = parsed.next(self) {
+                beforeLast = last
+                last = span
+            }
+
+            guard let end = last, end.kind != .Root && end.kind != .Prefix else {
                 return none
             }
 
-            if count == 1 {
+            guard let before = beforeLast else {
                 return piece(0, 0)
             }
 
-            let before = spans[count - 2]
             let rootOnly = before.kind == .Root || before.kind == .Prefix
             return piece(0, rootOnly ? parsed.rootEnd : before.end)
         }
@@ -248,12 +233,7 @@ public struct FilePath {
     }
 
     /// The last part, of any kind.
-    public var lastComponent: PathComponent? {
-        get {
-            let parts = components
-            return parts.isEmpty ? none : parts[parts.count - 1]
-        }
-    }
+    public var lastComponent: PathComponent? => lastSpan().map { PathComponent { kind: $0.kind, bytes: bytes[$0.start..<$0.end].toArray() } }
 
     /// The last part when it is a name; none after `..`, at a root or for
     /// an empty path.
@@ -268,12 +248,17 @@ public struct FilePath {
     }
 
     fn nameSpan() -> PathSpan? {
-        let spans = parse().spans
-        if spans.isEmpty || spans[spans.count - 1].kind != .Normal {
-            return none
+        return lastSpan().filter { $0.kind == .Normal }
+    }
+
+    fn lastSpan() -> PathSpan? {
+        var parts = walk()
+        var last: PathSpan? = none
+        while let span = parts.next(self) {
+            last = span
         }
 
-        return spans[spans.count - 1]
+        return last
     }
 
     // Where the name's extension dot is, from the name's start: -1 for none,
@@ -578,19 +563,12 @@ public struct FilePath {
     /// Whether the other path's components start this one's: `/etc` starts
     /// `/etc/passwd`, `/et` does not.
     public fn starts(with other: FilePath) -> Bool {
-        let mine = components
-        let theirs = other.components
-        if theirs.count > mine.count {
-            return false
-        }
-
-        var i = 0
-        while i < theirs.count {
-            if mine[i] != theirs[i] {
+        var mine = walk()
+        var theirs = other.walk()
+        while let wanted = theirs.next(other) {
+            guard let part = mine.next(self), isSame(part, as: wanted, of: other) else {
                 return false
             }
-
-            i += 1
         }
 
         return true
@@ -598,22 +576,81 @@ public struct FilePath {
 
     /// Whether the other path's components end this one's.
     public fn ends(with other: FilePath) -> Bool {
-        let mine = components
-        let theirs = other.components
-        if theirs.count > mine.count {
+        var skipped = partCount() - other.partCount()
+        if skipped < 0 {
             return false
         }
 
-        var i = 0
-        while i < theirs.count {
-            if mine[mine.count - theirs.count + i] != theirs[i] {
+        var mine = walk()
+        while skipped > 0 {
+            _ = mine.next(self)
+            skipped -= 1
+        }
+
+        var theirs = other.walk()
+        while let part = mine.next(self), let wanted = theirs.next(other) {
+            if !isSame(part, as: wanted, of: other) {
                 return false
             }
-
-            i += 1
         }
 
         return true
+    }
+
+    fn partCount() -> Int {
+        var parts = walk()
+        var count = 0
+        while parts.next(self) != none {
+            count += 1
+        }
+
+        return count
+    }
+
+    // ---- Parts where they lie, compared as PathComponent's are --------------
+
+    fn isSame(_ part: PathSpan, as wanted: PathSpan, of other: FilePath) -> Bool {
+        return part.kind == wanted.kind && (part.kind == .Root || order(part, wanted, of: other) == 0)
+    }
+
+    // -1, 0 or 1 as this path's part sorts before, with or after the other's,
+    // which is of the same kind and no root.
+    fn order(_ part: PathSpan, _ wanted: PathSpan, of other: FilePath) -> Int {
+        let mine = bytes[part.start..<part.end]
+        let theirs = other.bytes[wanted.start..<wanted.end]
+        if part.kind != .Prefix {
+            return compareBytes(mine, theirs)
+        }
+
+        // A drive's letter as if in upper case.
+        let myLetter = driveLetterAt(mine)
+        let theirLetter = driveLetterAt(theirs)
+        let shared = mine.count < theirs.count ? mine.count : theirs.count
+        for i in 0..<shared {
+            let a = i == myLetter ? mine[i] & 0xDF : mine[i]
+            let b = i == theirLetter ? theirs[i] & 0xDF : theirs[i]
+            if a != b {
+                return a < b ? -1 : 1
+            }
+        }
+
+        return mine.count == theirs.count ? 0 : mine.count < theirs.count ? -1 : 1
+    }
+
+    fn hash(_ part: PathSpan, into hasher: inout Hasher) {
+        hasher.write(U64(part.kind.rank))
+        if part.kind == .Root {
+            return
+        }
+
+        let own = bytes[part.start..<part.end]
+        let letter = part.kind == .Prefix ? driveLetterAt(own) : -1
+        if letter < 0 {
+            hasher.write(own)
+        } else {
+            hasher.write(own[0..<letter])
+            hasher.write(U64(own[letter] & 0xDF))
+        }
     }
 
     /// The rest of the path after the other one's components, when they
@@ -803,22 +840,20 @@ extension FilePath: Equatable {
             return false
         }
 
-        let left = lhs.components
-        let right = rhs.components
-        if left.count != right.count {
-            return false
+        // As they are written, most often: nothing is to be read then.
+        if lhs.bytes == rhs.bytes {
+            return true
         }
 
-        var i = 0
-        while i < left.count {
-            if left[i] != right[i] {
+        var left = lhs.walk()
+        var right = rhs.walk()
+        while let part = left.next(lhs) {
+            guard let other = right.next(rhs), lhs.isSame(part, as: other, of: rhs) else {
                 return false
             }
-
-            i += 1
         }
 
-        return true
+        return right.next(rhs) == none
     }
 }
 
@@ -826,31 +861,26 @@ extension FilePath: Comparable {
     /// Component by component: by kind, then by bytes, a drive's letter as
     /// if in upper case; a path before every longer one it starts.
     public operator < (lhs: FilePath, rhs: FilePath) -> Bool {
-        let left = lhs.components
-        let right = rhs.components
-        var i = 0
-        while i < left.count && i < right.count {
-            let a = left[i]
-            let b = right[i]
+        var left = lhs.walk()
+        var right = rhs.walk()
+        while let a = left.next(lhs) {
+            guard let b = right.next(rhs) else {
+                return false
+            }
+
             if a.kind != b.kind {
                 return a.kind.rank < b.kind.rank
             }
 
             if a.kind != .Root {
-                let order = compareBytes(a.comparedBytes, b.comparedBytes)
+                let order = lhs.order(a, b, of: rhs)
                 if order != 0 {
                     return order < 0
                 }
             }
-
-            i += 1
         }
 
-        if left.count != right.count {
-            return left.count < right.count
-        }
-
-        return lhs.style == .Posix && rhs.style == .Windows
+        return right.next(rhs) != none || lhs.style == .Posix && rhs.style == .Windows
     }
 }
 
@@ -858,11 +888,9 @@ extension FilePath: Hashable {
     /// The style and the components, as '==' compares them.
     public fn hash(into hasher: inout Hasher) {
         hasher.combine(style)
-        for part in components {
-            hasher.write(U64(part.kind.rank))
-            if part.kind != .Root {
-                hasher.write(part.comparedBytes)
-            }
+        var parts = walk()
+        while let part = parts.next(self) {
+            hash(part, into: &hasher)
         }
     }
 }
@@ -885,6 +913,72 @@ struct PathSpan {
     let kind: PathComponentKind
     let start: Int
     let end: Int
+}
+
+// The parts of a path, one after another: the path is given to each call, so
+// that nothing of it is held here. What stands before the names is known at
+// once.
+struct PathWalk {
+    let leading: PathPrefixKind?
+
+    // Where the prefix ends, and the root after it, if it has one.
+    let prefixEnd: Int
+    let physicalRoot: Bool
+
+    // Whether it is rooted, by a separator or by its prefix.
+    let rooted: Bool
+    let verbatim: Bool
+
+    // What comes next: the prefix (0), the root (1), or the names (2).
+    var stage: Int
+
+    // Where the names not given yet start.
+    var at: Int
+
+    var rootEnd: Int => physicalRoot ? prefixEnd + 1 : prefixEnd
+
+    mutating fn next(_ path: FilePath) -> PathSpan? {
+        if stage < 2 {
+            if stage == 0 {
+                stage = 1
+                if leading != none {
+                    return PathSpan { kind: .Prefix, start: 0, end: prefixEnd }
+                }
+            }
+
+            stage = 2
+            // A UNC share or a device is rooted without a separator after it.
+            if physicalRoot || leading == .Unc || leading == .DeviceNamespace {
+                return PathSpan { kind: .Root, start: prefixEnd, end: rootEnd }
+            }
+        }
+
+        while at < path.bytes.count {
+            if path.isSeparator(path.bytes[at], verbatim: verbatim) {
+                at += 1
+                continue
+            }
+
+            let start = at
+            let stop = path.nextSeparator(start, verbatim: verbatim)
+            at = stop
+            let length = stop - start
+            if length > 2 || path.bytes[start] != pathDot {
+                return PathSpan { kind: .Normal, start: start, end: stop }
+            }
+
+            if length == 2 {
+                return PathSpan { kind: path.bytes[start + 1] == pathDot ? .ParentDirectory : .Normal, start: start, end: stop }
+            }
+
+            // "." is kept only where it starts a path with no root.
+            if verbatim || !rooted && start == rootEnd {
+                return PathSpan { kind: .CurrentDirectory, start: start, end: stop }
+            }
+        }
+
+        return none
+    }
 }
 
 // What FilePath.parse finds: the prefix, the root and the parts.

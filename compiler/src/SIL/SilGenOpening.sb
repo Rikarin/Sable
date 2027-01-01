@@ -1521,7 +1521,8 @@ extension FunctionLowering {
     /// compiled once, used on that value as on a type parameter's ('rebuild'
     /// makes the use, given the value and the type). One that changes the
     /// value is given its address, the box first made the existential's
-    /// own.
+    /// own; of an object a 'let' holds, the address of a reference of the
+    /// call's own, as the 'let' is never given another box (#5404).
     fn openedExistential(
         _ receiver: BoundExpression,
         _ member: Symbol,
@@ -1601,7 +1602,8 @@ extension FunctionLowering {
         var existential: SilValue? = none
         var metadata: SilValue? = none
         var tables: SilValue[] = []
-        if !changes {
+        let inPlace = changes && (receiver.isAssignable || !ClassBound.holdsObject(sub(receiver.type)))
+        if !inPlace {
             guard let borrowed = borrow(receiver) else {
                 return none
             }
@@ -1653,12 +1655,19 @@ extension FunctionLowering {
 
         let opaque = lowerType(opened) as! OpaqueType
         var held = metadataValue
-        if changes {
+        if inPlace {
             let projected = emit(StructElementAddrInst(existentialValue, 0))
             held = emit(BuiltinInst("box_project_unique", .address(opaque), [projected, metadataValue]))
         } else {
             let box = emit(StructExtractInst(existentialValue, 0))
             held = emit(BuiltinInst("box_project", opaque, [box, metadataValue]))
+            if changes {
+                let inBox = emit(BuiltinInst("opaque_cast", .address(.object), [emit(BuiltinInst("opaque_address", .address(opaque), [held]))]))
+                let slot = newSlot(.object, "$object")
+                _ = emit(StoreInst(emit(LoadInst(inBox, .Copy)), slot, .Init))
+                borrows.append(WriteBack({ _ = self.emit(DestroyAddrInst(slot)) }))
+                held = emit(BuiltinInst("opaque_cast", .address(opaque), [slot]))
+            }
         }
 
         let parameter = ParameterSymbol.synthetic("self", symbol, opened, changes ? .InOut : .None)

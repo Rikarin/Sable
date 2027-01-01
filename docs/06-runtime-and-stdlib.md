@@ -5729,8 +5729,9 @@ provider.withScope { scope in
   throwing or async maker of anything but a singleton.
 - **Effects.** A singleton whose making throws or waits is made by `build`,
   after what it is made from; `build` is `async` and `throws` just as they
-  are. So `resolve` does neither. Any other singleton is made the first time
-  it is wanted.
+  are. A collection the container is added to makes them in its `build` too. So
+  `resolve` does neither. Any other singleton is made the first time it is
+  wanted.
 - **Fragments.** A package with registered `@injectable` types gets a public
   `Services`, in the module of theirs fewest names deep, so nothing else there
   has that name, a container neither (S3232). `@include(M.Services.self)`
@@ -5760,10 +5761,11 @@ provider.withScope { scope in
   holds, or no key where it is none. `AnyKey()` is .NET's `KeyedService.AnyKey`: a
   registration with it answers every key nothing is registered with, the
   provider making an entry of it for each key the first time it is asked
-  for (so a singleton is one for each key), and its closure reads the key
-  it is made for in `scope.serviceKey`; an open generic registered with it
-  does the same for each of its types. `@injectable` and `@container` write
-  a key as the attribute writes it (`@keyed(Region.West)`), and a container
+  for (so a singleton is one for each key, none of them eager or waited for),
+  and its closure reads the key it is made for in `scope.serviceKey`; an open
+  generic registered with it does the same for each of its types. `@injectable`
+  and `@container` write a key as the attribute writes it
+  (`@keyed(Region.West)`), and a container
   compares keys by that text: a key is written as it is named where the
   container is. A service is kept as an `any Any` and given as the type
   asked for, so one that only the running program knows is a service like

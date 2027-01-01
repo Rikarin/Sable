@@ -363,6 +363,38 @@ fn whatIsOneOfAGenericProtocolIsBuilt() throws {
     expect(try provider.resolve((any Hidden).self) is Mole)
 }
 
+@test
+fn onlyASingletonIsMadeAsTheProviderIsBuilt() {
+    expectPanic("only a singleton is made as the provider is built; Int is ServiceLifetime.Scoped") { _ = ServiceDescriptor.of(Int.self, .Scoped, from: [], eager: true) { _scope in 1 } }
+    expectPanic("only a singleton is made as the provider is built; ValidationTests.Animal (\"k\") is ServiceLifetime.Transient") { _ = ServiceDescriptor.of(Animal.self, .Transient, "k", from: [], eager: true) { _scope in Animal() } }
+}
+
+/// What answers every key is made for the one it is asked for, and for none as
+/// the provider is built (#5615).
+@test
+async fn whatAnswersEveryKeyIsNotMadeAsTheProviderIsBuilt() throws {
+    let record = Record()
+    var waiting = ServiceCollection()
+    waiting.addSingleton(String.self, key: AnyKey()) { _scope in
+        await Task.yield()
+        record.add("made")
+        return "v"
+    }
+
+    let why = "String (AnyKey) is made for each key as it is asked for, so it is neither eager nor made by a closure that waits: register one for each key there is"
+    assertEqual(problems(waiting), "the services cannot be provided: " + why)
+    await expectThrows(saying: "the services cannot be provided: " + why) { _ = try await waiting.buildAsync() }
+    var eager = ServiceCollection()
+    eager.add(.of(String.self, .Singleton, AnyKey(), from: [], eager: true) { _scope in
+        record.add("made")
+        return "v"
+    })
+
+    assertEqual(problems(eager), "the services cannot be provided: " + why)
+    await expectThrows(saying: "the services cannot be provided: " + why) { _ = try await eager.buildAsync() }
+    assertEqual(record.all, "")
+}
+
 struct Absent { }
 
 @injectable
@@ -410,4 +442,26 @@ fn aMissingServiceIsSaidOnceForEachThatNeedsIt() {
 final class Few<T: Numeric>: Sorted<T> {
     init() { }
     fn first() -> T? { return none }
+}
+
+/// A singleton may fail as the provider is built, before it is asked for.
+@test
+fn anInjectableSingletonMayBeEager() {
+    var services = ServiceCollection()
+    services.addSingleton(Refusing.self)
+    expect((try? services.build()) != none)
+    services.remove(Refusing.self)
+    services.addSingleton(Refusing.self, eager: true)
+    assertEqual(problems(services), "ValidationTests.Refusing could not be made: refused")
+    services.remove(Refusing.self)
+    services.addSingleton((any Refuses).self, Refusing.self, key: "k", eager: true)
+    assertEqual(problems(services), "any ValidationTests.Refuses (\"k\") could not be made: refused")
+}
+
+protocol Refuses: Sendable { }
+
+@immutable
+@injectable
+final class Refusing: Refuses {
+    init() throws { throw TestError("refused") }
 }

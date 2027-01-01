@@ -2181,7 +2181,8 @@ Sable.Serialize.Yaml YAML 1.2: YamlParser (events, linear in the text,
                     no types from tags; a key twice is an error),
                     YamlStream (edited with its comments and formatting
                     kept, unedited byte for byte), YamlEncoder and
-                    YamlDecoder, Yaml.encode/decode
+                    YamlDecoder, Yaml.encode/decode, as text or bytes:
+                    each of these reads UTF-8, UTF-16 and UTF-32
 Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     time; errors by line and column; UTF-8, UTF-16,
                     US-ASCII, ISO-8859-1; the internal subset's entities

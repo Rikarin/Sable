@@ -268,3 +268,66 @@ fn aSyntaxErrorHasItsPlaceAsAValue() {
     expect(at == Position(offset: 17, line: 3, column: 1))
     expect(reason.contains("line 3, column 1: "))
 }
+
+// The text in an encoding, after a byte order mark or without one.
+fn encodedAs(_ text: String, width: Int, bigEndian: Bool, mark: Bool) -> U8[] {
+    var bytes: U8[] = []
+    for c in (mark ? "\u{FEFF}" + text : text) {
+        if width == 1 {
+            c.encodeUtf8(into: &bytes)
+            continue
+        }
+
+        var units = [c.codePoint]
+        if width == 2 && c.codePoint >= 0x10000 {
+            units = [0xD800 + (c.codePoint - 0x10000) / 1024, 0xDC00 + (c.codePoint - 0x10000) % 1024]
+        }
+
+        for unit in units {
+            for i in 0..<width {
+                bytes.append(U8(unit >> (8 * (bigEndian ? width - 1 - i : i)) & 0xFF))
+            }
+        }
+    }
+
+    return bytes
+}
+
+@test(arguments: [(1, false), (2, false), (2, true), (4, false), (4, true)], [false, true])
+fn everyReaderTakesBytesInEachEncoding(_ encoding: (Int, Bool), _ mark: Bool) throws {
+    let (width, bigEndian) = encoding
+    let text = "name: \"žluť 😀\"\nport: 80\n"
+    let bytes = encodedAs(text, width: width, bigEndian: bigEndian, mark: mark)
+    let value = ["name": "žluť 😀"]
+    assertEqual(try Yaml.decode([String: YamlNode].self, fromBytes: bytes)["name"]?.string, value["name"])
+    assertEqual(try Yaml.print(try Yaml.parse(bytes: bytes)), try Yaml.print(try Yaml.parse(text)))
+    expect((try Yaml.events(bytes: bytes)) == (try Yaml.events(text)))
+
+    let two = encodedAs("--- 1\n--- 2\n", width: width, bigEndian: bigEndian, mark: mark)
+    assertEqual(try Yaml.decodeAll(Int.self, fromBytes: two), [1, 2])
+    assertEqual((try Yaml.parseAll(bytes: two)).map({ $0.int ?? 0 }).toArray(), [1, 2])
+
+    let stream = try YamlStream(bytes: bytes)
+    stream.documents[0].root["port"] = .int(81)
+    assertEqual(try stream.text(), (mark ? "\u{FEFF}" : "") + "name: \"žluť 😀\"\nport: 81\n")
+}
+
+@test
+fn bytesInNoEncodingAreAnErrorOfEveryReader() {
+    let bytes: U8[] = [0x61, 0x3A, 0x20, 0xFF]
+    let reason = "not YAML: ill-formed UTF-8 at byte 3"
+    expectThrows(saying: reason) { _ = try Yaml.decode([String: Int].self, fromBytes: bytes) }
+    expectThrows(saying: reason) { _ = try Yaml.decodeAll([String: Int].self, fromBytes: bytes) }
+    expectThrows(saying: reason) { _ = try YamlDecoder.parse(bytes: bytes) }
+    expectThrows(saying: "ill-formed UTF-8 at byte 3") { _ = try Yaml.parseAll(bytes: bytes) }
+    expectThrows(saying: "ill-formed UTF-8 at byte 3") { _ = try Yaml.events(bytes: bytes) }
+    expectThrows(saying: "ill-formed UTF-8 at byte 3") { _ = try YamlStream(bytes: bytes) }
+}
+
+@test
+fn optionsHoldForBytesAndAPartOfThemIsRead() throws {
+    let bytes = encodedAs("xa: on\nxx", width: 1, bigEndian: false, mark: false)
+    assertEqual(try Yaml.decode([String: Bool].self, fromBytes: bytes[1..<7], options: YamlOptions(schema: .Yaml11)), ["a": true])
+    expectThrows { _ = try Yaml.decode(Meta.self, fromBytes: bytes[1..<7], options: YamlOptions(rejectUnknownMembers: true)) }
+    assertEqual(try Yaml.encodeBytes(["a": "é"]), encodedAs(try Yaml.encode(["a": "é"]), width: 1, bigEndian: false, mark: false))
+}

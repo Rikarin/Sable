@@ -2844,7 +2844,7 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
             status, out, said = self.said(f"conformance/{script}.py", *arguments)
             self.assertEqual((status, out), (2, ""), (script, arguments))
             self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
-        for script in ("hpack-tables.py", "qpack-tables.py", "otlp-protos.py", "well-known-protos.py"):
+        for script in ("hpack-tables.py", "qpack-tables.py", "well-known-protos.py"):
             self.assertEqual(self.said(script)[:2], (2, ""), script)
 
     def test_what_they_are_told_reaches_their_work(self):

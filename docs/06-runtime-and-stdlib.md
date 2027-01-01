@@ -5105,7 +5105,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   gRPC (`grpc`, port 4317) each signal's export service is called with
   Sable.Net.Grpc, by the clients `@protobuf` generated from
   opentelemetry-proto's own `.proto` files (`OtlpProto`, written by
-  `tools/otlp-protos.py`: the library cannot run a generator itself); the
+  `tools/otlp-protos.py`, which makes it again once the generator has
+  changed: the library cannot run a generator itself); the
   request's bytes ride as the message's unknown fields, not decoded and
   written again. Its retries are OTLP/gRPC's (unavailable, aborted, ...,
   and resourceExhausted where a `google.rpc.RetryInfo` says when), its

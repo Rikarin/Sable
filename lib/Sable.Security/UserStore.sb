@@ -100,6 +100,11 @@ import Sable.Serialize.Json
 ///     async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
 ///         return all().filter { $0.isInRole(normalized) }
 ///     }
+///
+///     async fn users(after id: String?, limit: Int) throws(IdentityError) -> User[] {
+///         let rest = all().filter { user in id.map { user.id > $0 } ?? true }
+///         return rest.sorted(by: { $0.id < $1.id }).prefix(limit).toArray()
+///     }
 /// }
 ///
 /// let users = UserManager(store: JsonUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -136,6 +141,35 @@ public protocol UserStore: Sendable {
 
     /// The users one of whose `roles` is the normalized name's.
     async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[]
+
+    /// The first users, of the limit at most, in the order of their ids: of
+    /// all of them, or of those whose ids come after the one given, whether
+    /// or not a user has that one still. A page of users, whose last one's id
+    /// gives the next; a user made or deleted meanwhile moves none of the
+    /// others from one page to another. None of them, past the last or of no
+    /// limit. The order is the store's own, one alone of all its ids.
+    ///
+    /// ```sable
+    /// let store: any UserStore = MemoryUserStore()
+    /// for name in ["eve", "ada", "bob"] {
+    ///     try! await store.create(User(id: name, userName: name))
+    /// }
+    ///
+    /// var names: String[] = []
+    /// var last: String? = none
+    /// while true {
+    ///     let page = try! await store.users(after: last, limit: 2)
+    ///     if page.isEmpty {
+    ///         break
+    ///     }
+    ///
+    ///     names.append(contentsOf: page.map { $0.userName })
+    ///     last = page.last?.id
+    /// }
+    ///
+    /// assert(names == ["ada", "bob", "eve"])
+    /// ```
+    async fn users(after id: String?, limit: Int) throws(IdentityError) -> User[]
 }
 
 /// A `UserStore` in the process's memory: what a test gives a
@@ -213,6 +247,24 @@ public final class MemoryUserStore: UserStore {
     public async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
         return users.withLock { (table: inout UserTable) in
             table.all.filter { $0.roles.contains { normalizedName($0) == normalized } }
+        }
+    }
+
+    public async fn users(after id: String?, limit: Int) throws(IdentityError) -> User[] {
+        return users.withLock { (table: inout UserTable) in
+            var page: User[] = []
+            let rest = id.map { table.ids.range($0...) } ?? table.ids.range(""...)
+            for (key, at) in rest {
+                if page.count >= limit {
+                    break
+                }
+
+                if key != id {
+                    page.append(table.slots[at]!)
+                }
+            }
+
+            return page
         }
     }
 

@@ -6539,8 +6539,10 @@ is asked for it. `passkeyCreationOptions(for:)` and
 `PasskeyRequestOptions` to call the browser with, and `addPasskey` and
 `signIn(passkey:)` take the `PasskeyRegistration` or `PasskeyAssertion` that
 comes back. The `RelyingParty` of the options checks both, asks for user
-verification as its `UserVerification` says, and holds an authenticator to the
-FIDO Alliance's list where it has an `AuthenticatorMetadata`. A user has their
+verification as its `UserVerification` says, for a passkey found with no user
+named as its `ResidentKey` does, and holds an authenticator to the
+FIDO Alliance's list where it has an `AuthenticatorMetadata`, whose
+`untrustedStatuses` say which `StatusReport`s refuse one. A user has their
 `Passkey`s in `User.passkeys`.
 
 **What an account needs besides**: `setUpAuthenticator` gives the
@@ -6549,11 +6551,15 @@ FIDO Alliance's list where it has an `AuthenticatorMetadata`. A user has their
 `emailConfirmationToken` and `changeEmailToken` make tokens good for a while, and
 no longer once the security stamp has changed; `personalData(of:)` and
 `deletePersonalData(_:password:)` are what a user may ask for; `createRole`,
-`addToRole` and `usersInRole` keep `Role`s in a `RoleStore`. What goes wrong
-is an `IdentityError`. `IdentityOptions` holds the rest: the `PasswordPolicy`,
+`addToRole` and `usersInRole` keep `Role`s in a `RoleStore`. An administrator's
+page lists the users a page at a time by `UserStore.users(after:limit:)` and
+the roles by `RoleStore.roles()`, and makes a user with their roles and claims
+by `create(_:password:)`. What goes wrong is an `IdentityError`. `IdentityOptions` holds the rest: the `PasswordPolicy`,
 the lockout, how long tokens and challenges are good, how many tries a code has.
 
-**What the stores hold to.** `MemoryUserStore`, `MemoryRoleStore`,
+**What the stores hold to.** A `User`, with its `Passkey`s, and a `Role` are
+`Serializable`, secrets and all, for a store to keep as text or bytes: never
+for a page. `MemoryUserStore`, `MemoryRoleStore`,
 `MemorySignInThrottle` and `MemorySingleUseStore` keep all in the process,
 for tests and a program that runs alone. One of a database's:
 

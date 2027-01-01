@@ -563,6 +563,10 @@ final class PlainUserStore: UserStore {
     async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
         return []
     }
+
+    async fn users(after id: String?, limit: Int) throws(IdentityError) -> User[] {
+        return []
+    }
 }
 
 @test(arguments: [true, false])
@@ -809,7 +813,7 @@ async fn theOptionsAreGivenAsTheyAreMade() throws {
     let defaults = IdentityOptions()
     expect(defaults.maximumCodeTries == 5 && defaults.codeTryWindow == .minutes(15))
     expect(defaults.maximumPasswordTries == 5 && defaults.passwordTryWindow == .minutes(15))
-    expect(defaults.emailSender == none && defaults.smsSender == none)
+    expect(defaults.emailSender == none && defaults.smsSender == none && defaults.passwordResetLifetime == none)
     let email = MemoryCodeSender()
     let sms = MemoryCodeSender()
     let uses = MemorySingleUseStore()
@@ -1018,4 +1022,82 @@ async fn aStoreOfManyDeletedKeepsTheOthers() throws {
 
     try await store.create(User(id: "u1", userName: "user1"))
     expect(store.count == 24 && store.all.last?.id == "u1")
+}
+
+/// A page after page of users has each of them once, whoever comes and goes.
+@test
+async fn aStoresUsersAreReadAPageAtATime() throws {
+    let store = MemoryUserStore()
+    expect((try await store.users(after: none, limit: 10)).isEmpty)
+    for id in ["d", "b", "a", "e", "c"] {
+        try await store.create(User(id: id, userName: id))
+    }
+
+    assertEqual(try await store.users(after: none, limit: 2).map { $0.id }, ["a", "b"])
+    try await store.delete(id: "b")
+    try await store.create(User(id: "a1", userName: "a1"))
+    assertEqual(try await store.users(after: "b", limit: 2).map { $0.id }, ["c", "d"])
+    assertEqual(try await store.users(after: "d", limit: 2).map { $0.id }, ["e"])
+    assertEqual(try await store.users(after: "e", limit: 2).count, 0)
+    for limit in [0, -1] {
+        assertEqual(try await store.users(after: none, limit: limit).count, 0)
+    }
+
+    assertEqual(try await store.users(after: none, limit: .max).map { $0.id }, ["a", "a1", "c", "d", "e"])
+}
+
+/// A user made with all they have is saved so at once, held to what any
+/// other is.
+@test
+async fn aUserIsMadeWithAllTheyHave() throws {
+    let users = manager(TestClock(at: start))
+    var given = User(id: "u1", userName: "ada", email: "ada@example.com")
+    given.emailConfirmed = true
+    given.phoneNumber = "+15555550100"
+    given.roles = ["Admin"]
+    given.claims = [Claim("department", "sales")]
+    given.lockoutEnabled = false
+    let ada = try await users.create(given, password: "correct horse")
+    given.passwordHash = ada.passwordHash
+    expect(ada == given && ada.hasPassword)
+    expect(try await users.findById("u1") == ada && (try await users.signIn("ada", password: "correct horse")).succeeded)
+
+    // Of a hash brought along, which no password is given over.
+    var moved = User(userName: "bob")
+    moved.passwordHash = ada.passwordHash
+    await expectThrows(IdentityError.UserAlreadyHasPassword) { _ = try await users.create(moved, password: "battery staple") }
+    _ = try await users.create(moved)
+    expect((try await users.signIn("bob", password: "correct horse")).succeeded)
+    await expectThrows(IdentityError.InvalidUserName(userName: "")) { _ = try await users.create(User(userName: "")) }
+    await expectThrows(IdentityError.PasswordTooShort(minimum: 8)) { _ = try await users.create(User(userName: "eve"), password: "short") }
+    await expectThrows(IdentityError.DuplicateUserName(userName: "ADA")) { _ = try await users.create(User(userName: "ADA")) }
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.create(User(id: "u1", userName: "eve")) }
+    expect((try await users.findByName("eve")) == none)
+}
+
+/// A token is good for as long as its purpose says, and one that resets a
+/// password for as long as the options do.
+@test
+async fn aTokensLifetimeIsItsPurposes() throws {
+    let clock = TestClock(at: start)
+    let options = IdentityOptions(tokenLifetime: .hours(1), passwordResetLifetime: .minutes(10))
+    let users = manager(clock, options: options)
+    let ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    let token = users.token(for: ada, purpose: "Approve")
+    let reset = users.passwordResetToken(for: ada)
+    let confirm = users.emailConfirmationToken(for: ada)
+    await clock.advance(by: .minutes(10))
+    expect(users.verifyToken(token, for: ada, purpose: "Approve", lifetime: .minutes(10)))
+    await clock.advance(by: .seconds(1))
+    expect(!users.verifyToken(token, for: ada, purpose: "Approve", lifetime: .minutes(10)) && users.verifyToken(token, for: ada, purpose: "Approve"))
+    await expectThrows(IdentityError.InvalidToken) { _ = try await users.resetPassword(ada, token: reset, to: "battery staple") }
+    let again = users.passwordResetToken(for: ada)
+    let confirmed = try await users.confirmEmail(ada, token: confirm)
+    expect(confirmed.emailConfirmed)
+    await clock.advance(by: .minutes(10))
+    expect((try await users.resetPassword(confirmed, token: again, to: "battery staple")).hasPassword)
+    await clock.advance(by: .hours(1))
+    expect(!users.verifyToken(token, for: confirmed, purpose: "Approve"))
+    expect(!users.verifyToken(users.token(for: ada, purpose: "Approve"), for: ada, purpose: "Delete", lifetime: .days(1)))
+    expect(users.verifyToken(token, for: confirmed, purpose: "Approve", lifetime: .days(1)))
 }

@@ -2478,6 +2478,8 @@ static int interfaces_list(PlatformInterface **interfaces) {
         row.flags = (at->OperStatus == IfOperStatusUp ? NET_INTERFACE_UP | NET_INTERFACE_RUNNING : 0)
                     | (at->IfType == IF_TYPE_SOFTWARE_LOOPBACK ? NET_INTERFACE_LOOPBACK : 0)
                     | (at->IfType == IF_TYPE_PPP || at->IfType == IF_TYPE_TUNNEL ? NET_INTERFACE_POINT_TO_POINT : 0)
+                    // Windows has no flag for it: it is so of the kinds of link that have one.
+                    | (at->IfType == IF_TYPE_ETHERNET_CSMACD || at->IfType == IF_TYPE_IEEE80211 || at->IfType == IF_TYPE_ISO88025_TOKENRING ? NET_INTERFACE_BROADCAST : 0)
                     | (at->Flags & IP_ADAPTER_NO_MULTICAST ? 0 : NET_INTERFACE_MULTICAST);
         row.mtu = at->Mtu == 0xFFFFFFFF ? 0 : (int64_t)at->Mtu;
         row.hardware = -1;

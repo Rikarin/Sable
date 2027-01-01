@@ -8249,7 +8249,11 @@ async fn readme() throws(JavaScriptError) -> String {
   string as it is, an object as JSON, nothing as "", anything else as
   `String` writes it, which the loader encodes as UTF-8 into room the
   runtime makes (`sable_page_room`) before it settles the call
-  (`sable_page_settle`). Any of Unicode crosses, either way.
+  (`sable_page_settle`). Any of Unicode crosses, either way, a U+FEFF that
+  text begins with too. What cannot be written as text (an object that
+  refers to itself, or holds a BigInt) is thrown, as a rejection is; an
+  answer with no memory left for it stops the program, as any allocation
+  that fails does.
 - **The task waits; the program returns.** A task waiting for the page parks
   in a wait list, as on a `WaitList`; when no task can run until the page
   settles a call or a sleeper is due, the executor goes back to the page,

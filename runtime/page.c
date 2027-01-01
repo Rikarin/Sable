@@ -118,16 +118,18 @@ void sable_page_close(int32_t handle) {
 
 // Room for the 'count' bytes of text the page settles the call with, which
 // it writes there before it settles it: NULL for a handle that does not
-// wait, or with no memory for it.
+// wait, and nothing else. With no memory for them the program stops, as it
+// does for any allocation that fails; so for more than an int32_t counts,
+// which the page's number is then below 0 for.
 SABLE_PAGE_EXPORT("sable_page_room") char *sable_page_room(int32_t handle, int32_t count) {
     PageCall *call = page_call(handle);
-    if (call == NULL || call->state != PAGE_WAITING || count < 0) {
+    if (call == NULL || call->state != PAGE_WAITING) {
         return NULL;
     }
 
-    char *room = realloc(call->text, count > 0 ? (size_t)count : 1);
+    char *room = count < 0 ? NULL : realloc(call->text, count > 0 ? (size_t)count : 1);
     if (room == NULL) {
-        return NULL;
+        sable_trap("out of memory");
     }
 
     call->text = room;

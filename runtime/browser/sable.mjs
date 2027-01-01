@@ -25,7 +25,9 @@
 // can run, and runs on once the page has settled the call: `settle`,
 // `resolve` and `reject` give the program what it waits for, and `run` (which
 // they ask for) runs it on. An async `main` that waits so returns to the
-// page before it has finished; `ended` is its status, once it has.
+// page before it has finished; `ended` is its status, once it has. An exit
+// or a trap ends the program in whichever call of it that comes, an export
+// of its too: the loader calls each.
 // What it asks of the system this file answers as a page can: the standard
 // output and error to the console a line at a time, the clocks, random bytes
 // from `crypto`, arguments and variables the page gives, and no files,
@@ -57,11 +59,16 @@ export class Exit extends Error {
  * A module loaded and initialized: its `exports`, its `memory`, and views of
  * what the program gives the page by address and length. A view is made
  * afresh for each call, since the memory's buffer is replaced when it grows.
+ *
+ * A function of `exports` is called through the loader. What ends the
+ * program there, an `Exit` or a trap, settles `ended` and is thrown to the
+ * caller, as is any error that leaves the program's code; the program is over
+ * then, and a later call of any of its functions throws an error that says so.
  */
 export class Program {
     constructor(instance, output) {
         this.instance = instance;
-        this.exports = instance.exports;
+        this.exports = this.guarded(instance.exports);
         this.memory = instance.exports.memory;
         this.output = output;
         /** The program's status, once its `main` has finished or it has exited; an error it stopped with. */
@@ -72,8 +79,41 @@ export class Program {
         this.ended.catch(() => {});
         this.finished = false;
         this.over = false;
+        this.left = false; // whether 'main' went back to the page before it had finished
+        this.depth = 0; // how many calls of the program's functions are under way
         this.scheduled = false;
         this.timer = null;
+    }
+
+    // The module's exports, each function of them called through 'enter'.
+    guarded(exports) {
+        const all = Object.create(null);
+        for (const [name, value] of Object.entries(exports)) {
+            all[name] = typeof value === "function" ? (...given) => this.enter(value, given) : value;
+        }
+
+        return Object.freeze(all);
+    }
+
+    // Calls a function of the module's: what leaves it as an error ended the
+    // program. What the program wrote is shown once no call of it is left.
+    enter(callee, given) {
+        if (this.over) {
+            throw new Error(`the program is over: ${message(this.endedBy)}`, { cause: this.endedBy });
+        }
+
+        this.depth++;
+        try {
+            return callee(...given);
+        } catch (error) {
+            this.stopped(error);
+            throw error;
+        } finally {
+            this.depth--;
+            if (this.depth === 0) {
+                this.output.flush();
+            }
+        }
     }
 
     /**
@@ -87,12 +127,11 @@ export class Program {
         try {
             status = this.exports.main();
         } catch (error) {
-            return this.stopped(error);
-        } finally {
-            this.output.flush();
+            return exited(error);
         }
 
         if (this.exports.sable_main_waiting?.()) {
+            this.left = true;
             this.later();
             return undefined;
         }
@@ -107,9 +146,15 @@ export class Program {
      * a call of, or whose sleep is over, and an async `main` on from where
      * it waited. `settle`, `resolve` and `reject` ask for it as the page's
      * microtasks run; a page calls it itself after an export of the program
-     * that left tasks to run.
+     * that left tasks to run. Called while the program's code runs, it runs
+     * them once that has returned to the page.
      */
     run() {
+        if (this.depth > 0) {
+            this.schedule();
+            return;
+        }
+
         this.scheduled = false;
         if (this.over || !this.exports.sable_run) {
             return;
@@ -120,13 +165,12 @@ export class Program {
         try {
             this.exports.sable_run();
         } catch (error) {
-            this.stopped(error);
+            exited(error);
             return;
-        } finally {
-            this.output.flush();
         }
 
-        if (!this.exports.sable_main_waiting()) {
+        // A main that has not been called, or that did not wait, has no status here.
+        if (this.left && !this.exports.sable_main_waiting()) {
             this.finish(this.exports.sable_main_status());
         }
 
@@ -146,23 +190,33 @@ export class Program {
     /**
      * The call `handle` given its value, which the program gets as text: a
      * string as it is, an object as JSON, nothing as "", anything else as
-     * `String` writes it.
+     * `String` writes it. A value that cannot be written, as an object that
+     * refers to itself cannot, rejects the call with the error that says why.
      */
     resolve(handle, value) {
-        this.give(handle, text(value), 0);
+        let bytes;
+        try {
+            bytes = encoder.encode(text(value));
+        } catch (error) {
+            this.reject(handle, error);
+            return;
+        }
+
+        this.give(handle, bytes, 0);
     }
 
     /** The call `handle` given its error: the program throws its message (an Error's `message`, or the text of anything else). */
     reject(handle, error) {
-        this.give(handle, error instanceof Error ? error.message : text(error), 1);
+        this.give(handle, encoder.encode(message(error)), 1);
     }
 
-    give(handle, given, rejected) {
+    give(handle, bytes, rejected) {
         if (this.over) {
             return;
         }
 
-        const bytes = encoder.encode(given);
+        // 0 says that the call does not wait: with no memory for the room
+        // the program stops, as 'enter' notes.
         const room = this.exports.sable_page_room(handle, bytes.length);
         if (room === 0) {
             throw new Error(`the program does not wait for the page's call ${handle}: it was settled already, or never made`);
@@ -171,6 +225,11 @@ export class Program {
         // The memory may have grown for the room: a view made after.
         new Uint8Array(this.memory.buffer, unsigned(room), bytes.length).set(bytes);
         this.exports.sable_page_settle(handle, rejected);
+        this.schedule();
+    }
+
+    // A run once the page's microtasks are, if none is asked for yet.
+    schedule() {
         if (!this.scheduled) {
             this.scheduled = true;
             queueMicrotask(() => this.run());
@@ -195,21 +254,22 @@ export class Program {
         }
     }
 
-    // The program exited, with its status, or stopped: a trap, which is thrown.
+    // The program exited, with its status, or stopped: a trap. It is over,
+    // and noted once: the error passes each call of it that is under way.
     stopped(error) {
+        if (this.over) {
+            return;
+        }
+
         this.over = true;
+        this.endedBy = error;
         clearTimeout(this.timer);
         if (error instanceof Exit) {
             this.finish(error.code);
-            return error.code;
-        }
-
-        if (!this.finished) {
+        } else if (!this.finished) {
             this.finished = true;
             this.stopWith(error);
         }
-
-        throw error;
     }
 
     /** `count` bytes of the program's memory from `address`: a view, not a copy. */
@@ -233,8 +293,19 @@ export class Program {
     }
 }
 
-const decoder = new TextDecoder();
+// Text as it is: a U+FEFF it begins with is a character of it, not a mark to take away.
+const textDecoder = () => new TextDecoder("utf-8", { ignoreBOM: true });
+const decoder = textDecoder();
 const encoder = new TextEncoder();
+
+// The status an Exit gives; any other error is thrown on.
+function exited(error) {
+    if (error instanceof Exit) {
+        return error.code;
+    }
+
+    throw error;
+}
 
 // What the program is given of a JavaScript value: its text.
 function text(value) {
@@ -247,6 +318,20 @@ function text(value) {
     }
 
     return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+// What an error says: an Error's message, or the text of anything else, as
+// 'String' gives it where 'text' cannot.
+function message(error) {
+    try {
+        return error instanceof Error ? String(error.message) : text(error) ?? "";
+    } catch {
+        try {
+            return String(error);
+        } catch {
+            return "an error that cannot be written as text";
+        }
+    }
 }
 
 // An address is an i32, which JavaScript reads signed; a count may be an I64's BigInt.
@@ -279,7 +364,7 @@ export async function load(source, options = {}) {
     const imports = { ...given, sable: page(() => program, given), wasi_snapshot_preview1: system };
     const instance = await instantiate(source, imports);
     program = new Program(instance, output);
-    instance.exports._initialize();
+    program.exports._initialize();
     return program;
 }
 
@@ -331,6 +416,10 @@ async function instantiate(source, imports) {
 
     if (typeof Response !== "undefined" && (source instanceof Response || source instanceof Promise)) {
         const response = await source;
+        if (!response.ok) {
+            throw new Error(`the module was not loaded: ${response.url || "its response"} gave ${[response.status, response.statusText].join(" ").trim()}`);
+        }
+
         if (WebAssembly.instantiateStreaming && response.headers?.get("Content-Type") === "application/wasm") {
             return (await WebAssembly.instantiateStreaming(response, imports)).instance;
         }
@@ -366,7 +455,7 @@ class Stream {
     constructor(given, line) {
         this.given = given;
         this.line = line;
-        this.decoder = new TextDecoder();
+        this.decoder = textDecoder();
         this.pending = "";
     }
 

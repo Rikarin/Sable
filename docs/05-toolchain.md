@@ -2699,17 +2699,23 @@ browser's program apart; `#if arch(wasm32)` holds for WASI's too.
 *The page's side* is `runtime/browser/sable.mjs`, an ES module the build
 writes beside the module and the compiler carries: no package, and nothing
 of npm's. `load(source, options)` fetches and instantiates the module with
-the page's imports (`options.imports`, or a function given the program, for
+the page's imports (or throws the address and status of a response that is
+an error; `options.imports`, or a function given the program, for
 imports that read its memory), answers its WASI imports as a page can, and
 calls `_initialize`; `program.main()` runs `main` and gives its status, or
 `undefined` when an async `main` waits for the page, and `program.ended`
 is a promise of the status once `main` has finished (or the program
-exited); `program.settle(handle, value)`, `resolve` and `reject` settle a
+exited, in `main` or in any other call of it; a trap rejects it); `program.settle(handle, value)`, `resolve` and `reject` settle a
 call the program waits for, with a value's text (a promise's once it
-resolves) or an error's message, and `program.run()`, which they ask for
+resolves) or an error's message — a value that cannot be written as text,
+as an object that refers to itself cannot, rejects it with the error that
+says why — and `program.run()`, which they ask for
 as the page's microtasks run, runs the program on — a page calls it itself
 after an export of the program that left tasks to run;
-`program.exports` are the module's exports, and `program.bytes(address,
+`program.exports` are the module's exports, whose functions are called
+through the loader: what ends the program in one is thrown to its caller,
+and the functions of a program that is over throw an error that says so;
+and `program.bytes(address,
 count)`, `floats`, `ints` and `string` read what the program gives by
 address, a view made afresh each time, as the memory's buffer is replaced
 when it grows. What WASI asks it answers so: the standard output and error
@@ -2758,7 +2764,8 @@ program that returns one), a later module's function standing over an
 earlier one's. `--imports` without `--target wasm32-browser` is a usage
 error. A JavaScript function none gives stops the program when it is
 called, naming it. In CI the selfhost-browser job installs Node and runs
-`tests/compiler/cli/browser-tests.sb` — the example built, and called back
+`tests/compiler/cli/browser-tests.sb` — the loader alone over a stand-in for
+the module (which any machine with Node runs), the example built, and called back
 a frame at a time from a stand-in for `requestAnimationFrame`, the pixels
 read where the program says they are — and the WASI job Sable.Math's
 fixed-point tests under Node.

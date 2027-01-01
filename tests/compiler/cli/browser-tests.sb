@@ -355,6 +355,23 @@ fn twoWaitsGoOnInTheOrderThePageSettlesThem() async {
 fn textCrossesBothWaysAsItIs() async throws {
     let back = try await JavaScript.call("page.echo", "Zoë, 東京, 🦊", "!")
     expect(back == "10 🦊 ,京東 ,ëoZ!")
+
+    let marked = try await JavaScript.call("page.echo", "\u{FEFF}a", "\u{FEFF}")
+    expect(marked == "2 a\u{FEFF}\u{FEFF}")
+}
+
+@test
+fn whatCannotBeWrittenAsTextIsThrown() async {
+    for (function, said) in [("page.circular", "circular"), ("page.bigInt", "BigInt"), ("page.refuseBigInt", "[object Object]")] {
+        var thrown = ""
+        do {
+            _ = try await JavaScript.call(function)
+        } catch {
+            thrown = error.message
+        }
+
+        expect(thrown.contains(said))
+    }
 }
 //--- page.mjs
 // The gates: each call's promise, resolved once both have begun, b's first.
@@ -378,6 +395,13 @@ export default program => ({
             }
         }),
         echo: (text, tail) => `${[...text].length} ${[...text].reverse().join("")}${tail}`,
+        circular: () => {
+            const made = {};
+            made.self = made;
+            return made;
+        },
+        bigInt: () => ({ n: 1n }),
+        refuseBigInt: () => Promise.reject({ code: 1n }),
     },
 });
 //=== an-async-main-goes-back-to-the-page-and-ends-once-it-has-what-it-waits-for
@@ -540,6 +564,248 @@ export default program => ({
             }
 
             return `${runs} runs`;
+        },
+    },
+});
+//=== the-loader-settles-each-call-and-notes-each-end-of-the-program
+//@ steps
+//@ requires: node
+// The page's loader alone (runtime/browser/sable.mjs), over a stand-in for
+// the compiled module, which needs neither clang nor a WASI sysroot: what
+// cannot be written as text rejects its call (#2035), text that starts with
+// U+FEFF keeps it (#2034), 'run' before 'main' gives no status (#2036), an
+// exit or a trap in an export ends the program (#2037), as one in making
+// room for an answer does (#6337), and a module that is not there is said so
+// with its address and status (#2038).
+$ node loader.mjs {root}
+//--- loader.mjs
+import { createServer } from "node:http";
+import { pathToFileURL } from "node:url";
+
+const { Exit, Program, load } = await import(pathToFileURL(`${process.argv[2]}/runtime/browser/sable.mjs`).href);
+const memory = new WebAssembly.Memory({ initial: 1 });
+
+// A program whose module is 'exports' over the memory and an async main that
+// does not wait; 'settled' holds each call settled, and 'written' its output.
+function program(exports = {}) {
+    const settled = [];
+    const written = [];
+    let count = 0;
+    const made = new Program({
+        exports: {
+            memory,
+            main: () => 0,
+            sable_run: () => 0,
+            sable_main_waiting: () => 0,
+            sable_main_status: () => 0,
+            sable_next_wake: () => -1,
+            sable_page_room: (handle, length) => {
+                count = length;
+                return 1024;
+            },
+            sable_page_settle: (handle, rejected) => {
+                settled.push(`${rejected ? "rejected" : "resolved"}: ${new TextDecoder().decode(new Uint8Array(memory.buffer, 1024, count))}`);
+                return 0;
+            },
+            ...exports,
+        },
+    }, { flush: () => written.push("flushed") });
+    return { made, settled, written };
+}
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const ended = p => Promise.race([
+    p.ended.then(status => `ended with ${status}`, error => `stopped by: ${error.message}`),
+    turn().then(() => "not ended"),
+]);
+const calling = call => {
+    try {
+        return `gives ${call()}`;
+    } catch (error) {
+        return `throws: ${error.message}`;
+    }
+};
+
+// What cannot be written as text.
+{
+    const { made, settled } = program();
+    const circular = {};
+    circular.self = circular;
+    made.settle(1, circular);
+    made.settle(1, { n: 1n });
+    made.settle(1, Promise.reject({ code: 1n }));
+    made.settle(1, Promise.reject(Object.assign(Object.create(null), { code: 1n })));
+    made.settle(1, { toJSON: () => undefined });
+    made.settle(1, { n: 1 });
+    await turn();
+    settled.sort().forEach(line => console.log(line.split("\n")[0]));
+}
+
+// A U+FEFF is a character.
+{
+    new Uint8Array(memory.buffer).set([0xef, 0xbb, 0xbf, 0x61], 16);
+    console.log("string of U+FEFF a:", program().made.string(16, 4).length);
+}
+
+// 'run' before 'main', and while it runs, gives no status.
+{
+    const { made } = program({ main: () => 7 });
+    made.run();
+    console.log("run before main:", await ended(made));
+    made.main();
+    console.log("after main:", await ended(made));
+    const within = program({ main: () => {
+        within.made.run();
+        return 7;
+    } });
+    within.made.main();
+    console.log("run within main:", await ended(within.made));
+}
+
+// An exit and a trap in an export, and what is called after.
+for (const end of [() => { throw new Exit(4); }, () => { throw new WebAssembly.RuntimeError("unreachable"); }]) {
+    let runs = 0;
+    const { made, written } = program({
+        sable_main_waiting: () => 1,
+        sable_next_wake: () => 0,
+        sable_run: () => runs++,
+        show: () => "shown",
+        frame: end,
+    });
+    console.log("main", calling(() => made.main()));
+    written.length = 0;
+    console.log("show", calling(() => made.exports.show()), written.join());
+    console.log("frame", calling(() => made.exports.frame()), written.join());
+    console.log("over:", made.over, await ended(made));
+    made.settle(1, "late");
+    made.run();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    console.log("runs after it:", runs);
+    console.log("frame again", calling(() => made.exports.frame()));
+}
+
+// No memory for an answer: the program stops, and is not said to have been settled.
+{
+    const { made, settled } = program({
+        sable_main_waiting: () => 1,
+        sable_page_room: () => { throw new WebAssembly.RuntimeError("out of memory"); },
+    });
+    made.main();
+    console.log("resolve", calling(() => made.resolve(1, "long")), settled.length);
+    console.log("over:", made.over, await ended(made));
+    console.log("settled already:", calling(() => program({ sable_page_room: () => 0 }).made.resolve(1, "")));
+}
+
+// A module that is not where the page looks for it.
+{
+    const server = createServer((_, response) => {
+        response.writeHead(404, { "Content-Type": "text/html" });
+        response.end("<html>");
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const at = `http://127.0.0.1:${server.address().port}`;
+    await load(`${at}/app.wasm`).catch(error => console.log(error.message.replace(at, "AT")));
+    server.close();
+}
+//=== an-exit-in-an-export-the-page-calls-ends-the-program
+//@ run: run -q --target wasm32-browser --imports page.mjs {file}
+//@ requires: node env:SABLE_WASI_TESTS
+// #2037: the page calls an export while main waits, and the program exits in
+// it: 'ended' has its status, which Node's process ends with, and what was
+// written without a newline is shown.
+module Main
+
+import Sable.IO
+import Sable.Process
+
+@extern("js", "page.soon")
+fn soon()
+
+@export("js", "leave")
+public fn leave() {
+    Console.write("leaving")
+    Process.exit(4)
+}
+
+async fn main() {
+    soon()
+    _ = try? await JavaScript.call("page.never")
+    print("not reached")
+}
+//--- page.mjs
+export default program => ({
+    page: {
+        soon: () => queueMicrotask(() => {
+            try {
+                program.exports.leave();
+            } catch (error) {
+                console.log(`, ${error.message}`);
+            }
+        }),
+        never: () => new Promise(() => {}),
+    },
+});
+//=== a-trap-in-an-export-the-page-calls-stops-the-program
+//@ run: run -q --target wasm32-browser --imports page.mjs {file}
+//@ requires: node env:SABLE_WASI_TESTS
+//@ stderr: grep -o index.out.of.range
+// #2037: a trap there rejects 'ended'.
+module Main
+
+@extern("js", "page.soon")
+fn soon()
+
+@export("js", "pick")
+public fn pick(_ i: I32) -> I32 {
+    let all: I32[] = [1, 2, 3]
+    return all[Int(i)]
+}
+
+async fn main() {
+    soon()
+    _ = try? await JavaScript.call("page.never")
+    print("not reached")
+}
+//--- page.mjs
+export default program => ({
+    page: {
+        soon: () => queueMicrotask(() => {
+            try {
+                program.exports.pick(9);
+            } catch (error) {
+                program.ended.catch(ended => {
+                    console.log(`over: ${program.over}, ended by it: ${ended === error}`);
+                    process.exit(1);
+                });
+            }
+        }),
+        never: () => new Promise(() => {}),
+    },
+});
+//=== an-answer-memory-has-no-room-for-stops-the-program
+//@ run: run -q --target wasm32-browser --imports page.mjs {file}
+//@ requires: node env:SABLE_WASI_TESTS
+//@ stderr: grep -o out.of.memory|settled.already
+// #6337: an answer larger than the memory left (the page takes the rest of
+// what there can be) stops the program, which says that memory is out, and
+// 'ended' rejects.
+module Main
+
+async fn main() {
+    let text = (try? await JavaScript.call("page.long")) ?? "refused"
+    print("not reached: \(text.utf8Count)")
+}
+//--- page.mjs
+const pages = 65536;
+export default program => ({
+    page: {
+        long: () => {
+            program.ended.catch(() => {
+                console.log(`over: ${program.over}`);
+                process.exit(1);
+            });
+            program.memory.grow(pages - 1 - program.memory.buffer.byteLength / 65536);
+            return "x".repeat(64 * 1024 * 1024);
         },
     },
 });

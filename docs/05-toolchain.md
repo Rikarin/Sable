@@ -1677,6 +1677,8 @@ let manifest = Package {
   (`source = "git+<url>?tag=v2.1.0#<commit>"`); a moving branch stays at
   that commit until `sable update <name>`, or until the manifest names
   another reference. A pinned commit already checked out builds offline.
+  One `sable` at a time fetches a repository and checks it out: a second
+  says that it waits, by the lock file beside the clone in the cache.
   Each package of the lock file is held to what sable writes there: a git
   source ends in a commit's id (40 or 64 hex digits, not a branch, a short
   commit or a path), a checksum is `sha256:` and 64 hex digits, a name is a

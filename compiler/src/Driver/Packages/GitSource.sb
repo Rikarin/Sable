@@ -56,12 +56,15 @@ struct GitSource {
     /// for credentials nobody will type. Every git the driver runs is made
     /// here. On Windows it writes paths of more than 260 characters, which it
     /// refuses unless it is told: this one command, and those it starts for
-    /// submodules, whatever the user's configuration says.
+    /// submodules, whatever the user's configuration says. None leaves a git
+    /// behind that tidies the repository while the next one reads it: a clone
+    /// of a directory copies all that is in 'objects', the tidying one's lock
+    /// too, which is gone by then ('gc.auto' is an older git's, #4767).
     static fn command(_ arguments: String[]) -> Command {
         #if os(windows)
-        let settings = ["-c", "core.longpaths=true"]
+        let settings = ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.longpaths=true"]
         #else
-        let settings: String[] = []
+        let settings = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"]
         #endif
         var git = Command("git").arguments(settings).arguments(arguments).environment("GIT_TERMINAL_PROMPT", "0").environment("GCM_INTERACTIVE", "never")
         for name in GitSource.repositoryVariables {
@@ -270,8 +273,16 @@ final class GitCheckouts {
         return Path.join(Path.join(Path.join(cacheDirectory, "git"), "db"), GitCheckouts.repositoryName(url))
     }
 
-    /// The bare clone of a repository, fetched once per resolution; offline,
-    /// as it is in the cache, which has it. 'head': with the repository's
+    /// The turn at a repository's bare clone, by one process at a time and one
+    /// resolution of it: two that fetch at once would each find a ref moved
+    /// by the other, and git refuses to write it (#6351). The lock is a file
+    /// beside the clone; none where the cache cannot be written.
+    fn turn(_ url: String) -> FileHandle? {
+        return BuildTurn.take(databasePath(url) + ".lock", waiting: "another sable to fetch the git repository `\(url)`")
+    }
+
+    /// The bare clone of a repository, fetched once per resolution, in this
+    /// one's turn at it; offline, as it is in the cache, which has it. 'head': with the repository's
     /// default branch at 'refs/sable/HEAD', which is then not there where the
     /// repository has none.
     fn database(_ url: String, head: Bool) throws(PackageError) -> String {
@@ -331,6 +342,11 @@ final class GitCheckouts {
             throw kept(name, url, reference == none ? "the default branch" : what)
         }
 
+        let turn = self.turn(url)
+        defer {
+            turn?.close()
+        }
+
         let database = try database(url, head: reference == none)
         var spec = "refs/sable/HEAD"
         if let given = reference {
@@ -357,9 +373,23 @@ final class GitCheckouts {
         throw PackageError("\(kind) '\(name)': the git repository \(url) has no \(what)")
     }
 
-    /// Checks a commit out into 'directory', whole or not at all.
+    /// Checks a commit out into 'directory', whole or not at all, in this
+    /// one's turn at the repository: another may have done it before.
     fn materialize(_ name: String, _ url: String, _ commit: String, _ directory: String) throws(PackageError) {
         var database = databasePath(url)
+        if offline && !Directory.exists(database) {
+            throw kept(name, url, "commit \(GitCheckout.short(commit))")
+        }
+
+        let turn = self.turn(url)
+        defer {
+            turn?.close()
+        }
+
+        if Directory.exists(directory) {
+            return
+        }
+
         let has = Directory.exists(database) ? try GitCheckouts.tryGit(database, ["cat-file", "-e", "\(commit)^{commit}"]) : none
         if has == none {
             if offline {
@@ -400,6 +430,8 @@ final class GitCheckouts {
         }
     }
 
+    /// The commit itself, asked of the server by its id, in this one's turn
+    /// at the bare clone.
     fn fetchCommit(_ database: String, _ url: String, _ commit: String) throws(PackageError) -> String? {
         if offline {
             return none

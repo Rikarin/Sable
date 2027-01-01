@@ -1,0 +1,137 @@
+module Compiler.CodeGen
+
+// The libraries of others a link is given, looked through for damage before
+// lld reads them. lld reads the files for Linux on threads of its own, and
+// one that meets a file it cannot read ends the process, what it said unread:
+// LLVM's CrashRecoveryContext, under which the library links, is the calling
+// thread's alone (#1646). On one thread the error comes back as any other
+// does. That is slower, so that it is for the links that will fail.
+
+import Sable.IO
+import Sable.Text
+
+public struct LinkInputs {
+    /// Whether a library 'given' for clang's driver, 'directory' the one it is
+    /// to link in, is damaged: one named by its path, or by '-l' and in a
+    /// folder of '-L'. The system's are not looked through, nor are the
+    /// objects, which the compiler wrote.
+    public static fn anyDamaged(_ given: String[], in directory: String) -> Bool {
+        let folders = given.filter { $0.hasPrefix("-L") }.map { Path.join(directory, String($0.trimmingPrefix("-L"))) }
+        for argument in given {
+            if argument.hasPrefix("-l") {
+                let name = String(argument.trimmingPrefix("-l"))
+                let files = name.hasPrefix(":") ? [String(name.trimmingPrefix(":"))] : ["lib\(name).so", "lib\(name).a"]
+                let found = folders.map { folder in
+                    files.map { Path.join(folder, $0) }.filter { File.exists($0) }
+                }.first(where: { !$0.isEmpty })
+
+                if let paths = found, paths.contains(where: { LinkInputs.isDamaged($0) }) {
+                    return true
+                }
+            } else if !argument.hasPrefix("-") && (argument.hasSuffix(".a") || argument.hasSuffix(".so")) && LinkInputs.isDamaged(Path.join(directory, argument)) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the archive or ELF file at 'path' says of its parts what
+    /// cannot be. What is neither (a linker's script), or cannot be read, is
+    /// lld's to speak of.
+    static fn isDamaged(_ path: String) -> Bool {
+        guard let mapped = try? MappedFile.open(path) else {
+            return false
+        }
+
+        defer {
+            mapped.close()
+        }
+
+        let data = mapped.bytes
+        if data.starts(with: "!<arch>\n".utf8Bytes()) {
+            return LinkInputs.isDamagedArchive(data)
+        }
+
+        return LinkInputs.isElf(data, 0, data.count) && LinkInputs.isDamagedElf(data, 0, data.count)
+    }
+
+    /// Whether a member's header is not one, or has the member end past the
+    /// archive, or an ELF member is damaged.
+    static fn isDamagedArchive(_ data: U8[]) -> Bool {
+        var at = 8
+        while at < data.count {
+            guard at + 60 <= data.count, data[at + 58] == 0x60, data[at + 59] == 0x0A, let size = try? Int.parse(String.fromUtf8Lossy(data[at + 48..<at + 58]).trimmed()),
+                size >= 0, size <= data.count - at - 60 else {
+                return true
+            }
+
+            let member = at + 60
+            if LinkInputs.isElf(data, member, size) && LinkInputs.isDamagedElf(data, member, size) {
+                return true
+            }
+
+            at = member + size + size % 2
+        }
+
+        return false
+    }
+
+    /// Whether the 'size' bytes at 'start' are a 64-bit little-endian ELF
+    /// file's.
+    static fn isElf(_ data: U8[], _ start: Int, _ size: Int) -> Bool {
+        return size >= 6 && NativeArchive.word(data, start, 4) == 0x464C_457F && data[start + 4] == 2 && data[start + 5] == 1
+    }
+
+    /// Whether an ELF file's sections are not within it, or name others that
+    /// are not there.
+    static fn isDamagedElf(_ data: U8[], _ start: Int, _ size: Int) -> Bool {
+        if size < 64 {
+            return true
+        }
+
+        let table = NativeArchive.word(data, start + 0x28, 8)
+        if table == 0 {
+            return false
+        }
+
+        if NativeArchive.word(data, start + 0x3A, 2) != 64 || !LinkInputs.fits(table, 64, size) {
+            return true
+        }
+
+        // From 65,280 sections on, the first section says how many there are
+        // and which has their names.
+        var count = NativeArchive.word(data, start + 0x3C, 2)
+        var names = NativeArchive.word(data, start + 0x3E, 2)
+        count = count == 0 ? NativeArchive.word(data, start + table + 0x20, 8) : count
+        names = names == 0xFFFF ? NativeArchive.word(data, start + table + 0x28, 4) : names
+        if count < 0 || count > (size - table) / 64 || names >= count {
+            return true
+        }
+
+        let namesSize = NativeArchive.word(data, start + table + names * 64 + 0x20, 8)
+        for i in 1..<count.max(1) {
+            let section = start + table + i * 64
+            let kind = NativeArchive.word(data, section + 4, 4)
+            let length = NativeArchive.word(data, section + 0x20, 8)
+
+            // All but SHT_NOBITS, which has no bytes in the file.
+            if kind != 8 && !LinkInputs.fits(NativeArchive.word(data, section + 0x18, 8), length, size) || names != 0 && NativeArchive.word(data, section, 4) >= namesSize {
+                return true
+            }
+
+            // SHT_SYMTAB and SHT_DYNSYM, their entries 24 bytes each, and the
+            // others that are of a symbol table: SHT_RELA, SHT_REL, SHT_GROUP.
+            let isSymbols = kind == 2 || kind == 11
+            if isSymbols && length % 24 != 0 || (isSymbols || kind == 4 || kind == 9 || kind == 17) && NativeArchive.word(data, section + 0x28, 4) >= count {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether 'length' bytes at 'offset', numbers a file says, are within
+    /// 'size': a number past Int's reads as negative.
+    static fn fits(_ offset: Int, _ length: Int, _ size: Int) -> Bool => offset >= 0 && length >= 0 && offset <= size && length <= size - offset
+}

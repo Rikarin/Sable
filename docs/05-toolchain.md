@@ -6630,7 +6630,12 @@ libunwind among it, and is not done.
 link with no entry point) returns with what lld said (#1646):
 `SableLlvmLink` runs it under LLVM's `CrashRecoveryContext`, enabled for the
 link alone. The compiler says the link failed, and leaves any later link of
-the process to clang, as lld cannot run again after one.
+the process to clang, as lld cannot run again after one. That context is the
+calling thread's alone, and lld for ELF reads its inputs on several: an error
+met on another ends the process with nothing said. So the libraries a program
+names are looked through first (`LinkInputs`: an archive's members, an ELF
+file's sections), and a link of one that is damaged has `--threads=1`. Damage
+it does not see, as in a system's own library, still ends the compiler so.
 
 **Archives.** A static library is written in the process: a Windows
 target's by lld's `llvm-lib` (`lld-link /lib` through `SableLlvmLink`),

@@ -3,7 +3,8 @@ module Sable.Text
 /// Text built up piece by piece: .NET's `StringBuilder`, Rust's `String`
 /// as a builder. Small appends — text, a character, an integer — are copied
 /// into a buffer of UTF-8 bytes at the end, a character or an integer
-/// encoded straight into it with no String made for it; a large text is
+/// encoded straight into it with no String made for it; so is a large text
+/// where the buffer has the room, as one reserved does, and else it is
 /// kept as it is, shared, not copied. A full buffer becomes a chunk, and
 /// `build()` joins the chunks once, at the end: building a long text costs
 /// what the text does and no more.
@@ -46,6 +47,10 @@ public class TextBuilder: TextWriter, Resettable {
     // next is likely near.
     var lastPiece: Int = 0
     var lastBefore: Int = 0
+
+    // The place in the tail last looked at, in characters and in bytes.
+    var tailPlace: Int = 0
+    var tailPlaceBytes: Int = 0
     var scalars: Int = 0
     var bytes: Int = 0
 
@@ -69,7 +74,7 @@ public class TextBuilder: TextWriter, Resettable {
     /// buffer grows.
     public init(capacity: Int) {
         unsafe {
-            tail = .allocate(capacity: capacity)
+            tail = .allocate(capacity: roomReserved(capacity))
         }
     }
 
@@ -98,7 +103,7 @@ public class TextBuilder: TextWriter, Resettable {
     public fn reserveCapacity(_ minimum: Int) {
         let wanted = minimum - (bytes - tail.count)
         if wanted > tail.capacity {
-            tail.reserveCapacity(wanted)
+            tail.reserveCapacity(roomReserved(wanted))
         }
     }
 
@@ -111,16 +116,16 @@ public class TextBuilder: TextWriter, Resettable {
             return
         }
 
-        scalars += text.count
-        bytes += length
-        if length <= 256 {
+        if length <= 256 || tail.count + length <= tail.capacity {
+            flushIfFull(for: length)
             tail.append(utf8: text, from: 0, to: length)
-            if tail.count >= 65536 {
-                flush()
-            }
+            scalars += text.count
+            bytes += length
         } else {
             flush()
             pieces.append(text)
+            scalars += text.count
+            bytes += length
             headScalars = scalars
         }
     }
@@ -139,17 +144,15 @@ public class TextBuilder: TextWriter, Resettable {
     public fn append(_ text: Substring) {
         let from = text.startIndex.utf8Offset
         let to = text.endIndex.utf8Offset
-        if to - from >= 65536 || to - from == text.base.utf8Count {
+        if (to - from >= 65536 && tail.count + to - from > tail.capacity) || to - from == text.base.utf8Count {
             append(text.toString())
             return
         }
 
+        flushIfFull(for: to - from)
         scalars += text.count
         bytes += to - from
         tail.append(utf8: text.base, from: from, to: to)
-        if tail.count >= 65536 {
-            flush()
-        }
     }
 
     /// The character added at the end so many times: .NET's
@@ -163,12 +166,13 @@ public class TextBuilder: TextWriter, Resettable {
     public fn append(repeating character: Char, count: Int) {
         precondition(count >= 0, "a character \(count) times")
         let code = character.codePoint
-        let before = tail.count
-        if count >= 16384 {
+        if count >= 16384 && tail.count + count * 4 > tail.capacity {
             append(String.fromChar(character).repeated(count))
             return
         }
 
+        flushIfFull(for: code < 0x80 ? count : count * 4)
+        let before = tail.count
         if code < 0x80 {
             let word = U64(code) * 0x0101010101010101
             var left = count
@@ -185,43 +189,36 @@ public class TextBuilder: TextWriter, Resettable {
 
         scalars += count
         bytes += tail.count - before
-        if tail.count >= 65536 {
-            flush()
-        }
     }
 
     /// The character added at the end, encoded straight into the buffer.
     public fn append(_ character: Char) {
+        flushIfFull(for: 4)
         let before = tail.count
         tail.append(codePoint: character.codePoint)
         scalars += 1
         bytes += tail.count - before
-        if tail.count >= 65536 {
-            flush()
-        }
     }
 
     /// The text's bytes from one offset up to another, the encoder's escapes
     /// for what it escapes from 'first' on, added at the end.
     fn appendEncoded(_ text: String, _ start: Int, _ end: Int, from first: Int, _ encoder: TextEncoder) {
+        flushIfFull(for: end - start)
         let before = tail.count
         scalars += encoder.write(text, start, end, from: first, into: &tail)
         bytes += tail.count - before
-        if tail.count >= 65536 {
-            flush()
-        }
     }
 
-    /// What the closure writes at the end of the buffer, so many characters.
+    /// What the closure writes at the end of the buffer, so many bytes of so
+    /// many characters.
     @inline(always)
-    fn appendWritten(scalars count: Int, _ write: (inout StringWriter) -> Void) {
+    fn appendWritten(bytes size: Int, scalars count: Int, _ write: (inout StringWriter) -> Void) {
+        flushIfFull(for: size)
+        tail.reserveCapacity(tail.count + size)
         let before = tail.count
         write(&tail)
         scalars += count
         bytes += tail.count - before
-        if tail.count >= 65536 {
-            flush()
-        }
     }
 
     /// The integer added at the end in decimal, its digits written straight
@@ -238,6 +235,7 @@ public class TextBuilder: TextWriter, Resettable {
     }
 
     fn appendDigits(_ value: Int) {
+        flushIfFull(for: 20)
         let before = tail.count
         if value < 0 {
             tail.append(byte: 0x2D)
@@ -246,9 +244,6 @@ public class TextBuilder: TextWriter, Resettable {
         tail.append(decimal: U64(value < 0 ? -value : value))
         scalars += tail.count - before
         bytes += tail.count - before
-        if tail.count >= 65536 {
-            flush()
-        }
     }
 
     /// The characters added at the end, in order.
@@ -326,6 +321,7 @@ public class TextBuilder: TextWriter, Resettable {
             return
         }
 
+        flushIfFull(for: 64)
         let before = tail.count
         value.format(spec, into: &tail)
         let written = tail.count - before
@@ -338,10 +334,6 @@ public class TextBuilder: TextWriter, Resettable {
             }
 
             i += 1
-        }
-
-        if tail.count >= 65536 {
-            flush()
         }
     }
 
@@ -459,16 +451,13 @@ public class TextBuilder: TextWriter, Resettable {
             return
         }
 
-        if range.lowerBound >= headScalars && text.utf8Count <= editLength {
+        if range.lowerBound >= headScalars && text.utf8Count <= editLength && scalars - range.lowerBound <= 65536 {
             let from = tailOffset(range.lowerBound - headScalars)
             let to = range.isEmpty ? from : tailOffset(range.upperBound - headScalars)
             tail.replace(from: from, to: to, with: text)
             scalars += text.count - range.count
             bytes += text.utf8Count - (to - from)
-            if tail.count >= 65536 {
-                flush()
-            }
-
+            forgetPlace()
             return
         }
 
@@ -504,12 +493,14 @@ public class TextBuilder: TextWriter, Resettable {
             let end = tailOffset(count - headScalars)
             bytes -= tail.count - end
             tail.truncate(to: end)
+            forgetPlace()
             scalars = count
             return
         }
 
         bytes -= tail.count
         tail.truncate(to: 0)
+        forgetPlace()
         while headScalars > count {
             let last = pieces.removeLast()
             headScalars -= last.count
@@ -539,6 +530,7 @@ public class TextBuilder: TextWriter, Resettable {
     public fn clear() {
         pieces.removeAll(keepingCapacity: true)
         tail.truncate(to: 0)
+        forgetPlace()
         scalars = 0
         bytes = 0
         headScalars = 0
@@ -553,20 +545,41 @@ public class TextBuilder: TextWriter, Resettable {
 
     // ---- Pieces ------------------------------------------------------------
 
-    // The tail made a piece, with its buffer; the next tail has one of its
-    // own, of as much room if this one was full, and else none until it is
-    // written to.
+    // The tail made a piece, if it has 64 KiB and no room for so many bytes more.
+    @inline(always)
+    fn flushIfFull(for more: Int) {
+        if tail.count >= 65536 && tail.capacity - tail.count < more {
+            flush()
+        }
+    }
+
+    // The tail made a piece. One that has much room left is copied out, and
+    // stays the tail; else the piece takes its buffer, and the next tail has
+    // one of its own, with room if this one was full.
     fn flush() {
         if tail.count > 0 {
-            // As much room again, for a full one; a little for one taken early.
-            let room = tail.count >= 65536 ? tail.count + 256 : 0
-            unsafe {
-                pieces.append(tail.finish())
-                tail = .allocate(capacity: room)
+            if tail.capacity - tail.count > 32 + tail.count / 4 {
+                pieces.append(tail.copied())
+                tail.truncate(to: 0)
+            } else {
+                let room = tail.count >= 65536 ? 65536 + 256 : 0
+                unsafe {
+                    pieces.append(tail.finish())
+                    tail = .allocate(capacity: room)
+                }
             }
 
+            forgetPlace()
             headScalars = scalars
         }
+    }
+
+    // The tail's place last looked at is its start again: what is before the
+    // one it was may have changed.
+    @inline(always)
+    fn forgetPlace() {
+        tailPlace = 0
+        tailPlaceBytes = 0
     }
 
     // The same, but a small tail joined to a small piece before it, so that
@@ -587,6 +600,7 @@ public class TextBuilder: TextWriter, Resettable {
         }
 
         tail.truncate(to: 0)
+        forgetPlace()
         headScalars = scalars
     }
 
@@ -721,30 +735,37 @@ public class TextBuilder: TextWriter, Resettable {
     }
 
     // Where the tail's character of the number starts, in bytes, counted from
-    // the nearer end.
+    // the nearer end, or from the place last looked at.
     fn tailOffset(_ position: Int) -> Int {
         let count = scalars - headScalars
         if tail.count == count {
             return position
         }
 
-        if position > count / 2 {
-            var at = tail.count
-            for _ in position..<count {
+        // The start, the end or the last place, whichever is nearest.
+        var place = position > count / 2 ? count : 0
+        var at = place == 0 ? 0 : tail.count
+        if (position - tailPlace).abs() < (position - place).abs() {
+            place = tailPlace
+            at = tailPlaceBytes
+        }
+
+        while place > position {
+            at -= 1
+            while (tail.byte(at: at) & 0xC0) == 0x80 {
                 at -= 1
-                while (tail.byte(at: at) & 0xC0) == 0x80 {
-                    at -= 1
-                }
             }
 
-            return at
+            place -= 1
         }
 
-        var at = 0
-        for _ in 0..<position {
+        while place < position {
             at += widthOfScalar(tail.byte(at: at))
+            place += 1
         }
 
+        tailPlace = position
+        tailPlaceBytes = at
         return at
     }
 
@@ -778,6 +799,7 @@ public class TextBuilder: TextWriter, Resettable {
     fn replaceAll(with parts: String[]) {
         pieces.removeAll(keepingCapacity: true)
         tail.truncate(to: 0)
+        forgetPlace()
         scalars = 0
         bytes = 0
         for part in parts {
@@ -797,6 +819,11 @@ public class TextBuilder: TextWriter, Resettable {
 /// How much of a piece, in bytes, an edit writes anew to each side of its place,
 /// and how long neighbors are joined to.
 const editLength = 2048
+
+/// The room made for so many bytes asked for: a little more in a buffer large
+/// enough to be made a piece, which it is when a number or a character that
+/// may not fit comes, so that the last of those asked for go in.
+fn roomReserved(_ bytes: Int) -> Int => bytes < 65536 ? bytes : bytes + 64
 
 /// How many bytes the character that starts with the byte takes.
 @inline(always)

@@ -9,7 +9,8 @@ extension ArgumentParser {
     /// options and flags, theirs and their parents', with their help, an
     /// option's choices after it (`--level <TAB>`, and `--level=<TAB>`), and
     /// file names for an option's value without choices and for the
-    /// arguments by position.
+    /// arguments by position. Aliases are not offered, but what follows one
+    /// is completed as after the name.
     ///
     /// Where each script goes: bash's is read with `source` (or put in
     /// bash-completion's directory); zsh's is a file named `_` and the
@@ -55,16 +56,16 @@ extension ArgumentParser {
                 }
             }
 
-            let takesValue = !option.isFlag && (option.implicitValue == none || option.takesFollowingValue)
-            switches.append(CompletionSwitch(long: option.name, short: taken.short, help: option.help, takesValue: takesValue, choices: option.choices, joined: joined, isHidden: option.isHidden))
+            let value: CompletionValue = option.isFlag ? .Nothing : option.implicitValue == none ? .Needed : option.takesFollowingValue ? .Optional : .Joined
+            switches.append(CompletionSwitch(long: option.name, short: taken.short, help: option.help, aliases: taken.aliases, value: value, choices: option.choices, joined: joined, isHidden: option.isHidden))
             if option.isInvertible {
-                switches.append(CompletionSwitch(long: "no-" + option.name, short: none, help: "Not --" + option.name, takesValue: false, choices: [], joined: [], isHidden: option.isHidden))
+                switches.append(CompletionSwitch(long: "no-" + option.name, short: none, help: "Not --" + option.name, aliases: [], value: .Nothing, choices: [], joined: [], isHidden: option.isHidden))
             }
         }
 
         for (given, help) in [(ArgumentParser.helpSwitch(in: commands), "Show this help"), (ArgumentParser.version(in: commands)?.given ?? TakenSwitch(long: none, short: none), "Show the version")] {
             if !given.written.isEmpty {
-                switches.append(CompletionSwitch(long: given.long, short: given.short, help: help, takesValue: false, choices: [], joined: [], isHidden: false))
+                switches.append(CompletionSwitch(long: given.long, short: given.short, help: help, aliases: [], value: .Nothing, choices: [], joined: [], isHidden: false))
             }
         }
 
@@ -105,6 +106,17 @@ extension ArgumentParser {
         return text.replacing(where: { $0 == '\n' || $0 == '\r' || $0 == '\t' }, with: " ")
     }
 
+    // What bash and zsh do with the reply of an option's value: after a '='
+    // alone, where the value is given only joined; where it may be left out,
+    // not for a word that starts as an option does; and always otherwise.
+    static fn shellReply(_ reply: String, of option: CompletionSwitch) -> String {
+        return match option.value {
+            case .Joined   => "if (( joined )); then \(reply); return; fi"
+            case .Optional => "if (( joined )) || [[ $cur != -* ]]; then \(reply); return; fi"
+            case _         => "\(reply); return"
+        }
+    }
+
     static fn bashScript(_ name: String, _ function: String, _ levels: CompletionLevel[]) -> String {
         var script = "# Completions of \(name) for bash: read with 'source', or put in bash-completion's directory.\n"
         // What is typed may be quoted. A reply is a line, as a name has
@@ -115,7 +127,7 @@ extension ArgumentParser {
         script += "    compopt -o filenames 2> /dev/null\n"
         script += "    while IFS= read -r reply; do COMPREPLY+=(\"$reply\"); done < <(compgen -f -- \"$typed\")\n"
         script += "}\n"
-        if levels.contains(where: { $0.switches.contains(where: { $0.takesValue && !$0.choices.isEmpty }) }) {
+        if levels.contains(where: { $0.switches.contains(where: { $0.value != .Nothing && !$0.choices.isEmpty }) }) {
             script += "_\(function)_choices() {\n"
             script += "    local given=\"$1\" typed=\"${1//\\\\/}\" word\n"
             script += "    if [[ $1 == [\\\"\\']* ]]; then typed=\"${1:1}\"; fi\n"
@@ -129,13 +141,16 @@ extension ArgumentParser {
         }
 
         script += "_\(function)() {\n"
-        script += "    local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"\" command=\(quoted(name)) skip=0 i word\n"
+        script += "    local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"\" command=\(quoted(name)) skip=0 joined=0 i word\n"
         script += "    COMPREPLY=()\n"
         script += "    (( COMP_CWORD > 0 )) && prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n"
         script += "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
         script += "        word=\"${COMP_WORDS[i]}\"\n"
-        script += "        if [[ $word == \"=\" ]]; then skip=1; continue; fi\n"
-        script += "        if (( skip )); then skip=0; continue; fi\n"
+        // The word after a '=' is a value, whatever it is; the one after an
+        // option, unless it is an option itself.
+        script += "        if [[ $word == \"=\" ]]; then skip=2; continue; fi\n"
+        script += "        if (( skip == 2 )) || { (( skip )) && [[ $word != -[^0-9]* ]]; }; then skip=0; continue; fi\n"
+        script += "        skip=0\n"
         script += "        case \"$command:$word\" in\n"
         for level in levels {
             for command in level.commands {
@@ -150,18 +165,19 @@ extension ArgumentParser {
 
         script += "        esac\n"
         script += "    done\n"
-        script += "    if [[ $cur == \"=\" ]]; then cur=\"\"; elif [[ $prev == \"=\" ]] && (( COMP_CWORD > 1 )); then prev=\"${COMP_WORDS[COMP_CWORD-2]}\"; fi\n"
+        script += "    if [[ $cur == \"=\" ]]; then cur=\"\"; joined=1; elif [[ $prev == \"=\" ]] && (( COMP_CWORD > 1 )); then prev=\"${COMP_WORDS[COMP_CWORD-2]}\"; joined=1; fi\n"
         script += "    case \"$command:$prev\" in\n"
         for level in levels {
             for option in level.switches {
-                if option.takesValue {
+                if option.value != .Nothing {
                     let reply = option.choices.isEmpty ? "_\(function)_files \"$cur\"" : "_\(function)_choices \"$cur\" \(option.choices.map({ quoted($0) }).joined(separator: " "))"
-                    script += "        " + option.written.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") \(reply); return ;;\n"
+                    script += "        " + option.given.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") \(shellReply(reply, of: option)) ;;\n"
                 }
             }
         }
 
         script += "    esac\n"
+        script += "    if (( joined )) && [[ $prev == -* ]]; then return; fi\n"
         script += "    local words=\"\"\n"
         script += "    case \"$command\" in\n"
         for level in levels {
@@ -188,10 +204,10 @@ extension ArgumentParser {
         script += "# Completions of \(name) for zsh: put in a directory of $fpath, named _\(name).\n"
         script += "_\(function)() {\n"
         script += "    local command=\(quoted(name)) word cur=\"${words[CURRENT]}\" prev=\"${words[CURRENT-1]}\"\n"
-        script += "    local -i i skip=0\n"
+        script += "    local -i i skip=0 joined=0\n"
         script += "    for ((i = 2; i < CURRENT; i++)); do\n"
         script += "        word=\"${words[i]}\"\n"
-        script += "        if (( skip )); then skip=0; continue; fi\n"
+        script += "        if (( skip )); then skip=0; [[ $word == -[^0-9]* ]] || continue; fi\n"
         script += "        case \"$command:$word\" in\n"
         for level in levels {
             for command in level.commands {
@@ -206,21 +222,23 @@ extension ArgumentParser {
 
         script += "        esac\n"
         script += "    done\n"
-        script += "    if [[ $cur == --*=* ]]; then\n"
+        script += "    if [[ $cur == -*=* ]]; then\n"
         script += "        prev=\"${cur%%=*}\"\n"
+        script += "        joined=1\n"
         script += "        compset -P '*='\n"
         script += "    fi\n"
         script += "    case \"$command:$prev\" in\n"
         for level in levels {
             for option in level.switches {
-                if option.takesValue {
+                if option.value != .Nothing {
                     let reply = option.choices.isEmpty ? "_files" : "compadd -- " + option.choices.map({ quoted($0) }).joined(separator: " ")
-                    script += "        (" + option.written.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") \(reply); return ;;\n"
+                    script += "        (" + option.given.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") \(shellReply(reply, of: option)) ;;\n"
                 }
             }
         }
 
         script += "    esac\n"
+        script += "    (( joined )) && return\n"
         script += "    local -a items\n"
         script += "    case \"$command\" in\n"
         for level in levels {
@@ -247,6 +265,10 @@ extension ArgumentParser {
         return "'" + text.replacing("\\", with: "\\\\").replacing("'", with: "\\'") + "'"
     }
 
+    // fish completes what an option it is told of takes, and offers each it
+    // is told of: one that is not offered, an alias or hidden, is instead
+    // noted in `given` while its value is to come (`--alias`) or being typed
+    // after its `=` (`--alias=`), where nothing but that is completed.
     static fn fishScript(_ name: String, _ function: String, _ levels: CompletionLevel[]) -> String {
         var script = "# Completions of \(name) for fish: put in ~/.config/fish/completions, named \(name).fish.\n"
         script += "function __\(function)_command_is\n"
@@ -254,10 +276,12 @@ extension ArgumentParser {
         script += "    set -e words[1]\n"
         script += "    set -l command \(fishQuoted(name))\n"
         script += "    set -l skip 0\n"
+        script += "    set -l given ''\n"
         script += "    for word in $words\n"
+        script += "        set given ''\n"
         script += "        if test $skip = 1\n"
         script += "            set skip 0\n"
-        script += "            continue\n"
+        script += "            string match -qr '^-[^0-9]' -- $word; or continue\n"
         script += "        end\n"
         script += "        switch \"$command:$word\"\n"
         for level in levels {
@@ -266,20 +290,43 @@ extension ArgumentParser {
                 script += "                set command \(fishQuoted(level.path + " " + command.target))\n"
             }
 
-            let valued = level.valuedSwitches
+            let unlisted = level.unlistedValues.filter({ $0.option.value != .Joined }).map { $0.written }
+            let valued = level.valuedSwitches.filter { !unlisted.contains($0) }
             if !valued.isEmpty {
                 script += "            case " + valued.map({ fishQuoted(level.path + ":" + $0) }).joined(separator: " ") + "\n"
                 script += "                set skip 1\n"
+            }
+
+            if !unlisted.isEmpty {
+                script += "            case " + unlisted.map({ fishQuoted(level.path + ":" + $0) }).joined(separator: " ") + "\n"
+                script += "                set skip 1\n"
+                script += "                set given $word\n"
             }
         }
 
         script += "        end\n"
         script += "    end\n"
-        script += "    test \"$command\" = \"$argv[1]\"\n"
+        if levels.contains(where: { !$0.unlistedValues.isEmpty }) {
+            script += "    set -l token (commandline -ct)\n"
+            script += "    switch \"$command:$token\"\n"
+            for level in levels {
+                for (_, written) in level.unlistedValues {
+                    script += "        case \(fishQuoted(level.path + ":" + written + "=*"))\n"
+                    script += "            set given \(fishQuoted(written + "="))\n"
+                }
+            }
+
+            script += "        case \"$command:-*\"\n"
+            script += "            set given ''\n"
+            script += "    end\n"
+        }
+
+        script += "    test \"$command\" = \"$argv[1]\"; and test \"$given\" = \"$argv[2]\"\n"
         script += "end\n"
         script += "complete -c \(name) -f\n"
         for level in levels {
-            let condition = "-n " + fishQuoted("__\(function)_command_is " + (level.path.contains(" ") ? "\"\(level.path)\"" : level.path))
+            let asked = "__\(function)_command_is " + (level.path.contains(" ") ? "\"\(level.path)\"" : level.path)
+            let condition = "-n " + fishQuoted(asked)
             for command in level.commands where command.offered {
                 script += "complete -c \(name) \(condition) -a \(fishQuoted(command.name))" + (command.about.isEmpty ? "" : " -d \(fishQuoted(line(command.about)))") + "\n"
             }
@@ -298,8 +345,11 @@ extension ArgumentParser {
                     entry += " -o \(fishQuoted(written.slice(from: 1, to: written.count)))"
                 }
 
-                if option.takesValue {
-                    entry += option.choices.isEmpty ? " -r -F" : " -x -a \(fishQuoted(option.choices.joined(separator: " ")))"
+                // Without '-r', which '-x' has in it, a value only after a '='.
+                if option.value != .Nothing {
+                    let isJoined = option.value == .Joined
+                    let choices = fishQuoted(option.choices.joined(separator: " "))
+                    entry += option.choices.isEmpty ? (isJoined ? " -F" : " -r -F") : (isJoined ? " -f" : " -x") + " -a \(choices)"
                 }
 
                 if !option.help.isEmpty {
@@ -307,6 +357,14 @@ extension ArgumentParser {
                 }
 
                 script += entry + "\n"
+            }
+
+            for (option, written) in level.unlistedValues {
+                for joined in [false, true] where joined || option.value != .Joined {
+                    let given = joined ? written + "=" : written
+                    let words = option.choices.map({ joined ? given + $0 : $0 }).joined(separator: " ")
+                    script += "complete -c \(name) -n \(fishQuoted(asked + " " + given))" + (words.isEmpty ? " -F" : " -a \(fishQuoted(words))") + "\n"
+                }
             }
 
             if level.takesArguments {
@@ -330,7 +388,7 @@ extension ArgumentParser {
         script += "    $command = \(powerShellQuoted(name))\n"
         script += "    $skip = $false\n"
         script += "    for ($i = 1; $i -lt $words.Count; $i++) {\n"
-        script += "        if ($skip) { $skip = $false; continue }\n"
+        script += "        if ($skip) { $skip = $false; if ($words[$i] -notmatch '^-[^0-9]') { continue } }\n"
         script += "        switch -CaseSensitive -Exact (\"${command}:$($words[$i])\") {\n"
         for level in levels {
             for command in level.commands {
@@ -346,15 +404,21 @@ extension ArgumentParser {
         script += "    }\n"
         script += "    $option = if ($words.Count -gt 1) { $words[-1] } else { '' }\n"
         script += "    $prefix = ''\n"
-        script += "    if ($wordToComplete -match '^(--[^=]+)=(.*)$') { $option = $Matches[1]; $prefix = $option + '='; $wordToComplete = $Matches[2] }\n"
+        script += "    if ($wordToComplete -match '^(-[^=]+)=(.*)$') { $option = $Matches[1]; $prefix = $option + '='; $wordToComplete = $Matches[2] }\n"
         script += "    $values = $null\n"
         script += "    switch -CaseSensitive -Exact (\"${command}:$option\") {\n"
         for level in levels {
             for option in level.switches {
-                if option.takesValue {
-                    let values = "@(" + option.choices.map({ powerShellQuoted($0) }).joined(separator: ", ") + ")"
-                    for written in option.written {
-                        script += "        \(powerShellQuoted(level.path + ":" + written)) { $values = \(values) }\n"
+                if option.value != .Nothing {
+                    let set = "$values = @(" + option.choices.map({ powerShellQuoted($0) }).joined(separator: ", ") + ")"
+                    let body = match option.value {
+                        case .Joined   => "if ($prefix) { \(set) }"
+                        case .Optional => "if ($prefix -or -not $wordToComplete.StartsWith('-')) { \(set) }"
+                        case _         => set
+                    }
+
+                    for written in option.given {
+                        script += "        \(powerShellQuoted(level.path + ":" + written)) { \(body) }\n"
                     }
                 }
             }
@@ -369,6 +433,7 @@ extension ArgumentParser {
         script += "        }\n"
         script += "        return\n"
         script += "    }\n"
+        script += "    if ($prefix) { return }\n"
         let files = levels.filter({ $0.takesArguments }).map({ powerShellQuoted($0.path) })
         if !files.isEmpty {
             script += "    if (-not $wordToComplete.StartsWith('-') -and @(\(files.joined(separator: ", "))) -ccontains $command) { return }\n"
@@ -430,13 +495,31 @@ struct CompletionLevel {
         }
     }
 
-    // The switches whose value is the word after them.
+    // The switches, by each name they are given by, whose value is the word
+    // after them, if that is no option.
     var valuedSwitches: String[] {
         get {
             var found: String[] = []
             for option in switches {
-                if option.takesValue {
-                    found.append(contentsOf: option.written)
+                if option.value == .Needed || option.value == .Optional {
+                    found.append(contentsOf: option.given)
+                }
+            }
+
+            return found
+        }
+    }
+
+    // The switches that take a value and are not offered, by each such name:
+    // the aliases, and every name of one that is hidden.
+    var unlistedValues: (option: CompletionSwitch, written: String)[] {
+        get {
+            var found: (option: CompletionSwitch, written: String)[] = []
+            for option in switches where option.value != .Nothing {
+                for written in option.given {
+                    if option.isHidden || !option.written.contains(written) {
+                        found.append((option: option, written: written))
+                    }
                 }
             }
 
@@ -452,8 +535,9 @@ struct CompletionSwitch {
     let short: Char?
     let help: String
 
-    // Whether the word after it is its value.
-    let takesValue: Bool
+    // Its other long names, which are taken but not offered.
+    let aliases: String[]
+    let value: CompletionValue
     let choices: String[]
 
     // Its short name with each choice joined to it (`-O2`), for an option
@@ -465,4 +549,31 @@ struct CompletionSwitch {
 
     // `--long`, then `-s`.
     var written: String[] => TakenSwitch(long: long, short: short).written
+
+    // Each name it is given by: as `written`, then its aliases.
+    var given: String[] {
+        get {
+            var given = written
+            for name in aliases {
+                given.append("--" + name)
+            }
+
+            return given
+        }
+    }
+}
+
+// Where a switch's value is.
+enum CompletionValue {
+    // It takes none.
+    Nothing
+
+    // After a `=`, or the next word.
+    Needed
+
+    // After a `=`, or the next word unless that is an option; or left out.
+    Optional
+
+    // After a `=` alone, or left out.
+    Joined
 }

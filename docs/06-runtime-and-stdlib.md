@@ -4499,6 +4499,11 @@ A `Tensor` owns its elements and is a value, copied on write.
   `Tensor.select(mask, a, b)` is NumPy's `where`. `min(_:)` and `max(_:)` of two
   tensors pass a NaN over, as the reductions do, and `clamped(to:)` is a
   number's.
+- **As text,** NumPy's form: `"\(t)"` is the elements by rows, row-major
+  whatever the layout, `[[1, 2],\n [3, 4]]`, with `...` in the middle of a
+  dimension of more than 6 once there are more than 1,000 elements; a spec
+  (`"\(t:.2)"`) is for each element, and `?` says the type, the shape and the
+  layout too. A view writes the part it shows.
 - **Layouts.** A result is column-major where its operands of its shape are
   (a broadcast one does not count), and arithmetic with a number keeps the
   tensor's layout; `transposed()` is the same elements in the other layout,

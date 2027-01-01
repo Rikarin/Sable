@@ -125,6 +125,33 @@ public struct DataProtector: Sendable {
     /// The plaintext of a payload protected by a protector of these
     /// purposes over this ring, with a key it has and that is not revoked.
     public fn unprotect(_ payload: U8[:]) throws(DataProtectionError) -> U8[] {
+        return try opened(payload, allowRevoked: false).0
+    }
+
+    /// The plaintext of a payload, with what its key says of it: what
+    /// `unprotect` gives and whether it should be protected anew.
+    ///
+    /// With `allowRevoked` a payload whose key was revoked is opened too, to
+    /// be protected anew, which `isKeyRevoked` then says. A key is revoked
+    /// when others may have it, and who has it can make any payload: what
+    /// such a one says may be forged. So it is for data that the program kept
+    /// where nobody else writes, and not for what a client sends.
+    ///
+    /// ```sable
+    /// let protector = DataProtector(purpose: "Notes")
+    /// let stored = try! protector.protect([1, 2, 3])
+    /// try! protector.keyRing.revoke(try! protector.open(stored).keyId)
+    /// assert((try? protector.open(stored)) == none)
+    /// let opened = try! protector.open(stored, allowRevoked: true)
+    /// assert(opened.isKeyRevoked && opened.needsProtecting && opened.plaintext == [1, 2, 3])
+    /// ```
+    public fn open(_ payload: U8[:], allowRevoked: Bool = false) throws(DataProtectionError) -> Unprotected {
+        let (plaintext, key, isDefault) = try opened(payload, allowRevoked: allowRevoked)
+        return Unprotected(plaintext: plaintext, keyId: key.id, needsProtecting: !isDefault, isKeyRevoked: key.isRevoked, expiration: none)
+    }
+
+    /// The plaintext, its key, and whether that is the default one.
+    fn opened(_ payload: U8[:], allowRevoked: Bool) throws(DataProtectionError) -> (U8[], DataProtectionKey, Bool) {
         if payload.count < 64 {
             throw .InvalidPayload(reason: "a protected payload has at least 64 bytes, not \(payload.count)")
         }
@@ -134,17 +161,17 @@ public struct DataProtector: Sendable {
         }
 
         let id = UUID.fromBytes(payload[4..<20])!
-        let secret = try keyRing.unprotecting(id)
+        let (key, isDefault) = try keyRing.unprotecting(id, allowRevoked: allowRevoked)
         let count = payload.count - 64
         var plaintext = U8[](repeating: 0, count: count)
         do {
-            let cipher = try AesGcm(key: try Hkdf<Sha256>.deriveKey(from: secret, salt: payload[20..<36], info: info, byteCount: 32))
+            let cipher = try AesGcm(key: try Hkdf<Sha256>.deriveKey(from: key.secret!, salt: payload[20..<36], info: info, byteCount: 32))
             try cipher.open(payload[48..<48 + count], into: &plaintext, nonce: payload[36..<48], tag: payload[48 + count...], associatedData: payload[0..<36])
         } catch {
             throw .Crypto(error)
         }
 
-        return plaintext
+        return (plaintext, key, isDefault)
     }
 
     /// The text protected, as URL-safe Base64 without padding: what a
@@ -155,15 +182,26 @@ public struct DataProtector: Sendable {
 
     /// The text of what `protect(_: String)` made.
     public fn unprotect(_ text: String) throws(DataProtectionError) -> String {
-        guard let payload = try? Base64.decode(text, alphabet: .UrlSafe, padding: .Either) else {
-            throw .InvalidPayload(reason: "the text is not URL-safe Base64")
-        }
-
-        let plaintext = try unprotect(payload)
+        let plaintext = try unprotect(try DataProtector.payload(of: text))
         guard let decoded = try? String.fromUtf8(plaintext) else {
             throw .InvalidPayload(reason: "the payload is not of text")
         }
 
         return decoded
+    }
+
+    /// As `open`, of what `protect` made of a text, which the result's `text`
+    /// is.
+    public fn open(_ text: String, allowRevoked: Bool = false) throws(DataProtectionError) -> Unprotected {
+        return try open(try DataProtector.payload(of: text), allowRevoked: allowRevoked)
+    }
+
+    /// The payload that a text of `protect`'s is.
+    static fn payload(of text: String) throws(DataProtectionError) -> U8[] {
+        guard let payload = try? Base64.decode(text, alphabet: .UrlSafe, padding: .Either) else {
+            throw .InvalidPayload(reason: "the text is not URL-safe Base64")
+        }
+
+        return payload
     }
 }

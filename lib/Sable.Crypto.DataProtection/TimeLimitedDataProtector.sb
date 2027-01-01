@@ -54,7 +54,34 @@ public struct TimeLimitedDataProtector: Sendable {
 
     /// The plaintext of a payload whose time has not run out.
     public fn unprotect(_ payload: U8[:]) throws(DataProtectionError) -> U8[] {
-        var stamped = try protector.unprotect(payload)
+        return try opened(payload, allowRevoked: false).0
+    }
+
+    /// The plaintext of a payload, with what its key says of it: what
+    /// `unprotect` gives and whether it should be protected anew. It says when it
+    /// expires too, for one that slides; whose time has run out is
+    /// `.Expired`.
+    ///
+    /// With `allowRevoked` a payload whose key was revoked is opened too, to
+    /// be protected anew, which `isKeyRevoked` then says. A key is revoked
+    /// when others may have it, and who has it can make any payload: what
+    /// such a one says may be forged. So it is for data that the program kept
+    /// where nobody else writes, and not for what a client sends.
+    ///
+    /// ```sable
+    /// let clock = TestClock(at: UtcDateTime.unixEpoch)
+    /// let protector = DataProtector(purpose: "Session", keyRing: KeyRing(clock: clock)).timeLimited()
+    /// let token = try! protector.protect("ana", lifetime: .hours(1))
+    /// let opened = try! protector.open(token)
+    /// assert(opened.text == "ana" && opened.expiration == clock.now().adding(.hours(1)))
+    /// ```
+    public fn open(_ payload: U8[:], allowRevoked: Bool = false) throws(DataProtectionError) -> Unprotected {
+        let (plaintext, key, isDefault, expiration) = try opened(payload, allowRevoked: allowRevoked)
+        return Unprotected(plaintext: plaintext, keyId: key.id, needsProtecting: !isDefault, isKeyRevoked: key.isRevoked, expiration: expiration)
+    }
+
+    fn opened(_ payload: U8[:], allowRevoked: Bool) throws(DataProtectionError) -> (U8[], DataProtectionKey, Bool, UtcDateTime) {
+        var (stamped, key, isDefault) = try protector.opened(payload, allowRevoked: allowRevoked)
         defer {
             secureZero(&stamped)
         }
@@ -68,7 +95,7 @@ public struct TimeLimitedDataProtector: Sendable {
             throw .Expired(expiration)
         }
 
-        return stamped[8...].toArray()
+        return (stamped[8...].toArray(), key, isDefault, expiration)
     }
 
     /// The text protected until so long from now, as URL-safe Base64
@@ -86,15 +113,17 @@ public struct TimeLimitedDataProtector: Sendable {
     /// The text of what `protect(_: String, …)` made, if its time has not
     /// run out.
     public fn unprotect(_ text: String) throws(DataProtectionError) -> String {
-        guard let payload = try? Base64.decode(text, alphabet: .UrlSafe, padding: .Either) else {
-            throw .InvalidPayload(reason: "the text is not URL-safe Base64")
-        }
-
-        let plaintext = try unprotect(payload)
+        let plaintext = try unprotect(try DataProtector.payload(of: text))
         guard let decoded = try? String.fromUtf8(plaintext) else {
             throw .InvalidPayload(reason: "the payload is not of text")
         }
 
         return decoded
+    }
+
+    /// As `open`, of what `protect` made of a text, which the result's `text`
+    /// is.
+    public fn open(_ text: String, allowRevoked: Bool = false) throws(DataProtectionError) -> Unprotected {
+        return try open(try DataProtector.payload(of: text), allowRevoked: allowRevoked)
     }
 }

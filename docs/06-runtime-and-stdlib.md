@@ -8014,6 +8014,11 @@ purposes over the same `KeyRing`.
   derived by HKDF-SHA256 from the ring's key, the salt and a SHA-256 of the
   purposes (each length-prefixed), the first 36 bytes its associated data.
   A key of its own for each payload keeps a key's nonces from ever meeting.
+- **Protecting anew.** `open` gives with the plaintext the key it was under,
+  whether that is no longer the default (`needsProtecting`) and, of a
+  time-limited one, when it expires (`Unprotected`). It opens what was under
+  a revoked key only with `allowRevoked`: data that nobody else can have
+  written, to be protected anew, as who has that key can forge any payload.
 - **The ring** makes its keys as needed: one active now where none is, and
   the default's successor once the default is within `renewalWindow` (two
   days) of its expiration, active from that expiration, so that every

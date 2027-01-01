@@ -130,3 +130,53 @@ fn errorsSayWhatIsWrong() {
     assertEqual(DataProtectionError.Crypto(.AuthenticationFailed).description(), CryptoError.AuthenticationFailed.description())
     assertEqual(DataProtectionError.KeyStorage(reason: "disk").description(), "disk")
 }
+
+@test
+fn whatIsOpenedSaysWhetherToProtectItAnew() async throws {
+    let clock = testClock()
+    let ring = KeyRing(clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1, 2])
+    let fresh = try protector.open(old)
+    expect(fresh.plaintext == [1, 2] && fresh.keyId == keyId(old) && fresh.keyId == (try ring.defaultKey().id))
+    expect(!fresh.needsProtecting && !fresh.isKeyRevoked && fresh.expiration == none && fresh.text == "\u{1}\u{2}")
+    // Its key has expired, and nothing is made by opening it.
+    await clock.advance(by: .days(91))
+    expect(try protector.open(old).needsProtecting)
+    assertEqual(try ring.keys().count, 1)
+    let new = try protector.protect("anew")
+    let opened = try protector.open(new)
+    expect(opened.text == "anew" && !opened.needsProtecting && opened.keyId != keyId(old))
+    expect(try protector.open(old).needsProtecting)
+    expect(try protector.open(try protector.protect([0xFF])).text == none)
+}
+
+@test
+fn whatARevokedKeyProtectedIsOpenedWhereThatIsAllowed() throws {
+    let ring = KeyRing(clock: testClock())
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1, 2])
+    try ring.revoke(keyId(old))
+    let revoked = DataProtectionError.KeyRevoked(keyId(old))
+    expectThrows(revoked) { _ = try protector.open(old) }
+    expectThrows(revoked) { _ = try protector.unprotect(old) }
+    let opened = try protector.open(old, allowRevoked: true)
+    expect(opened.plaintext == [1, 2] && opened.isKeyRevoked && opened.needsProtecting)
+    // Nothing else is let by: another purpose, a changed payload, a key
+    // that is not there, and what is no payload.
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try protector.protector(purpose: "other").open(old, allowRevoked: true) }
+    var changed = old
+    changed[50] = changed[50] ^ 1
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try protector.open(changed, allowRevoked: true) }
+    changed = old
+    changed[4] = changed[4] ^ 1
+    expectThrows(DataProtectionError.KeyNotFound(keyId(changed))) { _ = try protector.open(changed, allowRevoked: true) }
+    expectThrows(DataProtectionError.InvalidPayload(reason: "the text is not URL-safe Base64")) { _ = try protector.open("@@", allowRevoked: true) }
+}
+
+@test
+fn whatIsOpenedPrintsNothingOfItsPlaintext() throws {
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing(clock: testClock()))
+    let opened = try protector.open(try protector.protect("secret"))
+    assertEqual("\(opened:?)", "Unprotected(plaintext: 6 bytes, keyId: \(opened.keyId), needsProtecting: false, isKeyRevoked: false, expiration: none)")
+}

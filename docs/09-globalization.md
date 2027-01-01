@@ -104,6 +104,13 @@ Node's `Intl.DisplayNames` (ICU 78, CLDR 48) for 2,100 names of locales,
 regions and currencies in every locale, 7 differ, each where CLDR 49 changed
 the name.
 
+`tools/locale-tables.py --aliases <dir>` writes the table of `LocaleTag.sb`
+from the same JSON: the languages, scripts, regions and variants by codes that
+others have replaced, 978 lines and 8 KB, which a tag is read by ("eng-US" is
+"en-US", "cmn" is "zh"), and, of a region that became several, which one is a
+language's ("hy-SU" is "hy-AM"). It is in the order of its keys, and searched
+by halves.
+
 `tools/locale-tables.py --compact <dir>` writes `CompactTables.sb` from the
 same JSON: the words of compact notation, "K" and "million", by plural
 category, for numbers and for money. It is 21 KB of literals and their

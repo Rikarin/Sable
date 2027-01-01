@@ -123,7 +123,7 @@ struct LentChecker {
     mutating fn check(given function: FunctionSymbol, _ body: BoundBlock) {
         for parameter in function.parameters {
             inner.insert(parameter)
-            if Binder.isGivenString(parameter) {
+            if Binder.givenString(parameter) != none {
                 _ = groups.join(groups.place(parameter), LentGroups.lent)
             }
         }
@@ -247,7 +247,7 @@ struct LentChecker {
     /// Whether a call is of a closure a function is given to lend a C
     /// string: whoever wrote it was asked where it goes ('lendsString').
     fn isHandedOn(_ closure: BoundNode) -> Bool {
-        return isString && (closure as? BoundParameterAccess).map({ Binder.takesLentString($0.parameter) }) == true
+        return isString && (closure as? BoundParameterAccess).map({ Binder.lentString($0.parameter) != none }) == true
     }
 
     /// Whether a value is a C string of the code around that stays as it is:
@@ -827,10 +827,10 @@ extension Binder {
         )
     }
 
-    /// Whether a type is Sable.Interop's 'CStr': a pointer to text someone
-    /// else keeps, which safe code may read.
+    /// Whether a type is Sable.Interop's 'CStr' or 'CWStr': a pointer to text
+    /// someone else keeps, which safe code may read.
     static fn isLentString(_ type: TypeSymbol) -> Bool {
-        guard let named = type as? NamedTypeSymbol, named.typeName == "CStr", let owner = named.originalDefinition.containingSymbol as? ModuleSymbol else {
+        guard let named = type as? NamedTypeSymbol, named.typeName == "CStr" || named.typeName == "CWStr", let owner = named.originalDefinition.containingSymbol as? ModuleSymbol else {
             return false
         }
 
@@ -851,65 +851,68 @@ extension Binder {
         }
 
         var seen: NamedTypeSymbol[] = []
-        return Binder.hasString(type, &seen)
+        return Binder.stringIn(type, &seen) != none
     }
 
-    /// Whether a type has a field that is a C string, or is made of one,
-    /// however deep.
-    static fn hasString(_ type: TypeSymbol, _ seen: inout NamedTypeSymbol[]) -> Bool {
+    /// The C string a type is, or has a field of or is made of, however deep.
+    static fn stringIn(_ type: TypeSymbol, _ seen: inout NamedTypeSymbol[]) -> TypeSymbol? {
         if Binder.isLentString(type) {
-            return true
+            return type
         }
 
         if type is FunctionTypeSymbol {
-            return false
+            return none
         }
 
         for part in Binder.parts(of: type) {
-            if Binder.hasString(part, &seen) {
-                return true
+            if let found = Binder.stringIn(part, &seen) {
+                return found
             }
         }
 
         // What it is made of is looked at: the rest is its definition's, whose
         // fields may hold it at a larger type, without end (S7003).
         guard let named = (type as? NamedTypeSymbol)?.originalDefinition, named.typeKind != .Protocol, !seen.contains(where: { $0 === named }) else {
-            return false
+            return none
         }
 
         seen.append(named)
         for member in named.members {
             if let field = member as? FieldSymbol, field.isStored {
-                if Binder.hasString(field.type, &seen) {
-                    return true
+                if let found = Binder.stringIn(field.type, &seen) {
+                    return found
                 }
-            } else if let unionCase = member as? UnionCaseSymbol, unionCase.payload.contains(where: { Binder.hasString($0.type, &seen) }) {
-                return true
+            } else if let unionCase = member as? UnionCaseSymbol {
+                for value in unionCase.payload {
+                    if let found = Binder.stringIn(value.type, &seen) {
+                        return found
+                    }
+                }
             }
         }
 
-        return false
+        return none
     }
 
-    /// Whether a parameter is a C string, or a value made of one: not an
-    /// object that has one, which its maker answers for.
-    static fn isGivenString(_ parameter: ParameterSymbol) -> Bool {
+    /// The C string a parameter is, or is a value made of: none for an object
+    /// that has one, which its maker answers for.
+    static fn givenString(_ parameter: ParameterSymbol) -> TypeSymbol? {
         if parameter.type.isReferenceType || parameter.type is FunctionTypeSymbol {
-            return false
+            return none
         }
 
         var seen: NamedTypeSymbol[] = []
-        return Binder.hasString(parameter.type, &seen)
+        return Binder.stringIn(parameter.type, &seen)
     }
 
-    /// Whether a parameter is a closure that is lent a C string: one that
-    /// takes a 'CStr' and is not kept past the call.
-    static fn takesLentString(_ parameter: ParameterSymbol) -> Bool {
+    /// The C string a parameter that is a closure is lent: the one it takes,
+    /// where it is not kept past the call; none for any other parameter.
+    static fn lentString(_ parameter: ParameterSymbol) -> TypeSymbol? {
         guard !parameter.isEscaping, let taken = parameter.type as? FunctionTypeSymbol else {
-            return false
+            return none
         }
 
-        return taken.parameterTypes.contains(where: { Binder.isLentString($0) })
+        return taken.parameterTypes.first(where: { Binder.isLentString($0) })
     }
 
     /// The closures a call lends a C string, as 'withCString' does.
@@ -918,7 +921,7 @@ extension Binder {
             return []
         }
 
-        return Int[](0..<function.parameters.count).filter { Binder.takesLentString(function.parameters[$0]) }
+        return Int[](0..<function.parameters.count).filter { Binder.lentString(function.parameters[$0]) != none }
     }
 
     /// The calls of a body that lend a closure a C string, which goes as the
@@ -929,7 +932,7 @@ extension Binder {
         lentStrings = [:]
         for (_, call) in calls {
             for i in Binder.lendsString(call.function) where i < call.arguments.count {
-                checkLentString(call.arguments[i], call.function.name, uses)
+                checkLentString(call.arguments[i], call.function.name, Binder.lentString(call.function.parameters[i])!.toDisplayString(), uses)
             }
         }
     }
@@ -937,22 +940,26 @@ extension Binder {
     /// A function given a C string leaves it in no global: the text may go
     /// once the call returns, and the caller does not see that (S3227).
     fn checkGivenStrings(_ body: BoundBlock, _ function: FunctionSymbol) {
-        if diagnosticBag.isSuppressed || !function.parameters.contains(where: { Binder.isGivenString($0) }) {
+        guard !diagnosticBag.isSuppressed, let given = function.parameters.compactMap({ Binder.givenString($0) }).first else {
             return
         }
 
         var checker = LentChecker(conversions.equivalence, LocalUses(body, compilation), isString: true)
         checker.check(given: function, body)
         if let (at, _, _) = checker.found {
+            let text = given.toDisplayString()
             error(
                 .ERR_LentCStringKept,
                 at.span,
-                "this may leave a 'CStr' that '\(function.name)' is given in a global, and its text may be gone once the call returns; keep a copy, its 'string' or its 'bytes', or, where the text stays, do it in an 'unsafe' block"
+                "this may leave a '\(text)' that '\(function.name)' is given in a global, and its text may be gone once the call returns; keep a copy, its 'string' or its '\(Binder.copiedBy(text))', or, where the text stays, do it in an 'unsafe' block"
             )
         }
     }
 
-    fn checkLentString(_ given: BoundExpression, _ method: String, _ uses: LocalUses) {
+    /// How a C string's own units are copied: a 'CStr''s bytes, a 'CWStr''s units.
+    static fn copiedBy(_ text: String) -> String => text == "CWStr" ? "units" : "bytes"
+
+    fn checkLentString(_ given: BoundExpression, _ method: String, _ text: String, _ uses: LocalUses) {
         if ScopeChecker.inUnsafe(given.syntax) {
             return
         }
@@ -963,7 +970,7 @@ extension Binder {
         }
 
         // One this function was given to lend it too: looked at where that was called.
-        if let passed = (argument as? BoundParameterAccess)?.parameter, Binder.takesLentString(passed) {
+        if let passed = (argument as? BoundParameterAccess)?.parameter, Binder.lentString(passed) != none {
             return
         }
 
@@ -979,13 +986,13 @@ extension Binder {
                 error(
                     .ERR_LentCStringKept,
                     given.syntax.span,
-                    "'\(method)' lends this closure a 'CStr' that is gone as it returns, and the closure may have kept it, which cannot be seen here; write the closure here, or call it in an 'unsafe' block"
+                    "'\(method)' lends this closure a '\(text)' that is gone as it returns, and the closure may have kept it, which cannot be seen here; write the closure here, or call it in an 'unsafe' block"
                 )
             } else if Binder.mayHoldString(gives) {
                 error(
                     .ERR_LentCStringKept,
                     given.syntax.span,
-                    "'\(method)' lends this a 'CStr' that is gone as it returns, and '\(gives.toDisplayString())', which it gives, may have it; give out its text, '$0.string'"
+                    "'\(method)' lends this a '\(text)' that is gone as it returns, and '\(gives.toDisplayString())', which it gives, may have it; give out its text, '$0.string'"
                 )
             }
 
@@ -1000,8 +1007,8 @@ extension Binder {
             .ERR_LentCStringKept,
             at.span,
             isResult
-            ? "this gives out the 'CStr' that '\(method)' lends, or a '\(type.toDisplayString())' that has it, and its text is gone as '\(method)' returns; give out a copy, '$0.string' or '$0.bytes', or do the work in the closure"
-            : "this may leave the 'CStr' that '\(method)' lends where the code around the closure has it, and its text is gone as '\(method)' returns; keep a copy, its 'string' or its 'bytes', or do the work in the closure"
+            ? "this gives out the '\(text)' that '\(method)' lends, or a '\(type.toDisplayString())' that has it, and its text is gone as '\(method)' returns; give out a copy, '$0.string' or '$0.\(Binder.copiedBy(text))', or do the work in the closure"
+            : "this may leave the '\(text)' that '\(method)' lends where the code around the closure has it, and its text is gone as '\(method)' returns; keep a copy, its 'string' or its '\(Binder.copiedBy(text))', or do the work in the closure"
         )
     }
 

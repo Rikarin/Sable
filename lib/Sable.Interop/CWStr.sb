@@ -1,0 +1,143 @@
+module Sable.Interop
+
+import Sable.Text
+
+/// A wide C string someone else keeps — `const wchar_t *`, Windows' `PCWSTR` —
+/// a pointer to units up to one of 0: what `CStr` is of `char`s. The units are
+/// UTF-16's on Windows and scalars elsewhere (`CWChar`). It crosses to C as the
+/// pointer.
+///
+/// Making one of a pointer is unsafe: the caller vouches that it is not null,
+/// that a unit of 0 follows, and that the units stay as they are while this is
+/// used. `string` and `units` are copies.
+///
+/// ```sable
+/// "naïve".withWideCString { text in
+///     assert(text.count == 5)
+///     assert(text.string == "naïve")
+///     assert(text.units[0] == 0x6E)
+/// }
+/// ```
+public struct CWStr: Hashable, Debug {
+    /// Where the units start.
+    public let pointer: RawPtr<CWChar>
+
+    /// The wide C string at the pointer.
+    public unsafe static fn viewing(_ pointer: RawPtr<CWChar>) -> CWStr {
+        return CWStr(pointer: pointer)
+    }
+
+    /// The text of so many units from the pointer on, where C gave how many
+    /// there are: a unit of 0 among them is a character of it. Each
+    /// ill-formed unit is made U+FFFD. The caller vouches that the units are
+    /// there.
+    ///
+    /// ```sable
+    /// let units: CWChar[] = [0x68, 0x69, 0x21]
+    /// unsafe {
+    ///     assert(units.withPointer { CWStr.string(at: $0, count: 2) } == "hi")
+    /// }
+    /// ```
+    public unsafe static fn string(at pointer: RawPtr<CWChar>, count: Int) -> String {
+        return wideText(pointer.copied(count: count))
+    }
+
+    init(pointer: RawPtr<CWChar>) {
+        self.pointer = pointer
+    }
+
+    /// How many units there are before the one of 0: C's `wcslen`, which goes
+    /// through them.
+    public var count: Int {
+        get {
+            unsafe {
+                return Int(wideStringLength(self))
+            }
+        }
+    }
+
+    /// Whether the first unit is the one of 0.
+    public var isEmpty: Bool {
+        get {
+            unsafe {
+                return pointer.load() == 0
+            }
+        }
+    }
+
+    /// The units before the one of 0, copied.
+    public var units: CWChar[] {
+        get {
+            unsafe {
+                return pointer.copied(count: count)
+            }
+        }
+    }
+
+    /// The text, copied, each ill-formed unit (an unpaired surrogate, or what
+    /// is no scalar) made U+FFFD.
+    public var string: String => wideText(units)
+
+    /// The text, copied, when it is well-formed.
+    public var validated: String? {
+        get {
+            #if os(windows)
+            return try? .fromUtf16(units)
+            #else
+            return wideText(units, orElse: none)
+            #endif
+        }
+    }
+
+    /// Whether the units of the two are the same.
+    public operator == (lhs: CWStr, rhs: CWStr) -> Bool {
+        unsafe {
+            return wideStringOrder(lhs, rhs) == 0
+        }
+    }
+
+    /// Mixes in the units.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(units)
+    }
+
+    /// The text in quotes.
+    public fn debugDescription() -> String {
+        return string.debugDescription()
+    }
+}
+
+// The text of wide units, each ill-formed one made U+FFFD.
+fn wideText(_ units: CWChar[]) -> String {
+    #if os(windows)
+    return .fromUtf16Lossy(units)
+    #else
+    return wideText(units, orElse: '\u{FFFD}')!
+    #endif
+}
+
+#if !os(windows)
+// The text of scalars, each unit that is none made the one given, or no text
+// where none is.
+fn wideText(_ units: CWChar[], orElse replacement: Char?) -> String? {
+    var bytes: U8[] = []
+    bytes.reserveCapacity(units.count)
+    for unit in units {
+        guard let scalar = Char.fromCodePoint(Int(unit)) ?? replacement else {
+            return none
+        }
+
+        scalar.encodeUtf8(into: &bytes)
+    }
+
+    unsafe {
+        return .fromUtf8Unchecked(bytes)
+    }
+}
+#endif
+
+@extern("c", "wcslen")
+unsafe fn wideStringLength(_ text: CWStr) -> CSize
+
+@extern("c", "wcscmp")
+unsafe fn wideStringOrder(_ a: CWStr, _ b: CWStr) -> CInt

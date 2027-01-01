@@ -2676,7 +2676,7 @@ Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     FixtureLifetime, TestContext, skip; Bencher,
                     BenchStatistics, MannWhitney, BenchComparison
 Sable.Interop       C's types by name (CInt, CLong, CChar, CSize, CWChar),
-                    CStr, CString, withCString, withWideCString,
+                    CStr, CWStr, CString, withCString, withWideCString,
                     withCStrings, CFunction and cFunction, CCallback,
                     withCallback, DynamicLibrary (open, symbol, function,
                     variable, address), LibraryVariable, OwnedFd,

@@ -1903,7 +1903,8 @@ extension<Element, N: Int> Element[N] {
   — not a Bool, a Char, an enum, a union, an optional, a tuple, a class, a
   closure, a reference or an array with a buffer. Conformance is by what a
   type is made of, as Sendable's is; a type that declares it is held to it
-  (S3490).
+  (S3490), by an extension for the types its `where` covers: `extension Pair:
+  PlainData where T: PlainData`, of fields that are all a `T`.
 - `AnyObject` (Sable.Core) is met by a class instance: every class and actor,
   and a type parameter constrained to `AnyObject`, to a protocol that refines
   it (`protocol Delegate: AnyObject`) or to a class — not an existential, which

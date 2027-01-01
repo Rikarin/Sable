@@ -4077,7 +4077,11 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   gives the tree's own as `Diagnostic`s, and `DiagnosticFormatter` writes
   them as `path(line,col): error CODE: message` with the source line
   underlined, by the columns of a terminal, and after it the other places the
-  diagnostic is about (`additionalLocations`), each with its line.
+  diagnostic is about (`additionalLocations`), each with its line. A
+  `DiagnosticConfiguration` says how they are reported, as an `.editorconfig`
+  and pragmas do: a severity, or none, for a code, a category or all of them
+  in the files a pattern matches, the suppressions of each file, and
+  `warningsAsErrors`.
 - **Text.** `SourceText` is a text with its line index (`LinePosition`:
   line and UTF-16 column from 0, as an editor counts) and, when made by
   `withChanges`, the edits that made it: `changes(since:)` is what a reparse

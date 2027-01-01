@@ -20,9 +20,10 @@ what tools/conformance/compression/run.py makes of a compressor that fails, and
 of a file whose bytes no command says, and
 the conformance scripts of data that is not there;
 what tools/bench/compare.py makes of a time the system measures as 0, and what
-fails its comparison with a base; where tools/bench/arc_overhead.py finds
+fails its comparison with a base; where tools/conformance/jsonschema/run.py
+finds its suite's tests; where tools/bench/arc_overhead.py finds
 nothing to measure; which text the scripts of tools/ read or write in the
-system's encoding; and what
+system's encoding; which programs of tools/ and examples/ the lint test names; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
 
     python -I tools/tools_tests.py
@@ -2178,6 +2179,33 @@ class TheQuicScriptsOwnCases(unittest.TestCase):
             self.assertEqual(process is None, said.startswith("not"))
             if process:
                 common.stop(process)
+
+
+class TheJsonSchemaSuite(unittest.TestCase):
+    """What tools/conformance/jsonschema/run.py takes of a suite, wherever in
+    it the draft's tests are, with a stand-in for the library."""
+
+    def test_it_reads_the_draft_wherever_the_suite_has_it(self):
+        script = load("conformance/jsonschema/run.py")
+        group = [{"description": "«é» → 日本", "schema": {"type": "string"}, "tests": [{"description": "a text", "data": "é", "valid": True}]}]
+        for tests in ("tests/draft2020-12", "draft2020-12", "suites/draft2020-12/"):
+            with self.subTest(tests=tests), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                for name, content in ((f"{tests}/type.json", group), (f"{tests}/optional/format/date.json", group), ("remotes/draft2020-12/other.json", {"type": "«"}),
+                                      ("output-tests/draft2020-12/output-schema.json", {})):
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8")
+                for optional, parts in (([], ["type"]), (["--optional"], ["optional/format/date", "type"])):
+                    output = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+                    asked = []
+                    with mock.patch.object(script, "build"), mock.patch.object(script, "ask", lambda _, requests: asked.extend(requests) or ["", *["invalid: «→»"] * (len(requests) - 1)]), \
+                            mock.patch.object(sys, "argv", ["run.py", directory, *optional]), contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as ended:
+                        script.main()
+                    output.flush()
+                    said = output.buffer.getvalue().decode("utf-8")
+                    self.assertEqual(ended.exception.code, 1)
+                    self.assertEqual(re.findall(r"(?m)^FAIL (\S+): «é» → 日本 / a text: invalid: «→», not valid", said), parts)
+                    self.assertEqual(json.loads(asked[0]), {"http://localhost:1234/draft2020-12/other.json": {"type": "«"}})
 
 
 if __name__ == "__main__":

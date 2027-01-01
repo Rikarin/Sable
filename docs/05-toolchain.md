@@ -901,7 +901,8 @@ often a `for` turns, if ever, is no decision: a body that never ran is lines
 not run.
 It prints the share of lines and of branches run per file, the lines never
 run, and each decision some of whose outcomes never happened
-(`12:5 'if' never: true`), and writes `target/coverage/lcov.info` — `DA`
+(`12:5 'if' never: true`; code run while compiling, for a constant or a
+call computed there, counts as run once), and writes `target/coverage/lcov.info` — `DA`
 records for lines, `BRDA`/`BRF`/`BRH` for branches, numbered by decision
 within a line — which genhtml and editors read. The counters go into the
 code before the optimizer, so `--release` counts the same, and the SIL

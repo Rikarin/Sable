@@ -1,0 +1,109 @@
+module PointerTests
+
+// JSON Pointer (RFC 6901), what a document's values are counted as, and a
+// document made of another: 'resolve', 'replacing', 'measure', 'transform',
+// 'filterKeys' and 'flatten' of Sable.Serialize.Json. Run with
+//     tools/stdlib-coverage.sh Sable.Serialize.Json
+
+import Sable.Serialize.Json
+import Sable.Testing
+
+fn parsed(_ text: String) -> JsonValue => require(try? JsonValue.parse(text))
+
+// RFC 6901 §5.
+let sample = #"{"foo": ["bar", "baz"], "": 0, "a/b": 1, "c%d": 2, "e^f": 3, "g|h": 4, "i\\j": 5, "k\"l": 6, " ": 7, "m~n": 8}"#
+
+@test(arguments: [
+    ("/foo", #"["bar","baz"]"#), ("/foo/0", "\"bar\""), ("/", "0"), ("/a~1b", "1"), ("/c%d", "2"),
+    ("/e^f", "3"), ("/g|h", "4"), (#"/i\j"#, "5"), ("/k\"l", "6"), ("/ ", "7"), ("/m~0n", "8"),
+])
+fn aPointerFindsWhatTheRfcSays(_ pointer: String, _ found: String) throws {
+    expect(try resolve(parsed(sample), pointer).text() == found)
+}
+
+@test
+fn theEmptyPointerIsTheDocument() throws {
+    expect(try pointerTokens("") == [])
+    expect(try resolve(parsed(sample), "") == parsed(sample))
+    expect(try replacing(parsed("[1]"), "", .Null) == .Null)
+}
+
+@test(arguments: ["a", "a/b", "/a~", "/a~2", "/~/b"])
+fn aTextThatIsNoPointerIsMalformed(_ pointer: String) {
+    expectThrows(PointerError.Malformed(pointer: pointer)) { _ = try resolve(.Null, pointer) }
+    expectThrows(PointerError.Malformed(pointer: pointer)) { _ = try replacing(.Null, pointer, .Null) }
+    expect(PointerError.Malformed(pointer: pointer).description() == "'\(pointer)' is not a JSON pointer")
+}
+
+@test(arguments: [
+    ("/b", "/b"), ("/a/2", "/a/2"), ("/a/-", "/a/-"), ("/a/", "/a/"), ("/a/01", "/a/01"), ("/a/x", "/a/x"),
+    ("/a/0/c/d", "/a/0/c"), ("/b~1c/d", "/b~1c"),
+])
+fn whereNothingIsIsSaid(_ pointer: String, _ at: String) {
+    let document = parsed(#"{"a": [{"b": 1}, 2]}"#)
+    expectThrows(PointerError.NotFound(pointer: pointer, at: at)) { _ = try resolve(document, pointer) }
+    expect(PointerError.NotFound(pointer: pointer, at: at).description() == "'\(pointer)' finds nothing at '\(at)'")
+}
+
+@test(arguments: [
+    ("/a/0/b", #"{"a":[{"b":null},2]}"#), ("/a/1", #"{"a":[{"b":1},null]}"#), ("/a/-", #"{"a":[{"b":1},2,null]}"#),
+    ("/a/0/c", #"{"a":[{"b":1,"c":null},2]}"#), ("/a", #"{"a":null}"#), ("/c", #"{"a":[{"b":1},2],"c":null}"#),
+])
+fn aValueIsReplacedOrAdded(_ pointer: String, _ made: String) throws {
+    expect(try replacing(parsed(#"{"a": [{"b": 1}, 2]}"#), pointer, .Null).text() == made)
+}
+
+@test(arguments: [("/c/d", "/c"), ("/a/x", "/a/x"), ("/a/2", "/a/2"), ("/a/-/b", "/a/-"), ("/a/1/b", "/a/1/b")])
+fn aValueCannotBePutWhereNothingIs(_ pointer: String, _ at: String) {
+    expectThrows(PointerError.NotFound(pointer: pointer, at: at)) { _ = try replacing(parsed(#"{"a": [{"b": 1}, 2]}"#), pointer, .Null) }
+}
+
+// Of a key given twice it is the last.
+@test
+fn theLastOfAKeyIsTheOne() throws {
+    let twice = parsed(#"{"a": 1, "a": 2}"#)
+    expect(try resolve(twice, "/a").int == 2)
+    expect(try replacing(twice, "/a", .Null).text() == #"{"a":1,"a":null}"#)
+}
+
+@test
+fn everyKindOfValueIsCounted() {
+    let found = measure(parsed(#"{"none": null, "yes": [true, false], "n": [1, 2.5, 123456789012345678901234567890], "s": ["", "é😀"], "o": {}}"#))
+    expect(found.values == 13 && found.depth == 3)
+    expect(found.nulls == 1 && found.booleans == 2 && found.numbers == 3 && found.strings == 2)
+    expect(found.arrays == 3 && found.objects == 2 && found.longestString == 2)
+    let one = measure(.Null)
+    expect(one.values == 1 && one.depth == 1 && one.longestString == 0)
+}
+
+@test
+fn aDocumentIsTransformedLeavesFirst() {
+    var seen: String[] = []
+    let made = transform(parsed(#"{"a": [1, {"b": 2}], "c": "x"}"#)) { part in
+        seen.append(part.text())
+        return part.int.map { JsonValue.integer($0 * 10) } ?? part
+    }
+
+    expect(made.text() == #"{"a":[10,{"b":20}],"c":"x"}"#)
+    expect(seen == ["1", "2", #"{"b":20}"#, #"[10,{"b":20}]"#, "\"x\"", made.text()])
+}
+
+@test
+fn keysAreFilteredAtEveryLevel() {
+    let kept = filterKeys(parsed(#"{"_a": {"b": 1}, "b": [{"_c": 1, "d": 2}, 3], "e": {"_f": 4}}"#)) { !$0.hasPrefix("_") }
+    expect(kept.text() == #"{"b":[{"d":2},3],"e":{}}"#)
+    expect(filterKeys(.integer(1), { _ in false }).text() == "1")
+}
+
+@test
+fn everyLeafIsGivenWithItsPointer() throws {
+    let document = parsed(#"{"a/b": [1, [], "x"], "m~n": {}, "": {"c": null}}"#)
+    let leaves = flatten(document)
+    expect(leaves == ["/a~1b/0 = 1", "/a~1b/1 = []", "/a~1b/2 = \"x\"", "/m~0n = {}", "//c = null"])
+    for leaf in leaves {
+        let parts = leaf.split(" = ")
+        expect(try resolve(document, parts[0]).text() == parts[1])
+    }
+
+    expect(flatten(.Null) == [" = null"])
+}

@@ -165,6 +165,26 @@ public struct SvgGlyphDocument: Sendable {
 /// The id a glyph's element has in its SVG document.
 fn svgElementID(_ glyph: GlyphID) -> String => "glyph\(glyph.value)"
 
+/// What a color palette of a font is called, and whether it is made for a
+/// light or a dark background, or both (`Font.paletteInfo`).
+///
+/// ```sable
+/// let info = PaletteInfo(name: "Night", isForDarkBackground: true)
+/// assert(!info.isForLightBackground)
+/// ```
+@derive(Equatable, Debug)
+public struct PaletteInfo: Sendable {
+    public var name: String?
+    public var isForLightBackground: Bool
+    public var isForDarkBackground: Bool
+
+    public init(name: String? = none, isForLightBackground: Bool = false, isForDarkBackground: Bool = false) {
+        self.name = name
+        self.isForLightBackground = isForLightBackground
+        self.isForDarkBackground = isForDarkBackground
+    }
+}
+
 extension Font {
     /// Whether the font has color glyphs, of any of COLR, CBDT, sbix and
     /// `SVG `.
@@ -231,6 +251,46 @@ extension Font {
         }
 
         return colors
+    }
+
+    /// What the font says of the palette (CPAL version 1): none for a
+    /// palette the font has not; of no name and made for neither background
+    /// where the font does not say.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// let dark = (0..<font.paletteCount).first { font.paletteInfo($0)!.isForDarkBackground } ?? 0
+    /// assert(dark == 0 && font.paletteInfo(1) == none)
+    /// ```
+    public fn paletteInfo(_ index: Int) -> PaletteInfo? {
+        if index < 0 || index >= paletteCount {
+            return none
+        }
+
+        let at = colorTables.paletteArray(bytes, 0, of: paletteCount, size: 4)
+        let type = at == 0 ? 0 : fontU32(bytes, at + 4 * index)
+        return PaletteInfo(name: paletteLabel(1, index, of: paletteCount), isForLightBackground: (type & 1) != 0, isForDarkBackground: (type & 2) != 0)
+    }
+
+    /// The name of the palettes' entry ("Outline", "Skin"): none where the
+    /// font gives none.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// assert(font.paletteEntryName(0) == none)
+    /// ```
+    public fn paletteEntryName(_ entry: Int) -> String? => paletteLabel(2, entry, of: colorTables.paletteEntries)
+
+    /// The name whose ID is at `index` of CPAL's array `which`, of `count`.
+    fn paletteLabel(_ which: Int, _ index: Int, of count: Int) -> String? {
+        let at = index < 0 || index >= count ? 0 : colorTables.paletteArray(bytes, which, of: count, size: 2)
+        let id = at == 0 ? 0xFFFF : fontU16(bytes, at + 2 * index)
+        if id == 0xFFFF {
+            return none
+        }
+
+        var texts = NameTexts(bytes, findTable("name"))
+        return texts.text(bytes, id)
     }
 
     /// The glyph's COLR version 0 layers, bottom first, each in its color
@@ -457,6 +517,7 @@ struct ColorTables: Sendable {
 
     // CPAL: its palettes' first records and the color records (BGRA).
     var cpalAt = 0
+    var cpalEnd = 0
     var paletteEntries = 0
     var paletteCount = 0
     var colorRecordsAt = 0
@@ -506,6 +567,7 @@ struct ColorTables: Sendable {
             }
 
             cpalAt = o
+            cpalEnd = o + cpal.length
             colorRecordsAt = o + recordsAt
         }
 
@@ -694,6 +756,19 @@ struct ColorTables: Sendable {
         }
 
         return none
+    }
+
+    /// Where CPAL version 1's array is, of `count` values of `size` bytes:
+    /// the palettes' types (0) or labels (1), or the entries' labels (2). 0
+    /// where there is none, or not all of it is in the table.
+    fn paletteArray(_ bytes: U8[:], _ which: Int, of count: Int, size: Int) -> Int {
+        let header = cpalAt + 12 + 2 * paletteCount
+        if cpalAt == 0 || fontU16(bytes, cpalAt) == 0 || header + 12 > cpalEnd {
+            return 0
+        }
+
+        let offset = fontU32(bytes, header + 4 * which)
+        return offset == 0 || cpalAt + offset + count * size > cpalEnd ? 0 : cpalAt + offset
     }
 
     /// The color of the palette's entry, `foreground` for 0xFFFF: of the

@@ -557,7 +557,9 @@ typedef struct PlatformAddress {
 // earlier one is still closing on, and never one another listens on.
 // REUSE_PORT has several sockets share a port, which the system divides
 // connections and datagrams among.
-enum { NET_REUSE_ADDRESS = 1, NET_REUSE_PORT = 2, NET_DUAL_STACK = 4, NET_REPLACE = 8 };
+// NET_MODE has a Unix domain socket's file be of the mode in the bits from
+// NET_MODE_SHIFT on before the socket listens.
+enum { NET_REUSE_ADDRESS = 1, NET_REUSE_PORT = 2, NET_DUAL_STACK = 4, NET_REPLACE = 8, NET_MODE = 16, NET_MODE_SHIFT = 8 };
 
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags);
 // A connection taken from the listener, nonblocking; or IO_WOULD_BLOCK, IO_FAILED.

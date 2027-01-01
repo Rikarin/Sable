@@ -1812,6 +1812,11 @@ static int64_t socket_send_memory(PlatformSocket socket, const void *bytes, int6
 }
 
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
+    // A file's mode is POSIX's: who may connect here is by its access list.
+    if (address->family == NET_UNIX && (flags & NET_MODE)) {
+        return socket_fail_as(NET_ERROR_UNSUPPORTED);
+    }
+
     SOCKET handle = socket_open(address, SOCK_STREAM);
     if (handle == INVALID_SOCKET) {
         return socket_fail();

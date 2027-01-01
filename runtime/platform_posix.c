@@ -2940,6 +2940,32 @@ static bool socket_bind(int fd, const PlatformAddress *address, int flags) {
     return bind(fd, (struct sockaddr *)&at, length) == 0;
 }
 
+// The bound socket's file given the mode the flags have, if they have one:
+// while it does not listen yet, so that no one connects under another. One
+// that cannot be is removed again. A name of Linux's abstract space has no
+// file, and so no mode.
+static bool socket_set_mode(const PlatformAddress *address, int flags) {
+    if (address->family != NET_UNIX || !(flags & NET_MODE)) {
+        return true;
+    }
+
+    struct sockaddr_storage at;
+    if (socket_address(address, &at) == 0 || address->path[0] == '\0') {
+        errno = EINVAL;
+        return false;
+    }
+
+    const char *path = ((struct sockaddr_un *)&at)->sun_path;
+    if (chmod(path, (mode_t)(flags >> NET_MODE_SHIFT & 07777)) == 0) {
+        return true;
+    }
+
+    int code = errno;
+    unlink(path);
+    errno = code;
+    return false;
+}
+
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
     int fd = socket_open(address, SOCK_STREAM);
     if (fd < 0) {
@@ -2949,7 +2975,7 @@ static PlatformSocket socket_listen(const PlatformAddress *address, int backlog,
     // SO_REUSEADDR here lets a server take its port again while connections
     // of its last run are in TIME_WAIT; it lets no two listen at once.
     if (!socket_before_bind(fd, address, flags | (address->family == NET_UNIX ? 0 : NET_REUSE_ADDRESS)) || !socket_bind(fd, address, flags)
-        || listen(fd, backlog) != 0) {
+        || !socket_set_mode(address, flags) || listen(fd, backlog) != 0) {
         return socket_give_up(fd);
     }
 

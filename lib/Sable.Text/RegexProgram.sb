@@ -35,6 +35,7 @@ const opBackref = 12 // what group x matched (z: 1 ignoring case), then y
 const opLookAround = 13 // the body at x (z: `packedLookAround`), then y
 const opAtomic = 14 // the body at x, its first match only, then y
 const opSubMatch = 15 // the end of a lookaround's or an atomic group's body
+const opGroup = 16 // group x matched from where register z was marked to here, then y
 
 /// What a turn of a repeat that matches nothing does. For what finds a match's
 /// end, and its groups, it ends the repeat, and there are two ways to know it;
@@ -73,8 +74,13 @@ final class RegexProgram {
     // What a turn of a loop that matches nothing does (`emitTurn`).
     let turns: RegexTurns
 
-    // Registers for opMark and opCheck, after the capture slots.
+    // Registers for opMark, opCheck and opGroup, after the capture slots.
     var registers: Int = 0
+
+    // The groups being compiled, the outermost first, and those of them that a
+    // back reference in them names, the same one perhaps more than once.
+    var openGroups: Int[] = []
+    var namedInside: Int[] = []
 
     // A bit for each kind of assertion the program makes.
     var looks: Int = 0
@@ -206,12 +212,25 @@ final class RegexProgram {
                 add(opLook, actual, count + 1, 0)
             }
             case .Group(let inner, let index) => {
-                if !reverse {
-                    add(opSave, 2 * index, count + 1, 0)
+                if reverse {
+                    try emit(inner)
+                    return
                 }
 
+                let opening = add(opSave, 2 * index, count + 1, 0)
+                openGroups.append(index)
                 try emit(inner)
-                if !reverse {
+                openGroups.removeLast()
+                if namedInside.contains(index) {
+                    // '(a|b\1)+': in a turn the group is still what it matched
+                    // the turn before, so its start is not changed until its end is.
+                    namedInside.removeAll(where: { $0 == index })
+                    let register = slotCount + registers
+                    registers += 1
+                    ops[opening] = opMark
+                    xs[opening] = register
+                    add(opGroup, index, count + 1, register)
+                } else {
                     add(opSave, 2 * index + 1, count + 1, 0)
                 }
             }
@@ -268,6 +287,10 @@ final class RegexProgram {
                     }
                 } else if index > groupCount {
                     throw RegexError(.UnknownGroup, at: offset, "no group \(index)")
+                }
+
+                if openGroups.contains(index) {
+                    namedInside.append(index)
                 }
 
                 add(opBackref, index, count + 1, ignoreCase ? 1 : 0)

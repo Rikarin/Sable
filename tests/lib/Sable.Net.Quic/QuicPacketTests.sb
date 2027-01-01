@@ -627,3 +627,38 @@ fn aClientDropsAnInitialFromAnotherSourceThanTheServersFirst() {
     client.receive(initialDatagram(destination: source, source: [5, 5, 5, 5], frames: [1], number: 2, serverOf: destination), from: serverAddress, now: .origin)
     expect(client.packetsReceived == 2 && client.error == none)
 }
+
+@test
+fn aPacketThatComesLateAroundAnUpdateOfThisEndsIsOpened() throws {
+    // RFC 9001 §6.5: the client updates its keys, and the server's packets
+    // of before it saw that come after one of the new phase, in any order.
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.server.openStream(bidirectional: false))
+    var late: U8[][] = []
+    for part in 0..<3 {
+        try pair.server.write(id, [U8(part)])
+        late.append(require(pair.server.poll(now: pair.now)))
+    }
+
+    expect(pair.client.updateKeys())
+    // One of the old phase in its order says nothing of the peer's answer.
+    pair.client.receive(late[0], from: serverAddress, now: pair.now)
+    let own = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(own, [1])
+    while let datagram = pair.client.poll(now: pair.now) {
+        pair.server.receive(datagram, from: clientAddress, now: pair.now)
+    }
+
+    try pair.server.write(id, [3])
+    while let datagram = pair.server.poll(now: pair.now) {
+        pair.client.receive(datagram, from: serverAddress, now: pair.now)
+    }
+
+    let before = pair.client.packetsReceived
+    pair.client.receive(late[2], from: serverAddress, now: pair.now)
+    pair.client.receive(late[1], from: serverAddress, now: pair.now)
+    expect(pair.client.packetsReceived == before + 2)
+    expect(try pair.client.read(id, upTo: 9) == [0, 1, 2, 3])
+    // And the keys may be updated again.
+    expect(pair.client.updateKeys())
+}

@@ -280,10 +280,13 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
     enum { LEAST = 256 * 1024 };
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
-    pthread_attr_setstacksize(&attributes, stack < LEAST ? LEAST : stack);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_t thread;
-    thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
+    thread_start_failure = pthread_attr_setstacksize(&attributes, stack < LEAST ? LEAST : stack);
+    if (thread_start_failure == 0) {
+        thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
+    }
+
     pthread_attr_destroy(&attributes);
     if (thread_start_failure != 0) {
         free(start);

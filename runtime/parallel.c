@@ -320,7 +320,10 @@ void sable_thread_start(void (*run)(void *), void *holder, int64_t handle) {
     __atomic_store_n(&threads_started, true, __ATOMIC_RELEASE);
     __atomic_fetch_add(&waits.blocking_running, 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&thread->references, 1, __ATOMIC_RELAXED);
-    if (!thread_start_sized(os_thread_main, thread, thread->stack_size > 0 ? (size_t)thread->stack_size : THREAD_STACK)) {
+    // A size past what an address can count is not cut down to a small one, but
+    // asked for as the greatest, which is refused.
+    uint64_t stack = thread->stack_size > 0 ? (uint64_t)thread->stack_size : THREAD_STACK;
+    if (!thread_start_sized(os_thread_main, thread, stack > SIZE_MAX ? SIZE_MAX : (size_t)stack)) {
         trap_no_thread("the system cannot start another thread");
     }
 }

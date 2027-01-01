@@ -1480,11 +1480,15 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
     // Whole pages, and room for a handler's frames and the runtime's own.
     enum { LEAST = 256 * 1024 };
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    stack = ((stack < LEAST ? LEAST : stack) + page - 1) / page * page;
-    pthread_attr_setstacksize(&attributes, stack);
+    stack = stack < LEAST ? LEAST : stack;
+    stack = stack > SIZE_MAX - page ? SIZE_MAX / page * page : (stack + page - 1) / page * page;
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_t thread;
-    thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
+    thread_start_failure = pthread_attr_setstacksize(&attributes, stack);
+    if (thread_start_failure == 0) {
+        thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
+    }
+
     pthread_attr_destroy(&attributes);
     if (thread_start_failure != 0) {
         free(start);

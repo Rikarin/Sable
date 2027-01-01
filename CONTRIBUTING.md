@@ -329,7 +329,8 @@ it, as CI does: 85% of lines and 70% of branches by default, which every new
 file must meet. An override is a line naming the file with its own minimums
 and a `#` reason; those marked "raise me" are files that were under the
 default when the check began — raise them as their tests grow, never lower
-them. A module with no tests yet is measured as run by nothing. `SABLE=...`
+them; the script lists, at its end, those whose file is 10 points or more over
+its line. A module with no tests yet is measured as run by nothing. `SABLE=...`
 picks the `sable` to use (by default the compiler built in `compiler/`), and each
 module's LCOV is left in `target/stdlib-coverage/`, with a `report.tsv` that
 `tools/ci/coverage-report.py` prints as tables: the summary of CI's *Standard

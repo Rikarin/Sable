@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The standard library's coverage as Markdown tables: a row a module, the
-files under their thresholds, then every file, folded by module.
+files under their thresholds, those well over a threshold that is to be
+raised, then every file, folded by module.
 
     tools/ci/coverage-report.py [target/stdlib-coverage/report.tsv]
 
@@ -39,7 +40,7 @@ def files_table(rows):
     print("| file | lines | | branches | | least (lines / branches) | |")
     print("|:--|--:|--:|--:|--:|--:|:-:|")
     for row in rows:
-        mark = "✅" if row.verdict == "ok" else "❌"
+        mark = "❌" if row.verdict == "UNDER" else "✅"
         print(
             f"| `{row.file.removeprefix('lib/')}` | {share(row.lines_run, row.lines)} | {row.lines_run}/{row.lines} "
             f"| {share(row.branches_run, row.branches)} | {row.branches_run}/{row.branches} | {row.min_lines} / {row.min_branches} | {mark} |"
@@ -77,6 +78,11 @@ def main():
     if under:
         print("\n### Under their thresholds\n")
         files_table(under)
+
+    over = [row for row in rows if row.verdict == "RAISE"]
+    if over:
+        print("\n### Well over their thresholds: raise these lines of tools/stdlib-coverage.thresholds\n")
+        files_table(over)
 
     print("\n### Every file")
     for module, its in modules.items():

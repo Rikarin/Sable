@@ -23,7 +23,8 @@ what tools/bench/compare.py makes of a time the system measures as 0, and what
 fails its comparison with a base; where tools/conformance/jsonschema/run.py
 finds its suite's tests; where tools/bench/arc_overhead.py finds
 nothing to measure; which text the scripts of tools/ read or write in the
-system's encoding; which programs of tools/ and examples/ the lint test names; and what
+system's encoding; which programs of tools/ and examples/ the lint test names; which thresholds
+tools/stdlib-coverage.sh asks to be raised; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
 
     python -I tools/tools_tests.py
@@ -39,6 +40,9 @@ import os
 import pathlib
 import re
 import socket
+
+
+import shutil
 import struct
 import subprocess
 import sys
@@ -2206,6 +2210,61 @@ class TheJsonSchemaSuite(unittest.TestCase):
                     self.assertEqual(ended.exception.code, 1)
                     self.assertEqual(re.findall(r"(?m)^FAIL (\S+): «é» → 日本 / a text: invalid: «→», not valid", said), parts)
                     self.assertEqual(json.loads(asked[0]), {"http://localhost:1234/draft2020-12/other.json": {"type": "«"}})
+
+
+# Windows' own bash is WSL's, which has other paths.
+BASH = shutil.which("bash")
+if BASH and os.name == "nt" and "system32" in BASH.lower():
+    BASH = None
+
+
+@unittest.skipUnless(BASH, "no bash")
+class TheCoverageOfTheStandardLibrary(unittest.TestCase):
+    """tools/stdlib-coverage.sh and the report made of it, over a library of
+    one module whose coverage a stand-in for `sable` says."""
+
+    THRESHOLDS = ("* 85 70\nlib/A/Grown.sb 20 0 # raise me: few tests\nlib/A/Held.sb 41 70 # raise me: few tests\n"
+                  "lib/A/Branches.sb 50 10 # raise me: few tests\nlib/A/Else.sb 0 0 # run elsewhere\n")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        for name in ("lib/A", "tests/lib/A", "tools/ci"):
+            (self.root / name).mkdir(parents=True)
+        (self.root / "tests/lib/A/ATests.sb").write_text("module ATests\n", encoding="utf-8")
+        for name in ("stdlib-coverage.sh", "sable-executable.sh", "ci/coverage-report.py"):
+            shutil.copy(pathlib.Path(HERE, name), self.root / "tools" / name)
+
+    def run_of(self, files, thresholds=THRESHOLDS):
+        """The exit status, what the script said, and the report. `files`:
+        for each, its lines run, lines, branches run and branches."""
+        counted = "".join(f"SF:lib/A/{name}.sb\nLF:{lines}\nLH:{lines_run}\nBRF:{branches}\nBRH:{run}\nend_of_record\n"
+                          for name, (lines_run, lines, run, branches) in files.items())
+        for name, text in (("counted.info", counted), ("tools/stdlib-coverage.thresholds", thresholds),
+                           ("sable.sh", '#!/usr/bin/env bash\nwhile [ "$1" != --lcov ]; do shift; done\ncp counted.info "$2"\n')):
+            (self.root / name).write_text(text, encoding="utf-8", newline="\n")
+        (self.root / "sable.sh").chmod(0o755)
+        done = subprocess.run([BASH, "tools/stdlib-coverage.sh", "A"], cwd=self.root, env={**os.environ, "SABLE": "./sable.sh"},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        report = subprocess.run([sys.executable, "-I", "-X", "utf8", str(self.root / "tools/ci/coverage-report.py")], stdout=subprocess.PIPE, text=True, encoding="utf-8", check=True)
+        return done.returncode, done.stdout, report.stdout
+
+    def test_a_line_to_raise_is_named_where_its_file_is_well_over_it(self):
+        code, said, report = self.run_of({"Grown": (30, 100, 0, 0), "Held": (50, 100, 0, 0), "Branches": (50, 100, 2, 10), "Else": (9, 10, 9, 10), "New": (9, 10, 9, 10)})
+        self.assertEqual(code, 0, said)
+        listed = said.split("raise these lines")[1].split("\n", 1)[1]
+        self.assertEqual(listed, "  lib/A/Grown.sb: 30 0 (its line says 20 0)\n  lib/A/Branches.sb: 50 20 (its line says 50 10)\n")
+        table = report.split("### Well over their thresholds")[1].split("### Every file")[0]
+        self.assertEqual(re.findall(r"`A/(\w+)\.sb`", table), ["Grown", "Branches"])
+        self.assertNotIn("❌", report)
+
+    def test_one_that_is_under_fails_and_none_is_to_raise(self):
+        code, said, report = self.run_of({"Held": (40, 100, 0, 0), "New": (9, 10, 9, 10)})
+        self.assertEqual(code, 1, said)
+        self.assertNotIn("raise these lines", said)
+        self.assertIn("### Under their thresholds", report)
+        self.assertNotIn("### Well over", report)
 
 
 if __name__ == "__main__":

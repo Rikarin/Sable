@@ -13,14 +13,18 @@ final class Lz4Matcher {
     let level: Int
     let acceleration: Int
 
-    /// Where each hash was last seen, as a place in the stream: an address
-    /// less the base that compress is given; at levels 1 and 2, its low 32
-    /// bits, how far back being the difference of those (as LZ4's own).
-    let table: Block
+    /// Where each hash was last seen, as a place in the stream: the low 32
+    /// bits of an address less the base that compress is given, how far back
+    /// being the difference of those (as LZ4's own). How many bits of a hash
+    /// it is looked up by.
+    var table: Block
+    var log: Int
 
-    /// For each place modulo 65536, how far back the one before it with the
-    /// same hash is (levels 3 and up), and the first place not in the chains.
-    let chain: Block?
+    /// For each place, by its low bits, how far back the one before it with
+    /// the same hash is (levels 3 and up), and the first place not in the
+    /// chains. As many as the bytes there are, or the farthest a match is.
+    var chain: Block?
+    var mask: Int
     var inserted: Int
 
     /// How many of a chain's places are tried.
@@ -35,14 +39,18 @@ final class Lz4Matcher {
     static let chainLog = 15
     static let maxDistance = 65535
 
-    init(level: Int, acceleration: Int) {
+    /// For so many bytes at most, a dictionary's among them, where that is
+    /// known: its tables are no larger than they need.
+    init(level: Int, acceleration: Int, count: Int = .max) {
         precondition(level >= 1 && level <= 12, "an LZ4 level of \(level)")
         precondition(acceleration >= 1, "an LZ4 acceleration of \(acceleration)")
         self.level = level
         self.acceleration = acceleration
-        let log = level < 3 ? Lz4Matcher.fastLog : Lz4Matcher.chainLog
-        table = Block(count: 8 << log)
-        chain = level < 3 ? none : Block(count: 2 * 65536, zeroed: true)
+        let (log, places) = Lz4Matcher.sizes(level, count)
+        self.log = log
+        mask = places - 1
+        table = Block(count: 4 << log)
+        chain = level < 3 ? none : Block(count: 2 * places, zeroed: true)
         attempts = level < 3 ? 0 : (level >= 10 ? 1 << (level - 1) : 1 << (level - 2))
         inserted = .min
         kept = none
@@ -50,11 +58,44 @@ final class Lz4Matcher {
         self.reset()
     }
 
+    /// The bits of a hash, and the places of the chains, that so many bytes
+    /// need: four times as many of the first as there are bytes, so that hardly
+    /// any place is lost to another's.
+    static fn sizes(_ level: Int, _ count: Int) -> (Int, Int) {
+        let most = level < 3 ? Lz4Matcher.fastLog : Lz4Matcher.chainLog
+        var log = 7
+        while log < most && count > 1 << (log - 2) {
+            log += 1
+        }
+
+        var places = 64
+        while places < 65536 && places < count {
+            places *= 2
+        }
+
+        return (log, places)
+    }
+
+    /// Tables for so many bytes, which need not be cleared: what is in them is
+    /// of places that are out of reach of the next. They only ever grow.
+    fn fit(_ count: Int) {
+        let (log, places) = Lz4Matcher.sizes(level, count)
+        self.log = log
+        mask = places - 1
+        if 4 << log > table.count {
+            table = Block(count: 4 << log)
+            self.reset()
+        }
+
+        if level >= 3 && 2 * places > chain!.count {
+            chain = Block(count: 2 * places, zeroed: true)
+        }
+    }
+
     /// Nothing remembered: what is compressed next matches nothing before it.
     fn reset() {
-        let log = level < 3 ? Lz4Matcher.fastLog : Lz4Matcher.chainLog
         unsafe {
-            fillBytes(table.address, with: 0x80, 8 << log)
+            fillBytes(table.address, with: 0x80, table.count)
         }
 
         inserted = .min
@@ -105,16 +146,16 @@ final class Lz4Matcher {
     /// Five bytes hashed, for levels 1 and 2, as LZ4 does on 64-bit
     /// machines: fewer of the places it finds fail to match.
     @inline(always)
-    static unsafe fn hash5(_ address: Int) -> Int {
-        return ((load64(address) << 24) &* 889_523_592_379 >> U64(64 - Lz4Matcher.fastLog)) unchecked as Int
+    static unsafe fn hash5(_ address: Int, _ shift: U64) -> Int {
+        return ((load64(address) << 24) &* 889_523_592_379 >> shift) unchecked as Int
     }
 
-    /// The place a slot of levels 1 and 2 holds, as an address, from 'ip'
+    /// The place a slot holds, as an address, from 'ip'
     /// whose place is 'here': one 4 GiB or more back seems nearer than it
     /// is, which does no harm, as what is there is matched before it is
     /// taken, and a distance of 1 to 65535 asked.
     @inline(always)
-    static unsafe fn fastCandidate(_ slot: Int, _ ip: Int, _ here: U32) -> Int {
+    static unsafe fn place(in slot: Int, _ ip: Int, _ here: U32) -> Int {
         return ip &- ((here &- load32(slot)) unchecked as Int)
     }
 
@@ -131,9 +172,10 @@ final class Lz4Matcher {
             return
         }
 
+        let shift = U64(64 - log)
         var at = start
         while at &+ 8 <= end {
-            store32((at &- base) unchecked as U32, table.address &+ 4 &* Lz4Matcher.hash5(at))
+            store32((at &- base) unchecked as U32, table.address &+ 4 &* Lz4Matcher.hash5(at, shift))
             at = at &+ 3
         }
     }
@@ -147,10 +189,11 @@ final class Lz4Matcher {
         }
 
         let table = self.table.address
+        let shift = U64(64 - log)
         let mflimit = end &- 12
         let matchLimit = end &- 5
         var ip = start
-        store32((ip &- base) unchecked as U32, table &+ 4 &* Lz4Matcher.hash5(ip))
+        store32((ip &- base) unchecked as U32, table &+ 4 &* Lz4Matcher.hash5(ip, shift))
         ip = ip &+ 1
         while true {
             // A match found, a step further each time none is.
@@ -167,9 +210,9 @@ final class Lz4Matcher {
                     return Lz4Matcher.lastLiterals(op, anchor, end)
                 }
 
-                let slot = table &+ 4 &* Lz4Matcher.hash5(ip)
+                let slot = table &+ 4 &* Lz4Matcher.hash5(ip, shift)
                 let here = (ip &- base) unchecked as U32
-                candidate = Lz4Matcher.fastCandidate(slot, ip, here)
+                candidate = Lz4Matcher.place(in: slot, ip, here)
                 store32(here, slot)
                 if ((ip &- candidate &- 1) unchecked as U64) < 65535 && candidate >= low && load32(candidate) == load32(ip) {
                     break
@@ -191,10 +234,10 @@ final class Lz4Matcher {
                     return Lz4Matcher.lastLiterals(op, anchor, end)
                 }
 
-                store32((ip &- 2 &- base) unchecked as U32, table &+ 4 &* Lz4Matcher.hash5(ip &- 2))
-                let slot = table &+ 4 &* Lz4Matcher.hash5(ip)
+                store32((ip &- 2 &- base) unchecked as U32, table &+ 4 &* Lz4Matcher.hash5(ip &- 2, shift))
+                let slot = table &+ 4 &* Lz4Matcher.hash5(ip, shift)
                 let here = (ip &- base) unchecked as U32
-                candidate = Lz4Matcher.fastCandidate(slot, ip, here)
+                candidate = Lz4Matcher.place(in: slot, ip, here)
                 store32(here, slot)
                 if !(((ip &- candidate &- 1) unchecked as U64) < 65535 && candidate >= low && load32(candidate) == load32(ip)) {
                     break
@@ -213,12 +256,14 @@ final class Lz4Matcher {
 
         let table = self.table.address
         let chain = self.chain!.address
+        let log = self.log
+        let mask = self.mask
         while place < target {
-            let slot = table &+ 8 &* Lz4Matcher.hash4(place &+ base, Lz4Matcher.chainLog)
-            let before = load64(slot) unchecked as Int
-            let back = place &- before
-            store16(back > 65535 || back <= 0 ? 0 : back, chain &+ 2 &* (place & 0xFFFF))
-            store64(place unchecked as U64, slot)
+            let slot = table &+ 4 &* Lz4Matcher.hash4(place &+ base, log)
+            let here = place unchecked as U32
+            let back = (here &- load32(slot)) unchecked as Int
+            store16(back > 65535 ? 0 : back, chain &+ 2 &* (place & mask))
+            store32(here, slot)
             place = place &+ 1
         }
 
@@ -234,7 +279,7 @@ final class Lz4Matcher {
         let most = limit &- ip
         var best = 3
         var bestDistance = 0
-        var candidate = (load64(table.address &+ 8 &* Lz4Matcher.hash4(ip, Lz4Matcher.chainLog)) unchecked as Int) &+ base
+        var candidate = Lz4Matcher.place(in: table.address &+ 4 &* Lz4Matcher.hash4(ip, log), ip, (ip &- base) unchecked as U32)
         var tries = attempts
         while tries > 0 && candidate >= low && ip &- candidate <= Lz4Matcher.maxDistance && candidate < ip {
             if load8(candidate &+ best) == load8(ip &+ best) && load32(candidate) == load32(ip) {
@@ -248,7 +293,7 @@ final class Lz4Matcher {
                 }
             }
 
-            let back = load16(chain &+ 2 &* ((candidate &- base) & 0xFFFF))
+            let back = load16(chain &+ 2 &* ((candidate &- base) & mask))
             if back == 0 {
                 break
             }

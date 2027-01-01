@@ -1920,7 +1920,8 @@ Sable.IO.Compression Deflate Zlib Gzip Zstd Brotli Lz4 Snappy Bzip2 Lzma
                     (lzip's too) Xz (below), all at once, as they come
                     (Compressor, Decompressor) and as readers and writers
                     that compress, async ones too, with limits on what is
-                    decompressed; Lz4Block, LZ4's blocks with no frame, and
+                    decompressed; Lz4Block and
+                    Lz4BlockEncoder, LZ4's blocks with no frame, and
                     PDF's and TIFF's Lzw and RunLength, all at once
 Sable.IO.Hashing    the non-cryptographic hashes, System.IO.Hashing's: Crc32
                     (IEEE 802.3, Castagnoli, bzip2), Crc64 (ECMA-182, NVMe and xz),
@@ -3977,7 +3978,9 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   of the dictionary's transforms.
 - **LZ4** has its frames (`Lz4`), what the `lz4` command writes, their blocks'
   and their content's checksums checked, and its blocks alone (`Lz4Block`),
-  which say nothing of their length; levels 1 to 12, and dictionaries.
+  which say nothing of their length; levels 1 to 12, and dictionaries. Its
+  tables are as large as the bytes need, and a `Lz4BlockEncoder` keeps them
+  from one block to the next, uncleared, for many small ones.
 - **Snappy** has its raw format, a length and then the elements, which
   databases hold, and its framed one (`framed: true`, `.sz`), of checksummed
   chunks of 64 KiB. It has no levels.

@@ -276,12 +276,12 @@ fn allocationsOfALie(_ size: Int, _ limits: DecompressionLimits) -> Int {
 @test
 fn roomIsMadeOnlyForWhatAFrameCanHold() throws {
     // 19 bytes make no more than 255 times as many, so one that says 64 MiB,
-    // for which both buffers were made (#3736), has none made for it.
+    // for which room was made (#3736), has none made for it.
     let believed = allocationsOfALie(100, DecompressionLimits())
     expect(allocationsOfALie(19 * 255, DecompressionLimits()) == believed)
     for size in [19 * 255 + 1, 1 << 26] {
-        expect(allocationsOfALie(size, DecompressionLimits()) == believed - 2)
-        expect(allocationsOfALie(size, DecompressionLimits(maximumRatio: 10)) == believed - 2)
+        expect(allocationsOfALie(size, DecompressionLimits()) == believed - 1)
+        expect(allocationsOfALie(size, DecompressionLimits(maximumRatio: 10)) == believed - 1)
     }
 
     // One that grows as much as a frame can is still read.
@@ -352,6 +352,41 @@ fn noise(_ count: Int) -> U8[] {
     }
 
     return bytes
+}
+
+// The one call has what the encoder has.
+@test(arguments: [1, 9])
+fn theOneCallTakesADictionaryAndAnAcceleration(_ level: Int) throws {
+    let dictionary = sample(4, 5000, seed: 3)
+    let bytes = join(dictionary[1000..<1400].toArray(), sample(4, 200, seed: 4))
+    let packed = Lz4.compress(bytes, level: level, dictionary: dictionary, dictionaryId: 7)
+    expect(packed.count < Lz4.compress(bytes, level: level).count - 50)
+    expect((try Lz4.decompress(packed, dictionary: dictionary)) == bytes)
+    expectThrows(CompressionError.DictionaryNeeded(id: 7)) { _ = try Lz4.decompress(packed) }
+    let long = sample(4, 200_000)
+    let fast = Lz4.compress(long, acceleration: 30)
+    expect(fast.count > Lz4.compress(long).count)
+    expect((try Lz4.decompress(fast)) == long)
+}
+
+@test
+fn anEncoderToldTheLengthSaysIt() throws {
+    let bytes = sample(4, 100_000)
+    let encoder = Lz4Encoder(level: 1, contentSize: bytes.count)
+    var packed = ByteBuffer()
+    for part in 0..<10 {
+        encoder.compress(bytes[part * 10_000..<(part + 1) * 10_000], into: &packed)
+    }
+
+    encoder.finish(into: &packed)
+    // The flags' bit 3, and the length after the two bytes.
+    expect((packed.bytes[4] & 8) != 0 && packed.bytes.readU64(at: 6, endian: .Little) == 100_000)
+    expect((try Lz4.decompress(packed.bytes)) == bytes)
+    let without = Lz4Encoder(level: 1)
+    var other = ByteBuffer()
+    without.compress(bytes, into: &other)
+    without.finish(into: &other)
+    expect((other.bytes[4] & 8) == 0)
 }
 
 // The dictionary is kept between blocks and frames, and is the same for each,

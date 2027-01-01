@@ -4000,6 +4000,9 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
 - A decoder says how much it consumed, exactly, so what follows a stream can
   be read; a gzip decoder reads every member. `DecompressionLimits` bound
   the length and the ratio.
+- Every format is compressed and decompressed at once into an array or at a
+  `ByteBuffer`'s end, and says how long the result may be
+  (`maxCompressedLength`).
 - Their checksums, CRC-32, Adler-32 and XXH64, are Sable.IO.Hashing's (below),
   given the codecs' memory by address (`update(at:count:)`, `package`).
 

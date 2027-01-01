@@ -353,3 +353,49 @@ fn skippableFramesAreSteppedOver() throws {
     expect(Compression.detect(long) == .Zstd)
     expectThrows(IoError.self) { _ = try Compression.reader(detecting: MemoryStream(long)) }
 }
+
+// Each is added to what a buffer has, and never becomes more than it says.
+@test
+fn eachIsAddedToABufferWithinItsBound() throws {
+    for count in [0, 1, 100, 5000, 65_536, 65_537, 300_000] {
+        for kind in [0, 4] {
+            let bytes = sample(kind, count)
+            var packed = ByteBuffer()
+            packed.writeU8(9)
+            var plain = ByteBuffer()
+            plain.writeU8(8)
+            let what = "kind \(kind), \(count) bytes"
+            for level in [1, 9] {
+                let at = packed.count
+                let sizes = [
+                    Bzip2.compress(bytes, into: &packed, level: level),
+                    Lz4.compress(bytes, into: &packed, level: level, blockChecksum: true),
+                    Xz.compress(bytes, into: &packed, level: level, check: .Sha256),
+                    Lzma.compress(bytes, into: &packed, level: level),
+                    Lzma.compress(bytes, into: &packed, format: .Lzip, level: level),
+                ]
+                let most = [Bzip2.maxCompressedLength(count), Lz4.maxCompressedLength(count), Xz.maxCompressedLength(count), Lzma.maxCompressedLength(count), Lzma.maxCompressedLength(count)]
+                var starts = [at]
+                for i in 0..<5 {
+                    expect(sizes[i] <= most[i], "codec \(i), level \(level), \(what): \(sizes[i]) of \(most[i])")
+                    starts.append(starts[i] + sizes[i])
+                }
+
+                expect(starts[5] == packed.count)
+                let all = packed.bytes
+                expect(all[starts[0]..<starts[1]] == Bzip2.compress(bytes, level: level))
+                expect(all[starts[2]..<starts[3]] == Xz.compress(bytes, level: level, check: .Sha256))
+                expect((try Bzip2.decompress(all[starts[0]..<starts[1]], into: &plain)) == count)
+                expect((try Lz4.decompress(all[starts[1]..<starts[2]], into: &plain)) == count)
+                expect((try Xz.decompress(all[starts[2]..<starts[3]], into: &plain)) == count)
+                expect((try Lzma.decompress(all[starts[3]..<starts[4]], into: &plain)) == count)
+                expect((try Lzma.decompress(all[starts[4]...], into: &plain, format: .Lzip)) == count)
+            }
+
+            expect(packed.bytes[0] == 9 && plain.bytes[0] == 8 && plain.count == 1 + 10 * count)
+            for i in 0..<10 {
+                expect(plain.bytes[(1 + i * count)..<(1 + (i + 1) * count)] == bytes, what)
+            }
+        }
+    }
+}

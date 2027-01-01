@@ -4523,7 +4523,12 @@ A `Tensor` owns its elements and is a value, copied on write.
   DLPackElement's types (integers, floats, BF16); unsupported, a trap, where
   pointers are 32 bits (WASI).
 - `Array2D<T>` and `Array3D<T>` are rectangular arrays of any element, for
-  grids rather than arithmetic, .NET's `T[,]` and `T[,,]`.
+  grids rather than arithmetic, .NET's `T[,]` and `T[,,]`: made of a value, the
+  elements, a closure of the place or a tensor, `Hashable` where their elements
+  are, with `contains(row:column:)`, `places` to loop over, `map`, `toTensor()`,
+  and `withMutableElements` and `withMutableRow`, which lend the elements to be
+  written where they lie (`row`, `column` and `transposed` of a grid, `layer` of
+  three dimensions).
 
 ### Decimal
 

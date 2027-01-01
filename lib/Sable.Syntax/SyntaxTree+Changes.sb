@@ -136,60 +136,88 @@ enum SyntaxTreeDiff {
         all.append(.Change(TextChange(TextSpan(start: at, length: a.width), b.fullText)))
     }
 
-    // The slots the two share at each end passed over, those of the same
-    // count between to be compared one by one, and otherwise what is between
-    // replaced.
+    // What the slots of two nodes of one kind share passed over, and what is
+    // between compared. The items a list kept, where they are not at its ends,
+    // are known by their green nodes: one put in at the start and one changed
+    // at the end are two changes.
     static fn compareSlots(_ a: GreenNode, _ at: Int, _ b: GreenNode, into all: inout Step[]) {
-        let countA = a.slotCount
-        let countB = b.slotCount
-        var head = 0
-        var start = at
-        while head < countA && head < countB && SyntaxTreeDiff.same(a.slot(head), b.slot(head)) {
-            start += a.slot(head)?.width ?? 0
-            head += 1
+        var run = SlotRun(old: 0..<a.slotCount, new: 0..<b.slotCount, at: at)
+        run.trim(a, b)
+        if (a.isList || a.slotCount != b.slotCount) && !run.old.isEmpty && !run.new.isEmpty {
+            let start = run
+            for kept in SyntaxTreeDiff.keptSlots(a, start.old, b, start.new) {
+                var before = SlotRun(old: run.old.lowerBound..<kept.old, new: run.new.lowerBound..<kept.new, at: run.at)
+                let end = before.at + before.width(in: a) + a.slot(kept.old)!.width
+                before.trim(a, b)
+                before.compare(a, b, into: &all)
+                run = SlotRun(old: kept.old + 1..<start.old.upperBound, new: kept.new + 1..<start.new.upperBound, at: end)
+            }
+
+            run.trim(a, b)
         }
 
-        var tail = 0
-        while tail < countA - head && tail < countB - head && SyntaxTreeDiff.same(a.slot(countA - 1 - tail), b.slot(countB - 1 - tail)) {
-            tail += 1
+        run.compare(a, b, into: &all)
+    }
+
+    // The slots with a green node that is once in those of each, as many as
+    // are in one order in both: linear, but for a search by halves for each.
+    static fn keptSlots(_ a: GreenNode, _ old: Range<Int>, _ b: GreenNode, _ new: Range<Int>) -> KeptSlot[] {
+        let places = SyntaxTreeDiff.slotsOnce(a, old)
+        var shared: KeptSlot[] = []
+        for (item, slot) in SyntaxTreeDiff.slotsOnce(b, new) {
+            if slot >= 0, let place = places[item], place >= 0 {
+                shared.append(KeptSlot(old: place, new: slot))
+            }
         }
 
-        if countA == countB {
-            var position = start
-            for i in head..<(countA - tail) {
-                let x = a.slot(i)
-                let y = b.slot(i)
-                if let x = x {
-                    if let y = y {
-                        all.append(.Compare(x, position, y))
-                    } else {
-                        all.append(.Change(TextChange(TextSpan(start: position, length: x.width), "")))
-                    }
-
-                    position += x.width
-                } else if let y = y {
-                    all.append(.Change(TextChange(TextSpan(start: position, length: 0), y.fullText)))
+        shared.sort(by: { $0.new < $1.new })
+        // The longest run of them that goes up in the old list too: of each
+        // length, the one whose last is least, and before each the one it
+        // goes on from.
+        var ends: Int[] = []
+        var previous: Int[] = []
+        for (i, kept) in shared.enumerated() {
+            var low = 0
+            var high = ends.count
+            while low < high {
+                let middle = low + (high - low) / 2
+                if shared[ends[middle]].old < kept.old {
+                    low = middle + 1
+                } else {
+                    high = middle
                 }
             }
 
-            return
-        }
-
-        var width = 0
-        for i in head..<(countA - tail) {
-            width += a.slot(i)?.width ?? 0
-        }
-
-        var inserted = ""
-        for i in head..<(countB - tail) {
-            if let y = b.slot(i) {
-                inserted += y.fullText
+            previous.append(low > 0 ? ends[low - 1] : -1)
+            if low == ends.count {
+                ends.append(i)
+            } else {
+                ends[low] = i
             }
         }
 
-        if width > 0 || !inserted.isEmpty {
-            all.append(.Change(TextChange(TextSpan(start: start, length: width), inserted)))
+        var longest: KeptSlot[] = []
+        var at = ends.last ?? -1
+        while at >= 0 {
+            longest.append(shared[at])
+            at = previous[at]
         }
+
+        longest.reverse()
+        return longest
+    }
+
+    // The slot each green node of those slots is in, -1 for one in several.
+    static fn slotsOnce(_ node: GreenNode, _ slots: Range<Int>) -> [ObjectIdentity: Int] {
+        var all: [ObjectIdentity: Int] = [:]
+        for i in slots {
+            if let item = node.slot(i) {
+                let key = ObjectIdentity(item)
+                all[key] = all[key] == none ? i : -1
+            }
+        }
+
+        return all
     }
 
     static fn same(_ a: GreenNode?, _ b: GreenNode?) -> Bool {
@@ -206,5 +234,92 @@ enum SyntaxTreeDiff {
         }
 
         return true
+    }
+}
+
+// A green node's slot in an old list and in a new one.
+struct KeptSlot {
+    let old: Int
+    let new: Int
+
+    init(old: Int, new: Int) {
+        self.old = old
+        self.new = new
+    }
+}
+
+// Slots of an old node and of a new one between what they share, and where
+// the old ones start.
+struct SlotRun {
+    var old: Range<Int>
+    var new: Range<Int>
+    var at: Int
+
+    init(old: Range<Int>, new: Range<Int>, at: Int) {
+        self.old = old
+        self.new = new
+        self.at = at
+    }
+
+    // How wide the old ones are.
+    fn width(in a: GreenNode) -> Int {
+        var width = 0
+        for i in old {
+            width += a.slot(i)?.width ?? 0
+        }
+
+        return width
+    }
+
+    // Leaves out what the two share at each end.
+    mutating fn trim(_ a: GreenNode, _ b: GreenNode) {
+        var (first, last) = (old.lowerBound, old.upperBound)
+        var (newFirst, newLast) = (new.lowerBound, new.upperBound)
+        while first < last && newFirst < newLast && SyntaxTreeDiff.same(a.slot(first), b.slot(newFirst)) {
+            at += a.slot(first)?.width ?? 0
+            first += 1
+            newFirst += 1
+        }
+
+        while first < last && newFirst < newLast && SyntaxTreeDiff.same(a.slot(last - 1), b.slot(newLast - 1)) {
+            last -= 1
+            newLast -= 1
+        }
+
+        old = first..<last
+        new = newFirst..<newLast
+    }
+
+    // As many of each are compared one by one; others are replaced.
+    fn compare(_ a: GreenNode, _ b: GreenNode, into all: inout SyntaxTreeDiff.Step[]) {
+        if old.count == new.count {
+            var position = at
+            for i in 0..<old.count {
+                let x = a.slot(old.lowerBound + i)
+                let y = b.slot(new.lowerBound + i)
+                if let x = x {
+                    if let y = y {
+                        all.append(.Compare(x, position, y))
+                    } else {
+                        all.append(.Change(TextChange(TextSpan(start: position, length: x.width), "")))
+                    }
+
+                    position += x.width
+                } else if let y = y {
+                    all.append(.Change(TextChange(TextSpan(start: position, length: 0), y.fullText)))
+                }
+            }
+
+            return
+        }
+
+        let inserted = TextBuilder()
+        for j in new {
+            if let y = b.slot(j) {
+                inserted.append(y.fullText)
+            }
+        }
+
+        all.append(.Change(TextChange(TextSpan(start: at, length: width(in: a)), inserted.build())))
     }
 }

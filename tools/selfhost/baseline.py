@@ -204,14 +204,14 @@ def measure_all(measures, scratch, lsp):
 
         def body():
             # A new constant in a body: the package's interface is unchanged.
-            target.write_text(original.replace("case .Dot(let x) => x", f"case .Dot(let x) => x + {next(edits)}", 1), encoding="utf-8")
+            target.write_text(original.replace("case .Dot(let x) => x", f"case .Dot(let x) => x + {next(edits)}", 1), encoding="utf-8", newline="\n")
 
         def api():
-            target.write_text(original + f"\npublic fn added{next(edits)}() -> Int {{ return 1 }}\n", encoding="utf-8")
+            target.write_text(original + f"\npublic fn added{next(edits)}() -> Int {{ return 1 }}\n", encoding="utf-8", newline="\n")
 
         measures.measure("incremental-body", ["build"], app, home, prepare=body)
         measures.measure("incremental-api", ["build"], app, home, prepare=api)
-        target.write_text(original, encoding="utf-8")
+        target.write_text(original, encoding="utf-8", newline="\n")
 
     if lsp and measures.wanted("lsp"):
         print("  running tools/lsp-bench.py", flush=True)
@@ -225,13 +225,27 @@ def measure_all(measures, scratch, lsp):
             print(done.stderr[-4000:], flush=True)
         if done.returncode not in (0, 1):
             sys.exit(f"baseline: tools/lsp-bench.py failed with exit code {done.returncode}")
-        # Its report's lines: '  <name> n=<count>  p50 <ms> ms  p95 <ms> ms  p99 ...'.
-        for name, p50, p95 in re.findall(r"^\s+(\S+)\s+n=\s*\d+\s+p50\s+([0-9.]+) ms\s+p95\s+([0-9.]+) ms", done.stdout, re.MULTILINE):
-            measures.results.append((f"lsp-{name}-p50", float(p50), 0.0))
-            measures.results.append((f"lsp-{name}-p95", float(p95), 0.0))
-        first = re.search(r"first diagnostics: ([0-9]+) ms", done.stdout)
-        if first:
-            measures.results.append(("lsp-first-diagnostics", float(first.group(1)), 0.0))
+        measures.results += lsp_results(done.stdout)
+
+
+# What tools/lsp-bench.py reports the latencies of.
+LSP_REPORTS = ("all", "after-dot", "hover", "references")
+
+
+def lsp_results(report):
+    """The measures of tools/lsp-bench.py's report, whose lines are
+    '  <name> n=<count>  p50 <ms> ms  p95 <ms> ms  p99 ...'. One that is not
+    there fails the baseline: a latency nobody records is held to nothing."""
+    found = {name: (float(p50), float(p95)) for name, p50, p95
+             in re.findall(r"^\s+(\S+)\s+n=\s*\d+\s+p50\s+([0-9.]+) ms\s+p95\s+([0-9.]+) ms", report, re.MULTILINE)}
+    first = re.search(r"first diagnostics: ([0-9]+) ms", report)
+    missing = [name for name in LSP_REPORTS if name not in found] + ([] if first else ["first diagnostics"])
+    if missing:
+        sys.exit(f"baseline: tools/lsp-bench.py's report has no line of {', '.join(missing)}")
+    results = []
+    for name, (p50, p95) in found.items():
+        results += [(f"lsp-{name}-p50", p50, 0.0), (f"lsp-{name}-p95", p95, 0.0)]
+    return results + [("lsp-first-diagnostics", float(first.group(1)), 0.0)]
 
 
 def newest(rows, compiler, where):

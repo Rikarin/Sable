@@ -1008,6 +1008,10 @@ while True:
         length = int(line.split(b":")[1])
     message = json.loads(sys.stdin.buffer.read(length))
     method = message["method"]
+    if method == answers.get("ends at"):
+        sys.exit(34)
+    if method == answers.get("garbles"):
+        print("Content-Length: 1\\n\\n{", flush=True)
     if method == "exit":
         break
     if method == "textDocument/didOpen":
@@ -1033,11 +1037,42 @@ class ALanguageServerThatAnswersWrongly(unittest.TestCase):
 
             begin = subprocess.Popen
             told = io.StringIO()
-            arguments = ["lsp-bench.py", "--files", "2", "--sites", "1", "--asks", "2", "--pause", "0", "--server", "it"]
-            with mock.patch.object(sys, "argv", arguments), mock.patch.object(lsp_bench.time, "sleep"), \
+            arguments = ["--files", "2", "--sites", "1", "--asks", "2", "--pause", "0", "--server", "it"]
+            with mock.patch.object(tempfile, "tempdir", folder), mock.patch.object(lsp_bench.time, "sleep"), \
                     mock.patch.object(lsp_bench.subprocess, "Popen", lambda _, **given: begin([sys.executable, "-I", script, json.dumps(answers)], **given)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(told):
-                return lsp_bench.main(), told.getvalue()
+                try:
+                    status = lsp_bench.main(arguments)
+                finally:
+                    # However it ends, its project is gone (#6020).
+                    self.assertEqual(os.listdir(os.path.join(folder, "sable-lsp-bench")), [])
+                return status, told.getvalue()
+
+    def test_one_that_ends_fails_the_run_at_once(self):
+        """#6019: the run waited five minutes for a server that had crashed."""
+        for method in ("initialize", "textDocument/didOpen", "textDocument/hover"):
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "the server ended with exit code 34"):
+                self.measured({**self.RIGHT, "ends at": method})
+            self.assertLess(time.monotonic() - started, 60)
+
+    def test_one_that_says_no_message_fails_it_too(self):
+        with self.assertRaisesRegex(RuntimeError, "the server's output could not be read"):
+            self.measured({**self.RIGHT, "garbles": "textDocument/hover"})
+
+    def test_each_latency_it_reports_is_recorded(self):
+        """#6018: the name of one had a space, and was passed over."""
+        said = io.StringIO()
+        with mock.patch.object(lsp_bench.sys, "stdout", said):
+            print("first diagnostics: 12 ms after start (0 in the open file)")
+            for name in baseline.LSP_REPORTS:
+                lsp_bench.report(name, [1.0, 2.0])
+        self.assertLessEqual({("lsp-after-dot-p50", 1.0, 0.0), ("lsp-after-dot-p95", 2.0, 0.0), ("lsp-hover-p50", 1.0, 0.0), ("lsp-first-diagnostics", 12.0, 0.0)},
+                             set(baseline.lsp_results(said.getvalue())))
+        source = pathlib.Path(HERE, "lsp-bench.py").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'^    report\("(.*)", ', source, re.M), list(baseline.LSP_REPORTS))
+        with self.assertRaisesRegex(SystemExit, "has no line of after-dot$"):
+            baseline.lsp_results(re.sub("after-dot", "after '.'", said.getvalue()))
 
     def test_right_answers_are_measured(self):
         self.assertNotEqual(self.measured(self.RIGHT)[0], 2)

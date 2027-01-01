@@ -365,13 +365,9 @@ static bool conforms_by_name(const SableTypeMetadata *type, const char *name, si
     return conforms;
 }
 
-// Whether a value of the first type is one of the second — 't.isInstance(x)'
-// with t known only at run time: the same type; a subclass of a class, by its
-// superclass chain; a type that conforms to each protocol an existential
-// names ('any M.Shape & M.Named', read from its name, as protocols are known
-// across images; every type is an 'any Any'). An instance of a generic
-// protocol is not known to the registry by name, so only its own type is one.
-bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMetadata *of) {
+// Whether a value of the first type is, as it is, one of the second: of the
+// same type, or an object of a subclass of a class.
+static bool is_same_or_derived(const SableTypeMetadata *type, const SableTypeMetadata *of) {
     if (sable_metadata_equal(type, of)) {
         return true;
     }
@@ -381,9 +377,38 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
         return true;
     }
 
+    for (const SableTypeMetadata *at = superclass_of(type); at != NULL; at = superclass_of(at)) {
+        if (sable_metadata_equal(at, of)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool is_told_one(const SableTypeMetadata *type, const SableTypeMetadata *of);
+
+// Whether a value of the first type is one of the second — 't.isInstance(x)'
+// with t known only at run time — as a cast of it finds: the same type; a
+// subclass of a class, by its superclass chain; a type that conforms to each
+// protocol an existential names ('any M.Shape & M.Named', read from its name,
+// as protocols are known across images; every type is an 'any Any'). An
+// instance of a generic protocol is not known to the registry by name: the
+// teller the program made for the existential is asked. An optional has the
+// values of what it wraps, and of an optional of those.
+bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMetadata *of) {
+    if (is_same_or_derived(type, of)) {
+        return true;
+    }
+
     // An error's object is one, as is a value of any type that conforms (#945).
     if (is_any_error(of) && conforms_by_name(type, "Sable.Core.Error", strlen("Sable.Core.Error"))) {
         return true;
+    }
+
+    if (of->kind == SABLE_KIND_OPTIONAL && of->argument_count == 1) {
+        bool wrapped = type->kind == SABLE_KIND_OPTIONAL && type->argument_count == 1;
+        return sable_metadata_is_subtype(wrapped ? type_argument(type, 0) : type, type_argument(of, 0));
     }
 
     if (of->kind == SABLE_KIND_EXISTENTIAL && type_name_of(of) != NULL && strncmp(type_name_of(of), "any ", 4) == 0) {
@@ -393,7 +418,7 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
         }
 
         if (strchr(parts, '<') != NULL || strchr(parts, '$') != NULL) {
-            return false;
+            return is_told_one(type, of);
         }
 
         for (;;) {
@@ -417,14 +442,6 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
             if (sable_metadata_is_subtype(type, type_argument(of, i))) {
                 return true;
             }
-        }
-
-        return false;
-    }
-
-    for (const SableTypeMetadata *at = superclass_of(type); at != NULL; at = superclass_of(at)) {
-        if (sable_metadata_equal(at, of)) {
-            return true;
         }
     }
 
@@ -1301,6 +1318,25 @@ void sable_register_caster(const SableTypeMetadata *type, SableCaster cast) {
     register_function(&casters, type, (SableTypeFunction)cast);
 }
 
+// Whether values of a type are of an existential one of whose protocols is an
+// instance of a generic one, as the caster of that existential, made with it,
+// finds of a box.
+typedef bool (*SableTeller)(const SableTypeMetadata *type);
+
+static SableRegistry tellers = { NULL, sizeof(SableTypeRecord) };
+
+void sable_register_teller(const SableTypeMetadata *type, SableTeller tell) {
+    register_function(&tellers, type, (SableTypeFunction)tell);
+}
+
+static bool is_told_one(const SableTypeMetadata *type, const SableTypeMetadata *of) {
+    bool entered;
+    SableTeller tell = (SableTeller)function_for(&tellers, of, &entered);
+    bool is_one = tell != NULL && tell(type);
+    function_done(entered);
+    return is_one;
+}
+
 // The existential of a box's value, its protocols named by the type ('any
 // M.Shape & M.Named'): the box, shared, the value's metadata and its tables.
 static bool existential_made(void *box, const SableTypeMetadata *held, const SableTypeMetadata *to, void **into) {
@@ -1425,7 +1461,7 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
     // To an optional, 'as! T' with T an Int?, of a box holding no Int? but
     // an Int (#509): that Int, as some, laid out as the compiler lays out
     // the optional, which an optional made here from its wrapped type is.
-    if (to->kind == SABLE_KIND_OPTIONAL && to->argument_count == 1 && !sable_metadata_is_subtype(held, to)) {
+    if (to->kind == SABLE_KIND_OPTIONAL && to->argument_count == 1 && !is_same_or_derived(held, to)) {
         int64_t some;
         const SableTypeMetadata *optional = optional_made(type_argument(to, 0), &some);
         memset(into, 0, (size_t)to->size);
@@ -1437,7 +1473,7 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
         return true;
     }
 
-    if (!sable_metadata_is_subtype(held, to)) {
+    if (!is_same_or_derived(held, to)) {
         return false;
     }
 
@@ -3313,6 +3349,9 @@ static void register_made(const SableTypeMetadata *type, int64_t kind, const voi
     case SABLE_REGISTERS_CASTER:
         sable_register_caster(type, (SableCaster)function);
         break;
+    case SABLE_REGISTERS_TELLER:
+        sable_register_teller(type, (SableTeller)function);
+        break;
     case SABLE_REGISTERS_KEPT:
         break;
     default:
@@ -3327,6 +3366,7 @@ static int64_t registered_kind(const SableRegistry *registry) {
            : registry == &erasers          ? SABLE_REGISTERS_ERASER
            : registry == &boxers           ? SABLE_REGISTERS_BOXER
            : registry == &reconveners      ? SABLE_REGISTERS_RECONVENER
+           : registry == &tellers          ? SABLE_REGISTERS_TELLER
                                            : SABLE_REGISTERS_CASTER;
 }
 
@@ -3533,6 +3573,7 @@ static void forget_image_metadata(int64_t image) {
     registry_forget(&reconveners, image);
     registry_forget(&callables, image);
     registry_forget(&casters, image);
+    registry_forget(&tellers, image);
     registry_forget(&generic_deinits, image);
     registry_forget(&registered_classes, image);
     forget_class_fields(image);

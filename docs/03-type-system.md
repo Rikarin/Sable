@@ -782,10 +782,12 @@ Int)`, nor for one with static members, an initializer, or `Self` in a
 parameter, and there the conversion is refused.
 
 A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
-by a type that conforms to `Producer<Dog>`. Nor does `Type.isSubtype(of:)`
-follow variance, which asks which conformances the program declares. `is`, `as?`,
-`as!` and a type pattern do, and find what the conversion would: a `Kennel` that
+by a type that conforms to `Producer<Dog>`. `is`, `as?`, `as!` and a type
+pattern follow variance, and find what the conversion would: a `Kennel` that
 conforms to `Producer<Dog>`, held as an `any Any`, `is any Producer<Animal>`.
+`Type.isSubtype(of:)` answers of a `Kennel.self` as they do; of two existentials,
+`(any Producer<Dog>).self` and `(any Producer<Animal>).self`, it says no, as no
+value's own type is one.
 
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
 not appear in an input position (S3047). An `inout` parameter, a property or a

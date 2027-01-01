@@ -404,7 +404,7 @@ extension SilGen {
     /// (existentialCast), and registered with the runtime as a describer
     /// is.
     fn caster(_ target: TypeSymbol, _ at: SyntaxNode) {
-        guard target is ExistentialTypeSymbol, let layout = lower(target), target.equals(core.anyError) || isExistentialLayout(layout),
+        guard let existential = target as? ExistentialTypeSymbol, let layout = lower(target), target.equals(core.anyError) || isExistentialLayout(layout),
             !SilType.mentionsOpaque(layout), silModule.registered(.Caster, for: layout) == none,
             let cast = existentialCast(target, at), let optional = cast.type.result as? EnumType else {
             return
@@ -428,6 +428,72 @@ extension SilGen {
         _ = noneBlock.append(ReturnInst(noneBlock.append(IntegerLiteralInst(.bool, 0))))
         _ = silModule.add(function)
         silModule.register(.Caster, layout, function.name)
+        if let made = layout as? StructType {
+            teller(existential, made, at)
+        }
+    }
+
+    /// Makes what casts to the type are asked of ('caster'), and to what an
+    /// optional wraps: of '(any Repo<Order>)?' the runtime asks a cast to what
+    /// is in it, and finds by itself only the protocols that are no instance
+    /// of a generic one, nor a file's own.
+    fn casters(_ target: TypeSymbol, _ at: SyntaxNode, within: Bool = false) {
+        if target is ExistentialTypeSymbol {
+            if !within || ((lower(target) as? StructType).map({ self.needsTeller($0) }) ?? false) {
+                caster(target, at)
+            }
+        } else if let optional = target as? OptionalTypeSymbol {
+            casters(optional.underlyingType, at, within: true)
+        }
+    }
+
+    /// Whether the runtime cannot tell from an existential's name what is of
+    /// it: a protocol is an instance of a generic one, or a file's own.
+    fn needsTeller(_ layout: StructType) -> Bool =>
+        layoutProtocols[layout.name].map({ $0.contains(where: { $0.isConstructed || SilGen.qualifiedName($0).contains("$") }) }) ?? false
+
+    /// Says of a type's metadata whether its values are of an existential one
+    /// of whose protocols is an instance of a generic one, or a file's own
+    /// ('metadata_is_subtype'), whose name tells the registry nothing: the
+    /// types that a cast to it tries, and what the registry has for that cast
+    /// (registeredCast). Registered as the caster it is made with is.
+    fn teller(_ existential: ExistentialTypeSymbol, _ layout: StructType, _ at: SyntaxNode) {
+        if !needsTeller(layout) {
+            return
+        }
+
+        let function = SilFunction("$teller$\(SilGen.sanitize(layout.description))", FunctionType([.metadata], .bool))
+        function.parameterNames.append("$type")
+        var block = function.addBlock()
+        let type = block.addArgument(.metadata)
+        let yes = function.addBlock()
+        _ = yes.append(ReturnInst(yes.append(IntegerLiteralInst(.bool, 1))))
+        let no = function.addBlock()
+        _ = no.append(ReturnInst(no.append(IntegerLiteralInst(.bool, 0))))
+        for candidate in tabledProtocols(layout) == none ? castCandidates(existential) : [] {
+            guard let value = lower(candidate), isWitnessed(candidate, value, layout, at) else {
+                continue
+            }
+
+            // A subclass of a class that conforms does too.
+            let asked = value is ClassType ? "metadata_is_subtype" : "metadata_equal"
+            let next = function.addBlock()
+            _ = block.append(CondBranchInst(block.append(BuiltinInst(asked, .bool, [type, block.append(MetadataInst(metadataType(candidate, value)))])), yes, [], next, []))
+            block = next
+        }
+
+        let protocols = layoutProtocolsOf(layout)
+        noteCast(protocols, at)
+        for protocolType in protocols {
+            let table = block.append(BuiltinInst("witness_table:\(castKey(protocolType))", .witnessTable, [type]))
+            let found = function.addBlock()
+            _ = block.append(CondBranchInst(block.append(BuiltinInst("witness_table_exists", .bool, [table])), found, [], no, []))
+            block = found
+        }
+
+        _ = block.append(BranchInst(yes, []))
+        _ = silModule.add(function)
+        silModule.register(.Teller, layout, function.name)
     }
 
     /// Code compiled once casts an 'any Error' ('held'), or an existential

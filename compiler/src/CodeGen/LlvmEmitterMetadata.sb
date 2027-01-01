@@ -30,6 +30,7 @@ enum RegisteredKind {
     /// Another type, which may be made of this one as the program runs:
     /// nothing to register, but the linker keeps its metadata.
     Kept
+    Teller
 
     var value: Int => match self {
         case .Table          => 0
@@ -42,7 +43,12 @@ enum RegisteredKind {
         case .Template       => 7
         case .Deinit         => 8
         case .Kept           => 9
+        case .Teller         => 10
     }
+
+    /// The character that a unit's registration has for it, a hexadecimal
+    /// digit.
+    var letter: String => "\(value:x)"
 }
 
 /// Type metadata, value-witness tables, witness tables and protocol
@@ -947,17 +953,18 @@ extension LlvmEmitter {
             (kind: .Boxer, register: "sable_register_boxer", made: reached(silModule.registered(.Boxer))),
             (kind: .Reconvener, register: "sable_register_reconvener", made: reached(silModule.registered(.Reconvener))),
             (kind: .Caster, register: "sable_register_caster", made: reached(silModule.registered(.Caster))),
+            (kind: .Teller, register: "sable_register_teller", made: reached(silModule.registered(.Teller))),
         ]
         var made: Dictionary<String, String[]> = [:]
         // What is registered only in a program that asks for it says so.
         let mark = { (served: Bool) in served ? LlvmEmitter.servedMark : "" }
         for table in tables {
-            made[LlvmEmitter.registeredType(table.conformer), default: []].append("\(mark(silModule.isServed(SilModule.registration(table))))\(RegisteredKind.Table.value)\(table.protocolName.replacing("\"", with: ""))")
+            made[LlvmEmitter.registeredType(table.conformer), default: []].append("\(mark(silModule.isServed(SilModule.registration(table))))\(RegisteredKind.Table.letter)\(table.protocolName.replacing("\"", with: ""))")
         }
 
         for (kind, _, each) in functions {
             for (type, function) in each {
-                made[LlvmEmitter.registeredType(type), default: []].append("\(mark(silModule.isServed(function)))\(kind.value)\(function)")
+                made[LlvmEmitter.registeredType(type), default: []].append("\(mark(silModule.isServed(function)))\(kind.letter)\(function)")
             }
         }
 
@@ -980,7 +987,7 @@ extension LlvmEmitter {
                 }
 
                 _ = typeMetadataName(type)
-                made[keeper, default: []].append("\(mark(served))\(RegisteredKind.Kept.value)\(LlvmEmitter.mangled(type))")
+                made[keeper, default: []].append("\(mark(served))\(RegisteredKind.Kept.letter)\(LlvmEmitter.mangled(type))")
                 if let of = owner {
                     asked.append(of)
                 }
@@ -993,14 +1000,14 @@ extension LlvmEmitter {
             let name = LlvmEmitter.templateName(table.conformer)
             let record = LlvmEmitter.witnessTableSymbol(table, ".template")
             genericRecord(record, name, witnessTableName(table), accessorsName(table))
-            made["#\(name)", default: []].append("\(mark(silModule.isServed(SilModule.registration(table))))\(RegisteredKind.Template.value)\(LlvmNative.unquoted(record))")
+            made["#\(name)", default: []].append("\(mark(silModule.isServed(SilModule.registration(table))))\(RegisteredKind.Template.letter)\(LlvmNative.unquoted(record))")
             generic.append((kind: .Template, record: record))
         }
 
         for (name, function) in genericDeinits(silModule) {
             let record = "\"sable.generic.deinit.\(name)\""
             genericRecord(record, name, LlvmEmitter.global(function), none)
-            made["#\(name)", default: []].append("\(mark(silModule.isServed(function)))\(RegisteredKind.Deinit.value)\(LlvmNative.unquoted(record))")
+            made["#\(name)", default: []].append("\(mark(silModule.isServed(function)))\(RegisteredKind.Deinit.letter)\(LlvmNative.unquoted(record))")
             generic.append((kind: .Deinit, record: record))
         }
 
@@ -1135,7 +1142,7 @@ extension LlvmEmitter {
             for each in said[1...] {
                 let parts = each.split(separator: LlvmEmitter.partMark)
                 for part in parts[1...] {
-                    if describes || !part.hasPrefix("\(RegisteredKind.Describer.value)") && !part.hasPrefix("\(RegisteredKind.DebugDescriber.value)") {
+                    if describes || !part.hasPrefix("\(RegisteredKind.Describer.letter)") && !part.hasPrefix("\(RegisteredKind.DebugDescriber.letter)") {
                         made[parts[0], default: SortedSet<String>()].insert(part)
                     }
                 }
@@ -1159,8 +1166,8 @@ extension LlvmEmitter {
             for part in made[type]! {
                 let kind = part.slice(from: 0, to: 1)
                 let named = part.slice(from: 1, to: part.count)
-                let isTable = kind == "\(RegisteredKind.Table.value)"
-                let isKept = kind == "\(RegisteredKind.Kept.value)"
+                let isTable = kind == "\(RegisteredKind.Table.letter)"
+                let isKept = kind == "\(RegisteredKind.Kept.letter)"
                 let symbol = isTable ? "\"sable.witnesses.\(mangled).\(named)\"" : isKept ? "\"sable.type.\(named)\"" : isGeneric ? "\"\(named)\"" : LlvmEmitter.global(named)
                 // What another image has is registered by it.
                 if llvm.native.isImported(llvm.native.key(symbol)) && !(isGeneric && isKept) {
@@ -1170,7 +1177,7 @@ extension LlvmEmitter {
                 if isGeneric && isKept {
                     instances.append(symbol)
                 } else {
-                    each.append((kind: kind.toInt()!, symbol: symbol))
+                    each.append((kind: kind.first!.digitValue(radix: 16)!, symbol: symbol))
                 }
 
                 if !declared.insert(symbol) {
@@ -1387,6 +1394,11 @@ extension LlvmEmitter {
     /// 'sable_existential_cast' asks of a box. None for none reached.
     fn casterRegistration(_ silModule: SilModule) -> String? => registersByType ? none : registration("casters", "sable_register_caster", silModule.registered(.Caster))
 
+    /// A constructor that hands the runtime each teller the module made, with
+    /// its existential's metadata ('sable_register_teller'): what
+    /// 'sable_metadata_is_subtype' asks of a type. None for none reached.
+    fn tellerRegistration(_ silModule: SilModule) -> String? => registersByType ? none : registration("tellers", "sable_register_teller", silModule.registered(.Teller))
+
     /// What the registry knows a template's instances by: a generic type's
     /// name, a structural union's sign, or the pattern of an array, a slice or
     /// an optional (SilModule.patternOf).
@@ -1524,6 +1536,7 @@ extension LlvmEmitter {
         for (what, functions) in [
             ("describer", silModule.registered(.Describer)), ("debug describer", silModule.registered(.DebugDescriber)), ("eraser", silModule.registered(.ErrorEraser)),
             ("boxer", silModule.registered(.Boxer)), ("reconvener", silModule.registered(.Reconvener)), ("callable", silModule.registered(.Callable)), ("caster", silModule.registered(.Caster)),
+            ("teller", silModule.registered(.Teller)),
         ] {
             for (type, _) in functions {
                 lines.append("\(what) \(type)")
@@ -1900,6 +1913,7 @@ extension LlvmEmitter {
         llvm.declare("sable_box_holds_none", .i1, [.pointer], traps: .AtCaller)
         llvm.declare("sable_existential_cast", .i1, [.pointer, .pointer, .pointer], attributes: ValueAttributes.boolean, traps: .AtCaller)
         llvm.declare("sable_register_caster", .void, [.pointer, .pointer])
+        llvm.declare("sable_register_teller", .void, [.pointer, .pointer])
         llvm.declare("sable_box_unique", .pointer, [.pointer, .pointer], traps: .AtCaller)
         llvm.declare("sable_box_tabled", .pointer, [.pointer, .pointer], traps: .AtCaller)
         llvm.declare("sable_opaque_free", .void, [.pointer])

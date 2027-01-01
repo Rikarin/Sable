@@ -964,17 +964,34 @@ extension SilInterpreter {
         return callables[keys[index]]!
     }
 
-    /// Whether a value of the first type is one of the second, as
-    /// 'sable_metadata_is_subtype' answers: the same type; a subclass of a
-    /// class; a type that conforms to each protocol of an existential (every
-    /// type is an 'any Any').
-    fn isSubtype(_ type: MetadataModel, _ target: MetadataModel) -> Bool {
-        if type === target {
+    /// Whether a value of the first type is, as it is, one of the second: of
+    /// the same type, or an object of a subclass of a class.
+    static fn isSameOrDerived(_ type: MetadataModel, _ target: MetadataModel) -> Bool {
+        // Every object is an 'AnyObject', whose values are Objects (#938).
+        if type === target || target.type == .object && type.type is ClassType {
             return true
         }
 
-        // Every object is an 'AnyObject', whose values are Objects (#938).
-        if target.type == .object && type.type is ClassType {
+        var at = (type.type as? ClassType)?.superclass
+        while let level = at {
+            let levelType: SilType = level
+            if levelType == target.type {
+                return true
+            }
+
+            at = level.superclass
+        }
+
+        return false
+    }
+
+    /// Whether a value of the first type is one of the second, as
+    /// 'sable_metadata_is_subtype' answers: the same type; a subclass of a
+    /// class; a type that conforms to each protocol of an existential (every
+    /// type is an 'any Any'), or that its teller says is one; what an optional
+    /// wraps, or an optional of that.
+    fn isSubtype(_ type: MetadataModel, _ target: MetadataModel, _ depth: Int) throws(SilTrap) -> Bool {
+        if SilInterpreter.isSameOrDerived(type, target) {
             return true
         }
 
@@ -984,7 +1001,20 @@ extension SilInterpreter {
             return true
         }
 
-        if target.described.kind == .Existential, let protocols = SilInterpreter.existentialProtocolNames(target.described.name) {
+        if target.described.kind == .Optional, let wanted = target.described.arguments.first {
+            let wrapped = type.described.kind == .Optional ? type.described.arguments.first : none
+            return try isSubtype(wrapped.map({ self.metadataOf($0) }) ?? type, metadataOf(wanted), depth)
+        }
+
+        if target.described.kind == .Existential {
+            guard let protocols = SilInterpreter.existentialProtocolNames(target.described.name) else {
+                guard let known = silModule.registered(.Teller, for: target.type), let teller = silModule.find(known) else {
+                    return false
+                }
+
+                return (try call(teller, [type], depth + 1)) as! Bool
+            }
+
             for p in protocols {
                 // What a type is made of says it, and no record.
                 if p == "Sable.Core.Sendable" && (type.flags & MetadataFlags.sendable) != 0 || p == "Sable.Core.PlainData" && (type.flags & MetadataFlags.plainData) != 0 {
@@ -1001,23 +1031,11 @@ extension SilInterpreter {
 
         // A value of one of a union's types is one of the union (#983).
         if TypeMetadata.isStructuralUnion(target.type), let enumType = target.type as? EnumType {
-            return enumType.cases.contains(where: { c in
-                c.payload.map({ self.isSubtype(type, self.metadataOf($0)) }) ?? false
-            })
-        }
-
-        var at: ClassType? = none
-        if let classType = type.type as? ClassType {
-            at = classType.superclass
-        }
-
-        while let level = at {
-            let levelType: SilType = level
-            if levelType == target.type {
-                return true
+            for each in enumType.cases {
+                if let payload = each.payload, try isSubtype(type, metadataOf(payload), depth) {
+                    return true
+                }
             }
-
-            at = level.superclass
         }
 
         return false
@@ -1110,7 +1128,7 @@ extension SilInterpreter {
                 try place.set(parts)
                 result = true
             }
-        } else if isSubtype(metadataOf(dynamicType), to) {
+        } else if SilInterpreter.isSameOrDerived(metadataOf(dynamicType), to) {
             try retain(held, value)
             try place.set(value)
             result = true
@@ -1469,7 +1487,7 @@ extension SilInterpreter {
 
             case "metadata_hash" => return Answer(SilInterpreter.nameHash((operands[0]! as! MetadataModel).described.name))
 
-            case "metadata_is_subtype" => return Answer(isSubtype(operands[0]! as! MetadataModel, operands[1]! as! MetadataModel))
+            case "metadata_is_subtype" => return Answer(try isSubtype(operands[0]! as! MetadataModel, operands[1]! as! MetadataModel, depth))
 
             case "describe_again" => return Answer(describingOnce > 0 && !describedOnce.insert(try SilInterpreter.alive(operands[0]! as! HeapObject)))
 

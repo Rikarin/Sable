@@ -637,6 +637,7 @@ enum {
     SABLE_REGISTERS_TEMPLATE = 7,        // const SableGenericRecord *: its table
     SABLE_REGISTERS_DEINIT = 8,          // const SableGenericRecord *: its function
     SABLE_REGISTERS_KEPT = 9,            // const SableTypeMetadata *: nothing to register, named for the linker
+    SABLE_REGISTERS_TELLER = 10,         // SableTeller
 };
 
 // What a type nothing was made for is given: Windows' objects have no weak

@@ -369,9 +369,11 @@ applied to a value (`copy`, `move`, `assign`, `destroyCopy`), as code that
 knows a type only by its metadata applies them; it is Equatable, Hashable
 and Formattable (its name). `t.isInstance(x)` and `t.isSubtype(of: u)` test
 against a type known only at run time (`sable_metadata_is_subtype`): the
-same type, a superclass by the chain `superclass_of` walks, or each protocol
-an existential's metadata names — read from its name, `any M.A & M.B`, as
-protocols are known by name across images — by `sable_type_conformance`.
+same type, a superclass by the chain `superclass_of` walks, what an optional
+wraps, or each protocol an existential's metadata names — read from its name,
+`any M.A & M.B`, as protocols are known by name across images — by
+`sable_type_conformance`, or, of an instance of a generic one, by the
+existential's teller (below).
 `x is T`, `as? T` and a pattern of a type compare the class of the object,
 or of the box a value type is in, by address (the builtin `class_is:M.T`),
 which within one image is the type. Only once another image has been loaded
@@ -1135,6 +1137,12 @@ array, an optional (compiler/src/SIL/SilGenCastTables.sb, #2238). An instance
 that only the running program names, made in code compiled once, has none, and
 the cast gives `none`. `x is any Repo<Order>` is the same cast, asked only
 whether it succeeds.
+
+`Type.isSubtype(of:)` answers for a type what the cast answers for a value of
+it. The registry finds a protocol by its name; for an instance of a generic
+one, and a protocol that a file keeps to itself, the runtime asks the
+existential's **teller**, a function made and registered with its caster, which
+tries the same types and asks for the same tables.
 A value of a type known there cast to one only its metadata knows,
 `Ping(..) as! R`, is put in an `any Any` and cast the same way (#864).
 
@@ -5727,9 +5735,7 @@ provider.withScope { scope in
   change what was added, as a test does: `remove`, then an `add…`, puts
   anything in place of what was there. `build` runs the same checks on what
   the registrations say they are made from, checks that the type registered
-  for a service is one (of an instance of a generic protocol that is known
-  only of a value, so as it is made), and `ServiceError.Invalid` has all that
-  is wrong; `buildAsync` also makes what is waited for. A closure's
+  for a service is one, and `ServiceError.Invalid` has all that is wrong; `buildAsync` also makes what is waited for. A closure's
   own dependencies are known only `from:` what it says, else as it runs, so
   `resolve` throws a `ServiceError` here.
 - **Keys.** A service is known by its `Type` and, for a keyed one, a key:

@@ -1559,11 +1559,8 @@ extension String {
     @builtin("string_count")
     public var count: Int { get }
 
-    @builtin("string_concat")
-    public fn appending(other: String) -> String
-
-    /// Sable over a raw builtin: -1 becomes none.
-    public fn indexOf(character: Char) -> Int? { … }
+    @builtin("string_slice")
+    public fn slice(from: Int, to: Int) -> String
 }
 ```
 

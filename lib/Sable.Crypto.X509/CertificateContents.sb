@@ -6,16 +6,14 @@ import Sable.Time
 /// A certificate's parts, read once and shared by its copies.
 @immutable
 final class CertificateContents {
-    let der: U8[]
+    /// The DER, and where in it the signed part and the signature are.
+    let envelope: SignedDer
 
-    // Where the signed part, the serial number, the signature and the key
-    // are in the DER: read where they are, not copied out of it.
-    let signedRange: Range<Int>
+    // Where the serial number and the key are in the DER: read where they
+    // are, not copied out of it.
     let serialRange: Range<Int>
-    let signatureRange: Range<Int>
     let spkiRange: Range<Int>
     let version: Int
-    let signatureAlgorithm: SignatureAlgorithm
     let issuer: DistinguishedName
     let notBefore: UtcDateTime
     let notAfter: UtcDateTime
@@ -29,43 +27,29 @@ final class CertificateContents {
     let subjectKeyIdentifier: U8[]?
     let authorityKeyIdentifier: AuthorityKeyIdentifier?
 
-    init(_ der: U8[:]) throws(AsnError) {
+    init(_ encoded: U8[:]) throws(AsnError) {
+        let der = encoded.toArray()
         var reader = AsnReader(der, rules: .Der)
         var outer = try reader.readSequence()
         try reader.finish()
-        let signedAt = outer.position
-        let signed = try outer.peekEncoded()
-        var body = try outer.readSequence()
-        let algorithmBytes = try outer.peekEncoded()
-        let algorithm = try SignatureAlgorithm(reading: &outer)
-        let bits = try outer.readBitString()
-        if bits.unusedBits != 0 {
-            throw .Malformed(at: outer.position, reason: "a signature that is not whole bytes")
-        }
-
-        // A value of a definite length, as DER's are, ends its contents.
-        let signatureRange = outer.position - bits.bytes.count..<outer.position
+        var (envelope, body) = try SignedDer.read(der, &outer)
         try outer.finish()
 
         var version = 1
         if body.isNext(.context(0)) {
             var explicit = try body.readExplicit(.context(0))
-            let encoded = try explicit.readInt()
+            let written = try explicit.readInt()
             try explicit.finish()
-            if encoded != 1 && encoded != 2 {
-                throw .OutOfRange(at: body.position, reason: "a certificate of a version written as \(encoded)")
+            if written != 1 && written != 2 {
+                throw .OutOfRange(at: body.position, reason: "a certificate of a version written as \(written)")
             }
 
-            version = encoded + 1
+            version = written + 1
         }
 
         let serial = try body.readIntegerBytes()
         let serialRange = body.position - serial.count..<body.position
-        if try body.peekEncoded() != algorithmBytes {
-            throw .Malformed(at: body.position, reason: "two signature algorithms")
-        }
-
-        _ = try body.readEncoded()
+        try envelope.checkAlgorithm(&body)
         let issuer = try DistinguishedName(read: try body.readEncoded())
         var validity = try body.readSequence()
         let notBefore = try CertificateContents.readTime(&validity)
@@ -129,13 +113,10 @@ final class CertificateContents {
             try value.finish()
         }
 
-        self.der = der.toArray()
-        signedRange = signedAt..<signedAt + signed.count
+        self.envelope = envelope
         self.serialRange = serialRange
-        self.signatureRange = signatureRange
         spkiRange = spkiAt..<spkiAt + spki.count
         self.version = version
-        signatureAlgorithm = algorithm
         self.issuer = issuer
         self.notBefore = notBefore
         self.notAfter = notAfter
@@ -150,14 +131,11 @@ final class CertificateContents {
         self.authorityKeyIdentifier = authorityKeyIdentifier
     }
 
-    /// The part the signature is of.
-    var signed: U8[:] => der[signedRange]
+    /// The certificate.
+    var der: U8[] => envelope.der
 
     /// The serial number, the most significant byte first.
     var serialNumber: U8[:] => der[serialRange]
-
-    /// The signature.
-    var signature: U8[:] => der[signatureRange]
 
     /// The key, as a SubjectPublicKeyInfo.
     var spki: U8[:] => der[spkiRange]

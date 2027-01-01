@@ -6,7 +6,59 @@ import Sable.Serialize.Asn1
 /// What certificates, requests, lists and OCSP's responses are alike in:
 /// bytes, how they are signed, the signature, and, of a response, the
 /// signer's certificates.
-struct SignedDer {
+struct SignedDer: Sendable {
+    /// The whole, or what the whole has it in.
+    let der: U8[]
+
+    // Where each is in the DER: read where it is, not copied out of it.
+    let signedRange: Range<Int>
+    let signatureRange: Range<Int>
+
+    /// How it is signed.
+    let algorithm: SignatureAlgorithm
+
+    /// Reads the signed part, the algorithm and the signature, which `outer`
+    /// is at; it is after them then, as a response has more. `outer` reads
+    /// what begins at 'start' of the DER. With them, the reader of what the
+    /// signed part has in it.
+    static fn read(_ der: U8[], at start: Int = 0, _ outer: inout AsnReader) throws(AsnError) -> (SignedDer, AsnReader) {
+        let signedAt = outer.position
+        let body = try outer.readSequence()
+        let algorithmAt = outer.position
+        let algorithm = try SignatureAlgorithm(reading: &outer)
+        let bits = try outer.readBitString()
+        if bits.unusedBits != 0 {
+            throw .Malformed(at: outer.position, reason: "a signature that is not whole bytes")
+        }
+
+        // A value of a definite length, as DER's are, ends its contents.
+        let end = start + outer.position
+        return (SignedDer(der: der, signedRange: start + signedAt..<start + algorithmAt, signatureRange: end - bits.bytes.count..<end, algorithm: algorithm), body)
+    }
+
+    /// The part the signature is of.
+    var signed: U8[:] => der[signedRange]
+
+    /// The signature.
+    var signature: U8[:] => der[signatureRange]
+
+    /// Whether the key signed it.
+    fn isSigned(by key: PublicKey) -> Bool {
+        return algorithm.isValid(signature, for: signed, key: key)
+    }
+
+    /// Reads the algorithm where the signed part says it again, as it must be
+    /// the same there.
+    fn checkAlgorithm(_ body: inout AsnReader) throws(AsnError) {
+        // An encoding says where it ends, so that one which the DER has
+        // there from its first byte on is the whole of the algorithm's.
+        if !der[signedRange.upperBound...].starts(with: try body.peekEncoded()) {
+            throw .Malformed(at: body.position, reason: "two signature algorithms")
+        }
+
+        _ = try body.readEncoded()
+    }
+
     static fn write(_ signed: U8[:], _ algorithm: SignatureAlgorithm, _ key: PrivateKey, certificates: Certificate[:] = []) throws(CertificateError) -> U8[] {
         let signature = try algorithm.sign(signed, with: key)
         let writer = AsnWriter(rules: .Der)

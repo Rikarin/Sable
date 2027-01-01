@@ -36,12 +36,8 @@ public struct CertificateRevocationList: Sendable {
     /// The list's extensions.
     public let extensions: CertificateExtension[]
 
-    /// The list in DER.
-    public let der: U8[]
-
-    let signed: U8[]
-    let signatureAlgorithm: SignatureAlgorithm
-    let signature: U8[]
+    // The DER, and where in it the signed part and the signature are.
+    let envelope: SignedDer
     let bySerial: [U8[]: Int]
 
     /// The list encoded in DER.
@@ -59,31 +55,20 @@ public struct CertificateRevocationList: Sendable {
     }
 
     init(reading encoded: U8[:]) throws(AsnError) {
-        var reader = AsnReader(encoded, rules: .Der)
+        let der = encoded.toArray()
+        var reader = AsnReader(der, rules: .Der)
         var outer = try reader.readSequence()
         try reader.finish()
-        let signed = try outer.peekEncoded()
-        var body = try outer.readSequence()
-        let algorithmBytes = try outer.peekEncoded()
-        let algorithm = try SignatureAlgorithm(reading: &outer)
-        let bits = try outer.readBitString()
-        if bits.unusedBits != 0 {
-            throw .Malformed(at: outer.position, reason: "a signature that is not whole bytes")
-        }
-
+        var (signed, body) = try SignedDer.read(der, &outer)
+        envelope = signed
         try outer.finish()
-
         if body.isNext(.integer) {
             if try body.readInt() != 1 {
                 throw .OutOfRange(at: body.position, reason: "another version")
             }
         }
 
-        if try body.peekEncoded() != algorithmBytes {
-            throw .Malformed(at: body.position, reason: "two signature algorithms")
-        }
-
-        _ = try body.readEncoded()
+        try envelope.checkAlgorithm(&body)
         issuer = try DistinguishedName(read: try body.readEncoded())
         thisUpdate = try CertificateContents.readTime(&body)
         var next: UtcDateTime? = none
@@ -139,10 +124,6 @@ public struct CertificateRevocationList: Sendable {
         self.revoked = revoked
         self.bySerial = bySerial
         self.extensions = extensions
-        der = encoded.toArray()
-        self.signed = signed.toArray()
-        signatureAlgorithm = algorithm
-        signature = bits.bytes.toArray()
     }
 
     static fn readRevoked(_ reader: inout AsnReader) throws(AsnError) -> RevokedCertificate {
@@ -175,12 +156,15 @@ public struct CertificateRevocationList: Sendable {
         return RevokedCertificate(serialNumber: serial, date: date, reason: reason, invalidityDate: invalidity)
     }
 
+    /// The list in DER.
+    public var der: U8[] => envelope.der
+
     /// The list in PEM.
     public var pem: String => PemBlock(label: "X509 CRL", bytes: der).text
 
     /// Whether the key signed it.
     public fn isSigned(by key: PublicKey) -> Bool {
-        return signatureAlgorithm.isValid(signature, for: signed, key: key)
+        return envelope.isSigned(by: key)
     }
 
     /// The certificate's entry, if the list has it. Whether the list is of

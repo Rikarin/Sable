@@ -206,3 +206,48 @@ fn aRequestOfTheOlderLabelIsRead() throws {
         _ = try CertificateRequest.parse(pem: PemBlock(label: "OLD CERTIFICATE REQUEST", bytes: request.der).text)
     }
 }
+
+// The signature of each signed structure, an Ed25519 one and so of 64 bytes
+// at its end, said to be a bit shorter than it is: of a request, a
+// certificate, and a revocation list.
+@test
+fn aSignatureOfNoWholeBytesIsRefused() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    // The bits that are not used are 0, so the last must be.
+    fn shortened(_ make: () throws -> U8[]) throws -> U8[] {
+        while true {
+            var der = try make()
+            if der[der.count - 1].isMultiple(of: 2) {
+                expect(der[der.count - 65] == 0)
+                der[der.count - 65] = 1
+                return der
+            }
+        }
+    }
+
+    var number = 0
+    let request = try shortened {
+        number += 1
+        return try CertificateRequest.make(subject: DistinguishedName(commonName: "\(number)"), names: [], key: key).der
+    }
+
+    let certificate = try shortened { try CertificateBuilder(subject: DistinguishedName(commonName: "x")).selfSigned(with: key).der }
+    let list = try shortened {
+        number += 1
+        return try CertificateRevocationListBuilder(number: number).issued(by: root, signingKey: key).der
+    }
+
+    fn refused(_ what: String, _ body: () throws(CertificateError) -> Void) {
+        do {
+            try body()
+            recordFailure("\(what) is taken")
+        } catch {
+            expect("\(error)".contains("a signature that is not whole bytes"), "\(what): \(error)")
+        }
+    }
+
+    refused("a request") { _ = try CertificateRequest.parse(der: request) }
+    refused("a certificate") { _ = try Certificate.parse(der: certificate) }
+    refused("a list") { _ = try CertificateRevocationList.parse(der: list) }
+}

@@ -17,21 +17,16 @@ public struct CertificateRequest: Debug, Sendable {
     /// Whose the certificate is to be.
     public let subject: DistinguishedName
 
-    /// The key, as a SubjectPublicKeyInfo in DER.
-    public let spki: U8[]
-
     /// The extensions asked for.
     public let extensions: CertificateExtension[]
 
     /// The names asked for.
     public let alternativeNames: GeneralName[]
 
-    /// The request in DER.
-    public let der: U8[]
-
-    let signed: U8[]
-    let signatureAlgorithm: SignatureAlgorithm
-    let signature: U8[]
+    // The DER, and where in it the signed part, the signature and the key
+    // are.
+    let envelope: SignedDer
+    let spkiRange: Range<Int>
 
     /// A request for a certificate of the key's public one.
     public static fn make(subject: DistinguishedName, names: GeneralName[:], key: PrivateKey, extensions: CertificateExtension[:] = [], algorithm given: SignatureAlgorithm? = none) throws(CertificateError) -> CertificateRequest {
@@ -93,21 +88,21 @@ public struct CertificateRequest: Debug, Sendable {
     }
 
     init(reading encoded: U8[:]) throws(AsnError) {
-        var reader = AsnReader(encoded, rules: .Der)
+        let der = encoded.toArray()
+        var reader = AsnReader(der, rules: .Der)
         var outer = try reader.readSequence()
         try reader.finish()
-        let signed = try outer.peekEncoded()
-        var body = try outer.readSequence()
-        signatureAlgorithm = try SignatureAlgorithm(reading: &outer)
-        signature = try outer.readBitString().bytes.toArray()
+        var (signed, body) = try SignedDer.read(der, &outer)
+        envelope = signed
         try outer.finish()
         if try body.readInt() != 0 {
             throw .OutOfRange(at: body.position, reason: "another version")
         }
 
         subject = try DistinguishedName(read: try body.readEncoded())
-        spki = try body.peekEncoded().toArray()
+        let spkiAt = body.position
         try CertificateContents.checkKey(&body)
+        spkiRange = spkiAt..<body.position
         var extensions: CertificateExtension[] = []
         if body.isNext(.context(0)) {
             var attributes = try body.readSetOf(tag: .context(0))
@@ -135,9 +130,13 @@ public struct CertificateRequest: Debug, Sendable {
 
         self.extensions = extensions
         alternativeNames = names
-        der = encoded.toArray()
-        self.signed = signed.toArray()
     }
+
+    /// The request in DER.
+    public var der: U8[] => envelope.der
+
+    /// The key, as a SubjectPublicKeyInfo in DER.
+    public var spki: U8[:] => envelope.der[spkiRange]
 
     /// The request in PEM.
     public var pem: String => PemBlock(label: "CERTIFICATE REQUEST", bytes: der).text
@@ -159,7 +158,7 @@ public struct CertificateRequest: Debug, Sendable {
                 return false
             }
 
-            return signatureAlgorithm.isValid(signature, for: signed, key: key)
+            return envelope.isSigned(by: key)
         }
     }
 

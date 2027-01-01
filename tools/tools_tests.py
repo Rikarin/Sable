@@ -498,6 +498,34 @@ class WhatALibraryTestReadsRunsIt(unittest.TestCase):
         self.assertNotIn("Sable.Drawing", self.modules("tools/fuzz/targets/fuzz/FuzzText.csv/seed"))
 
 
+class TheProgramsThatAreLinted(unittest.TestCase):
+    """Each program of tools/ and examples/ is named in
+    tests/compiler/cli/repository-lint-tests.sb, alone or by its directory,
+    or here, with why it is not (#6170)."""
+
+    EXCEPTIONS = {
+        "examples/*/package.sb": "a package's description, whose module the compiler gives it",
+        "examples/jolt-falling-boxes/src/*": "with what bind-jolt.sh binds from Jolt's headers, which are not in the repository",
+        "examples/jolt-falling-boxes/tests/*": "the same",
+    }
+
+    def test_none_is_left_out(self):
+        import fnmatch
+        root = os.path.dirname(HERE)
+        with open(os.path.join(root, "tests", "compiler", "cli", "repository-lint-tests.sb"), encoding="utf-8") as f:
+            named = set(re.findall(r"\{root\}/((?:tools|examples)/\S+)", f.read()))
+        # Not a file this machine alone has; a new one counts before its commit.
+        listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "tools/*.sb", "examples/*.sb"],
+                                cwd=root, capture_output=True, check=True).stdout.decode("utf-8")
+        programs = [name for name in listed.split("\0") if name and os.path.exists(os.path.join(root, name))]
+        self.assertIn("examples/01-hello.sb", programs)
+        missing = [name for name in programs if name not in named and os.path.dirname(name) not in named
+                   and not any(fnmatch.fnmatchcase(name, each) for each in self.EXCEPTIONS)]
+        self.assertEqual(missing, [], "add each to tests/compiler/cli/repository-lint-tests.sb, or to EXCEPTIONS with the reason")
+        for each in self.EXCEPTIONS:
+            self.assertTrue(any(fnmatch.fnmatchcase(name, each) for name in programs), f"{each} names no program")
+
+
 class WhichSystemsAChangeRunsOn(unittest.TestCase):
     def systems(self, text, was="", file="lib/Sable.Text/Some.sb"):
         """What a file that says `text` after the change, None where it is

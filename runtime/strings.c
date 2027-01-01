@@ -1154,12 +1154,11 @@ SableString *sable_string_in_frame(void *memory, int64_t length) {
     return string;
 }
 
+// Called by nothing a compiler built from here writes, which picks one of two
+// literals: only by what 0.30.0 writes, which builds compiler/. It goes with the
+// pin of a later release.
 SableString *sable_string_from_bool(bool value) {
     return make_cstring(value ? "true" : "false");
-}
-
-int64_t sable_char_to_int(int32_t c) {
-    return c;
 }
 
 bool sable_char_is_digit(int32_t c) {

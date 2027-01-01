@@ -335,9 +335,13 @@ static _Thread_local int net_descriptors_count, net_descriptors_taken;
 // block or failed. The descriptors that came with them are
 // sable_net_take_descriptor's to give, every one of which the caller takes
 // before it calls anything else: also where not all that were sent could be
-// received, which is a failure, NET_ERROR_TOO_LONG.
+// received, which is a failure, NET_ERROR_TOO_LONG. Of a datagram,
+// sable_net_address and sable_net_path say whom it is from, as they do of
+// sable_net_receive's.
 int64_t sable_net_read_descriptors(int64_t handle, int64_t into, int64_t size) {
     net_descriptors_count = net_descriptors_taken = 0;
+    memset(&net_last_address, 0, sizeof net_last_address);
+    net_last_truncated = false;
     uint64_t ticks;
     PlatformSocket at;
     IoSource *source = io_begin(handle, &at, 0, &ticks);
@@ -353,7 +357,7 @@ int64_t sable_net_read_descriptors(int64_t handle, int64_t into, int64_t size) {
     }
 
     bool lost;
-    int64_t got = socket_read_descriptors(at, (void *)(intptr_t)into, size, net_descriptors, NET_DESCRIPTORS_ROOM, &net_descriptors_count, &lost);
+    int64_t got = socket_read_descriptors(at, (void *)(intptr_t)into, size, net_descriptors, NET_DESCRIPTORS_ROOM, &net_descriptors_count, &lost, &net_last_address, &net_last_truncated);
     if (got == IO_WOULD_BLOCK) {
         io_would_block(source, 0, ticks);
     }

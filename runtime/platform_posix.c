@@ -3107,7 +3107,7 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
     // macOS's leaves them open, with no one to know of them.
     int none;
     bool lost;
-    return socket_read_descriptors(socket, bytes, size, NULL, 0, &none, &lost);
+    return socket_read_descriptors(socket, bytes, size, NULL, 0, &none, &lost, NULL, NULL);
 #else
     for (;;) {
         ssize_t got = recv((int)socket, bytes, (size_t)size, 0);
@@ -3187,7 +3187,7 @@ static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes
 #define SOCKET_RECEIVE_CLOEXEC 0
 #endif
 
-static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost, PlatformAddress *from, bool *truncated) {
     *count = 0;
     *lost = false;
     for (;;) {
@@ -3200,6 +3200,13 @@ static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64
             struct cmsghdr align;
             char bytes[CMSG_SPACE(sizeof(int32_t) * NET_DESCRIPTORS_ROOM)];
         } control;
+        struct sockaddr_storage address;
+        if (from != NULL) {
+            memset(&address, 0, sizeof address);
+            message.msg_name = &address;
+            message.msg_namelen = sizeof address;
+        }
+
         message.msg_iov = &part;
         message.msg_iovlen = 1;
         message.msg_control = control.bytes;
@@ -3211,6 +3218,11 @@ static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64
             }
 
             return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+
+        if (from != NULL) {
+            socket_address_from(&address, message.msg_namelen, from);
+            *truncated = (message.msg_flags & MSG_TRUNC) != 0;
         }
 
         *lost = (message.msg_flags & MSG_CTRUNC) != 0;

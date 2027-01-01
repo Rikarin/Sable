@@ -233,8 +233,8 @@ fn datagramsAreSentToAPath(socket: SocketPath) async throws {
     let sender = try UnixDatagramSocket.unbound()
     try await sender.send([1, 2], to: at)
     try await sender.send([3], to: at)
-    assertEqual(try await receiver.receive(), [1, 2])
-    assertEqual(try await receiver.receive(), [3])
+    assertEqual(try await receiver.receive().bytes, [1, 2])
+    assertEqual(try await receiver.receive().bytes, [3])
     expectThrows {
         _ = try UnixDatagramSocket.bind("")
     }
@@ -249,7 +249,7 @@ fn datagramsAreSentToAPath(socket: SocketPath) async throws {
     }
     let again = try UnixDatagramSocket.bind(at, replacing: true)
     try await sender.send([4], to: at)
-    assertEqual(try await again.receive(), [4])
+    assertEqual(try await again.receive().bytes, [4])
 }
 
 /// A datagram sent now is there to be received; one sent to nothing throws.
@@ -259,7 +259,7 @@ fn aDatagramIsSentNowOrNot(socket: SocketPath) async throws {
     let receiver = try UnixDatagramSocket.bind(at)
     let sender = try UnixDatagramSocket.unbound()
     expect(try sender.trySend([7], to: at))
-    assertEqual(try await receiver.receive(), [7])
+    assertEqual(try await receiver.receive().bytes, [7])
     expectThrows {
         _ = try sender.trySend([1], to: SocketPath.unique())
     }
@@ -280,7 +280,7 @@ fn aSenderWaitsForAReceiverThatIsFull(socket: SocketPath) async throws {
 
     try? await Task.sleep(nanoseconds: 10_000_000)
     for _ in 0..<200 {
-        assertEqual((try await receiver.receive()).count, 1000)
+        assertEqual(try await receiver.receive().bytes.count, 1000)
     }
 
     assertEqual(await sending.value, "")
@@ -435,9 +435,9 @@ fn talk(at path: some PathLike, and other: some PathLike) async throws -> FilePa
     let datagrams = try UnixDatagramSocket.bind(other)
     let sender = try UnixDatagramSocket.unbound()
     try await sender.send([3], to: other)
-    expect(try await datagrams.receive() == [3])
+    expect(try await datagrams.receive().bytes == [3])
     expect(try sender.trySend([4], to: other))
-    expect(try await datagrams.receive() == [4])
+    expect(try await datagrams.receive().bytes == [4])
     #else
     _ = other
     #endif
@@ -815,9 +815,9 @@ fn aDatagramIsReadWithItsDescriptors(socket: SocketPath) async throws {
     let sender = try UnixDatagramSocket.unbound()
     var descriptors: OwnedFd[] = []
     try await sender.send([1, 2, 3], to: socket.path)
-    assertEqual(try await receiver.receive(upTo: 2, descriptors: &descriptors), [1, 2])
+    assertEqual(try await receiver.receive(upTo: 2, descriptors: &descriptors), UnixDatagram(bytes: [1, 2], source: none, isTruncated: true))
     try await sender.send([4], to: socket.path)
-    assertEqual(try await receiver.receive(upTo: 100, descriptors: &descriptors), [4])
+    assertEqual(try await receiver.receive(upTo: 100, descriptors: &descriptors), UnixDatagram(bytes: [4], source: none, isTruncated: false))
     expect(descriptors.isEmpty)
     receiver.close()
     await expectThrows(saying: "the connection failed or was closed") {
@@ -842,10 +842,39 @@ fn aDatagramWaitsForRoomOrSaysThereIsNone(socket: SocketPath) async throws {
     expect(sent > 0 && sent < 100_000, "\(sent)")
     let waiting = Task.spawn { await thrown { try await sender.send([8], to: text) } }
     for _ in 0..<sent {
-        expect(try await receiver.receive(upTo: 9) == [7])
+        expect((try await receiver.receive(upTo: 9)).bytes == [7])
     }
 
-    expect(try await receiver.receive(upTo: 9) == [8])
+    expect((try await receiver.receive(upTo: 9)).bytes == [8])
     assertEqual(await waiting.value, "")
+}
+
+// #4953: one that is bound is answered by the path it sends from.
+@test(arguments: [false, true])
+fn aDatagramIsAnsweredByItsSource(_ withDescriptors: Bool) async throws {
+    let (one, two) = (SocketPath.unique(), SocketPath.unique())
+    let server = try UnixDatagramSocket.bind(one)
+    let client = try UnixDatagramSocket.bind(two)
+    defer {
+        try? File.remove(one)
+        try? File.remove(two)
+    }
+
+    expect(server.path == FilePath(one) && client.path == FilePath(two))
+    var descriptors: OwnedFd[] = []
+    try await client.send([1, 2, 3], to: one)
+    let asked = withDescriptors ? try await server.receive(upTo: 3, descriptors: &descriptors) : try await server.receive(upTo: 3)
+    expect(asked == UnixDatagram(bytes: [1, 2, 3], source: FilePath(two), isTruncated: false))
+    try await server.send([4], to: asked.source!)
+    expect(try await client.receive() == UnixDatagram(bytes: [4], source: FilePath(one), isTruncated: false))
+
+    // Longer than is asked for, and from one that no one can answer.
+    let unbound = try UnixDatagramSocket.unbound()
+    expect(unbound.path == none)
+    try await unbound.send([1, 2, 3, 4], to: one)
+    let cut = withDescriptors ? try await server.receive(upTo: 3, descriptors: &descriptors) : try await server.receive(upTo: 3)
+    expect(cut == UnixDatagram(bytes: [1, 2, 3], source: none, isTruncated: true))
+    try await unbound.send([], to: one)
+    expect(try await server.receive() == UnixDatagram(bytes: [], source: none, isTruncated: false))
 }
 #endif

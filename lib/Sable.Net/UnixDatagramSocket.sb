@@ -5,8 +5,9 @@ import Sable.IO
 import Sable.Text
 
 /// A Unix domain socket of datagrams, whole and in order, to programs on
-/// this machine: what systemd is told by that a service is ready. Unsupported
-/// on Windows.
+/// this machine: what systemd is told by that a service is ready. One bound to
+/// a path is answered there, by the `source` of what it sent. Unsupported on
+/// Windows.
 ///
 /// ```sable
 /// fn tell(path: String) async throws(IoError) {
@@ -17,15 +18,24 @@ import Sable.Text
 public final class UnixDatagramSocket {
     let handle: Int
 
-    init(handle: Int) {
+    /// The path it is bound to, which an answer to what it sends goes to; none
+    /// for one that is bound to none.
+    public var path: FilePath? => text.isEmpty ? none : FilePath(text)
+
+    // The path as the system takes it, UTF-8 or not; "" for none.
+    let text: String
+
+    init(handle: Int, path text: String) {
         self.handle = handle
+        self.text = text
     }
 
     deinit {
         Runtime.closeSocket(handle)
     }
 
-    /// At no path: it sends, and can be answered by no one.
+    /// At no path: it sends, and as what it sends is from no path, no one can
+    /// answer it.
     public static fn unbound() throws(IoError) -> UnixDatagramSocket {
         return try .open("", 0)
     }
@@ -44,7 +54,8 @@ public final class UnixDatagramSocket {
     /// as `UdpSocket.adopting` takes a UDP one: InvalidInput for any other,
     /// which is left open; Unsupported on Windows and WASI.
     public static fn adopting(descriptor: Int) throws(IoError) -> UnixDatagramSocket {
-        return UnixDatagramSocket(handle: try adopt(descriptor, as: .UnixDatagramSocket))
+        let handle = try adopt(descriptor, as: .UnixDatagramSocket)
+        return UnixDatagramSocket(handle: handle, path: Runtime.socketName(handle, peer: false) ? Runtime.socketPath() : "")
     }
 
     static fn open(_ text: String, _ flags: Int) throws(IoError) -> UnixDatagramSocket {
@@ -53,7 +64,7 @@ public final class UnixDatagramSocket {
             throw socketError(text)
         }
 
-        return UnixDatagramSocket(handle: handle)
+        return UnixDatagramSocket(handle: handle, path: text)
     }
 
     /// The bytes sent to the socket at the path as one datagram, waiting
@@ -123,7 +134,7 @@ public final class UnixDatagramSocket {
         return status == 0
     }
 
-    /// The next datagram's bytes, as `receive(upTo:)` gives them, and at the
+    /// The next datagram, as `receive(upTo:)` gives it, and at the
     /// end of 'descriptors' those that came with it, as
     /// `UnixStream.read(upTo:descriptors:)` gives a stream's: this program's
     /// from now on. A datagram may have descriptors and no byte, as one to
@@ -137,7 +148,7 @@ public final class UnixDatagramSocket {
     /// // What a program sends to a journal: in the datagram, or in the file.
     /// async fn entry(_ journal: UnixDatagramSocket) throws -> U8[] {
     ///     var descriptors: OwnedFd[] = []
-    ///     let bytes = try await journal.receive(upTo: 65536, descriptors: &descriptors)
+    ///     let bytes = try await journal.receive(upTo: 65536, descriptors: &descriptors).bytes
     ///     if descriptors.count != 1 {
     ///         return bytes
     ///     }
@@ -148,23 +159,35 @@ public final class UnixDatagramSocket {
     /// }
     /// #endif
     /// ```
-    public fn receive(upTo count: Int, descriptors: inout OwnedFd[]) async throws(IoError) -> U8[] {
+    public fn receive(upTo count: Int, descriptors: inout OwnedFd[]) async throws(IoError) -> UnixDatagram {
         while true {
             let bytes = readOnce(handle, upTo: count, &descriptors)
             if Runtime.socketStatus() == 0 {
-                return bytes
+                return .ofLastCall(bytes)
             }
 
             try await waitForHandle(handle, writable: false, of: "the socket")
         }
     }
 
-    /// The next datagram's bytes, no more than 'count' of them.
-    public fn receive(upTo count: Int = 65536) async throws(IoError) -> U8[] {
+    /// The next datagram, no more than 'count' bytes of it, and whom it is from.
+    ///
+    /// ```sable
+    /// // Answers each that asks, where it is bound.
+    /// async fn echo(_ socket: UnixDatagramSocket) throws(IoError) {
+    ///     while true {
+    ///         let asked = try await socket.receive()
+    ///         if let source = asked.source, !asked.isTruncated {
+    ///             try await socket.send(asked.bytes, to: source)
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    public fn receive(upTo count: Int = 65536) async throws(IoError) -> UnixDatagram {
         while true {
             let bytes = Runtime.receiveDatagram(handle, count)
             if Runtime.socketStatus() == 0 {
-                return bytes
+                return .ofLastCall(bytes)
             }
 
             try await waitForHandle(handle, writable: false, of: "the socket")

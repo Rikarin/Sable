@@ -1393,12 +1393,14 @@ static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes
     return socket_unsupported();
 }
 
-static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost, PlatformAddress *from, bool *truncated) {
     (void)socket;
     (void)bytes;
     (void)size;
     (void)descriptors;
     (void)room;
+    (void)from;
+    (void)truncated;
     *count = 0;
     *lost = false;
     return socket_unsupported();

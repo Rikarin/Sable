@@ -932,7 +932,7 @@ static PlatformSocket socket_adopt(int descriptor, int kind);
 // many as fit in 2,048 bytes (MCLBYTES), which ROOM is enough for.
 enum { NET_DESCRIPTORS_MOST = 253, NET_DESCRIPTORS_ROOM = 512 };
 static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count);
-static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost);
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost, PlatformAddress *from, bool *truncated);
 // The bytes put in a file of memory that no one can change any more, and that
 // file's descriptor sent to the address in a datagram with no bytes, which is
 // how systemd's journal is sent what no datagram holds: how many bytes the file

@@ -2878,8 +2878,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   again. Of a method overloaded by its parameter's type, a value says which,
   or a matcher with its type, `on.get(Matcher<Int>.any)`: `on.get()` and
   `on.get(.any)` are ambiguous. And to verify them, `.verify(.once)` with `Times`, `.arguments`,
-  `verifyInOrder(...)` across mocks and `verifyNoOtherCalls(mock)`. A
-  property is `on.name` and `on.setName(_:)`. Where the protocol has a
+  `verifyInOrder(...)` across mocks and `verifyNoOtherCalls(mock)`;
+  `mock.recorder.clear()` forgets the calls of a test's set-up, and keeps the
+  stubs. A property is `on.name` and `on.setName(_:)`. Where the protocol has a
   property `on`, the mock's is `on_`, and where it has that very method
   `setName(_:)`, or a property of that name, the writes are
   `on.setName_(_:)`; one with a property `recorder` or a method `recorder()` cannot be mocked. A loose mock (the default)

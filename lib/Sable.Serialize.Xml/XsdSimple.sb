@@ -50,10 +50,27 @@ const xsdIdRef = 2
 // The facets that are bounds, by number.
 let xsdBounds = ["minInclusive", "maxInclusive", "minExclusive", "maxExclusive"]
 
+// What a text of a type with an order is, read once: for all that the value
+// is compared with. None of a type with no order but by its text.
+union XsdOrdered {
+    None
+    Decimal(XsdDecimal)
+    Float(F64)
+    Duration(XsdDuration)
+    Moment(XsdMoment)
+}
+
 // A bound of a type's values: which of 'xsdBounds' it is, and its value.
 struct XsdBound {
     let kind: Int
     let value: String
+    let ordered: XsdOrdered
+
+    init(kind: Int, value: String, _ primitive: Int = xsdDecimal) {
+        self.kind = kind
+        self.value = value
+        self.ordered = xsdOrdered(value, primitive) ?? .None
+    }
 
     var isMax: Bool => kind % 2 == 1
     var isExclusive: Bool => kind >= 2
@@ -70,11 +87,12 @@ struct XsdBound {
 struct XsdValue {
     var primitive: Int = xsdAnySimple
     var text: String = ""
+    var ordered: XsdOrdered = .None
     var items: XsdValue[]? = none
 
     fn isSame(as other: XsdValue) -> Bool {
         guard let mine = items else {
-            return other.items == none && primitive == other.primitive && xsdCompare(text, other.text, primitive) == 0
+            return other.items == none && primitive == other.primitive && xsdCompare(self, other) == 0
         }
 
         guard let theirs = other.items, mine.count == theirs.count else {
@@ -98,24 +116,12 @@ extension XsdValue {
             return "l" + items.map({ xsdCounted($0.key()) }).joined(separator: "")
         }
 
-        var same = text
-        if primitive == xsdDecimal {
-            let (whole, fraction) = xsdDecimalDigits(text)
-            let isNegative = text.hasPrefix("-") && !(whole.isEmpty && fraction.isEmpty)
-            same = (isNegative ? "-" : "") + whole + "." + fraction
-        } else if primitive == xsdFloat || primitive == xsdDouble {
-            // Of the two zeros, one.
-            same = "\(xsdFloatValue(text) + 0.0)"
-        } else if primitive == xsdBoolean {
-            same = text == "true" || text == "1" ? "1" : "0"
-        } else if primitive == xsdDuration {
-            if let value = xsdDuration(text) {
-                same = "\(value.months) \(value.seconds + 0.0) \(value.fraction + 0.0)"
-            }
-        } else if primitive >= xsdDateTime && primitive <= xsdGMonth {
-            if let value = xsdMoment(text, primitive) {
-                same = "\(value.day) \(value.seconds) \(value.isZoned)"
-            }
+        let same = match ordered {
+            case .Decimal(let value)  => value.key()
+            case .Float(let value)    => "\(value + 0.0)"
+            case .Duration(let value) => "\(value.months) \(value.seconds + 0.0) \(value.fraction + 0.0)"
+            case .Moment(let value)   => "\(value.day) \(value.seconds) \(value.isZoned)"
+            case .None                => primitive == xsdBoolean ? text == "true" || text == "1" ? "1" : "0" : text
         }
 
         // What has no type is compared with texts as one.
@@ -144,6 +150,48 @@ struct XsdReading {
 struct XsdLiteral {
     let text: String
     let value: XsdValue
+}
+
+// The enumerations of a type, found by their values' keys: one lookup for a
+// value, however many there are.
+final class XsdEnumeration {
+    let literals: XsdLiteral[]
+    let keys: Set<String>
+
+    // The primitive that they all are of where its values are their texts,
+    // which the keys then are, and no key of the value is made; else -1.
+    let primitive: Int
+
+    // All of them, for a message, once one wanted it.
+    var listed: String? = none
+
+    init(_ literals: XsdLiteral[]) {
+        self.literals = literals
+        let first = literals.isEmpty ? xsdDecimal : literals[0].value.primitive
+        let isText = first == xsdString || first >= xsdHexBinary
+        let isPlain = isText && literals.allSatisfy({ $0.value.items == none && $0.value.primitive == first })
+        primitive = isPlain ? first : -1
+        keys = Set(literals.map { isPlain ? $0.value.text : $0.value.key() })
+    }
+
+    fn contains(_ value: XsdValue) -> Bool {
+        if primitive >= 0 {
+            return value.items == none && value.primitive == primitive && keys.contains(value.text)
+        }
+
+        return keys.contains(value.key())
+    }
+
+    // Each in quotes, a comma between.
+    fn list() -> String {
+        if let listed = listed {
+            return listed
+        }
+
+        let made = literals.map({ "'\($0.text)'" }).joined(separator: ", ")
+        listed = made
+        return made
+    }
 }
 
 // A simple type: atomic, a list of an item type, or a union of members,
@@ -177,7 +225,7 @@ final class XsdSimple {
     // 0 preserve, 1 replace, 2 collapse.
     var whiteSpace: Int = 0
 
-    var enumerations: XsdLiteral[]? = none
+    var enumerations: XsdEnumeration? = none
 
     // For each restriction that has any, its patterns: a value matches one
     // of each.
@@ -332,13 +380,13 @@ final class XsdSimple {
             return checkPatterns(reading.text) ?? checkEnumerations(reading)
         }
 
-        if !isLexical(value, scope) {
+        guard let ordered = ordered(value, scope, wantsValue: wanted || !bounds.isEmpty) else {
             return "'\(value)' is not \(xsdArticle(described))"
         }
 
         reading.text = value
         if wanted {
-            reading.value = XsdValue(primitive: primitive, text: comparable(value, scope))
+            reading.value = XsdValue(primitive: primitive, text: comparable(value, scope), ordered: ordered)
         }
 
         if let why = checkPatterns(value) ?? checkEnumerations(reading) {
@@ -351,7 +399,7 @@ final class XsdSimple {
             }
         }
 
-        return checkRange(value) ?? checkDigits(value)
+        return checkRange(value, ordered) ?? checkDigits(value, ordered)
     }
 
     // The atomic value's text as 'XsdValue' has it.
@@ -389,17 +437,11 @@ final class XsdSimple {
     }
 
     fn checkEnumerations(_ reading: XsdReading) -> String? {
-        if let all = enumerations {
-            for each in all {
-                if reading.value!.isSame(as: each.value) {
-                    return none
-                }
-            }
-
-            return "'\(reading.text)' is not one of " + all.map({ "'\($0.text)'" }).joined(separator: ", ")
+        guard let all = enumerations, !all.contains(reading.value!) else {
+            return none
         }
 
-        return none
+        return "'\(reading.text)' is not one of " + all.list()
     }
 
     fn checkLength(_ value: String, _ count: Int) -> String? {
@@ -440,9 +482,9 @@ final class XsdSimple {
 
     // Why the value is not within the type's bounds: one that has no order
     // to a bound is not.
-    fn checkRange(_ value: String) -> String? {
+    fn checkRange(_ value: String, _ ordered: XsdOrdered) -> String? {
         for bound in bounds {
-            guard let order = xsdCompare(value, bound.value, primitive) else {
+            guard let order = xsdCompare(ordered, bound.ordered) else {
                 return "'\(value)' cannot be compared with \(bound.value)"
             }
 
@@ -526,15 +568,15 @@ final class XsdSimple {
             return "the facet \(name) of \(xsdArticle(described)), whose values have no order"
         }
 
-        let bound = XsdBound(kind: kind, value: xsdWhiteSpace(text, whiteSpace))
-        if !isLexical(bound.value, none) {
+        let bound = XsdBound(kind: kind, value: xsdWhiteSpace(text, whiteSpace), primitive)
+        if ordered(bound.value, none, wantsValue: false) == none {
             return "the facet \(name) of '\(text)', which is not \(xsdArticle(described))"
         }
 
         var replaced = -1
         for i in 0..<bounds.count {
             let other = bounds[i]
-            guard let order = xsdCompare(bound.value, other.value, primitive) else {
+            guard let order = xsdCompare(bound.ordered, other.ordered) else {
                 // Both are kept.
                 continue
             }
@@ -561,37 +603,47 @@ final class XsdSimple {
         return none
     }
 
-    fn checkDigits(_ value: String) -> String? {
-        if primitive != xsdDecimal || totalDigits < 0 && fractionDigits < 0 {
+    fn checkDigits(_ value: String, _ ordered: XsdOrdered) -> String? {
+        guard case .Decimal(let decimal) = ordered else {
             return none
         }
 
-        let (whole, fraction) = xsdDecimalDigits(value)
-        if totalDigits >= 0 && whole.utf8Count + fraction.utf8Count > totalDigits {
+        if totalDigits >= 0 && decimal.wholeCount + decimal.fractionCount > totalDigits {
             return "'\(value)' has more than \(totalDigits) digits"
         }
 
-        if fractionDigits >= 0 && fraction.utf8Count > fractionDigits {
+        if fractionDigits >= 0 && decimal.fractionCount > fractionDigits {
             return "'\(value)' has more than \(fractionDigits) digits after the point"
         }
 
         return none
     }
 
-    // Whether the text is of the form of the type's primitive, and of the
-    // built-in type's it restricts.
+    // What the text is if it is of the form of the type's primitive, and of
+    // the built-in type's it restricts: read, where the value is wanted or no
+    // other way tells the form.
+    fn ordered(_ value: String, _ scope: XmlElement?, wantsValue: Bool) -> XsdOrdered? {
+        if primitive == xsdDecimal {
+            return xsdIsDecimal(value, integer: lexical == xsdLexicalInteger) ? .Decimal(XsdDecimal(value)) : none
+        }
+
+        if primitive == xsdFloat || primitive == xsdDouble {
+            return !xsdIsFloat(value) ? none : wantsValue ? .Float(xsdFloatValue(value)) : .None
+        }
+
+        if primitive >= xsdDuration && primitive <= xsdGMonth {
+            return xsdOrdered(value, primitive)
+        }
+
+        return isLexical(value, scope) ? .None : none
+    }
+
+    // Whether the text is of the form of the type's primitive, one with no
+    // order, and of the built-in type's it restricts.
     fn isLexical(_ value: String, _ scope: XmlElement?) -> Bool {
         var form = true
         if primitive == xsdBoolean {
             form = value == "true" || value == "false" || value == "1" || value == "0"
-        } else if primitive == xsdDecimal {
-            form = xsdIsDecimal(value, integer: lexical == xsdLexicalInteger)
-        } else if primitive == xsdFloat || primitive == xsdDouble {
-            form = xsdIsFloat(value)
-        } else if primitive == xsdDuration {
-            form = xsdDuration(value) != none
-        } else if primitive >= xsdDateTime && primitive <= xsdGMonth {
-            form = xsdMoment(value, primitive) != none
         } else if primitive == xsdHexBinary {
             form = value.utf8Count % 2 == 0 && (try? Hex.decode(value)) != none
         } else if primitive == xsdBase64Binary {
@@ -686,7 +738,7 @@ fn xsdBuiltins() -> [String: XsdSimple] {
 fn xsdXmlLang(_ builtins: [String: XsdSimple]) -> XsdSimple {
     let nothing = XsdSimple("", "")
     nothing.restrict(builtins["string"]!)
-    nothing.enumerations = [XsdLiteral(text: "", value: XsdValue(primitive: xsdString, text: ""))]
+    nothing.enumerations = XsdEnumeration([XsdLiteral(text: "", value: XsdValue(primitive: xsdString, text: ""))])
     let type = XsdSimple("", "")
     type.base = builtins["anySimpleType"]
     type.variety = 2
@@ -700,7 +752,7 @@ fn xsdXmlLang(_ builtins: [String: XsdSimple]) -> XsdSimple {
 fn xsdXmlSpace(_ builtins: [String: XsdSimple]) -> XsdSimple {
     let type = XsdSimple("", "")
     type.restrict(builtins["NCName"]!)
-    type.enumerations = ["default", "preserve"].map({ XsdLiteral(text: $0, value: XsdValue(primitive: xsdString, text: $0)) })
+    type.enumerations = XsdEnumeration(["default", "preserve"].map({ XsdLiteral(text: $0, value: XsdValue(primitive: xsdString, text: $0)) }))
     return type
 }
 
@@ -899,111 +951,148 @@ fn xsdIsNmtoken(_ value: String) -> Bool {
     return !bytes.isEmpty
 }
 
-// The decimal's digits before the point, no zeros before them, and after
-// it, no zeros after them.
-fn xsdDecimalDigits(_ value: String) -> (String, String) {
-    var whole: U8[] = []
-    var fraction: U8[] = []
-    var point = false
-    for b in value.utf8 {
-        if b == 0x2E {
-            point = true
-        } else if xsdIsDigit(b) {
-            if point {
-                fraction.append(b)
-            } else if !(whole.isEmpty && b == 0x30) {
-                whole.append(b)
-            }
+// A decimal: its text, and where its digits are in it, no zeros before those
+// that are before the point nor after those that are after it.
+struct XsdDecimal {
+    let text: String
+
+    // Below zero, which no zero is.
+    let isNegative: Bool
+    let whole: Int
+    let wholeCount: Int
+    let fraction: Int
+    let fractionCount: Int
+
+    // The decimal of a text of the form.
+    init(_ value: String) {
+        let utf8 = value.utf8
+        let count = value.utf8Count
+        var at = count > 0 && !xsdIsDigit(utf8[0]) && utf8[0] != 0x2E ? 1 : 0
+        while at < count && utf8[at] == 0x30 {
+            at += 1
+        }
+
+        let first = at
+        while at < count && utf8[at] != 0x2E {
+            at += 1
+        }
+
+        var end = count
+        while end > at + 1 && utf8[end - 1] == 0x30 {
+            end -= 1
+        }
+
+        text = value
+        whole = first
+        wholeCount = at - first
+        fraction = at + 1
+        fractionCount = end > at ? end - at - 1 : 0
+        isNegative = value.hasPrefix("-") && wholeCount + fractionCount > 0
+    }
+
+    // The same for the same value.
+    fn key() -> String {
+        return (isNegative ? "-" : "") + xmlSlice(text, whole, whole + wholeCount) + "." + (fractionCount > 0 ? xmlSlice(text, fraction, fraction + fractionCount) : "")
+    }
+
+    // How it compares with another.
+    fn compare(_ other: XsdDecimal) -> Int {
+        if isNegative != other.isNegative {
+            return isNegative ? -1 : 1
+        }
+
+        var order = wholeCount - other.wholeCount
+        if order == 0 {
+            order = xsdCompareDigits(text, whole, wholeCount, other.text, other.whole, other.wholeCount)
+        }
+
+        if order == 0 {
+            order = xsdCompareDigits(text, fraction, fractionCount, other.text, other.fraction, other.fractionCount)
+        }
+
+        return order == 0 ? 0 : (order < 0) == isNegative ? 1 : -1
+    }
+}
+
+// How the digits from there on compare, as texts do: where the one has more
+// and the rest are the same, it is after.
+fn xsdCompareDigits(_ a: String, _ from: Int, _ count: Int, _ b: String, _ other: Int, _ otherCount: Int) -> Int {
+    let (x, y) = (a.utf8, b.utf8)
+    for i in 0..<count.min(otherCount) {
+        let apart = Int(x[from + i]) - Int(y[other + i])
+        if apart != 0 {
+            return apart
         }
     }
 
-    while !fraction.isEmpty && fraction[fraction.count - 1] == 0x30 {
-        fraction.removeLast()
-    }
-
-    return (xmlString(whole), xmlString(fraction))
+    return count - otherCount
 }
 
-// How two decimals compare.
-fn xsdCompareDecimal(_ a: String, _ b: String) -> Int {
-    let negativeA = a.hasPrefix("-")
-    let negativeB = b.hasPrefix("-")
-    let (wholeA, fractionA) = xsdDecimalDigits(a)
-    let (wholeB, fractionB) = xsdDecimalDigits(b)
-    let zeroA = wholeA.isEmpty && fractionA.isEmpty
-    let zeroB = wholeB.isEmpty && fractionB.isEmpty
-    let signA = zeroA ? 0 : negativeA ? -1 : 1
-    let signB = zeroB ? 0 : negativeB ? -1 : 1
-    if signA != signB {
-        return signA < signB ? -1 : 1
-    }
-
-    var order = 0
-    if wholeA.utf8Count != wholeB.utf8Count {
-        order = wholeA.utf8Count < wholeB.utf8Count ? -1 : 1
-    } else if wholeA != wholeB {
-        order = wholeA < wholeB ? -1 : 1
-    } else if fractionA != fractionB {
-        order = fractionA < fractionB ? -1 : 1
-    }
-
-    return signA < 0 ? -order : order
-}
-
-// How two values of the primitive compare, or none where they cannot be.
-fn xsdCompare(_ a: String, _ b: String, _ primitive: Int) -> Int? {
+// What the text of a type with an order is, or none if it is not of its form;
+// a decimal and a float are of it already.
+fn xsdOrdered(_ text: String, _ primitive: Int) -> XsdOrdered? {
     if primitive == xsdDecimal {
-        return xsdCompareDecimal(a, b)
+        return .Decimal(XsdDecimal(text))
     }
 
     if primitive == xsdFloat || primitive == xsdDouble {
-        let x = xsdFloatValue(a)
-        let y = xsdFloatValue(b)
-        if x.isNaN || y.isNaN {
-            return x.isNaN && y.isNaN ? 0 : none
-        }
-
-        return x < y ? -1 : x > y ? 1 : 0
+        return .Float(xsdFloatValue(text))
     }
 
     if primitive == xsdDuration {
-        guard let x = xsdDuration(a) else {
-            return none
-        }
-
-        guard let y = xsdDuration(b) else {
-            return none
-        }
-
-        return xsdCompareDurations(x, y)
+        return xsdDuration(text).map { .Duration($0) }
     }
 
     if primitive >= xsdDateTime && primitive <= xsdGMonth {
-        guard let x = xsdMoment(a, primitive) else {
-            return none
-        }
-
-        guard let y = xsdMoment(b, primitive) else {
-            return none
-        }
-
-        if x.isZoned != y.isZoned {
-            // The one with no time zone may be of any, 14 hours either way
-            // (Part 2, §3.2.7.4).
-            let apart = F64(x.day - y.day) * 86400.0 + (x.seconds - y.seconds)
-            return apart < -50400.0 ? -1 : apart > 50400.0 ? 1 : none
-        }
-
-        return x.day != y.day ? x.day < y.day ? -1 : 1 : x.seconds < y.seconds ? -1 : x.seconds > y.seconds ? 1 : 0
+        return xsdMoment(text, primitive).map { .Moment($0) }
     }
 
-    if primitive == xsdBoolean {
-        let x = a == "true" || a == "1"
-        let y = b == "true" || b == "1"
+    return .None
+}
+
+// How two values of one primitive compare, or none where they cannot be.
+fn xsdCompare(_ a: XsdValue, _ b: XsdValue) -> Int? {
+    if let order = xsdCompare(a.ordered, b.ordered) {
+        return order
+    }
+
+    guard case .None = a.ordered else {
+        return none
+    }
+
+    if a.primitive == xsdBoolean {
+        let x = a.text == "true" || a.text == "1"
+        let y = b.text == "true" || b.text == "1"
         return x == y ? 0 : none
     }
 
-    return a == b ? 0 : none
+    return a.text == b.text ? 0 : none
+}
+
+// The same of two that have an order.
+fn xsdCompare(_ a: XsdOrdered, _ b: XsdOrdered) -> Int? {
+    match (a, b) {
+        case (.Decimal(let x), .Decimal(let y))   => return x.compare(y)
+        case (.Duration(let x), .Duration(let y)) => return xsdCompareDurations(x, y)
+        case (.Float(let x), .Float(let y)) => {
+            if x.isNaN || y.isNaN {
+                return x.isNaN && y.isNaN ? 0 : none
+            }
+
+            return x < y ? -1 : x > y ? 1 : 0
+        }
+        case (.Moment(let x), .Moment(let y)) => {
+            if x.isZoned != y.isZoned {
+                // The one with no time zone may be of any, 14 hours either way
+                // (Part 2, §3.2.7.4).
+                let apart = F64(x.day - y.day) * 86400.0 + (x.seconds - y.seconds)
+                return apart < -50400.0 ? -1 : apart > 50400.0 ? 1 : none
+            }
+
+            return x.day != y.day ? x.day < y.day ? -1 : 1 : x.seconds < y.seconds ? -1 : x.seconds > y.seconds ? 1 : 0
+        }
+        default => return none
+    }
 }
 
 fn xsdFloatValue(_ text: String) -> F64 {

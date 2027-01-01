@@ -37,7 +37,7 @@ module Sable.Serialize.Xml
 ///     """)
 /// assert(try! schemas.validate("<order id='7'><line>a</line><line>b</line></order>").isEmpty)
 /// let errors = try! schemas.validate("<order id='0'><item/></order>")
-/// assert(errors.map({ $0.description() }) == ["/order/@id: '0' is less than 1", "/order: <item> where <line> is expected"])
+/// assert(errors.map({ "\($0.path): \($0.reason)" }) == ["/order/@id: '0' is less than 1", "/order: <item> where <line> is expected"])
 /// ```
 public final class XmlSchemaSet {
     let loader = XsdLoader()
@@ -77,18 +77,29 @@ public final class XmlSchemaSet {
     /// assert(try! set.validate("<a xmlns='urn:a'>7</a>").isEmpty)
     /// ```
     public fn add(_ text: String, targetNamespace: String? = none) throws(XmlSchemaError) {
-        var document: XmlDocument? = none
-        do {
-            document = try Xml.parse(text)
-        } catch {
-            throw XmlSchemaError("not XML: " + error.description())
-        }
+        try add(try xsdParsed({ try Xml.parse(text, options: XmlOptions(keepsPlaces: true)) }), targetNamespace: targetNamespace)
+    }
 
-        try add(document!, targetNamespace: targetNamespace)
+    /// Adds the schema document the bytes are, in any encoding that
+    /// `Xml.parse(bytes:)` reads.
+    ///
+    /// ```sable
+    /// let set = XmlSchemaSet()
+    /// let schema = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>\n<xs:element name='a' type='xs:b'/></xs:schema>"
+    /// try! set.add(bytes: schema.utf8.toArray())
+    /// do {
+    ///     try set.compile()
+    /// } catch {
+    ///     assert(error.line == 2 && error.column == 1)
+    /// }
+    /// ```
+    public fn add(bytes: U8[], targetNamespace: String? = none) throws(XmlSchemaError) {
+        try add(try xsdParsed({ try Xml.parse(bytes: bytes, options: XmlOptions(keepsPlaces: true)) }), targetNamespace: targetNamespace)
     }
 
     /// Adds the schema document, for the namespace if it has none; one that
-    /// is an error is not added, no part of it.
+    /// is an error is not added, no part of it. Its errors have a line and
+    /// column where it was read with `XmlOptions.keepsPlaces`.
     public fn add(_ schema: XmlDocument, targetNamespace: String? = none) throws(XmlSchemaError) {
         try loader.add(schema.root, targetNamespace ?? "")
     }
@@ -101,7 +112,8 @@ public final class XmlSchemaSet {
     }
 
     /// Where the document is not as the schemas say: none if it is valid.
-    /// An error of the schemas themselves is thrown.
+    /// An error of the schemas themselves is thrown. The errors have a line
+    /// and column where it was read with `XmlOptions.keepsPlaces`.
     public fn validate(_ document: XmlDocument) throws(XmlSchemaError) -> XmlSchemaError[] {
         try loader.compile()
         let run = XsdRun(loader, maxErrorBytes)
@@ -112,14 +124,32 @@ public final class XmlSchemaSet {
     /// Where the document the text is is not as the schemas say; an error
     /// if it is not well-formed.
     public fn validate(_ text: String, options: XmlOptions = XmlOptions()) throws(XmlSchemaError) -> XmlSchemaError[] {
-        var document: XmlDocument? = none
-        do {
-            document = try Xml.parse(text, options: options)
-        } catch {
-            throw XmlSchemaError("not XML: " + error.description())
-        }
+        var kept = options
+        kept.keepsPlaces = true
+        return try validate(try xsdParsed({ try Xml.parse(text, options: kept) }))
+    }
 
-        return try validate(document!)
+    /// Where the document the bytes are is not as the schemas say, in any
+    /// encoding that `Xml.parse(bytes:)` reads.
+    ///
+    /// ```sable
+    /// let set = XmlSchemaSet()
+    /// try! set.add("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:element name='a' type='xs:int'/></xs:schema>")
+    /// assert(try! set.validate(bytes: [0x3C, 0x61, 0x3E, 0x37, 0x3C, 0x2F, 0x61, 0x3E]).isEmpty)
+    /// ```
+    public fn validate(bytes: U8[], options: XmlOptions = XmlOptions()) throws(XmlSchemaError) -> XmlSchemaError[] {
+        var kept = options
+        kept.keepsPlaces = true
+        return try validate(try xsdParsed({ try Xml.parse(bytes: bytes, options: kept) }))
+    }
+}
+
+// The document, or the error that it is none.
+fn xsdParsed(_ parse: () throws(XmlError) -> XmlDocument) throws(XmlSchemaError) -> XmlDocument {
+    do {
+        return try parse()
+    } catch {
+        throw XmlSchemaError(line: error.line, column: error.column, "not XML: " + error.reason)
     }
 }
 
@@ -204,7 +234,7 @@ final class XsdRun {
             return
         }
 
-        errors.append(XmlSchemaError(path: path, reason))
+        errors.append(XmlSchemaError(path: path, line: element.line, column: element.column, reason))
     }
 
     // The element's path from the root: each name, with its place among
@@ -860,7 +890,7 @@ final class XsdRun {
                     // found by counting its siblings, is not wanted.
                     selected = try constraint.selector.select(on: XPathNode(.Element, element, none, element, [0]))
                 } catch {
-                    throw XmlSchemaError("the selector of \(constraint.name): \(error.description())")
+                    throw xsdError("the selector of \(constraint.name): \(error.description())", at: constraint.scope)
                 }
 
                 for node in selected {
@@ -872,7 +902,7 @@ final class XsdRun {
                         do {
                             value = try field.evaluate(on: node)
                         } catch {
-                            throw XmlSchemaError("a field of \(constraint.name): \(error.description())")
+                            throw xsdError("a field of \(constraint.name): \(error.description())", at: constraint.scope)
                         }
 
                         let nodes = value!.nodes ?? []

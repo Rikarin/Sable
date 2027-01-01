@@ -553,3 +553,84 @@ fn expm1KeepsItsBoundBelowAHalf() {
     TensorPrimitives.expm1([0.40331213156283463], into: &one)
     expect(withinFour(one[0], 0.4967740091694238))
 }
+
+/// Checks the norm and its kin of a float type by vectors of 3s, 4s, 1s and
+/// 7s times the scale, a power of two: the answers are the plain vectors'
+/// times it. 'norm' and the rest are F32's or F64's own, or the generic ones.
+fn distancesAt<T: SIMDScalar & BinaryFloatingPoint>(_ scale: T, _ norm: (T[]) -> T, _ distance: (T[], T[]) -> T, _ cosine: (T[], T[]) -> T) {
+    for count in [1, 2, 5, 16, 33, 100] {
+        let three = T.converting(3) * scale
+        let four = T.converting(4) * scale
+        let x = T[](repeating: three, count: count)
+        let y = T[](repeating: -four, count: count)
+        let root = T.converting(count).squareRoot()
+        let message = "\(count) of \(three)"
+        expect(nearly(norm(x) / scale, T.converting(3) * root), "norm of \(message): \(norm(x))")
+        expect(nearly(distance(x, y) / scale, T.converting(7) * root), "distance of \(message): \(distance(x, y))")
+        expect(nearly(cosine(x, x), T.one) && nearly(cosine(x, y), -T.one), "cosine of \(message): \(cosine(x, y))")
+        // One of an ordinary length, and a pair at right angles.
+        let ones = T[](repeating: T.one, count: count)
+        expect(nearly(cosine(x, ones), T.one) && nearly(cosine(ones, y), -T.one), "cosine of \(message) and ones")
+        expect(cosine([three, T.zero], [T.zero, four]) == T.zero)
+    }
+}
+
+@test(arguments: [0, -60, 60, -70, 121, -124])
+fn theLengthOfAnF32VectorOfAnySizeIsANumber(_ power: Int) {
+    let scale = (1 as F32).scaled(byPowerOfTwo: power)
+    distancesAt(scale, { TensorPrimitives.norm($0) }, { TensorPrimitives.distance($0, $1) }, { TensorPrimitives.cosineSimilarity($0, $1) })
+    genericDistancesAt(scale)
+}
+
+@test(arguments: [0, -500, 500, -530, 1017, -1020])
+fn theLengthOfAnF64VectorOfAnySizeIsANumber(_ power: Int) {
+    let scale = (1.0).scaled(byPowerOfTwo: power)
+    distancesAt(scale, { TensorPrimitives.norm($0) }, { TensorPrimitives.distance($0, $1) }, { TensorPrimitives.cosineSimilarity($0, $1) })
+    genericDistancesAt(scale)
+}
+
+/// distancesAt by the kernels of any float.
+fn genericDistancesAt<T: SIMDScalar & BinaryFloatingPoint>(_ scale: T) {
+    distancesAt(scale, { TensorPrimitives.norm($0) }, { TensorPrimitives.distance($0, $1) }, { TensorPrimitives.cosineSimilarity($0, $1) })
+}
+
+@test
+fn aLengthIsInfiniteOrNaNWhereTheVectorIs() {
+    let (inf, nan) = (F64.infinity, F64.nan)
+    for (x, length) in [([1.0, inf, 2.0], inf), ([1e200, -inf], inf), ([1e200, nan], nan), ([inf, nan], nan), ([1e-200, nan], nan), ([0.0, 0.0], 0.0)] {
+        let zeros = x.map({ _ in 0.0 })
+        expect(sameFloat(TensorPrimitives.norm(x), length) && sameFloat(TensorPrimitives.distance(x, zeros), length), "\(x)")
+        expect(TensorPrimitives.cosineSimilarity(x, x).isNaN, "\(x)")
+        let narrow = x.map({ F32($0 == 1e200 ? 1e30 : $0 == 1e-200 ? 1e-30 : $0) })
+        expect(sameFloat(TensorPrimitives.norm(narrow), F32(length)) && TensorPrimitives.cosineSimilarity(narrow, narrow).isNaN, "\(narrow)")
+    }
+
+    let most = F64.greatestFiniteMagnitude
+    // The length itself is past the greatest number.
+    expect(TensorPrimitives.norm([most, most]) == inf && TensorPrimitives.distance([most], [-most]) == inf)
+    expect(TensorPrimitives.distance([1e300, 1e-200], [1e300, 2e-200]) == 1e-200)
+    expect(TensorPrimitives.distance([F64.infinity], [.infinity]).isNaN)
+    expect(nearly(TensorPrimitives.norm([3e200, 4e200]), 5e200) && TensorPrimitives.norm([3e-25, 4e-25] as F32[:]) == 5e-25)
+}
+
+@test
+fn theMeanAndDeviationAreTheStatistics() {
+    let sets = [[1e200, 3e200], [1e-200, 3e-200], [1.5e308, 1.5e308], [1.7e308, -1.7e308], [1.7e308, 1.7e308, -1.7e308, 1.0], [5e-324, 1.5e-323], [2.0, 4.0, 4.0, 6.0], [3.0, 3.0, 3.0], [0.0, 0.0]]
+    for set in sets {
+        for copies in [1, 7, 20] {
+            var x: F64[] = []
+            for _ in 0..<copies {
+                x.append(contentsOf: set)
+            }
+
+            expect(sameFloat(TensorPrimitives.mean(x), mean(x), ulps: 2), "\(set): \(TensorPrimitives.mean(x))")
+            expect(sameFloat(TensorPrimitives.standardDeviation(x), standardDeviation(x, .Population), ulps: 4), "\(set): \(TensorPrimitives.standardDeviation(x))")
+        }
+    }
+
+    let singles: F32[] = [1e20, 3e20]
+    expect(TensorPrimitives.standardDeviation(singles) == 1e20 && TensorPrimitives.mean([3e38, 3e38] as F32[:]) == 3e38)
+    expect(TensorPrimitives.standardDeviation([1e-30, 3e-30] as F32[:]) == standardDeviation([1e-30, 3e-30] as F32[:], .Population))
+    expect(TensorPrimitives.mean([1.0, F64.infinity]) == F64.infinity && TensorPrimitives.mean([F64.infinity, -F64.infinity]).isNaN)
+    expect(TensorPrimitives.standardDeviation([1.0, F64.infinity]).isNaN && TensorPrimitives.standardDeviation([1.0, F64.nan]).isNaN)
+}

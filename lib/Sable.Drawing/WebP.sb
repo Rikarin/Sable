@@ -136,8 +136,7 @@ public struct WebP {
 
     /// A VP8 frame in a file: simple where it is opaque, not turned and of no
     /// profile, else extended, with its ICC profile, its alpha (ALPH) and its
-    /// orientation (EXIF), the alpha as VP8L's green, without VP8L's header,
-    /// and not filtered.
+    /// orientation (EXIF).
     static fn lossy(_ frame: U8[:], _ argb: U32[:], _ width: Int, _ height: Int, _ orientation: ImageOrientation, _ iccProfile: U8[:]) -> U8[] {
         let alpha = webpHasAlpha(argb)
         var output = ByteBuffer(endian: .Little)
@@ -146,6 +145,15 @@ public struct WebP {
             writeExtension(&output, width, height, alpha, orientation, iccProfile)
         }
 
+        writeLossy(&output, frame, argb, width, height, alpha)
+        writeExif(&output, orientation)
+        return finishRiff(&output)
+    }
+
+    /// The chunks of a lossy image: its alpha (ALPH), if it has any, and its
+    /// VP8 frame. The alpha is VP8L's green, without VP8L's header, and not
+    /// filtered.
+    static fn writeLossy(_ output: inout ByteBuffer, _ frame: U8[:], _ argb: U32[:], _ width: Int, _ height: Int, _ alpha: Bool) {
         if alpha {
             var green = U32[](repeating: 0, count: argb.count)
             for i in 0..<argb.count {
@@ -159,16 +167,24 @@ public struct WebP {
         }
 
         writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x20], frame)
-        writeExif(&output, orientation)
-        return finishRiff(&output)
     }
 
-    /// The animation in lossless WebP: the first frame the whole canvas, each
-    /// later one the rectangle in which it differs from the one before it,
-    /// not blended, its delay to the millisecond, and looped as `loopCount`
-    /// says, to 65535 times. `iccProfile` is the profile the colors of every
-    /// frame are in.
-    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, iccProfile: U8[:] = []) -> U8[] {
+    /// The animation in WebP: the first frame the whole canvas, each later one
+    /// the rectangle in which it differs from the one before it, not blended,
+    /// its delay to the millisecond, and looped as `loopCount` says, to 65535
+    /// times. Each frame is lossless where `quality` is none, else lossy of
+    /// it, its alpha kept exactly, as `encode` writes an image; one that VP8
+    /// cannot hold is written losslessly among the others. `iccProfile` is the
+    /// profile the colors of every frame are in.
+    ///
+    /// ```sable
+    /// let frames = (0..<3).map { k in AnimationFrame(image: Image<Rgb8>(width: 32, height: 32) { x, y in Rgb8(r: U8(x * 5), g: U8(y * 5), b: U8(k * 60)) }, delay: 0.1) }.toArray()
+    /// let animation = Animation(frames: frames, loopCount: 3)
+    /// let small = WebP.encodeAnimation(animation, quality: 50)
+    /// let read = try! WebP.decodeAnimation(small) as Animation<Rgb8>
+    /// assert(read.frames.count == 3 && read.loopCount == 3 && read.frames[2].delay == 0.1)
+    /// ```
+    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, quality: Int? = none, iccProfile: U8[:] = []) -> U8[] {
         animation.checkForWriting()
         let width = animation.frames[0].image.width
         let height = animation.frames[0].image.height
@@ -196,25 +212,28 @@ public struct WebP {
 
             before = image
             var argb = webpArgb(image, spot)
-            let stream = vp8lEncode(&argb, spot.width, spot.height)
             let duration = Int((frame.delay * 1000).rounded().minimum(16777215))
-            var body: U8[] = []
-            appendU24(&body, spot.x / 2)
-            appendU24(&body, spot.y / 2)
-            appendU24(&body, spot.width - 1)
-            appendU24(&body, spot.height - 1)
-            appendU24(&body, duration)
+            output.write(bytes: [0x41, 0x4E, 0x4D, 0x46])
+            let sizeAt = output.count
+            output.writeU32(0)
+            var place: U8[] = []
+            appendU24(&place, spot.x / 2)
+            appendU24(&place, spot.y / 2)
+            appendU24(&place, spot.width - 1)
+            appendU24(&place, spot.height - 1)
+            appendU24(&place, duration)
             // Not blended, and not disposed of: left as it is, and the next
             // put in the place of what is there.
-            body.append(0x02)
-            body.append(contentsOf: [0x56, 0x50, 0x38, 0x4C])
-            appendU32(&body, stream.count)
-            body.append(contentsOf: stream)
-            if stream.count % 2 == 1 {
-                body.append(0)
+            place.append(0x02)
+            output.write(bytes: place)
+            if let q = quality, let lossy = vp8Encode(argb, spot.width, spot.height, q) {
+                writeLossy(&output, lossy, argb, spot.width, spot.height, webpHasAlpha(argb))
+            } else {
+                writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x4C], vp8lEncode(&argb, spot.width, spot.height))
             }
 
-            writeRiffChunk(&output, [0x41, 0x4E, 0x4D, 0x46], body)
+            // Of whole chunks, so even.
+            output.writeU32(U32(output.count - sizeAt - 4), at: sizeAt)
         }
 
         return finishRiff(&output)
@@ -234,10 +253,6 @@ fn webpHasAlpha(_ argb: U32[:]) -> Bool {
 
 fn appendU24(_ bytes: inout U8[], _ v: Int) {
     bytes.append(contentsOf: [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF)])
-}
-
-fn appendU32(_ bytes: inout U8[], _ v: Int) {
-    bytes.append(contentsOf: [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF), U8(v >> 24 & 0xFF)])
 }
 
 fn writeVp8x<W: BufferWriter>(_ output: inout W, _ width: Int, _ height: Int, _ flags: Int) {

@@ -10,6 +10,7 @@ module WebPTests
 import DrawingSupport
 import Sable.Drawing
 import Sable.IO
+import Sable.Text
 import Sable.Testing
 
 fn image(_ name: String) -> U8[] => try! File.readBytes(drawingData("images/" + name))
@@ -1023,4 +1024,79 @@ fn anAnimatedWebPKeepsItsProfile() throws(ImageError) {
     let info = try ImageInfo.read(bytes)
     expect(info.iccProfile == profile && info.frameCount == 3)
     expect(try WebP.decodeAnimation(bytes) as Animation<Rgba8> == animation)
+}
+
+/// The names of the chunks in each ANMF, one after another.
+fn frameChunks(_ webp: U8[:]) -> String[] {
+    fn end(_ at: Int) -> Int {
+        let n = Int(webp[at + 4]) | Int(webp[at + 5]) << 8 | Int(webp[at + 6]) << 16
+        return at + 8 + n + n % 2
+    }
+
+    var frames: String[] = []
+    var at = 12
+    while at < webp.count {
+        if isAt(webp, at, [0x41, 0x4E, 0x4D, 0x46]) {
+            var names: U8[] = []
+            var inner = at + 24
+            while inner < end(at) {
+                names.append(contentsOf: webp[inner..<inner + 4])
+                inner = end(inner)
+            }
+
+            expect(inner == end(at))
+            frames.append(.fromUtf8Lossy(names))
+        }
+
+        at = end(at)
+    }
+
+    return frames
+}
+
+// Each frame differs from the one before it in a part with odd sides.
+@test(arguments: [false, true])
+fn anAnimationIsLossyOfAQuality(_ alpha: Bool) throws(ImageError) {
+    let delays = [0.04, 0.25, 0, 1.5]
+    let frames = (0..<4).map { k in
+        let image = Image(width: 61, height: 45) { x, y in
+            let moved = k > 0 && x >= 7 && x < 40 + k && y >= 5 && y < 30 + k
+            let a = alpha ? U8(moved ? 40 * k : 255 - x) : 255
+            return Rgba8(r: U8(40 + 2 * x), g: U8(50 + 3 * y), b: moved ? 120 : 90, a: a)
+        }
+
+        return AnimationFrame(image: image, delay: delays[k])
+    }.toArray()
+
+    let animation = Animation(frames: frames, loopCount: 7)
+    let bytes = WebP.encodeAnimation(animation, quality: 90, iccProfile: [1, 2, 3])
+    expect(try ImageInfo.read(bytes).iccProfile == [1, 2, 3])
+    expect(frameChunks(bytes) == String[](repeating: alpha ? "ALPHVP8 " : "VP8 ", count: 4))
+    let read = try WebP.decodeAnimation(bytes) as Animation<Rgba8>
+    expect(read.loopCount == 7)
+    expect(read.frames.map { $0.delay } == delays)
+    for (was, now) in zip(frames, read.frames) {
+        expect(was.image.pixels.map { $0.a } == now.image.pixels.map { $0.a })
+        let error = squaredError(was.image, now.image)
+        expect(error < 8, "\(error)")
+    }
+
+    expect(try WebP.decodeAnimation(WebP.encodeAnimation(animation)) as Animation<Rgba8> == animation)
+    expect(WebP.encodeAnimation(animation, quality: 20).count < bytes.count)
+}
+
+// 16384 wide is more than VP8 holds; the part that changes after is not.
+@test
+fn aFrameThatVp8CannotHoldIsLosslessAmongLossyOnes() throws(ImageError) {
+    let wide = Image(width: 16384, height: 1) { x, _ in Rgb8(r: U8(x >> 6), g: 0, b: 0) }
+    var next = wide
+    for x in 0..<40 {
+        next.pixels[x] = Rgb8(r: 90, g: 80, b: 70)
+    }
+
+    let bytes = WebP.encodeAnimation(Animation(frames: [AnimationFrame(image: wide, delay: 0.1), AnimationFrame(image: next, delay: 0.1)], loopCount: 0), quality: 90)
+    expect(frameChunks(bytes) == ["VP8L", "VP8 "])
+    let read = try WebP.decodeAnimation(bytes) as Animation<Rgb8>
+    expect(read.frames[0].image == wide && read.frames[1].image[60, 0] == wide[60, 0])
+    expect((Int(read.frames[1].image[20, 0].g) - 80).abs() <= 8)
 }

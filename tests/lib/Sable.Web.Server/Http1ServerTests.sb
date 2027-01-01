@@ -1402,3 +1402,58 @@ fn aServerThatHasShutDownDoesNotStartAgain() async throws {
     expect(server.ports.count == 1)
     try await server.stop(cancellation: .never)
 }
+
+/// A response's body that reads the request's once it is asked for its own
+/// first bytes, as a gRPC-Web method that streams does: the response's head
+/// is on its way by then.
+final class ReadingTheRequest: AsyncReader {
+    let request: HttpBody
+    let found: Atomic<Bool>
+    var isOver: Bool = false
+
+    init(_ request: HttpBody, _ found: Atomic<Bool>) {
+        self.request = request
+        self.found = found
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if isOver {
+            return []
+        }
+
+        isOver = true
+        do {
+            while !(try await request.read(upTo: 100)).isEmpty { }
+        } catch {
+            found.store(true)
+        }
+
+        return "read".utf8Bytes()
+    }
+}
+
+// #3648: what the handler finds of the body after the response's head has
+// gone counts too. What came after a body that is none was taken for the
+// connection's next request (RFC 9112 §11.2).
+@test(timeout: .seconds(60))
+fn aBodyFoundMalformedAsTheResponseIsSentEndsTheConnection() async throws {
+    let asked = Atomic(0)
+    let found = Atomic(false)
+    let running = await start { request in
+        asked.add(1)
+        if request.path != "/stream" {
+            return text("smuggled")
+        }
+
+        return HttpResponse(.ok, body: HttpBody(stream: ReadingTheRequest(request.body, found)))
+    }
+
+    let client = await RawClient.connect(running.port)
+    await client.send("POST /stream HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n")
+    let answer = await client.response()
+    expect(answer?.0.status == .ok && answer?.1 == "read" && found.load())
+    expect(await client.isClosed())
+    expect(asked.load() == 1)
+    client.close()
+    await running.stop()
+}

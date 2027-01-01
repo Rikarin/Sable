@@ -40,7 +40,7 @@ python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/time/fetch.py data/cldr
-python3 -I tools/conformance/time/run.py data/cldr [--table]
+python3 -I tools/conformance/time/run.py data/cldr [--table path/to/zoneinfo/tzdata.zi]
 python3 -I tools/conformance/openapi/fetch.py data/openapi
 python3 -I tools/conformance/openapi/run.py data/openapi
 python3 -I tools/conformance/tensors/numpy_cases.py > tests/lib/Sable.Math.Tensors/NumpyTests.sb
@@ -216,7 +216,8 @@ SLH-DSA's), on Windows 11 x64 in December 2026, the greatest |t| was 1.98
 profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 `CertificateProfile.Rfc5280`, `webpki` by `.WebPki`, and `bettertls`, `cve` and
 `online`, whose certificates are made by neither's rules, by `.Compatible`;
-`--profile` runs all by one.
+`--profile` runs all by one. The cases another profile's say the opposite of
+(`CASES`) are run, and are to fail by their own.
 
 ## jose: RFC 7520's cookbook, the COSE Working Group's examples and Wycheproof
 
@@ -389,11 +390,13 @@ was on 2026-11-29, whose archive was unpacked. The commit first named here,
 archive would not download, and googlesource makes its archives as they are
 asked for, so `main`'s on that day is what counts. Its scripts are not
 run. It needs libwebp's `dwebp` on PATH (1.6.0, Homebrew, macOS, when it
-was run), and is skipped without it: each of its 43 lossless WebPs
+was run), or else a Pillow that has libwebp (the whole of the data has not
+been run with that), and is skipped without either: each of its 43 lossless
+WebPs
 (`lossless_vec_*`, `grid`, `peak`, the color cache's, the transforms' and
 the small ones) and its 88 lossy ones (VP8, with ALPH or without) must
-decode to exactly what `dwebp -pam` makes of it, and come back the same
-from `WebP.encode`; any dwebp refuses must be refused. The small WebPs of
+decode to exactly what libwebp makes of it (`dwebp -pam`), and come back the
+same from `WebP.encode`; any libwebp refuses must be refused. The small WebPs of
 `tests/lib/Sable.Drawing/images/` are made by `drawing/webp-fixtures.py`,
 with cwebp, img2webp and webpmux, and decoded by dwebp; an animation's
 frames are put together there from `webpmux -info` and dwebp's decoding of
@@ -774,7 +777,8 @@ takes text: `File.read` would make U+FFFD of what is not.
 https://github.com/yaml/yaml-test-suite, the `data` branch at
 `6ad3d2c62885d82fc349026c136ef560838fdf3d`, MIT. `run.py` lists the files that
 are not as the suite has them, by design, under `KNOWN`: the same key twice in
-a mapping is read as events and makes no nodes.
+a mapping is read as events and makes no nodes. They are run, and one that
+passes fails the script: it is to be taken out of the list.
 
 ## xml: the W3C XML Conformance Test Suite
 
@@ -801,13 +805,15 @@ text at the top let): names, attributes in any order, text with white space
 at its ends and between elements left out (an indenting processor adds it),
 comments and processing instructions, namespace declarations not compared;
 otherwise as text with white space runs made one. Cases compared by hand
-are skipped, and those `KNOWN` lists, each by why it is not claimed: errors
+are skipped. Those `KNOWN` lists are run and are to fail, one that passes
+being a failure of the script until it is taken out of the list; `--only`
+says the answer to a case, listed or not. Each has why it is not claimed: errors
 XSLT 1.0 lets a processor recover from that the Microsoft cases want
 raised, encodings the reader does not read, external DTDs and URIs
 outside the suite, numbering and sorting by a language's rules, and
 serialization details (HTML entities, encodings, indentation) the
-references have otherwise. At this writing 2724 pass, none fail and 449
-are skipped (Lotus 1626 of 1669, Microsoft 846 standard of 1073 and 252
+references have otherwise. When those were skipped, 2724 passed, none failed and
+449 were skipped (Lotus 1626 of 1669, Microsoft 846 standard of 1073 and 252
 execution-error of 431).
 
 ## xpath: System.Xml.XPath

@@ -7,6 +7,10 @@ module Compiler.SIL
 // and writes the counts out when the program ends, to the file SABLE_COVERAGE
 // names.
 //
+// A call computed while compiling is a literal in the program, which then has
+// no block to count: what the interpreter ran for it is marked as it runs
+// (SilBlock.wasRun), and counts as run once (CoverageRuns).
+//
 // Arrays, kept in the order they are written in: files by name, lines by
 // number.
 
@@ -108,15 +112,55 @@ public struct CoverageBranches {
     }
 }
 
+/// What compile-time evaluation ran: lines, and outcomes of decisions.
+public struct CoverageRuns {
+    var lines: Dictionary<String, Set<Int>> = [:]
+    var outcomes: Dictionary<String, Set<String>> = [:]
+
+    public init() { }
+
+    /// What is marked as run in a module that was evaluated.
+    mutating fn add(_ silModule: SilModule) {
+        for function in silModule.functions {
+            guard let file = function.sourceFile else {
+                continue
+            }
+
+            for block in function.blocks where block.wasRun {
+                lines.modify(file, default: Set()) { all in
+                    for line in Coverage.lines(block, function) {
+                        all.insert(line)
+                    }
+                }
+
+                if let (decision, outcome) = block.outcome {
+                    let named = CoverageRuns.name(decision.at.line, decision.at.column, decision.kind, outcome)
+                    outcomes.modify(file, default: Set()) { all in all.insert(named) }
+                }
+            }
+        }
+    }
+
+    fn hasRun(_ file: String, _ line: Int) -> Bool => lines[file]?.contains(line) ?? false
+
+    fn hasRun(_ decision: CoverageDecision, _ outcome: Int) -> Bool =>
+        outcomes[decision.file]?.contains(CoverageRuns.name(decision.line, decision.column, decision.kind, outcome)) ?? false
+
+    static fn name(_ line: Int, _ column: Int, _ kind: String, _ outcome: Int) -> String => "\(line):\(column) \(kind) \(outcome)"
+}
+
 /// What Coverage.instrument put in a module: its counters, by number, and
-/// the decisions they count.
+/// the decisions they count; and what was run while it was compiled, which
+/// counts as run once where the program does not run it.
 public struct CoverageMap {
     public let counters: CoverageCounter[]
     public let decisions: CoverageDecision[]
+    let compiled: CoverageRuns
 
-    public init(_ counters: CoverageCounter[], _ decisions: CoverageDecision[] = []) {
+    public init(_ counters: CoverageCounter[], _ decisions: CoverageDecision[] = [], _ compiled: CoverageRuns = CoverageRuns()) {
         self.counters = counters
         self.decisions = decisions
+        self.compiled = compiled
     }
 
     /// How many times each line of each file ran, from the counts a run
@@ -144,7 +188,7 @@ public struct CoverageMap {
         for (file, byLine) in byFile {
             var lines: (line: Int, count: Int)[] = []
             for (line, count) in byLine {
-                lines.append((line: line, count: count))
+                lines.append((line: line, count: count == 0 && compiled.hasRun(file, line) ? 1 : count))
             }
 
             lines.sort(by: { $0.line < $1.line })
@@ -212,6 +256,10 @@ public struct CoverageMap {
                         }
                     }
 
+                    if total == 0 && compiled.hasRun(first, index) {
+                        total = 1
+                    }
+
                     outcomes.append((label: first.outcomes[index].label, count: total))
                 }
 
@@ -249,19 +297,7 @@ public struct Coverage {
             }
 
             for block in function.blocks {
-                var lines: Int[] = []
-                for instruction in block.instructions {
-                    // A slot is made where the function starts, for a name of
-                    // a pattern that may never be tested (#2056).
-                    if instruction is AllocStackInst {
-                        continue
-                    }
-
-                    if let at = instruction.location, instruction.inlinedSite == none, at.line > 0, !lines.contains(at.line) && !Coverage.isEnd(at, function) {
-                        lines.append(at.line)
-                    }
-                }
-
+                var lines = Coverage.lines(block, function)
                 if lines.isEmpty {
                     continue
                 }
@@ -305,6 +341,24 @@ public struct Coverage {
         }
 
         return CoverageMap(counters, decisions)
+    }
+
+    /// The lines of the source a block covers.
+    static fn lines(_ block: SilBlock, _ function: SilFunction) -> Int[] {
+        var lines: Int[] = []
+        for instruction in block.instructions {
+            // A slot is made where the function starts, for a name of
+            // a pattern that may never be tested (#2056).
+            if instruction is AllocStackInst {
+                continue
+            }
+
+            if let at = instruction.location, instruction.inlinedSite == none, at.line > 0, !lines.contains(at.line) && !Coverage.isEnd(at, function) {
+                lines.append(at.line)
+            }
+        }
+
+        return lines
     }
 
     /// Whether a place is the closing brace the function's exits are at.

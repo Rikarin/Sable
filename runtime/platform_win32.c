@@ -2977,6 +2977,10 @@ static bool stream_restore(int which, int64_t saved, FileError *error) {
     return made;
 }
 
+static void stream_forget(int64_t saved) {
+    _close((int)(saved - 1));
+}
+
 #include "platform_console_win32.c"
 
 static DWORD normalized_name_text(const void *handle, wchar_t *text, DWORD size) {

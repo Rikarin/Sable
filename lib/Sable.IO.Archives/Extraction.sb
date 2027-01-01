@@ -18,6 +18,10 @@ final class Extraction {
     /// The directories' times, which are set when nothing more is put in them.
     var times: (FilePath, UtcDateTime)[]
 
+    /// On Windows, where a link is made as one to a file or one to a
+    /// directory: those that led to nothing yet, and where to.
+    var awaiting: (path: FilePath, target: String)[]
+
     /// To a directory, which is made if it is not there.
     init(_ root: FilePath, _ options: ExtractOptions) throws(IoError) {
         self.root = root
@@ -25,6 +29,7 @@ final class Extraction {
         entries = 0
         total = 0
         times = []
+        awaiting = []
         if !Directory.exists(root) {
             try Directory.create(root, recursive: true)
         }
@@ -236,6 +241,35 @@ final class Extraction {
 
         try self.clear(path)
         try File.createSymlink(at: path, to: target)
+        if Platform.operatingSystem == .Windows && !File.exists(path) && !Directory.exists(path) {
+            awaiting.append((path: path, target: target))
+        }
+    }
+
+    /// The links that led to nothing when they were made, and lead to a
+    /// directory now, made anew as links to one: Windows opens nothing through
+    /// them otherwise. Again while there are any, as one may lead to another.
+    fn remakeLinks() throws(IoError) {
+        var isDone = awaiting.isEmpty
+        while !isDone {
+            isDone = true
+            var left: (path: FilePath, target: String)[] = []
+            for link in awaiting {
+                if !Directory.exists(link.path.parent!.appending(link.target)) {
+                    left.append(link)
+                    continue
+                }
+
+                isDone = false
+                // Unless a later entry was put in its place.
+                if Extraction.kind(link.path) == .SymbolicLink && (try ArchiveFiles.target(link.path)) == link.target.replacing("\\", with: "/") {
+                    try File.remove(link.path)
+                    try File.createSymlink(at: link.path, to: link.target)
+                }
+            }
+
+            awaiting = left
+        }
     }
 
     /// Another name for a file that was extracted, where the parts of the
@@ -297,8 +331,10 @@ final class Extraction {
         }
     }
 
-    /// The directories' times set, the innermost first.
+    /// Once every entry is there: the links that waited for one made anew,
+    /// and the directories' times set, the innermost first.
     fn finish() throws(IoError) {
+        try self.remakeLinks()
         var i = times.count - 1
         while i >= 0 {
             try File.setModified(times[i].0, times[i].1)

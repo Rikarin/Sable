@@ -637,6 +637,8 @@ enum {
     SABLE_REGISTERS_TEMPLATE = 7,        // const SableGenericRecord *: its table
     SABLE_REGISTERS_DEINIT = 8,          // const SableGenericRecord *: its function
     SABLE_REGISTERS_KEPT = 9,            // const SableTypeMetadata *: nothing to register, named for the linker
+    SABLE_REGISTERS_TELLER = 10,         // SableTeller
+    SABLE_REGISTERS_ASKING_TEMPLATE = 11, // const SableGenericRecord *: its table, and the tables its entries ask for
 };
 
 // What a type nothing was made for is given: Windows' objects have no weak
@@ -831,12 +833,17 @@ typedef struct SableTemplateRecord {
     size_t length;
     const SableWitnessTable *table;
     const SableAssociatedAccessor *associated; // null: the table is every instance's
+    const char *asks;                          // the tables its entries ask for: '0 Sable.Core.Hashable;', or null
 } SableTemplateRecord;
 
 static SableRegistry templates = { NULL, sizeof(SableTemplateRecord) };
 
+void sable_register_asking_template(const char *name, const SableWitnessTable *table, const SableAssociatedAccessor *associated, const char *asks) {
+    registry_add(&templates, &(SableTemplateRecord){ .name = name, .length = strlen(name), .table = table, .associated = associated, .asks = asks });
+}
+
 void sable_register_template(const char *name, const SableWitnessTable *table, const SableAssociatedAccessor *associated) {
-    registry_add(&templates, &(SableTemplateRecord){ .name = name, .length = strlen(name), .table = table, .associated = associated });
+    sable_register_asking_template(name, table, associated, NULL);
 }
 
 // The conformances of generic types that no template serves, by the generic
@@ -986,11 +993,61 @@ static bool is_instance_of(const SableTypeMetadata *type, const char *name, size
     }
 }
 
+// The text's first length bytes with a zero after them: in 'room', or where
+// they do not fit there, allocated ('part_done').
+enum { PART_ROOM = 256 };
+
+static char *part_text(char room[PART_ROOM], const char *text, size_t length) {
+    char *part = length < PART_ROOM ? room : malloc(length + 1);
+    if (part == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(part, text, length);
+    part[length] = 0;
+    return part;
+}
+
+static void part_done(const char room[PART_ROOM], char *part) {
+    if (part != room) {
+        free(part);
+    }
+}
+
+// Whether each table that a template of a named type asks for of the type's
+// arguments, as its entries run, is there to be found.
+static bool template_asked(const SableTypeMetadata *type, const char *asks) {
+    bool found = true;
+    while (asks != NULL && *asks != '\0' && found) {
+        char *name;
+        long index = strtol(asks, &name, 10);
+        name++;
+        size_t length = strcspn(name, ";");
+        char room[PART_ROOM];
+        char *part = part_text(room, name, length);
+        SableProtocol wanted;
+        sable_set_ref(&wanted.name, part);
+        found = index < type->argument_count && sable_witness_table(type_argument(type, index), &wanted) != NULL;
+        part_done(room, part);
+        asks = name + length + 1;
+    }
+
+    return found;
+}
+
+// The template's table for the type. Its entries need the tables of what the
+// type is of. A program that has loaded a plugin may have none for its own
+// types where only the plugin asks for the protocol (S3692), and then has none
+// for this one.
 static const SableWitnessTable *template_table(const SableTypeMetadata *type, const SableProtocol *protocol) {
     int64_t count;
     const SableTemplateRecord *all = registry_read(&templates, &count);
     for (int64_t i = 0; i < count; i++) {
         if (same_protocol(table_protocol(all[i].table), protocol) && is_instance_of(type, all[i].name, all[i].length)) {
+            if (__atomic_load_n(&several_images, __ATOMIC_RELAXED) && !template_asked(type, all[i].asks)) {
+                return NULL;
+            }
+
             return all[i].associated == NULL ? all[i].table : template_instance(type, all[i].table, all[i].associated);
         }
     }
@@ -1210,9 +1267,7 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
         conforms = conforms || by_kind || (linked_images && given_conformance(type, protocol) != NULL);
         const SableWitnessTable *table = registered_table(type, protocol);
         if (table == NULL && type->argument_count > 0 && type_name_of(type) != NULL) {
-            // A template's entries need the tables of what the type is of. The
-            // program may have none for its own types where only a plugin asks
-            // for the protocol (S3692), and then has none for this one.
+            // An array's, as a named type's (template_table).
             bool served = conforms && (!by_kind || !__atomic_load_n(&several_images, __ATOMIC_RELAXED) || structural_conformance(type, protocol, true) != NULL);
             table = served ? template_table(type, protocol) : NULL;
             // A cast to an instance of a generic protocol asks by a name no

@@ -88,6 +88,9 @@ public final class XzDecoder: Decompressor {
     var totalRead: Int
     var totalWritten: Int
 
+    /// What it has thrown, if it has.
+    var failure: CompressionError?
+
     /// Of streams of any length, with a window of no more than 128 MiB:
     /// enough for `xz -9`.
     public convenience init() {
@@ -132,11 +135,14 @@ public final class XzDecoder: Decompressor {
         indexCrc = Crc32()
         totalRead = 0
         totalWritten = 0
+        failure = none
     }
 
     public static var isConcatenable: Bool => true
 
-    public var isFinished: Bool => (stage == .Padding && input.count == 0 || stage == .Finished) && !self.hasPending
+    public var isFinished: Bool => failure == none && (stage == .Padding && input.count == 0 || stage == .Finished) && !self.hasPending
+
+    public var unread: U8[] => isFinished ? input.unread : []
 
     /// Whether there are bytes that may be given out now.
     var hasPending: Bool => window.pending > 0 || (!filters.isEmpty && staged < done[filters.count - 1])
@@ -161,7 +167,21 @@ public final class XzDecoder: Decompressor {
         }
     }
 
+    /// A step, unless one before it has thrown: then that again.
     fn decode<Output: DecodedBytes>(_ source: U8[:], into output: inout Output, limit: Int) throws(CompressionError) -> CompressionProgress {
+        if let known = failure {
+            throw known
+        }
+
+        do {
+            return try self.advance(source, into: &output, limit: limit)
+        } catch {
+            failure = error
+            throw error
+        }
+    }
+
+    fn advance<Output: DecodedBytes>(_ source: U8[:], into output: inout Output, limit: Int) throws(CompressionError) -> CompressionProgress {
         precondition(limit >= 0, "a limit of \(limit) bytes")
         var consumed = 0
         var produced = 0
@@ -789,5 +809,13 @@ unsafe fn xzFilterState(_ id: Int, _ at: Int, _ size: Int, encoding: Bool) throw
         throw .Corrupt("a branch filter's properties are not its start")
     }
 
-    return XzFilterState(filter, encoding: encoding, start: size == 4 ? load32(at) : 0)
+    // It converts instructions, which start at a multiple of their size (the
+    // .xz format, 5.3.2).
+    let start = size == 4 ? load32(at) : 0
+    let alignment: U32 = filter == .X86 ? 1 : (filter == .ArmThumb ? 2 : 4)
+    if start % alignment != 0 {
+        throw .Corrupt("a branch filter's start is no multiple of \(alignment)")
+    }
+
+    return XzFilterState(filter, encoding: encoding, start: start)
 }

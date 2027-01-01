@@ -62,7 +62,44 @@ fn theSystemsIsReadOrTheOneTheEnvironmentNames() throws {
         Environment.set("SSL_CERT_DIR", "\(directory.path)/none")
         assertEqual(TrustStore.system().certificates.count, 0)
         expect(TrustStore.system().whyEmpty!.hasPrefix("'\(directory.path)/none' cannot be read: "))
+        // Several directories, one of which is not there and one not named.
+        #if os(windows)
+        let separator = ";"
+        #else
+        let separator = ":"
+        #endif
+        let (first, second) = ("\(directory.path)/one", "\(directory.path)/two")
+        try Directory.create(first)
+        try Directory.create(second)
+        try File.write("\(first)/root.pem", rootPem)
+        try File.write("\(second)/ed.pem", edPem)
+        let (root, ed) = (try Certificate.parse(pem: rootPem), try Certificate.parse(pem: edPem))
+        Environment.set("SSL_CERT_DIR", [first, "\(directory.path)/none", "", second].joined(separator: separator))
+        assertEqual(TrustStore.system().certificates, [root, ed])
+        Environment.set("SSL_CERT_DIR", separator)
+        assertEqual(TrustStore.system().whyEmpty, "SSL_CERT_DIR names no directory")
+        // With a file too, the certificates of both, each once.
+        Environment.set("SSL_CERT_FILE", file)
+        Environment.set("SSL_CERT_DIR", second)
+        assertEqual(TrustStore.system().certificates, [root, ed])
+        Environment.set("SSL_CERT_DIR", [first, second].joined(separator: separator))
+        assertEqual(TrustStore.system().certificates, [root, ed])
+        Environment.set("SSL_CERT_FILE", "\(directory.path)/note.txt")
+        Environment.set("SSL_CERT_DIR", "\(directory.path)/none")
+        let both = TrustStore.system().whyEmpty!
+        expect(both.hasPrefix("'\(directory.path)/note.txt' has no certificate that can be read, and '\(directory.path)/none' cannot be read: "), "\(both)")
+        // An empty one is as one that is not set.
+        Environment.set("SSL_CERT_FILE", "")
+        Environment.set("SSL_CERT_DIR", second)
+        assertEqual(TrustStore.system().certificates, [ed])
+        Environment.set("SSL_CERT_FILE", file)
+        Environment.set("SSL_CERT_DIR", "")
+        assertEqual(TrustStore.system().certificates, [root])
+        Environment.set("SSL_CERT_FILE", "")
+        let system = TrustStore.system()
+        Environment.remove("SSL_CERT_FILE")
         Environment.remove("SSL_CERT_DIR")
+        assertEqual(system.certificates.count, TrustStore.system().certificates.count)
     }
 
     // A machine may have none, as a container does.
@@ -215,4 +252,72 @@ fn whatTheSystemDistrustsIsNoRoot() {
         expect((try! TrustStore.system(.Distrusted)).certificates.allSatisfy { system.distrusts($0) })
     }
     #endif
+}
+
+/// trust/ has pkcs12/root.crt as OpenSSL 3.5.5 wrote it: `openssl x509
+/// -trustout` with `-addtrust serverAuth -setalias Own` (trusted.pem),
+/// `-addreject serverAuth` (rejected.pem) and `-addtrust emailProtection`
+/// (mail.pem).
+fn trustFile(_ name: String) -> String {
+    return try! File.read("tests/lib/Sable.Crypto.X509/trust/\(name).pem")
+}
+
+@test
+fn whatOpenSslTrustsARootForIsFollowed() throws {
+    let root = try Certificate.parse(pem: try File.read("tests/lib/Sable.Crypto.X509/pkcs12/root.crt"))
+    let trusted = try TrustStore.parse(bundle: trustFile("trusted"))
+    assertEqual(trusted.certificates, [root])
+    expect(trusted.distrusted.isEmpty)
+    let rejected = try TrustStore.parse(bundle: trustFile("rejected") + edPem)
+    assertEqual(rejected.certificates, [try Certificate.parse(pem: edPem)])
+    assertEqual(rejected.distrusted, [root])
+    let mail = try TrustStore.parse(bundle: trustFile("mail"))
+    expect(mail.certificates.isEmpty && mail.distrusted.isEmpty)
+    // One that is rejected is no root where it is in the bundle plainly too.
+    assertEqual((try TrustStore.parse(bundle: root.pem + trustFile("rejected"))).certificates, [])
+
+    let directory = try Temp.directory()
+    for name in ["rejected", "mail"] {
+        let file = "\(directory.path)/\(name).pem"
+        try File.write(file, trustFile(name))
+        expectThrows(CertificateError.NoRoots(reason: "'\(file)' has no certificate that is trusted for servers")) { _ = try TrustStore.parse(contentsOf: file) }
+    }
+}
+
+// X509_CERT_AUX ::= SEQUENCE { trust SEQUENCE OF OBJECT IDENTIFIER OPTIONAL,
+// reject [0] IMPLICIT SEQUENCE OF OBJECT IDENTIFIER OPTIONAL, … }.
+@test
+fn theTrustSettingsAfterACertificateAreRead() throws {
+    let root = try Certificate.parse(pem: rootPem)
+    let any: U8[] = [0x06, 0x04, 0x55, 0x1D, 0x25, 0x00]
+    fn sequence(_ tag: U8, _ parts: U8[]) -> U8[] {
+        var bytes: U8[] = [tag, U8(parts.count)]
+        bytes.append(contentsOf: parts)
+        return bytes
+    }
+
+    fn store(_ settings: U8[], label: String = "TRUSTED CERTIFICATE") throws -> TrustStore {
+        var bytes = root.der
+        bytes.append(contentsOf: settings)
+        return try TrustStore.parse(bundle: PemBlock(label: label, bytes: bytes).text)
+    }
+
+    // No settings, and none that say a purpose; any purpose; no purpose.
+    for settings in [[], [0x30, 0x00], sequence(0x30, [0x0C, 0x01, 0x41]), sequence(0x30, sequence(0x30, any))] as U8[][] {
+        assertEqual(try store(settings).certificates, [root])
+    }
+
+    for settings in [sequence(0x30, sequence(0x30, [])), [0x30], [0x05, 0x00], [0x30, 0x00, 0x05, 0x00], sequence(0x30, sequence(0x30, [0x05, 0x00]))] as U8[][] {
+        let found = try store(settings)
+        expect(found.certificates.isEmpty && found.distrusted.isEmpty, "\(settings)")
+    }
+
+    var both = sequence(0x30, any)
+    both.append(contentsOf: sequence(0xA0, any))
+    for settings in [sequence(0x30, sequence(0xA0, any)), sequence(0x30, both)] {
+        assertEqual(try store(settings).distrusted, [root])
+    }
+
+    // Nothing may be after a certificate of the plain label.
+    expect(try store([0x30, 0x00], label: "CERTIFICATE").certificates.isEmpty)
 }

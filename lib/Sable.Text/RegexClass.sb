@@ -26,16 +26,22 @@ const propertyCaseIgnorable = 2048
 // script (Script_Extensions) rather than those of it.
 const scriptExtended = 256
 
-// How a set is made of its parts.
-const classUnion = 0
+// How a set is made of its parts, where they are not united.
 const classIntersection = 1
 const classDifference = 2
 const classSymmetricDifference = 3
 
-/// The largest number of code points a set ignoring case has each of its
-/// ranges' characters' other cases added for: past it, a range is so wide
-/// that it holds them already.
-const caseClosureLimit = 0x30000
+/// The largest number of code points a set ignoring case asks each of for its
+/// other cases. Past it, the characters that have other cases are gone through
+/// instead (`casedCodes`), which are fewer.
+const caseClosureLimit = 0x800
+
+/// Every character that has another case, or is another's, in order.
+let casedCodes: Int[] = (0..<casedCodesEnd).filter { code in hasOtherCases(code) }
+
+/// Past the last character that has another case: no plane after the first
+/// supplementary one has letters with case.
+const casedCodesEnd = 0x20000
 
 /// A set of characters, as a class of a pattern describes it.
 final class RegexCharClass {
@@ -51,10 +57,13 @@ final class RegexCharClass {
     // more for one whose extensions it holds.
     var scripts: Int[] = []
 
-    // Under classUnion, sets whose characters are in this one too; under
-    // the others, the two operands.
+    // Under no operation, sets whose characters are in this one too; else the
+    // operands, each but the first with the operation before it: what comes
+    // of those before it is its left side. They are kept in a row, not as a
+    // set in a set for each operation, of which a pattern may have as many as
+    // it is long.
     var parts: RegexCharClass[] = []
-    var operation: Int = classUnion
+    var operations: Int[] = []
     var negated: Bool = false
     var ignoreCase: Bool = false
 
@@ -72,10 +81,14 @@ final class RegexCharClass {
         finish()
     }
 
-    /// The set made of two by an operation.
-    init(_ operation: Int, _ left: RegexCharClass, _ right: RegexCharClass) {
-        self.operation = operation
-        parts.append(left)
+    /// The set an operation is to be made on, of its first operand.
+    init(first: RegexCharClass) {
+        parts.append(first)
+    }
+
+    /// What the set is so far, made one with another by an operation.
+    fn combine(_ operation: Int, _ right: RegexCharClass) {
+        operations.append(operation)
         parts.append(right)
     }
 
@@ -90,17 +103,18 @@ final class RegexCharClass {
     }
 
     /// Whether the set has nothing but ranges, none negated.
-    var isPlainRanges: Bool => categories == 0 && properties == 0 && scripts.isEmpty && parts.isEmpty && operation == classUnion && !negated
+    var isPlainRanges: Bool => categories == 0 && properties == 0 && scripts.isEmpty && parts.isEmpty && !negated
 
     /// Sorts and merges the ranges — with each character's other cases
     /// added first when the set ignores case — and works out the ASCII
     /// characters' membership.
     fn finish() {
+        normalizeRanges()
         if ignoreCase {
             closeOverCase()
+            normalizeRanges()
         }
 
-        normalizeRanges()
         asciiLow = 0
         asciiHigh = 0
         var code = 0
@@ -117,6 +131,7 @@ final class RegexCharClass {
         }
     }
 
+    /// Adds the other cases of the characters of the ranges, which are sorted.
     fn closeOverCase() {
         var total = 0
         var i = 0
@@ -125,28 +140,47 @@ final class RegexCharClass {
             i += 2
         }
 
+        let count = ranges.count
         if total > caseClosureLimit {
+            // Both are in order, so they are gone through side by side.
+            i = 0
+            for code in casedCodes {
+                while i < count && ranges[i + 1] < code {
+                    i += 2
+                }
+
+                if i >= count {
+                    return
+                }
+
+                if ranges[i] <= code {
+                    addVariants(code)
+                }
+            }
+
             return
         }
 
-        let count = ranges.count
         i = 0
         while i < count {
             var code = ranges[i]
             let high = ranges[i + 1]
             while code <= high {
-                if let character = Char.fromCodePoint(code) {
-                    addVariant(code, character.simpleLowercase.codePoint)
-                    addVariant(code, character.simpleUppercase.codePoint)
-                    let folded = character.caseFolded
-                    addVariant(code, folded.codePoint)
-                    addVariant(code, folded.simpleUppercase.codePoint)
-                }
-
+                addVariants(code)
                 code += 1
             }
 
             i += 2
+        }
+    }
+
+    fn addVariants(_ code: Int) {
+        if let character = Char.fromCodePoint(code) {
+            addVariant(code, character.simpleLowercase.codePoint)
+            addVariant(code, character.simpleUppercase.codePoint)
+            let folded = character.caseFolded
+            addVariant(code, folded.codePoint)
+            addVariant(code, folded.simpleUppercase.codePoint)
         }
     }
 
@@ -206,21 +240,22 @@ final class RegexCharClass {
     /// is asked once, and sees to the character's other cases itself, so
     /// that sets nested in one another take the time of one after the other.
     fn matches(_ code: Int) -> Bool {
-        return (operation == classUnion ? unites(code) : combines(code)) != negated
+        return (operations.isEmpty ? unites(code) : combines(code)) != negated
     }
 
-    /// Whether the character is in the set two parts are combined to.
+    /// Whether the character is in the set the parts are combined to.
     fn combines(_ code: Int) -> Bool {
-        let left = parts[0].contains(code)
-        if operation == classIntersection {
-            return left && parts[1].contains(code)
+        var isIn = parts[0].contains(code)
+        for i in 0..<operations.count {
+            let operation = operations[i]
+            if operation == classSymmetricDifference {
+                isIn = isIn != parts[i + 1].contains(code)
+            } else if isIn {
+                isIn = parts[i + 1].contains(code) == (operation == classIntersection)
+            }
         }
 
-        if operation == classDifference {
-            return left && !parts[1].contains(code)
-        }
-
-        return left != parts[1].contains(code)
+        return isIn
     }
 
     /// Whether the character, or another case of it where the set ignores

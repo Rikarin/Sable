@@ -25,7 +25,8 @@ FEATURES = {
     "pedantic-public-suffix-wildcard": "the public suffix list",
 }
 
-# What the other profile's tests say the opposite of.
+# What the other profile's tests say the opposite of: each fails by the
+# profile of its part.
 CASES = {
     "rfc5280::nc::permitted-dns-match-noncritical": "a name constraint that is not critical is taken, as webpki::nc::permitted-dns-match-noncritical has it",
 }
@@ -55,7 +56,7 @@ def main():
     asked = []
     for case in json.loads(arguments.data.read_text(encoding="utf-8"))["testcases"]:
         part = case["id"].split("::")[0]
-        reason = CASES.get(case["id"]) or next((FEATURES[each] for each in case["features"] or [] if each in FEATURES), None)
+        reason = next((FEATURES[each] for each in case["features"] or [] if each in FEATURES), None)
         if reason:
             tally.skip(part, reason)
             continue
@@ -71,8 +72,13 @@ def main():
         asked.append((part, case, line))
     answers = common.ask(common.build(HERE / "answer.sb"), [line for _, _, line in asked])
     for (part, case, _), answer in zip(asked, answers):
-        tally.check(part, (answer == "valid") == (case["expected_result"] == "SUCCESS"), f"{case['id']} {case['features'] or ''}: {case['expected_result']}, answered {answer}")
+        right = (answer == "valid") == (case["expected_result"] == "SUCCESS")
+        if case["id"] in CASES and not arguments.profile:
+            tally.known(part, right, CASES[case["id"]], case["id"])
+            continue
+        tally.check(part, right, f"{case['id']} {case['features'] or ''}: {case['expected_result']}, answered {answer}")
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

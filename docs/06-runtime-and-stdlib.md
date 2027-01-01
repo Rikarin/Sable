@@ -369,9 +369,11 @@ applied to a value (`copy`, `move`, `assign`, `destroyCopy`), as code that
 knows a type only by its metadata applies them; it is Equatable, Hashable
 and Formattable (its name). `t.isInstance(x)` and `t.isSubtype(of: u)` test
 against a type known only at run time (`sable_metadata_is_subtype`): the
-same type, a superclass by the chain `superclass_of` walks, or each protocol
-an existential's metadata names — read from its name, `any M.A & M.B`, as
-protocols are known by name across images — by `sable_type_conformance`.
+same type, a superclass by the chain `superclass_of` walks, what an optional
+wraps, or each protocol an existential's metadata names — read from its name,
+`any M.A & M.B`, as protocols are known by name across images — by
+`sable_type_conformance`, or, of an instance of a generic one, by the
+existential's teller (below).
 `x is T`, `as? T` and a pattern of a type compare the class of the object,
 or of the box a value type is in, by address (the builtin `class_is:M.T`),
 which within one image is the type. Only once another image has been loaded
@@ -1135,6 +1137,12 @@ array, an optional (compiler/src/SIL/SilGenCastTables.sb, #2238). An instance
 that only the running program names, made in code compiled once, has none, and
 the cast gives `none`. `x is any Repo<Order>` is the same cast, asked only
 whether it succeeds.
+
+`Type.isSubtype(of:)` answers for a type what the cast answers for a value of
+it. The registry finds a protocol by its name; for an instance of a generic
+one, and a protocol that a file keeps to itself, the runtime asks the
+existential's **teller**, a function made and registered with its caster, which
+tries the same types and asks for the same tables.
 A value of a type known there cast to one only its metadata knows,
 `Ping(..) as! R`, is put in an `any Any` and cast the same way (#864).
 
@@ -2858,6 +2866,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
     `expectClose(a, b, within:)` how far apart they are.
   - `expect(within: duration, clock:) { … }` fails when the body takes longer,
     by the clock given (a `TestClock` makes it no matter of the machine).
+  - `expect("message", noLeaks: { … })` fails when an object the body made
+    outlives it, and names the cycle that keeps it; a body that waits may leak
+    a task or a stream.
   - `requireAll("name") { … }` is soft assertions: every expectation in the body
     is looked at, and then the test ends if any was not met.
 - `expectThrows(E.self) { … }` gives the error thrown, `expectThrows(error)`
@@ -2875,13 +2886,15 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   again. Of a method overloaded by its parameter's type, a value says which,
   or a matcher with its type, `on.get(Matcher<Int>.any)`: `on.get()` and
   `on.get(.any)` are ambiguous. And to verify them, `.verify(.once)` with `Times`, `.arguments`,
-  `verifyInOrder(...)` across mocks and `verifyNoOtherCalls(mock)`. A
-  property is `on.name` and `on.setName(_:)`. Where the protocol has a
+  `verifyInOrder(...)` across mocks and `verifyNoOtherCalls(mock)`;
+  `mock.recorder.clear()` forgets the calls of a test's set-up, and keeps the
+  stubs. A property is `on.name` and `on.setName(_:)`. Where the protocol has a
   property `on`, the mock's is `on_`, and where it has that very method
   `setName(_:)`, or a property of that name, the writes are
   `on.setName_(_:)`; one with a property `recorder` or a method `recorder()` cannot be mocked. A loose mock (the default)
   answers what no stub does with the empty value of its type, where it has
-  one; `.Strict` fails the test. A mock is `@immutable`, so Sendable, and may
+  one (none, 0, false, `""`, an empty array, slice, dictionary or set, a tuple
+  of such values, and nothing of `Void`); `.Strict` fails the test. A mock is `@immutable`, so Sendable, and may
   be called from any task, by several at once: each call is kept and
   answered once, a stub's answers going to the calls in the order they are
   made, and its body and the matchers are run by the caller, outside any
@@ -2889,9 +2902,12 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   that counts has an `Atomic` or a `Mutex`, not a `var`. A protocol that needs a mock but not in the code
   it is declared in can be refined in the tests: `@mockable protocol
   TestGateway: Gateway { }` makes a `MockTestGateway` that is a `Gateway`.
+  The mock of a protocol in a type is in that type too, `Checkout.MockStore`
+  of `Checkout.Store`. `Self` in a requirement is the mock.
   What cannot be mocked — a static or generic member, an `inout` or
-  variadic parameter, a closure that does not escape, an associated type —
-  is an error at the attribute.
+  variadic parameter, a closure that does not escape, an associated type,
+  a protocol `private` to its file, which the mock's file cannot name —
+  is an error at the declaration.
 - A `Fixture` is what tests are run with: `setUp` and `tearDown`, which may wait
   and throw, and how long one lives — `.PerTest`, unless it says `.PerSuite`,
   `.PerCollection` or `.PerPackage`. A `@suite`'s initializer asks for the
@@ -2952,9 +2968,13 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   Hypothesis does), so `Arbitrary` is one function, no `shrink` beside it, and
   what `map`, `flatMap` and `filter` make shrinks too. `@derive(Arbitrary)`
   makes a struct of its fields, an enum's case and a union's of its payload,
-  coming to an end when it holds its own kind. The built-in types, optionals,
-  arrays, dictionaries, sets, ranges and `Outcome` are Arbitrary; `Gen` is for
-  anything else (`Gen.number(in: 0...9).array(count: 1...5)`). `Gen.number(in:)`
+  coming to an end when it holds its own kind. The built-in types, `Substring`
+  (a piece of a longer string), optionals, arrays, dictionaries, sets, ranges,
+  closed ones too, `Outcome`, `Deque`, `SmallVec`, `SortedSet`,
+  `SortedDictionary`, `FrozenSet`, `FrozenDictionary`, `Duration` and `Instant`
+  are Arbitrary; `Gen` is for anything else
+  (`Gen.number(in: 0...9).array(count: 1...5)`, or `.set(count:)` and
+  `.dictionary(to:count:)`, of that many different ones). `Gen.number(in:)`
   and `Gen.float(in:)` draw much as the types themselves do: both ends of the
   range now and then, 0 where it is in it, and a small distance from the
   simplest, the number nearest 0, as often as a large one, most of them small in
@@ -2967,6 +2987,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   and shrinks, a case whose body leaves more bytes alive than that
   (`Heap.watch`'s `bytes`); SABLE_TEST_TRACE_CASES=1 says each case on
   standard error before it runs. None of them uses the clock.
+  `forAll(…, examples: [(0, "")])` tries values of one's own before any is
+  drawn, whatever the seed and the scale: what a property failed of once, kept.
+  One that fails is said by its number, as it is.
   `Choices(bytes:)` makes a fuzz target's values of its input, each choice
   of as many bytes as it needs: a `@fuzz` function may take any `Arbitrary`
   values (docs/05 §5.1).
@@ -4496,7 +4519,10 @@ moment, which is all it ever was. No alias is kept.
 (RFC 8536, versions 1 to 4, the footer's POSIX rule for the time after
 the last change): `TZDIR`, then `/usr/share/zoneinfo` and the other places
 Unix systems keep them; `TimeZone.system()` is `TZ`'s zone, then
-`/etc/localtime`'s (by the id its link names), then `/etc/timezone`'s.
+`/etc/localtime`'s, then `/etc/timezone`'s. The id of the former is that of
+the first path in its chain of links that is in a zoneinfo directory: where
+the database has Europe/Bratislava as a link to Europe/Prague, a system set to
+Bratislava is in Bratislava.
 Windows has no TZif database. Its own zones, in the registry, have
 Windows' names and at most one rule a year, not the IANA history; the IANA
 data it does carry is ICU's, which Windows (10 1703 on) keeps as a file of
@@ -4547,11 +4573,14 @@ CLDR's windowsZones table, which the library compiles in
 (`WindowsZoneTable.sb`, about 20 kB of text, two string constants searched
 where they are, nothing built from them): a territory picks among a Windows
 id's zones, the world's (`001`) where it has none of its own, and an IANA
-id is looked up by any of its aliases (CLDR's `timezone.xml`). What
+id is looked up by any of its aliases (CLDR's `timezone.xml`, and the links
+of the IANA database that it does not list: `EST5EDT`, a link to
+America/New_York since 2024b). What
 converts to an IANA id is the name the database has the zone under now,
 `Asia/Kolkata`, where .NET gives CLDR's older one, `Asia/Calcutta`.
 `tools/conformance/time/fetch.py` downloads the two files of CLDR 49,
-`run.py --table` writes the table from them, and `run.py` asks every line
+`run.py --table` writes the table from them and the database's own
+`tzdata.zi`, and `run.py` asks every line
 of them of the library: all 1,472 answers agree.
 
 **Patterns.** `format(pattern:)` is .NET's custom and standard date and
@@ -4632,7 +4661,9 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   also counts as a change. `InMemoryFileSystem` watches its own changes,
   including writes to files loaded from embedded resources.
   `CompositeFileSystem` links the tokens from all its layers, so a match
-  in any layer cancels the token. Call `watch` again for the next change.
+  in any layer cancels the token; of a layer without the directory the
+  nearest above it is watched, for it to be made. Call `watch` again for the
+  next change.
   A cache entry can expire on that token (`CacheEntryOptions.expiresWhen`).
 
 ### Processes and signals
@@ -5704,9 +5735,7 @@ provider.withScope { scope in
   change what was added, as a test does: `remove`, then an `add…`, puts
   anything in place of what was there. `build` runs the same checks on what
   the registrations say they are made from, checks that the type registered
-  for a service is one (of an instance of a generic protocol that is known
-  only of a value, so as it is made), and `ServiceError.Invalid` has all that
-  is wrong; `buildAsync` also makes what is waited for. A closure's
+  for a service is one, and `ServiceError.Invalid` has all that is wrong; `buildAsync` also makes what is waited for. A closure's
   own dependencies are known only `from:` what it says, else as it runs, so
   `resolve` throws a `ServiceError` here.
 - **Keys.** A service is known by its `Type` and, for a keyed one, a key:
@@ -7747,9 +7776,13 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   is that for a store of one's own. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
-  SSL_CERT_DIR, where they are set, are read instead on every system. A
-  certificate of a bundle that cannot be read, its Base64 or its DER, is left
-  out and the rest taken. Where that leaves none, or the file cannot be read,
+  SSL_CERT_DIR, where one of them is set to something, are read instead on
+  every system, as OpenSSL reads them: the certificates of both are trusted,
+  and SSL_CERT_DIR names directories with a `:` between them, or a `;` on
+  Windows. A certificate of a bundle that cannot be read, its Base64 or its DER, is left
+  out and the rest taken. A `TRUSTED CERTIFICATE` of OpenSSL's is a root if
+  it is trusted for servers, and is distrusted if it is rejected for them or
+  for any purpose. Where that leaves none, or the file cannot be read,
   the store says why (`TrustStore.whyEmpty`), and so does what a verifier
   then throws (`CertificateError.NoRoots`, in a TLS client's error);
   `TrustStore.parse(contentsOf:)` throws it for a file of one's own.

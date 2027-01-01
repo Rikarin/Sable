@@ -652,3 +652,123 @@ fn theZonesKeptAreBounded() throws {
         _ = Runtime.removeEnvironment("TZDIR")
     }
 }
+
+// #4845: RFC 8536's (§3.3.1) own way to write a daylight saving time kept all
+// year: it begins as the one of the year before ends, and no clock changes.
+@test(arguments: ["EST5EDT,0/0,J365/25", "EST5EDT,0/0,J365/26", "XXX-3EDT4,0/0,J365/23", "EST5EDT,J1/0,J365/25", "EST5EDT,M7.1.0,M7.1.0/3"])
+fn daylightSavingTimeAllYearIsNoChange(_ rule: String) throws {
+    let zone = try TimeZone.posix(rule)
+    expect(zone.isFixed)
+    for at in [moment(1900, 1, 1, 0), moment(2026, 1, 1, 0), moment(2026, 1, 1, 5), moment(2026, 6, 1, 0), moment(2028, 12, 31, 23), moment(2100, 7, 9, 1)] {
+        expect(zone.nextTransition(after: at) == none)
+        expect(zone.previousTransition(before: at) == none)
+        expect(zone.isDaylightSaving(at: at))
+        assertEqual(zone.offset(at: at), .hours(-4))
+        assertEqual(zone.offsets(for: at.local), .Unambiguous(offset: .hours(-4)))
+    }
+}
+
+// All year but in a leap year, whose last day is in standard time.
+@test
+fn daylightSavingTimeOfMostYearsChangesInTheOthers() throws {
+    let zone = try TimeZone.posix("EST5EDT,0/0,364/25")
+    expect(!zone.isFixed)
+    let end = zone.nextTransition(after: moment(2097, 3, 1, 0))!
+    assertEqual(end.debugDescription(), "2104-12-31T05:00:00Z -05:00 EST")
+    let start = zone.nextTransition(after: end.instant)!
+    assertEqual(start.debugDescription(), "2105-01-01T05:00:00Z -04:00 EDT (daylight saving)")
+    assertEqual(zone.previousTransition(before: start.instant)!, end)
+    assertEqual(zone.previousTransition(before: end.instant)!.instant, moment(2097, 1, 1, 5))
+    for change in [end, start] {
+        assertEqual(zone.offset(at: change.instant), change.offset)
+        expect(zone.offset(at: change.instant.adding(.seconds(-1))) != change.offset)
+    }
+}
+
+@test
+fn aZoneWhoseNameAloneChangesIsFixed() throws {
+    let zone = try TimeZone.posix("AAA3BBB3,M3.2.0,M11.1.0")
+    expect(zone.isFixed)
+    assertEqual(zone.nextTransition(after: moment(2026, 1, 1, 0))!.abbreviation, "BBB")
+}
+
+// #4848: a zone found has the id it is listed by, those of UTC on Windows too.
+@test(skip(if: !hasDatabase, "there is no time zone database"))
+fn aZoneListedIsFoundByItsId() throws {
+    for id in TimeZone.identifiers() {
+        expect((try TimeZone.find(id)).id == id, id)
+    }
+
+    assertEqual(try ZonedDateTime.parse("2026-01-01T00:00:00Z[GMT]").toString(), "2026-01-01T00:00:00+00:00[GMT]")
+}
+
+// With or without a database.
+@test(arguments: [("UTC", "UTC"), ("Etc/UTC", "UTC"), ("GMT", "GMT"), ("Etc/GMT", "GMT")])
+fn anIdOfUtcIsKept(_ id: String, _ abbreviation: String) throws {
+    let zone = try TimeZone.find(id)
+    assertEqual(zone.id, id)
+    assertEqual(zone.abbreviation(at: moment(2026, 1, 1, 0)), abbreviation)
+    expect(zone.isFixed && zone.offset(at: moment(2026, 1, 1, 0)) == .utc)
+}
+
+// #4850: `/etc/localtime` is a link to the zone chosen, which the database may
+// have as a link to another: the id is the chosen one's. A file TZ names is
+// read as it is.
+@test(skip(if: Platform.operatingSystem == .Windows, "making a link needs a privilege on Windows"))
+fn aLinkToAnAliasHasTheAliasesId() throws {
+    let temp = try Temp.directory()
+    try writeZoneinfo(temp.path.appending("zoneinfo"))
+    let links = [
+        // An alias beside its zone, and the system's link to it, both ways.
+        ("zoneinfo/Test/Alias", "Zone"), ("localtime", "zoneinfo/Test/Alias"), ("absolute", temp.path.appending("zoneinfo/Test/Alias").string!),
+        // Through another link, and up and down again.
+        ("chained", "localtime"), ("roundabout", "zoneinfo/../zoneinfo/Test/Alias"),
+        // A directory that is a link, whose name says nothing, and a loop.
+        ("database", "zoneinfo"), ("hidden", "database/Test/Zone"), ("loop", "loop"),
+    ]
+    for (path, target) in links {
+        try File.createSymlink(at: temp.path.appending(path), to: target)
+    }
+
+    fn id(_ path: String) -> String {
+        unsafe {
+            _ = Runtime.setEnvironment("TZ", ":" + temp.path.appending(path).string!)
+        }
+
+        let id = TimeZone.system().id
+        unsafe {
+            _ = Runtime.removeEnvironment("TZ")
+        }
+
+        return id
+    }
+
+    for path in ["zoneinfo/Test/Alias", "localtime", "absolute", "chained", "roundabout"] {
+        assertEqual(id(path), "Test/Alias", path)
+    }
+
+    assertEqual(id("zoneinfo/Test/Zone"), "Test/Zone")
+    assertEqual(id("hidden"), "Test/Zone")
+    assertEqual(id("loop"), "UTC")
+}
+
+// #4851: an id is its exact case, where the file system does not say so too.
+@test
+fn anIdInAnotherCaseIsNotFound() throws {
+    let temp = try Temp.directory()
+    try writeZoneinfo(temp.path)
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", temp.path.string!)
+    }
+
+    assertEqual(try TimeZone.find("Test/Zone").id, "Test/Zone")
+    for id in ["test/zone", "Test/zone", "test/Zone", "TEST/ZONE", "other", "Test/Zone.", "Other "] {
+        expectThrows(TimeZoneError.NotFound(id: id)) { _ = try TimeZone.find(id) }
+    }
+
+    unsafe {
+        _ = Runtime.removeEnvironment("TZDIR")
+    }
+
+    expectThrows(TimeZoneError.NotFound(id: "europe/prague")) { _ = try TimeZone.find("europe/prague") }
+}

@@ -2,11 +2,12 @@
 """Tests of the scripts that run the tests, with no `sable`: what
 tools/library-tests.py leaves out, how it stops what hangs, and what it makes
 of a unit with no tests; what tools/check-jobs.py refuses and finds different; and what
-tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
+tools/conformance/drawing/run.py makes of a TIFF too large for its reader, and
+of a WebP by what decodes its reference;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
-on; what tools/process_tree.py ends; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
+on; what tools/process_tree.py ends; how tools/compiler-tests.py sends a console event, and makes the edits of a language server; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early or not at all; how
 tools/conformance/common.py starts and stops a server; what
 tools/conformance/otel/run.py reads of a collector's log; what
@@ -20,9 +21,11 @@ what tools/conformance/compression/run.py makes of a compressor that fails, and
 of a file whose bytes no command says, and
 the conformance scripts of data that is not there;
 what tools/bench/compare.py makes of a time the system measures as 0, and what
-fails its comparison with a base; where tools/bench/arc_overhead.py finds
+fails its comparison with a base; where tools/conformance/jsonschema/run.py
+finds its suite's tests; where tools/bench/arc_overhead.py finds
 nothing to measure; which text the scripts of tools/ read or write in the
-system's encoding; and what
+system's encoding; which programs of tools/ and examples/ the lint test names; which thresholds
+tools/stdlib-coverage.sh asks to be raised; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
 
     python -I tools/tools_tests.py
@@ -38,6 +41,9 @@ import os
 import pathlib
 import re
 import socket
+
+
+import shutil
 import struct
 import subprocess
 import sys
@@ -498,6 +504,34 @@ class WhatALibraryTestReadsRunsIt(unittest.TestCase):
         self.assertNotIn("Sable.Drawing", self.modules("tools/fuzz/targets/fuzz/FuzzText.csv/seed"))
 
 
+class TheProgramsThatAreLinted(unittest.TestCase):
+    """Each program of tools/ and examples/ is named in
+    tests/compiler/cli/repository-lint-tests.sb, alone or by its directory,
+    or here, with why it is not (#6170)."""
+
+    EXCEPTIONS = {
+        "examples/*/package.sb": "a package's description, whose module the compiler gives it",
+        "examples/jolt-falling-boxes/src/*": "with what bind-jolt.sh binds from Jolt's headers, which are not in the repository",
+        "examples/jolt-falling-boxes/tests/*": "the same",
+    }
+
+    def test_none_is_left_out(self):
+        import fnmatch
+        root = os.path.dirname(HERE)
+        with open(os.path.join(root, "tests", "compiler", "cli", "repository-lint-tests.sb"), encoding="utf-8") as f:
+            named = set(re.findall(r"\{root\}/((?:tools|examples)/\S+)", f.read()))
+        # Not a file this machine alone has; a new one counts before its commit.
+        listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "tools/*.sb", "examples/*.sb"],
+                                cwd=root, capture_output=True, check=True).stdout.decode("utf-8")
+        programs = [name for name in listed.split("\0") if name and os.path.exists(os.path.join(root, name))]
+        self.assertIn("examples/01-hello.sb", programs)
+        missing = [name for name in programs if name not in named and os.path.dirname(name) not in named
+                   and not any(fnmatch.fnmatchcase(name, each) for each in self.EXCEPTIONS)]
+        self.assertEqual(missing, [], "add each to tests/compiler/cli/repository-lint-tests.sb, or to EXCEPTIONS with the reason")
+        for each in self.EXCEPTIONS:
+            self.assertTrue(any(fnmatch.fnmatchcase(name, each) for name in programs), f"{each} names no program")
+
+
 class WhichSystemsAChangeRunsOn(unittest.TestCase):
     def systems(self, text, was="", file="lib/Sable.Text/Some.sb"):
         """What a file that says `text` after the change, None where it is
@@ -776,6 +810,31 @@ class AConsoleEventsSender(unittest.TestCase):
 
     def test_one_that_cannot_send_is_not_started_again(self):
         self.assertEqual(self.sent("import sys; sys.exit('no console')"), ("no console", 0))
+
+
+class TheEditsOfALanguageServer(unittest.TestCase):
+    """tools/compiler-tests.py makes those of one place in the array's order (#6010)."""
+
+    def edited(self, text, *edits):
+        places = lambda line, start, end: {"start": {"line": line, "character": start}, "end": {"line": line, "character": end}}
+        return compiler_tests.lsp_edited(text, [{"range": places(*place), "newText": new} for place, new in edits], "m.sb")
+
+    def test_inserts_at_one_place_are_in_the_arrays_order(self):
+        self.assertEqual(self.edited("foo()", ((0, 0, 0), "A"), ((0, 0, 0), "B")), "ABfoo()")
+
+    def test_an_insert_is_before_what_replaces_the_text_there(self):
+        self.assertEqual(self.edited("foo()", ((0, 0, 0), "await "), ((0, 0, 3), "bar")), "await bar()")
+
+    def test_an_insert_is_after_what_was_replaced_before_it(self):
+        self.assertEqual(self.edited("foo()", ((0, 3, 3), "s"), ((0, 0, 3), "bar")), "bars()")
+
+    def test_places_are_of_the_text_as_it_was_in_utf_16(self):
+        self.assertEqual(self.edited("\U0001F600a\nbc\n", ((1, 1, 2), "X"), ((0, 2, 3), "long\n"), ((2, 0, 0), "end")), "\U0001F600long\n\nbX\nend")
+
+    def test_edits_that_overlap_are_a_problem_of_the_case(self):
+        for edits in ((((0, 0, 3), "bar"), ((0, 1, 2), "x")), (((0, 0, 3), "bar"), ((0, 0, 0), "x")), (((0, 2, 1), "x"),)):
+            with self.subTest(edits=edits), self.assertRaisesRegex(compiler_tests.BadTest, "edits of m.sb overlap"):
+                self.edited("foo()", *edits)
 
 
 class TheCompilerHeldToTheCSharp(unittest.TestCase):
@@ -1520,6 +1579,85 @@ class DataThatIsNotThere(unittest.TestCase):
         tally.skip("WebP", "no dwebp on PATH")
         self.assertEqual(self.finished(tally)[0], 0)
 
+    def test_a_known_failure_is_counted_and_one_that_passes_fails(self):
+        tally = common.Tally()
+        tally.check("one", True, "")
+        tally.known("one", False, "by design", "a")
+        tally.known("two", False, "by design", "b")
+        code, said = self.finished(tally)
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r"(?m)^one +1 passed +0 failed +1 known to fail +0 skipped  \(1 by design\)$")
+        self.assertRegex(said, r"(?m)^all +1 passed +0 failed +2 known to fail +0 skipped$")
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            tally.known("two", True, "by design", "c")
+        self.assertEqual(shown.getvalue(), "FAIL two: c: passes, and is listed as one that does not: by design. Take it out of the list\n")
+        self.assertEqual(self.finished(tally)[0], 1)
+
+    def test_the_yaml_script_runs_its_known_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = pathlib.Path(directory, "2JQS")
+            case.mkdir()
+            for name, text in (("in.yaml", "{}"), ("===", "Twice"), ("test.event", "+STR\n-STR\n")):
+                (case / name).write_text(text, encoding="utf-8")
+            read = {"events": "+STR\t-STR", "emitted": "+STR\t-STR", "printed": "error twice", "stream": "other"}
+            code, said = self.run_script("yaml/run.py", directory, answer=lambda line: read[line.split("\t")[0]])
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, r"(?m)^all +2 passed +0 failed +2 known to fail +0 skipped$")
+            code, said = self.run_script("yaml/run.py", directory, answer=lambda line: {**read, "stream": "same"}[line.split("\t")[0]])
+            self.assertEqual(code, 1, said)
+            self.assertIn("FAIL stream: 2JQS Twice: passes, and is listed", said)
+
+    def test_the_x509_script_runs_its_known_cases(self):
+        name = "rfc5280::nc::permitted-dns-match-noncritical"
+        case = {"id": name, "features": None, "extended_key_usage": [], "validation_kind": "SERVER", "validation_time": None, "max_chain_depth": None,
+                "peer_certificate": "", "untrusted_intermediates": [], "trusted_certs": [], "crls": [], "expected_result": "FAILURE"}
+        with tempfile.TemporaryDirectory() as directory:
+            limbo = pathlib.Path(directory, "limbo.json")
+            limbo.write_text(json.dumps({"testcases": [case]}), encoding="utf-8")
+            for answer, arguments, wanted, line in (("valid", [], 0, "1 known to fail"), ("invalid", [], 1, f"FAIL rfc5280: {name}: passes"),
+                                                    ("invalid", ["--profile", "webpki"], 0, "1 passed"), ("valid", ["--profile", "webpki"], 1, "1 failed")):
+                with self.subTest(answer=answer, arguments=arguments):
+                    code, said = self.run_script("x509/run.py", limbo, *arguments, answer=lambda _: answer)
+                    self.assertEqual(code, wanted, said)
+                    self.assertIn(line, said)
+
+    def test_the_xslt_script_runs_its_known_cases(self):
+        def case(name, compared=""):
+            return (f"<test-case id='{name}'><file-path>f</file-path><scenario operation='standard'><input-file role='principal-stylesheet'>{name}.xsl</input-file>"
+                    f"<input-file role='principal-data'>a.xml</input-file><output-file {compared}>o</output-file></scenario></test-case>")
+
+        with tempfile.TemporaryDirectory() as directory:
+            tests = pathlib.Path(directory, "TESTS")
+            tests.mkdir()
+            (tests / "catalog.xml").write_text("<s><test-catalog submitter='S'><major-path>m</major-path>"
+                                               + case("sort_sort08") + case("sort_sort01") + case("sort_hand", "compare='manual'") + "</test-catalog></s>", encoding="utf-8")
+            script = load("conformance/xml/xslt-run.py")
+
+            def run(wrong, *arguments):
+                asked = []
+
+                def answers(_, requests):
+                    asked.extend(re.search(r"(\w+)\.xsl", request)[1] for request in requests)
+                    return ["differs" if name in wrong else "ok" for name in asked]
+
+                said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\n")
+                with mock.patch.object(script, "build"), mock.patch.object(script, "answers", answers), mock.patch.object(sys, "argv", ["xslt-run.py", directory, *arguments]), \
+                        contextlib.redirect_stdout(said), self.assertRaises(SystemExit) as end:
+                    script.main()
+                said.seek(0)
+                return end.exception.code, asked, said.read()
+
+            code, asked, said = run({"sort_sort08"})
+            self.assertEqual((code, asked), (0, ["sort_sort08", "sort_sort01"]), said)
+            self.assertRegex(said, r"(?m)^all +1 passed +0 failed +1 known to fail +1 skipped$")
+            self.assertNotIn("sort_sort08:", said)
+            code, _, said = run(set())
+            self.assertEqual(code, 1)
+            self.assertIn("FAIL S standard: sort_sort08: passes, and is listed", said)
+            code, asked, said = run({"sort_sort08", "sort_hand"}, "--only", "sort_")
+            self.assertEqual((code, asked), (0, ["sort_sort08", "sort_sort01", "sort_hand"]), said)
+            self.assertIn("sort_sort08: differs\nsort_sort01: ok\nsort_hand: differs\n", said)
+
     def test_the_scripts_say_so(self):
         with tempfile.TemporaryDirectory() as directory:
             nowhere, empty = pathlib.Path(directory, "nowhere"), pathlib.Path(directory, "empty")
@@ -2125,6 +2263,159 @@ class TheQuicScriptsOwnCases(unittest.TestCase):
             self.assertEqual(process is None, said.startswith("not"))
             if process:
                 common.stop(process)
+
+
+class AWebPAndItsReference(unittest.TestCase):
+    """drawing/run.py's tally of libwebp's data by dwebp, by Pillow in its
+    place, and with neither; a stand-in for each, of an image of 2 by 1."""
+
+    PIXELS = bytes(range(8))
+
+    def tallied(self, by):
+        drawing = load("conformance/drawing/run.py")
+        names = {"good.webp": b"VP8L", "other.webp": b"VP8 ", "refused.webp": b"VP8L", "taken.webp": b"VP8L", "animated.webp": b"VP8X"}
+
+        def dwebp(command, **_):
+            self.assertEqual(command[:3], ["dwebp", "-quiet", "-pam"])
+            path = pathlib.Path(command[3])
+            if path.stem in ("refused", "taken"):
+                return subprocess.CompletedProcess(command, 1)
+            pathlib.Path(command[5]).write_bytes(b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n" + self.PIXELS)
+            return subprocess.CompletedProcess(command, 0)
+
+        class Opened:
+            size = (2, 1)
+
+            def __init__(self, path, formats):
+                if pathlib.Path(path).stem in ("refused", "taken"):
+                    raise OSError("broken")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def convert(self, mode):
+                return types.SimpleNamespace(tobytes=lambda: AWebPAndItsReference.PIXELS)
+
+        pillow = types.ModuleType("PIL")
+        pillow.Image = types.SimpleNamespace(open=Opened)
+        pillow.features = types.SimpleNamespace(check=lambda _: by == "Pillow", version=lambda _: "1")
+
+        def answers(_, requests):
+            replies = []
+            for request in requests:
+                _, path, out = request.split("\t")
+                name = pathlib.Path(path).stem
+                pathlib.Path(out).write_bytes(self.PIXELS if name != "other" else self.PIXELS[:-1] + b"\x0a")
+                replies.append("error ImageError.Broken" if name == "refused" else "1 2 1")
+            return replies
+
+        tally = drawing.Tally()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"PIL": pillow}), mock.patch.object(drawing, "ask", answers), \
+                mock.patch.object(drawing.shutil, "which", lambda _: by == "dwebp" or None), mock.patch.object(drawing.subprocess, "run", dwebp), contextlib.redirect_stdout(io.StringIO()) as said:
+            root = pathlib.Path(directory)
+            (root / "data").mkdir()
+            for name, kind in names.items():
+                (root / "data" / name).write_bytes(b"RIFF" + bytes(4) + b"WEBP" + kind + struct.pack("<I", 4) + b"\x02" + bytes(3))
+            drawing.webp(None, root / "data", tally, root)
+        return tally.parts, said.getvalue()
+
+    def test_either_decodes_the_reference(self):
+        for by in ("dwebp", "Pillow"):
+            with self.subTest(by=by):
+                parts, said = self.tallied(by)
+                self.assertEqual(parts, {"WebP lossless": [1, 0, {}], "WebP lossy": [0, 1, {}], "WebP refused as libwebp refuses": [1, 1, {}], "WebP animation": [0, 0, {"dwebp reads none": 1}]})
+                self.assertIn("FAIL WebP lossy: other.webp: 1 2 1, other pixels than from", said)
+                self.assertIn("by at most 3", said)
+                self.assertIn(f"{by} refuses", said)
+
+    def test_without_either_they_are_skipped(self):
+        why = {"no dwebp on PATH, nor Pillow with WebP": 1}
+        self.assertEqual(self.tallied(None)[0], {"WebP lossless": [0, 0, why], "WebP lossy": [0, 0, why]})
+
+
+class TheJsonSchemaSuite(unittest.TestCase):
+    """What tools/conformance/jsonschema/run.py takes of a suite, wherever in
+    it the draft's tests are, with a stand-in for the library."""
+
+    def test_it_reads_the_draft_wherever_the_suite_has_it(self):
+        script = load("conformance/jsonschema/run.py")
+        group = [{"description": "«é» → 日本", "schema": {"type": "string"}, "tests": [{"description": "a text", "data": "é", "valid": True}]}]
+        for tests in ("tests/draft2020-12", "draft2020-12", "suites/draft2020-12/"):
+            with self.subTest(tests=tests), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                for name, content in ((f"{tests}/type.json", group), (f"{tests}/optional/format/date.json", group), ("remotes/draft2020-12/other.json", {"type": "«"}),
+                                      ("output-tests/draft2020-12/output-schema.json", {})):
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8")
+                for optional, parts in (([], ["type"]), (["--optional"], ["optional/format/date", "type"])):
+                    output = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+                    asked = []
+                    with mock.patch.object(script, "build"), mock.patch.object(script, "ask", lambda _, requests: asked.extend(requests) or ["", *["invalid: «→»"] * (len(requests) - 1)]), \
+                            mock.patch.object(sys, "argv", ["run.py", directory, *optional]), contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as ended:
+                        script.main()
+                    output.flush()
+                    said = output.buffer.getvalue().decode("utf-8")
+                    self.assertEqual(ended.exception.code, 1)
+                    self.assertEqual(re.findall(r"(?m)^FAIL (\S+): «é» → 日本 / a text: invalid: «→», not valid", said), parts)
+                    self.assertEqual(json.loads(asked[0]), {"http://localhost:1234/draft2020-12/other.json": {"type": "«"}})
+
+
+# Windows' own bash is WSL's, which has other paths.
+BASH = shutil.which("bash")
+if BASH and os.name == "nt" and "system32" in BASH.lower():
+    BASH = None
+
+
+@unittest.skipUnless(BASH, "no bash")
+class TheCoverageOfTheStandardLibrary(unittest.TestCase):
+    """tools/stdlib-coverage.sh and the report made of it, over a library of
+    one module whose coverage a stand-in for `sable` says."""
+
+    THRESHOLDS = ("* 85 70\nlib/A/Grown.sb 20 0 # raise me: few tests\nlib/A/Held.sb 41 70 # raise me: few tests\n"
+                  "lib/A/Branches.sb 50 10 # raise me: few tests\nlib/A/Else.sb 0 0 # run elsewhere\n")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        for name in ("lib/A", "tests/lib/A", "tools/ci"):
+            (self.root / name).mkdir(parents=True)
+        (self.root / "tests/lib/A/ATests.sb").write_text("module ATests\n", encoding="utf-8")
+        for name in ("stdlib-coverage.sh", "sable-executable.sh", "ci/coverage-report.py"):
+            shutil.copy(pathlib.Path(HERE, name), self.root / "tools" / name)
+
+    def run_of(self, files, thresholds=THRESHOLDS):
+        """The exit status, what the script said, and the report. `files`:
+        for each, its lines run, lines, branches run and branches."""
+        counted = "".join(f"SF:lib/A/{name}.sb\nLF:{lines}\nLH:{lines_run}\nBRF:{branches}\nBRH:{run}\nend_of_record\n"
+                          for name, (lines_run, lines, run, branches) in files.items())
+        for name, text in (("counted.info", counted), ("tools/stdlib-coverage.thresholds", thresholds),
+                           ("sable.sh", '#!/usr/bin/env bash\nwhile [ "$1" != --lcov ]; do shift; done\ncp counted.info "$2"\n')):
+            (self.root / name).write_text(text, encoding="utf-8", newline="\n")
+        (self.root / "sable.sh").chmod(0o755)
+        done = subprocess.run([BASH, "tools/stdlib-coverage.sh", "A"], cwd=self.root, env={**os.environ, "SABLE": "./sable.sh"},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        report = subprocess.run([sys.executable, "-I", "-X", "utf8", str(self.root / "tools/ci/coverage-report.py")], stdout=subprocess.PIPE, text=True, encoding="utf-8", check=True)
+        return done.returncode, done.stdout, report.stdout
+
+    def test_a_line_to_raise_is_named_where_its_file_is_well_over_it(self):
+        code, said, report = self.run_of({"Grown": (30, 100, 0, 0), "Held": (50, 100, 0, 0), "Branches": (50, 100, 2, 10), "Else": (9, 10, 9, 10), "New": (9, 10, 9, 10)})
+        self.assertEqual(code, 0, said)
+        listed = said.split("raise these lines")[1].split("\n", 1)[1]
+        self.assertEqual(listed, "  lib/A/Grown.sb: 30 0 (its line says 20 0)\n  lib/A/Branches.sb: 50 20 (its line says 50 10)\n")
+        table = report.split("### Well over their thresholds")[1].split("### Every file")[0]
+        self.assertEqual(re.findall(r"`A/(\w+)\.sb`", table), ["Grown", "Branches"])
+        self.assertNotIn("❌", report)
+
+    def test_one_that_is_under_fails_and_none_is_to_raise(self):
+        code, said, report = self.run_of({"Held": (40, 100, 0, 0), "New": (9, 10, 9, 10)})
+        self.assertEqual(code, 1, said)
+        self.assertNotIn("raise these lines", said)
+        self.assertIn("### Under their thresholds", report)
+        self.assertNotIn("### Well over", report)
 
 
 if __name__ == "__main__":

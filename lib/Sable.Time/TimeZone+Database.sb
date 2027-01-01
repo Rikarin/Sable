@@ -12,11 +12,13 @@ extension TimeZone {
     /// The zone of the IANA id, read from the system's database: TZif files
     /// (on Windows a `zoneinfo` folder beside the executable), and on
     /// Windows, after them, the ICU data it ships, whose zones name their
-    /// offsets by number ("+01"). "UTC" (and "Etc/UTC", "GMT", "Z") is UTC
-    /// wherever there is no database. A Windows id ("Central Europe
+    /// offsets by number ("+01"). "UTC", "Etc/UTC", "GMT" and "Etc/GMT" are
+    /// UTC by the id asked for wherever there are no TZif files, and "Z" is
+    /// `utc`. A Windows id ("Central Europe
     /// Standard Time") is the zone CLDR's table gives it for the world,
-    /// by that zone's IANA id. `.NotFound` when there is no zone of the
-    /// id, `.Malformed` when its file is not TZif.
+    /// by that zone's IANA id. An id is found by its exact case alone, on
+    /// every system. `.NotFound` when there is no zone of the id,
+    /// `.Malformed` when its file is not TZif.
     ///
     /// A zone found is kept, and given again with nothing read: a database
     /// changed while the program runs is seen after `clearCache()`, or once
@@ -40,14 +42,18 @@ extension TimeZone {
     static fn read(_ id: String) throws(TimeZoneError) -> TimeZone {
         if isPlausibleZoneId(id) {
             for directory in zoneinfoDirectories() {
-                if let bytes = readWholeFile(pathInside(directory, id)) {
+                if let bytes = readWholeFile(pathInside(directory, id)), isSpelledSo(directory, id) {
                     return try .fromTZif(id: id, bytes: bytes)
                 }
             }
         }
 
-        if id == "UTC" || id == "Etc/UTC" || id == "GMT" || id == "Etc/GMT" || id == "Z" {
-            return .utc
+        // Before ICU's data too, which has them but not their names.
+        match id {
+            case "UTC", "Z"       => return .utc
+            case "Etc/UTC"        => return .utc(id: id, abbreviation: "UTC")
+            case "GMT", "Etc/GMT" => return .utc(id: id, abbreviation: "GMT")
+            case _                => { }
         }
 
         // Before ICU's data, which has no zone of a Windows id: its file is
@@ -80,7 +86,9 @@ extension TimeZone {
 
     /// The zone the system is set to: the `TZ` variable's (an id, a path
     /// to a TZif file, or a POSIX rule), else on Unix the zone
-    /// `/etc/localtime` is, or `/etc/timezone` names, and on Windows the
+    /// `/etc/localtime` is a link to, by the id of that link even where the
+    /// database has the zone as a link to another ("Europe/Bratislava"), or
+    /// the one `/etc/timezone` names, and on Windows the
     /// IANA zone of the Windows id it is set to, in the user's region
     /// (Windows's "Country or region"; CLDR's table), or where there is
     /// none of that, or its clocks keep standard time all year, the rule
@@ -141,8 +149,7 @@ extension TimeZone {
             return (try? TimeZone.posix(Runtime.systemText(6))) ?? TimeZone.utc
         }
 
-        let linked = Runtime.fileCanonical("/etc/localtime")
-        if let id = zoneIdOfPath(linked) {
+        if let id = zoneIdOfFile("/etc/localtime") {
             if let zone = try? TimeZone.find(id) {
                 return zone
             }
@@ -237,6 +244,26 @@ fn isPlausibleZoneId(_ id: String) -> Bool {
     return true
 }
 
+/// Whether the file of the id is there by that very name. A file system that
+/// ignores case, as macOS's and Windows' do, opens "europe/prague" too, and
+/// Windows "Europe/Prague."; Linux's does not, and is not asked.
+fn isSpelledSo(_ directory: String, _ id: String) -> Bool {
+    if Platform.operatingSystem == .Linux {
+        return true
+    }
+
+    var under = directory
+    for part in id.split(separator: '/') {
+        guard let names = Runtime.listDirectory(path: under), names.contains(part) else {
+            return false
+        }
+
+        under = pathInside(under, part)
+    }
+
+    return true
+}
+
 /// The id of a path into a zoneinfo directory: what follows the last
 /// "zoneinfo/" or "zoneinfo\\" (a Windows path's) in it, its separators
 /// made '/': no id of the database has a '\\'.
@@ -261,6 +288,39 @@ fn zoneIdOfPath(_ path: String) -> String? {
     return none
 }
 
+/// The id of the zone the file is: of the first path in the chain of links it
+/// leads through that is in a zoneinfo directory, which is the zone it was set
+/// to, though the database may have that as a link to another; else of the
+/// path with every link in it resolved.
+fn zoneIdOfFile(_ path: String) -> String? {
+    var at = path
+    // No system follows more links than this.
+    for _ in 0..<40 {
+        if let id = zoneIdOfPath(at), isPlausibleZoneId(id) {
+            return id
+        }
+
+        guard let target = Runtime.decodeUtf8(bytes: Runtime.readLink(at)), !target.isEmpty else {
+            break
+        }
+
+        at = isAbsoluteZonePath(target) ? target : pathInside(directoryOf(at), target)
+    }
+
+    return zoneIdOfPath(Runtime.fileCanonical(path))
+}
+
+/// The path up to its last separator, and with it.
+fn directoryOf(_ path: String) -> String {
+    let bytes = path.utf8
+    var end = bytes.count
+    while end > 0 && bytes[end - 1] != 0x2F && !(Platform.operatingSystem == .Windows && bytes[end - 1] == 0x5C) {
+        end -= 1
+    }
+
+    return path[..<String.Index(utf8Offset: end)].toString()
+}
+
 /// Whether the path is absolute: it starts with '/', and on Windows also
 /// with a drive ("C:\\", "C:/") or "\\\\" (a share).
 fn isAbsoluteZonePath(_ path: String) -> Bool {
@@ -281,14 +341,14 @@ fn isAbsoluteZonePath(_ path: String) -> Bool {
 }
 
 /// The zone of the TZif file at an absolute path, as `TZ` may name one,
-/// by the id its path into a zoneinfo directory gives.
+/// by the id its path into a zoneinfo directory, or a link it is, gives.
 fn zoneOfFile(_ path: String) -> TimeZone? {
     if !isAbsoluteZonePath(path) {
         return none
     }
 
     if let bytes = readWholeFile(path) {
-        let id = zoneIdOfPath(path) ?? path
+        let id = zoneIdOfFile(path) ?? path
         return try? .fromTZif(id: id, bytes: bytes)
     }
 

@@ -2947,13 +2947,14 @@ compiled — but it can be given to a generic function's `T.Type`, which
 opens it ("Opening a type", below). For the same reason a cast is never to one — `x is t` with `t` a
 value is S3098. A value is tested against a type known at run time with
 `t.isInstance(x)`, and two types with `t.isSubtype(of: u)`: true for the
-same type, a subclass of a class (by its chain of superclasses), and a type
-that conforms to each protocol of an existential (`(any Named & Sized).self`;
-every type is an `any Any`), found in the conformance registry. An
-existential of an instance of a generic protocol is only its own subtype here:
-the conversion by declared variance (§8) is one the compiler makes where it
-knows both types, and `isSubtype` does not follow it, so
-`(any Producer<Dog>).self.isSubtype(of: (any Producer<Animal>).self)` is false.
+same type, a subclass of a class (by its chain of superclasses), one of a
+union's types, what an optional wraps (`Int` of `Int?`), and a type
+that conforms to each protocol of an existential (`(any Named & Sized).self`,
+`(any Producer<Animal>).self`; every type is an `any Any`): what `as?` finds of
+a value of the type. Of two existentials the conversion by declared variance
+(§8) is one the compiler makes where it knows both, and `isSubtype` does not
+follow it: `(any Producer<Dog>).self.isSubtype(of: (any Producer<Animal>).self)`
+is false.
 
 ```sable
 let wanted: Type = (any Named).self

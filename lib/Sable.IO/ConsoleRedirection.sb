@@ -1,5 +1,7 @@
 module Sable.IO
 
+import Sable.Concurrency
+
 extension Console {
     /// Standard output made the file, until the redirection given back is
     /// restored or let go: everything written to it meanwhile, by any task —
@@ -37,13 +39,28 @@ extension Console {
 
 /// Standard output or error redirected to a file (`Console.redirectOutput`),
 /// put back as it was by `restore()`, or as it is let go.
+///
+/// One may be made while another is active, as two tasks may do, and they may
+/// be restored in any order: what is written goes to the file of the last made
+/// that is still active, and where the stream went first once none is.
+///
+/// ```sable !os(wasi)
+/// fn written(to a: FilePath, and b: FilePath) throws(IoError) -> String {
+///     let first = try Console.redirectOutput(to: try File.open(a, options: .writing))
+///     let second = try Console.redirectOutput(to: try File.open(b, options: .writing))
+///     first.restore()
+///     print("to b still")
+///     second.restore()
+///     return try File.read(b)
+/// }
+/// ```
 public final class ConsoleRedirection {
-    let stream: Int
-    let saved: Atomic<Int>
+    let number: Int
+    let active: Atomic<Bool>
 
-    init(stream: Int, saved: Int) {
-        self.stream = stream
-        self.saved = Atomic(saved)
+    init(number: Int) {
+        self.number = number
+        active = Atomic(true)
     }
 
     deinit {
@@ -51,32 +68,73 @@ public final class ConsoleRedirection {
     }
 
     static fn made(_ stream: Int, _ file: FileHandle) throws(IoError) -> ConsoleRedirection {
-        let saved = redirectStream(stream, try file.live())
-        if saved == 0 {
-            throw .lastFileError(file.shownPath)
+        let handle = try file.live()
+        let number = try redirections.withLock { (all: inout Redirections) throws(IoError) in
+            let saved = redirectStream(stream, handle)
+            if saved == 0 {
+                throw .lastFileError(file.shownPath)
+            }
+
+            return all.add(stream, saved)
         }
 
         Console.forgetSupport(stream)
-        return ConsoleRedirection(stream: stream, saved: saved)
+        return ConsoleRedirection(number: number)
     }
 
-    /// Whether the stream is still redirected.
-    public var isActive: Bool => saved.load() != 0
+    /// Whether the stream is still redirected by this.
+    public var isActive: Bool => active.load()
 
     /// The stream put back as it was, what was held back for the file
-    /// written to it first; nothing more once it has been.
+    /// written to it first, or, where it was redirected again since, left as it
+    /// is, this file no longer one it goes back to; nothing more once it has
+    /// been.
     public fn restore() {
-        let was = saved.exchange(0)
-        if was != 0 {
-            _ = restoreStream(stream, was)
+        if active.exchange(false) {
+            let stream = redirections.withLock { $0.remove(number) }
             Console.forgetSupport(stream)
         }
     }
 }
 
-// The runtime's sable_io_redirect and sable_io_restore (runtime/io.c).
+// The redirections that are active, of both streams, the last made last.
+let redirections: Mutex<Redirections> = Mutex(Redirections())
+
+struct Redirections {
+    // Each with what its stream was before it.
+    var active: (number: Int, stream: Int, saved: Int)[] = []
+    var made: Int = 0
+
+    mutating fn add(_ stream: Int, _ saved: Int) -> Int {
+        made += 1
+        active.append((number: made, stream: stream, saved: saved))
+        return made
+    }
+
+    // The one of the number ended: its stream.
+    mutating fn remove(_ number: Int) -> Int {
+        let at = active.firstIndex(where: { $0.number == number })!
+        let (_, stream, saved) = active.remove(at: at)
+        if let after = active[at...].firstIndex(where: { $0.stream == stream }) {
+            // The next puts back what this would have, and not this one's file.
+            let next = active[at + after]
+            forgetStream(next.saved)
+            active[at + after] = (number: next.number, stream: stream, saved: saved)
+        } else {
+            _ = restoreStream(stream, saved)
+        }
+
+        return stream
+    }
+}
+
+// The runtime's sable_io_redirect, sable_io_restore and
+// sable_io_redirect_forget (runtime/io.c).
 @builtin("io_redirect")
 fn redirectStream(_ which: Int, _ file: Int) -> Int
 
 @builtin("io_restore")
 fn restoreStream(_ which: Int, _ saved: Int) -> Bool
+
+@builtin("io_redirect_forget")
+fn forgetStream(_ saved: Int)

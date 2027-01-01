@@ -402,13 +402,14 @@ fn anEc2KeysPointMayBeCompressed() throws {
     ("01", "a COSE_Key is not a CBOR map"),
     ("A0", "a COSE_Key without a 'kty' the library has"),
     ("A2010402F6", "a COSE_Key whose 'kid' is not bytes"),
-    ("A20104033903E6", "a COSE_Key for an algorithm the library does not have: -999"),
+    ("A201040361 61", "a COSE_Key for an algorithm the library does not have: \"a\""),
+    ("A20104033903E6", "a COSE_Key without 'k'"),
     ("A10104", "a COSE_Key without 'k'"),
     ("A101182A", "a COSE_Key of a kind the library does not have: 42"),
     ("A2010120 07", "a COSE_Key of an OKP curve the library does not have"),
     ("A2010220 07", "a COSE_Key of an EC2 curve the library does not have"),
-    ("A30102200121 40", "a COSE_Key without 'y'"),
-    ("A40102200121 40 22 40", "a COSE_Key whose point is not one of P256"),
+    ("A30102200121 582000000000000000000000000000000000000000000000000000000000000000 00", "a COSE_Key without 'y'"),
+    ("A40102200121 40 22 40", "a COSE_Key whose 'x' is of 0 bytes, not the 32 of P256"),
 ])
 fn malformedKeysAreRefused(_ bytes: String, _ reason: String) {
     expectThrows(saying: reason) { _ = try CoseKey.parse(hex(bytes.replacing(" ", with: ""))) }
@@ -661,4 +662,169 @@ fn theRfcsMessageWithCriticalityIsVerified() throws {
     expectThrows(saying: "a critical header label that is not understood: \"reserved\"") { _ = try CoseSign.parse(message) }
     let read = try CoseSign.parse(message, understood: [.Text(value: "reserved")])
     try read.verify(with: CoseKey(key.material, keyId: [0x31, 0x31]), algorithms: [.Es256])
+}
+
+// RFC 9052 §3: a label that is twice in a header, protected or not, makes the
+// message malformed: the message's, a signer's or a recipient's.
+@test
+fn aLabelTwiceInAnyHeaderIsRefused() throws {
+    let twice = CborValue.Map(entries: [CborEntry(key: .integer(4), value: .Bytes(value: [1])), CborEntry(key: .integer(4), value: .Bytes(value: [2]))])
+    let empty = CborValue.Map(entries: [])
+    fn layer(_ header: CborValue) -> CborValue {
+        return .Array(items: [.Bytes(value: []), header, .Bytes(value: [])])
+    }
+
+    fn message(_ header: CborValue, _ rest: CborValue[]) -> U8[] {
+        var items = [.Bytes(value: []), header]
+        items.append(contentsOf: rest)
+        return try! CborValue.Array(items: items).bytes()
+    }
+
+    expect(try CoseSign.parse(message(empty, [.Null, .Array(items: [layer(empty)])])).signatures.count == 1)
+    expect(try CoseEncrypt.parse(message(empty, [.Bytes(value: []), .Array(items: [layer(empty)])])).recipients.count == 1)
+    expectThrows(JoseError.Malformed(reason: "the unprotected header of a COSE_Mac0 has label 4 twice")) { _ = try CoseMac0.parse(message(twice, [.Null, .Bytes(value: [])])) }
+    expectThrows(JoseError.Malformed(reason: "the unprotected header of a COSE_Signature has label 4 twice")) {
+        _ = try CoseSign.parse(message(empty, [.Null, .Array(items: [layer(twice)])]))
+    }
+
+    expectThrows(JoseError.Malformed(reason: "the unprotected header of a COSE recipient has label 4 twice")) {
+        _ = try CoseEncrypt.parse(message(empty, [.Bytes(value: []), .Array(items: [layer(twice)])]))
+    }
+
+    // Of more than a few labels too.
+    var many: CborEntry[] = []
+    for i in 0..<20 {
+        many.append(CborEntry(key: .Text(value: "\(i)"), value: .Null))
+    }
+
+    expect(try CoseMac0.parse(message(.Map(entries: many), [.Null, .Bytes(value: [])])).unprotectedHeader.entries.count == 20)
+    many.append(CborEntry(key: .Text(value: "7"), value: .Null))
+    expectThrows(JoseError.Malformed(reason: "the unprotected header of a COSE_Mac0 has label \"7\" twice")) {
+        _ = try CoseMac0.parse(message(.Map(entries: many), [.Null, .Bytes(value: [])]))
+    }
+
+    // Nor is one written.
+    guard case .Map(let entries) = twice else {
+        fail("a map")
+    }
+
+    let (key, header) = (CoseKey(.Symmetric(.random(byteCount: 32))), CoseHeader(entries: entries))
+    let pair = CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))
+    expectThrows(saying: "the unprotected header of a COSE_Mac0 has label 4 twice") { _ = try CoseMac0.authenticate([1], with: key, algorithm: .Hmac256, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Mac has label 4 twice") { _ = try CoseMac.authenticate([1], for: [(key, .A256Kw)], algorithm: .Hmac256, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Encrypt0 has label 4 twice") { _ = try CoseEncrypt0.encrypt([1], with: key, algorithm: .A256Gcm, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Encrypt has label 4 twice") { _ = try CoseEncrypt.encrypt([1], for: [(key, .A256Kw)], algorithm: .A256Gcm, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Sign1 has label 4 twice") { _ = try CoseSign1.sign([1], with: pair, algorithm: .EdDsa, unprotectedHeader: header) }
+    expectThrows(saying: "the unprotected header of a COSE_Sign has label 4 twice") { _ = try CoseSign.sign([1], with: [(pair, .EdDsa)], unprotectedHeader: header) }
+}
+
+// RFC 9053 §7.1.1: a coordinate has the curve's size, its leading zeros kept.
+@test
+fn aCoordinateIsOfTheCurvesSize() throws {
+    let point = EcdsaPrivateKey<P256>.generate().publicKey.bytes
+    fn key(_ x: U8[], _ y: CborValue) -> U8[] {
+        return try! CborValue.Map(entries: [
+            CborEntry(key: .integer(1), value: .integer(2)),
+            CborEntry(key: .integer(-1), value: .integer(1)),
+            CborEntry(key: .integer(-2), value: .Bytes(value: x)),
+            CborEntry(key: .integer(-3), value: y),
+        ]).bytes()
+    }
+
+    _ = try CoseKey.parse(key(point[1..<33].toArray(), .Bytes(value: point[33...].toArray())))
+    for split in [2, 32, 34, 64] {
+        expectThrows(saying: "a COSE_Key whose 'x' is of \(split - 1) bytes, not the 32 of P256") {
+            _ = try CoseKey.parse(key(point[1..<split].toArray(), .Bytes(value: point[split...].toArray())))
+        }
+    }
+
+    expectThrows(saying: "a COSE_Key whose 'y' is of 31 bytes, not the 32 of P256") { _ = try CoseKey.parse(key(point[1..<33].toArray(), .Bytes(value: point[34...].toArray()))) }
+    expectThrows(saying: "a COSE_Key whose 'x' is of 31 bytes, not the 32 of P256") { _ = try CoseKey.parse(key(point[1..<32].toArray(), .Bool(value: true))) }
+    // Of its size, and no point of the curve.
+    expectThrows(saying: "a COSE_Key whose point is not one of P256") {
+        _ = try CoseKey.parse(key(U8[](repeating: 0, count: 32), .Bytes(value: U8[](repeating: 0, count: 32))))
+    }
+}
+
+/// The CBOR of a key without some of its labels.
+fn without(_ labels: Int[], _ key: CoseKey) throws -> U8[] {
+    guard case .Map(let entries) = try CborValue.parse(key.bytes) else {
+        fail("a COSE_Key is a map")
+    }
+
+    return try CborValue.Map(entries: entries.filter { !labels.contains($0.key.int ?? 0) }).bytes()
+}
+
+// RFC 9053 §7.1.1 and §7.2: of a private key 'crv' and 'd' must be there, and
+// the public one can be computed.
+@test
+fn aPrivateKeyNeedNotSayItsPublicOne() throws {
+    let own = [
+        Ed25519PrivateKey.generate().anyKey, X25519PrivateKey.generate().anyKey, EcdsaPrivateKey<P256>.generate().anyKey, EcdsaPrivateKey<P384>.generate().anyKey,
+        EcdsaPrivateKey<P521>.generate().anyKey, EcdsaPrivateKey<Secp256k1>.generate().anyKey, EcdsaPrivateKey<BrainpoolP256r1>.generate().anyKey,
+        EcdsaPrivateKey<BrainpoolP384r1>.generate().anyKey, EcdsaPrivateKey<BrainpoolP512r1>.generate().anyKey,
+    ]
+    for i in 0..<own.count {
+        let key = CoseKey(.Private(own[i]), keyId: [1])
+        let bytes = try without([-2, -3], key)
+        assertEqual(try CoseKey.parse(bytes), key)
+        assertEqual(try CoseKey(reading: .parse(bytes)), key)
+        // A public key has to say it, all of it.
+        let missing = i < 2 ? "x" : "y"
+        expectThrows(saying: "a COSE_Key without '\(missing)'") { _ = try CoseKey.parse(without([-2, -3], key.publicKey!)) }
+        if i >= 2 {
+            assertEqual(try CoseKey.parse(without([-3], key)), key)
+            expectThrows(saying: "a COSE_Key without 'x'") { _ = try CoseKey.parse(without([-2], key)) }
+            expectThrows(saying: "a COSE_Key without 'x'") { _ = try CoseKey.parse(without([-2], key.publicKey!)) }
+            expectThrows(saying: "a COSE_Key without 'y'") { _ = try CoseKey.parse(without([-3], key.publicKey!)) }
+        }
+    }
+}
+
+@test
+fn aPrivateKeyThatIsNoneOrAnothersIsRefused() throws {
+    fn key(_ kind: Int, _ curve: Int, _ d: CborValue, _ x: U8[]? = none) -> U8[] {
+        var entries = [CborEntry(key: .integer(1), value: .integer(kind)), CborEntry(key: .integer(-1), value: .integer(curve)), CborEntry(key: .integer(-4), value: d)]
+        if let x {
+            entries.append(CborEntry(key: .integer(-2), value: .Bytes(value: x)))
+        }
+
+        return try! CborValue.Map(entries: entries).bytes()
+    }
+
+    for (kind, curve) in [(1, 6), (1, 4), (2, 1)] {
+        expectThrows { _ = try CoseKey.parse(key(kind, curve, .Bytes(value: [1, 2]))) }
+        expectThrows(saying: "a COSE_Key without 'd'") { _ = try CoseKey.parse(key(kind, curve, .Text(value: "1"))) }
+    }
+
+    // Zero is no scalar of a curve's.
+    expectThrows { _ = try CoseKey.parse(key(2, 1, .Bytes(value: U8[](repeating: 0, count: 32)))) }
+    let other = EcdsaPrivateKey<P256>.generate().publicKey.bytes[1..<33].toArray()
+    expectThrows(saying: "a COSE_Key whose 'x' is not that of its 'd'") { _ = try CoseKey.parse(key(2, 1, .Bytes(value: U8[](repeating: 1, count: 32)), other)) }
+}
+
+// A security key's key of CTAP2's agreement is one of P-256 whose 'alg' is
+// -25 (ECDH-ES + HKDF-256), which the library does not have.
+@test
+fn aKeyForAnUnknownAlgorithmIsReadAndUsedForNone() throws {
+    let own = EcdsaPrivateKey<P256>.generate()
+    var made = CoseKey(.Private(own.anyKey), keyId: [1])
+    expect(made.algorithm == none && made.algorithmIdentifier == none)
+    made.algorithmIdentifier = -25
+    let key = try CoseKey.parse(made.bytes)
+    expect(key == made && key.algorithmIdentifier == -25 && key.algorithm == none)
+    let read = try CoseKey.parse(key.publicKey!.bytes)
+    expect(read.algorithmIdentifier == -25 && read.material == .Public(own.publicKey.anyKey))
+    let signed = try CoseSign1.sign([1], with: CoseKey(.Private(own.anyKey)), algorithm: .Es256)
+    let refused = JoseError.UnsuitableKey(reason: "a key for COSE algorithm -25, not -7")
+    expectThrows(refused) { try signed.verify(with: read, algorithms: [.Es256]) }
+    expectThrows(refused) { _ = try CoseSign1.sign([1], with: key, algorithm: .Es256) }
+
+    var secret = CoseKey(.Symmetric(.random(byteCount: 16)))
+    secret.algorithmIdentifier = -65_535
+    expectThrows(JoseError.UnsuitableKey(reason: "a key for COSE algorithm -65535, not -6")) { _ = try CoseEncrypt.encrypt([1], for: [(secret, .Direct)], algorithm: .A128Gcm) }
+    // Set by the algorithm, the number is its own.
+    secret.algorithm = .A128Gcm
+    expect(secret.algorithmIdentifier == 1)
+    _ = try CoseEncrypt.encrypt([1], for: [(secret, .Direct)], algorithm: .A128Gcm)
 }

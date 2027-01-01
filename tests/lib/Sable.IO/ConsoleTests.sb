@@ -1102,3 +1102,53 @@ fn aStreamPutBackIsNoFileOpenedSince(temp: TemporaryFiles) async throws {
         assertEqual(try File.read(temp.path.appending("file\(i).txt")), "")
     }
 }
+
+// Two redirections of a stream, restored in either order: what is written goes
+// to the last that is active, and to the real output after (#4813).
+@test(skip(if: Runtime.executablePath().isEmpty || Platform.os == "wasi", "no program to run again: the interpreter, or WASI"))
+fn redirectionsAreRestoredInAnyOrder(temp: TemporaryFiles) async throws {
+    if let directory = Runtime.environment("SABLE_TEST_REDIRECTIONS") {
+        let path = FilePath(directory)
+        let first = try Console.redirectOutput(to: try File.open(path.appending("a"), options: .writing))
+        print("first")
+        let errors = try Console.redirectError(to: try File.open(path.appending("error"), options: .writing))
+        let second = try Console.redirectOutput(to: try File.open(path.appending("b"), options: .writing))
+        print("second")
+        if Runtime.environment("SABLE_TEST_FIRST_FIRST") == "1" {
+            first.restore()
+            require(!first.isActive && second.isActive)
+            print("one left")
+            // Nothing has the first's file still: Windows removes none that is.
+            try File.rename(from: path.appending("a"), to: path.appending("moved"))
+            second.restore()
+        } else {
+            second.restore()
+            require(first.isActive && !second.isActive)
+            print("one left")
+            first.restore()
+        }
+
+        print("over")
+        Console.writeError("to its own\n")
+        errors.restore()
+        Console.writeError("error\n")
+        try! Console.flush()
+        return
+    }
+
+    for isFirstFirst in [false, true] {
+        let directory = temp.path.appending("\(isFirstFirst)")
+        try Directory.create(directory)
+        let done = try await Command(Runtime.executablePath())
+            .arguments(["--run-test", "ConsoleTests.redirectionsAreRestoredInAnyOrder"])
+            .environment("SABLE_TEST_REDIRECTIONS", directory.string!)
+            .environment("SABLE_TEST_FIRST_FIRST", isFirstFirst ? "1" : "0")
+            .output()
+        expect(done.succeeded, done.errors)
+        assertEqual(try File.read(directory.appending(isFirstFirst ? "moved" : "a")), isFirstFirst ? "first\n" : "first\none left\n")
+        assertEqual(try File.read(directory.appending("b")), isFirstFirst ? "second\none left\n" : "second\n")
+        assertEqual(try File.read(directory.appending("error")), "to its own\n")
+        expect(done.output.contains("over\n") && !done.output.contains("one left"), done.output)
+        expect(done.errors.contains("error\n") && !done.errors.contains("to its own"), done.errors)
+    }
+}

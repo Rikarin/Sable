@@ -4,6 +4,7 @@
     python3 -I tools/locale-tables.py [--icu <prefix>] [--all]
     python3 -I tools/locale-tables.py --cldr <directory>
     python3 -I tools/locale-tables.py --names <directory>
+    python3 -I tools/locale-tables.py --aliases <directory>
     python3 -I tools/locale-tables.py --compact <directory>
     python3 -I tools/locale-tables.py --counted <directory>
 
@@ -82,7 +83,8 @@ run. It holds, for LocaleTables.sb's locales (its localeTags):
   not find it the same, and every field is checked after.
 - calendarPreferences (a region's calendar where it is not the
   Gregorian), regionHours (the hours a region writes first, where they are
-  not 'H'), regionWeeks (the day a region's weeks begin on, weekData.json's
+  not 'H', and a language in a region, 'fr-CA', where they are not the
+  region's), regionWeeks (the day a region's weeks begin on, weekData.json's
   firstDay, where it is not Monday), regionWeekends and regionMinimumDays
   (the same file's, where they are not Saturday and Sunday, and 1),
   rightToLeftScripts (scriptMetadata.json's rtl), rightToLeftLanguages (those
@@ -483,7 +485,13 @@ def write_calendars(base):
     preferred = [f"{r}={c[0]}" for r, c in sorted(preferences.items()) if c[0] != world]
     hours = read_json(supplemental, "timeData.json")["supplemental"]["timeData"]
     default_hour = hours["001"]["_allowed"].split()[0]
-    allowed = [f"{r}={h['_allowed'].split()[0]}" for r, h in sorted(hours.items()) if h["_allowed"].split()[0] != default_hour]
+    first_hour = {r.replace("_", "-"): h["_allowed"].split()[0] for r, h in hours.items()}
+    allowed = []
+    for place, first in sorted(first_hour.items()):
+        # A language in a region goes on from what the region itself writes.
+        usual = first_hour.get(place.split("-")[1], default_hour) if "-" in place else default_hour
+        if first != usual:
+            allowed.append(f"{place}={first}")
     # 'GB-alt-variant' is another opinion of a region, which ICU leaves out too.
     weeks = read_json(supplemental, "weekData.json")["supplemental"]["weekData"]["firstDay"]
     assert weeks["001"] == "mon"
@@ -516,7 +524,7 @@ def write_calendars(base):
            + "".join(("// " + l).rstrip() + "\n" for l in notice.strip().split("\n")) + "\n"]
     out.append(f"/// The version of the Unicode CLDR the calendars' data is from.\nconst calendarCldrVersion = \"{version}\"\n\n")
     out.append("// A region's calendar, where it is not the Gregorian.\n" + block("calendarPreferences", preferred) + "\n")
-    out.append(f"// The hours a region writes first ('C'), where they are not '{default_hour}'.\n" + block("regionHours", allowed) + "\n")
+    out.append(f"// The hours a region writes first ('C'), where they are not '{default_hour}', and those a\n// language writes first in a region, where they are not the region's.\n" + block("regionHours", allowed) + "\n")
     out.append("// The day a region's weeks begin on, where it is not Monday.\n" + block("regionWeeks", first_days) + "\n")
     words = lambda items: [" ".join(items[i:i + 16]) for i in range(0, len(items), 16)]
     out.append("// The first and last day of a region's weekend, where they are not Saturday and Sunday.\n"
@@ -553,6 +561,46 @@ def write_calendars(base):
     path = os.path.join(lib, "CalendarTables.sb")
     open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
     print(path, os.path.getsize(path), "fields", size)
+
+
+# ---- Replaced subtags, from the CLDR's JSON --------------------------------
+
+def write_aliases(base):
+    """The table of LocaleTag.sb between its BEGIN and END, from the CLDR's
+    JSON at base (as write_calendars reads it): the subtags others have
+    replaced, a language in lower case, a region in upper or digits, a script
+    capitalized, a variant in lower case. A region that became several is the
+    first, or, in a line of its own ("hy-SU=AM"), the one of them a language is
+    likely of (UTS #35 part 1, the canonicalization of a region). The lines
+    are in the order of their keys' bytes, which the library looks them up by.
+    What is of a whole tag ("sgn-BR"), or no BCP 47 subtag ("USA"), is not
+    among them."""
+    supplemental = os.path.join(base, "cldr-core", "supplemental")
+    alias = read_json(supplemental, "aliases.json")["supplemental"]["metadata"]["alias"]
+    likely = read_json(supplemental, "likelySubtags.json")["supplemental"]["likelySubtags"]
+    version = read_json(base, "cldr-core", "package.json")["version"]
+    now = lambda kind: {k.replace("_", "-"): v["_replacement"].replace("_", "-") for k, v in alias[kind].items()}
+    lines = {k: v for k, v in now("languageAlias").items() if re.fullmatch("[a-z]{2,3}", k)}
+    assert all(re.fullmatch("[a-z]{2,3}(-[A-Z][a-z]{3}|-[A-Z]{2})?", v) for v in lines.values())
+    lines.update({k: v for k, v in now("scriptAlias").items()})
+    lines.update({k.lower(): v.lower() for k, v in now("variantAlias").items()})
+    regions = {k: v.split() for k, v in now("territoryAlias").items() if re.fullmatch("[A-Z]{2}|[0-9]{3}", k)}
+    for region, those in regions.items():
+        lines[region] = those[0]
+        for tag, full in likely.items():
+            if re.fullmatch("[a-z]{2,3}", tag) and tag not in lines and full.split("-")[2] in those[1:]:
+                lines[f"{tag}-{region}"] = full.split("-")[2]
+    path = os.path.join(ROOT, "lib/Sable.Globalization/LocaleTag.sb")
+    text = open(path, encoding="utf-8").read()
+    start, end = (text.index(f"// {word} replaced subtags\n") for word in ("BEGIN", "END"))
+    made = (f"// BEGIN replaced subtags\n// Generated by tools/locale-tables.py --aliases from CLDR {version}'s data, which is\n"
+            "// under the Unicode License (licenses/unicode.txt); do not edit.\n\n"
+            "/// Languages, scripts, regions and variants by codes since replaced, and, of a\n"
+            "/// region that became several, what it is in a language not of the first. In the\n"
+            "/// order of the keys' bytes.\n"
+            + block("replacedSubtags", [f"{k}={v}" for k, v in sorted(lines.items())]))
+    open(path, "w", encoding="utf-8", newline="\n").write(text[:start] + made + "\n" + text[end:])
+    print(path, "replaced subtags", len(lines))
 
 
 # ---- Names, from the CLDR's JSON -------------------------------------------
@@ -884,6 +932,10 @@ if "--compact" in sys.argv:
 
 if "--cldr" in sys.argv:
     write_calendars(sys.argv[sys.argv.index("--cldr") + 1])
+    sys.exit(0)
+
+if "--aliases" in sys.argv:
+    write_aliases(sys.argv[sys.argv.index("--aliases") + 1])
     sys.exit(0)
 
 if "--names" in sys.argv:

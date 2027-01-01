@@ -9,7 +9,8 @@ import Sable.Text
 /// one algorithm it is for, as CBOR — what a WebAuthn authenticator gives
 /// as a passkey's public key. OKP (Ed25519, X25519), EC2 (P-256, P-384,
 /// P-521, points compressed or not), RSA, AKP (ML-DSA, ML-KEM and SLH-DSA)
-/// and symmetric keys are read.
+/// and symmetric keys are read. A private OKP or EC2 key need not say its
+/// public one (RFC 9053 §7.1.1, §7.2), which is then computed.
 ///
 /// ```sable
 /// let key = CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), keyId: [1], algorithm: .Es256)
@@ -25,9 +26,22 @@ public struct CoseKey: Sendable {
     /// 'kid' (2).
     public var keyId: U8[]?
 
-    /// 'alg' (3): the one algorithm it is for, if it says, by either of its
+    /// 'alg' (3): the number of the one algorithm it is for, if it says. It
+    /// may be one the library does not have, as -25, which a security key's
+    /// key of CTAP2's agreement says: the key is then read and written with
+    /// it, and is for no algorithm here (`UnsuitableKey`).
+    public var algorithmIdentifier: Int?
+
+    /// The algorithm of that number, if the library has it, by either of its
     /// numbers (`CoseAlgorithm`).
-    public var algorithm: CoseAlgorithm?
+    public var algorithm: CoseAlgorithm? {
+        get {
+            return algorithmIdentifier.flatMap { CoseAlgorithm.numbered($0) }
+        }
+        set {
+            algorithmIdentifier = newValue?.identifier
+        }
+    }
 
     /// 'key_ops' (4): the operations it may do, if it says; of a secret key
     /// that makes and checks codes, `MacCreate` and `MacVerify`.
@@ -40,7 +54,7 @@ public struct CoseKey: Sendable {
     public init(_ material: JwkMaterial, keyId: U8[]? = none, algorithm: CoseAlgorithm? = none, operations: KeyOperation[]? = none, baseIv: U8[]? = none) {
         self.material = material
         self.keyId = keyId
-        self.algorithm = algorithm
+        algorithmIdentifier = algorithm?.identifier
         self.operations = operations
         self.baseIv = baseIv
     }
@@ -129,15 +143,15 @@ public struct CoseKey: Sendable {
 
         if kind == CoseKey.algorithmPair {
             // 'alg' is the key's parameter set, which it has.
-            algorithm = none
+            algorithmIdentifier = none
         } else if let named = map[3] {
-            guard let number = named.int, let known = CoseAlgorithm.numbered(number) else {
+            guard let number = named.int else {
                 throw .Unsupported(reason: "a COSE_Key for an algorithm the library does not have: \(named.diagnostic())")
             }
 
-            algorithm = known
+            algorithmIdentifier = number
         } else {
-            algorithm = none
+            algorithmIdentifier = none
         }
 
         if let list = map[4] {
@@ -188,7 +202,16 @@ public struct CoseKey: Sendable {
                 case _ => throw .Unsupported(reason: "a COSE_Key of an OKP curve the library does not have")
             }
 
-            members = [("kty", "OKP"), ("crv", curve), ("x", Base64Url.encode(try CoseKey.bytes(map, -2, "x")))]
+            var x: U8[] = []
+            if map[-2] == none && map[-4] != none {
+                x = try CoseKey.publicBytes(of: secret(-4)) { (d) throws(CryptoError) in
+                    curve == "X25519" ? try X25519PrivateKey(d).publicKey.bytes : try Ed25519PrivateKey(seed: d).publicKey.bytes
+                }
+            } else {
+                x = try CoseKey.bytes(map, -2, "x")
+            }
+
+            members = [("kty", "OKP"), ("crv", curve), ("x", Base64Url.encode(x))]
         } else if kind == 2 {
             let curve: NamedCurve = match map[-1]?.int ?? 0 {
                 case 1   => .P256
@@ -201,21 +224,7 @@ public struct CoseKey: Sendable {
                 case _   => throw .Unsupported(reason: "a COSE_Key of an EC2 curve the library does not have")
             }
 
-            var point: U8[] = []
-            let x = try CoseKey.bytes(map, -2, "x")
-            match map[-3] ?? CborValue.Null {
-                case .Bytes(let y) => {
-                    point = [4]
-                    point.append(contentsOf: x)
-                    point.append(contentsOf: y)
-                }
-                case .Bool(let odd) => {
-                    point = [odd ? 3 : 2]
-                    point.append(contentsOf: x)
-                }
-                default => throw .Malformed(reason: "a COSE_Key without 'y'")
-            }
-
+            let point = map[-3] == none && map[-4] != none ? try CoseKey.point(map, curve, of: secret(-4)) : try CoseKey.point(map, curve)
             guard let publicKey = try? PublicKey(curve: curve, point: point) else {
                 throw .Malformed(reason: "a COSE_Key whose point is not one of \(curve)")
             }
@@ -338,13 +347,85 @@ public struct CoseKey: Sendable {
         return bytes
     }
 
+    /// The point an EC2 key says, 'y' as it is or as its sign.
+    static fn point(_ map: CoseHeader, _ curve: NamedCurve) throws(JoseError) -> U8[] {
+        var point: U8[] = [4]
+        match map[-3] ?? CborValue.Null {
+            case .Bytes(_) => {
+                point.append(contentsOf: try CoseKey.coordinate(map, -2, "x", curve))
+                point.append(contentsOf: try CoseKey.coordinate(map, -3, "y", curve))
+            }
+            case .Bool(let odd) => {
+                point[0] = odd ? 3 : 2
+                point.append(contentsOf: try CoseKey.coordinate(map, -2, "x", curve))
+            }
+            default => throw .Malformed(reason: "a COSE_Key without 'y'")
+        }
+
+        return point
+    }
+
+    /// The point of a private EC2 key that does not say 'y', whose 'x', if
+    /// it says that, must be the point's.
+    static fn point(_ map: CoseHeader, _ curve: NamedCurve, of secret: U8[]?) throws(JoseError) -> U8[] {
+        let point = try CoseKey.publicBytes(of: secret) { (d) throws(CryptoError) in
+            return match curve {
+                case .P256            => try EcdsaPrivateKey<P256>(d).publicKey.bytes
+                case .P384            => try EcdsaPrivateKey<P384>(d).publicKey.bytes
+                case .P521            => try EcdsaPrivateKey<P521>(d).publicKey.bytes
+                case .Secp256k1       => try EcdsaPrivateKey<Secp256k1>(d).publicKey.bytes
+                case .BrainpoolP256r1 => try EcdsaPrivateKey<BrainpoolP256r1>(d).publicKey.bytes
+                case .BrainpoolP384r1 => try EcdsaPrivateKey<BrainpoolP384r1>(d).publicKey.bytes
+                case .BrainpoolP512r1 => try EcdsaPrivateKey<BrainpoolP512r1>(d).publicKey.bytes
+            }
+        }
+
+        if map[-2] != none && (try CoseKey.coordinate(map, -2, "x", curve)) != point[1...curve.byteCount].toArray() {
+            throw .Malformed(reason: "a COSE_Key whose 'x' is not that of its 'd'")
+        }
+
+        return point
+    }
+
+    /// The public key's bytes, made of the secret 'd', which is zeroed.
+    static fn publicBytes(of secret: U8[]?, _ make: (U8[:]) throws(CryptoError) -> U8[]) throws(JoseError) -> U8[] {
+        guard let secret else {
+            throw .Malformed(reason: "a COSE_Key without 'd'")
+        }
+
+        do {
+            return try zeroing(secret, make)
+        } catch {
+            throw .Malformed(reason: "a COSE_Key whose 'd' is no private key: \(error.description())")
+        }
+    }
+
+    /// A coordinate of a point, which is of the curve's size, zeros before it
+    /// and all (RFC 9053 §7.1.1).
+    static fn coordinate(_ map: CoseHeader, _ label: Int, _ name: String, _ curve: NamedCurve) throws(JoseError) -> U8[] {
+        let bytes = try CoseKey.bytes(map, label, name)
+        if bytes.count != curve.byteCount {
+            throw .Malformed(reason: "a COSE_Key whose '\(name)' is of \(bytes.count) bytes, not the \(curve.byteCount) of \(curve)")
+        }
+
+        return bytes
+    }
+
     /// The key's public COSE_Key, with its id and algorithm; none of a
     /// secret key. Its operations are those of `JsonWebKey.publicJwk`:
     /// verifying for signing, none for deriving.
-    public var publicKey: CoseKey? => match material {
-        case .Private(let key) => CoseKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, operations: KeyOperation.ofPublicKey(operations), baseIv: baseIv)
-        case .Public(_)        => self
-        case .Symmetric(_)     => none
+    public var publicKey: CoseKey? {
+        get {
+            match material {
+                case .Private(let key) => {
+                    var made = CoseKey(.Public(key.publicKey), keyId: keyId, operations: KeyOperation.ofPublicKey(operations), baseIv: baseIv)
+                    made.algorithmIdentifier = algorithmIdentifier
+                    return made
+                }
+                case .Public(_)    => return self
+                case .Symmetric(_) => return none
+            }
+        }
     }
 
     /// The key as CBOR: 'kty', then 'kid', 'alg', 'key_ops' and 'Base IV' if
@@ -383,7 +464,7 @@ public struct CoseKey: Sendable {
         var map = CoseHeader()
         map[1] = .integer(kind)
         map[2] = keyId.map({ CborValue.Bytes(value: $0) })
-        map[3] = algorithm.map({ CborValue.integer($0.identifier) })
+        map[3] = algorithmIdentifier.map({ CborValue.integer($0) })
         if let name = known["alg"]?.string {
             let number = CoseKey.parameterSets.first(where: { $0.0 == name })?.1
             map[3] = number.map({ CborValue.integer($0) }) ?? .Text(value: name)

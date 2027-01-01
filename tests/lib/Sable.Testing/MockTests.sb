@@ -227,11 +227,12 @@ async fn fails() {
 
             _ = gateway.balance()
         }
-        case _ => { }
+        case "no value of a part" => _ = MockDrawer().last()
+        case _                    => { }
     }
 }
 
-@test(arguments: ["verify", "no other calls", "in order", "strict", "no value", "waits"])
+@test(arguments: ["verify", "no other calls", "in order", "strict", "no value", "no value of a part", "waits"])
 fn whatAFailureSays(_ which: String) {
     let program = Runtime.executablePath()
     if program.isEmpty {
@@ -572,4 +573,121 @@ fn verifyingSomeOfManyCallsMarksThoseAlone() {
     gateway.on.charge(amount: .equal(0)).verify(.exactly(500))
     verifyNoOtherCalls(gateway)
     ticker.on.tick().verify(.exactly(1000))
+}
+
+struct Cart {
+    struct Line { }
+
+    @mockable
+    protocol Store {
+        fn lines() -> Line[]
+    }
+}
+
+struct Ledger {
+    enum Side {
+        Debit
+        Credit
+    }
+
+    struct Book {
+        @mockable
+        public protocol Store {
+            fn side(_ of: Int) -> Side?
+        }
+    }
+}
+
+// #5968: each is in the type its protocol is in.
+@test
+fn twoProtocolsOfOneNameHaveAMockEach() {
+    let carts = Cart.MockStore()
+    carts.on.lines().returns([Cart.Line()])
+    expect(carts.lines().count == 1)
+    let books = Ledger.Book.MockStore(.Strict)
+    books.on.side(3).returns(.Credit)
+    books.on.side(4).returns(.Debit)
+    let store: any Ledger.Book.Store = books
+    expect(store.side(3) == .Credit && store.side(4) == .Debit)
+    books.on.side(.any).verify(.exactly(2))
+}
+
+@mockable
+protocol Shape {
+    fn copy() -> Self
+    fn joined(with other: Self, _ more: Self[]) -> Self?
+}
+
+// #5967: in a mock, `Self` is the mock.
+@test
+fn aProtocolThatNamesSelfIsMocked() {
+    let shape = MockShape()
+    let other = MockShape(.Strict)
+    shape.on.copy().returns(other)
+    shape.on.joined(with: .matching("the other") { $0 === other }).returns(shape)
+    expect(shape.copy() === other)
+    expect(shape.joined(with: shape, []) == none)
+    expect(require(shape.joined(with: other, [shape])) === shape)
+    shape.on.joined().verify(.exactly(2))
+}
+
+@mockable
+protocol Answers {
+    fn optional() -> Receipt?
+    fn array() -> Receipt[]
+    fn slice() -> Receipt[:]
+    fn dictionary() -> [String: Receipt]
+    fn set() -> Set<String>
+    fn integer() -> U16
+    fn float() -> F32
+    fn bool() -> Bool
+    fn text() -> String
+    fn tuple() -> (names: Set<String>, Int?, (Int[:], F64))
+    fn nothing()
+}
+
+// #5969: each type that has an empty value.
+@test
+fn aLooseMockAnswersEachTypeThatHasAnEmptyValue() {
+    let answers = MockAnswers()
+    expect(answers.optional() == none)
+    expect(answers.array().isEmpty)
+    expect(answers.slice().isEmpty)
+    expect(answers.dictionary().isEmpty)
+    expect(answers.set().isEmpty)
+    expect(answers.integer() == 0)
+    expect(answers.float() == 0.0)
+    expect(!answers.bool())
+    expect(answers.text() == "")
+    let (names, count, (numbers, rate)) = answers.tuple()
+    expect(names.isEmpty && count == none && numbers.isEmpty && rate == 0.0)
+    answers.nothing()
+}
+
+@mockable
+protocol Drawer {
+    fn last() -> (Int, Receipt)
+}
+
+// #5931: what came before is forgotten, and how each stub is to answer is not.
+@test
+fn aMocksCallsAreClearedAndItsStubsStay() {
+    let gateway = MockPaymentGateway()
+    gateway.on.balance().returns(1).returns(2).returns(3)
+    gateway.open()
+    expect(gateway.balance() == 1)
+    gateway.currency = "EUR"
+    gateway.recorder.clear()
+    expect(gateway.recorder.calls.isEmpty)
+    expect(gateway.on.setCurrency().arguments.isEmpty)
+    gateway.on.balance().verify(.never)
+    verifyNoOtherCalls(gateway)
+    expect(gateway.balance() == 2)
+    gateway.currency = "USD"
+    expect(gateway.recorder.calls == ["balance()", "currency = \"USD\""])
+    expect(gateway.on.setCurrency().arguments == ["USD"])
+    gateway.on.balance().verify(.once)
+    verifyInOrder(gateway.on.balance(), gateway.on.setCurrency(.equal("USD")))
+    gateway.on.setCurrency().verify(.once)
+    verifyNoOtherCalls(gateway)
 }

@@ -248,3 +248,187 @@ fn aHandlerLeftOnATokenHearsOfTheChange(temp: TemporaryFiles) async throws {
     try DiskFileSystem().write(temp.path.appending("a.css"), "a")
     expect((try? await withTimeout(.seconds(10)) { await heard.value() }) == true)
 }
+
+#if os(windows)
+// 'C:' alone is the directory the program has on the drive, which is not its
+// root (#4867).
+@test
+fn aDrivesRootIsWatchedItself() async throws {
+    let here = require(Environment.currentDirectory)
+    let drive = here.string!.prefix(2)
+    let name = "sable-test-\(Int.random(in: 0...Int.max))"
+    let root = try DiskFileSystem().watch("\(drive)/\(name)*.tmpx")
+    let working = try DiskFileSystem().watch("\(name)*.tmpx")
+    let file = here.appending("\(name).tmpx")
+    try File.write(file, "a")
+    defer {
+        try? File.remove(file)
+    }
+
+    expect(await canceled(working))
+    // The other has had as long to hear of it.
+    try await Task.sleep(for: .milliseconds(20))
+    expect(!root.isCancellationRequested)
+    let inMemory = InMemoryFileSystem()
+    let changed = try inMemory.watch("C:/*.txt")
+    try inMemory.write("C:/a.txt", "a")
+    expect(changed.isCancellationRequested)
+}
+#endif
+
+// How many more objects there are after the work than before it, run twice:
+// the first time makes what stays.
+fn kept(_ work: () throws -> Void) throws -> Int {
+    try work()
+    let before = MemoryStatistics.current().liveObjects
+    try work()
+    return MemoryStatistics.current().liveObjects - before
+}
+
+// A watch goes with its token (#4875), whether or not anything is written.
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter counts no objects"))
+fn whatNobodyHasTheTokenOfIsWatchedNoMore() throws {
+    let files = InMemoryFileSystem(["a.txt": "1", "b.txt": "1"])
+    let held = try files.watch("a.txt")
+    expect(try kept {
+        for _ in 0..<1000 {
+            _ = try files.watch("*.txt")
+        }
+    } < 100)
+
+    expect(try kept {
+        for _ in 0..<1000 {
+            _ = try files.watch("*.md")
+            try files.write("b.txt", "2")
+        }
+    } < 100)
+
+    expect(!held.isCancellationRequested)
+    try files.write("a.txt", "2")
+    expect(held.isCancellationRequested)
+}
+
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter counts no objects"))
+fn aCompositeWatchedAgainHoldsOneWatchInEachLayer() throws {
+    let (upper, base) = (InMemoryFileSystem(["b.txt": "1"]), InMemoryFileSystem(["a.txt": "1"]))
+    let both = CompositeFileSystem([upper, base])
+    var changed = try both.watch("*.txt")
+    expect(try kept {
+        for _ in 0..<1000 {
+            try upper.write("b.txt", "2")
+            expect(changed.isCancellationRequested)
+            changed = try both.watch("*.txt")
+        }
+    } < 100)
+
+    try base.write("a.txt", "2")
+    expect(changed.isCancellationRequested)
+}
+
+@test
+fn aHandlerLeftOnATokenOfMemoryHearsOfTheChange() throws {
+    let files = InMemoryFileSystem()
+    let heard = Atomic(0)
+    _ = (try files.watch("a.txt")).register { heard.add(1) }
+    for _ in 0..<100 {
+        _ = try files.watch("b.txt")
+    }
+
+    try files.write("c.txt", "")
+    expect(heard.load() == 0)
+    try files.write("a.txt", "")
+    try files.write("a.txt", "")
+    expect(heard.load() == 1)
+    // One taken back is not.
+    (try files.watch("a.txt")).register { heard.add(1) }.unregister()
+    try files.write("a.txt", "")
+    expect(heard.load() == 1)
+}
+
+// A layer need not have the directory (#4807): it is then told when it is
+// made there, or the one above it is, and watched again has it.
+@test
+fn aCompositeIsWatchedWhereALayerLacksTheDirectory(temp: TemporaryFiles) async throws {
+    let directory = written(temp.path) + "/www/css"
+    let site = InMemoryFileSystem()
+    let disk = DiskFileSystem()
+    try site.createDirectory(directory, recursive: true)
+    for layers in [[disk, site], [site, disk]] as (any FileSystem)[][] {
+        let files = CompositeFileSystem(layers)
+        let changed = try files.watch(directory + "/*.css")
+        try site.write(directory + "/note.txt", "")
+        expect(!changed.isCancellationRequested)
+        try site.write(directory + "/site.css", "p {}")
+        expect(changed.isCancellationRequested)
+    }
+
+    let files = CompositeFileSystem([disk, site])
+    let above = try files.watch(directory + "/*.css")
+    try Directory.create(temp.path.appending("www"))
+    expect(await canceled(above))
+    let itself = try files.watch(directory + "/*.css")
+    try Directory.create(temp.path.appending("www/css"))
+    expect(await canceled(itself))
+    let inside = try files.watch(directory + "/*.css")
+    try File.write(temp.path.appending("www/css/a.css"), "p {}")
+    expect(await canceled(inside))
+}
+
+// A file system that is not to be watched, or says so of each filter.
+struct Unwatched: FileSystem {
+    let files: InMemoryFileSystem = InMemoryFileSystem(["a.txt": ""])
+    let error: IoError
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] => try files.readBytes(path)
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.writeBytes(path, bytes)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata => try files.metadata(path, followLinks: followLinks)
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] => try files.list(path)
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        throw error
+    }
+}
+
+@test
+fn aCompositeIsWatchedWhereALayerCanBe() throws {
+    let unwatched = Unwatched(error: .Unsupported(what: "watching"))
+    let site = InMemoryFileSystem()
+    let changed = try CompositeFileSystem([unwatched, site]).watch("a/b/*.txt")
+    try site.createDirectory("a/b", recursive: true)
+    expect(!changed.isCancellationRequested)
+    try site.write("a/b/c.txt", "")
+    expect(changed.isCancellationRequested)
+    expectIoError("Unsupported") { _ = try CompositeFileSystem([unwatched, Unwatched(error: .NotFound(path: "a"))]).watch("a/b/*.txt") }
+    // Asked of each directory above, and then no more.
+    expectIoError("NotFound") { _ = try CompositeFileSystem([Unwatched(error: .NotFound(path: "a")), unwatched]).watch("/a/b/*.txt") }
+    expectIoError("InvalidInput") { _ = try CompositeFileSystem([unwatched, site]).watch("a/") }
+}

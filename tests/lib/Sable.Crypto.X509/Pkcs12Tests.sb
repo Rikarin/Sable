@@ -359,3 +359,136 @@ fn aPemThatBreaksOffIsRefused() {
     expectThrows(CertificateError.self) { _ = try Certificate.parse(pem: broken) }
     expectThrows(CertificateError.Malformed(reason: "no X509 CRL in the PEM")) { _ = try CertificateRevocationList.parse(pem: whole) }
 }
+
+// A bag with the name of a key, its localKeyId, of one of the library's own.
+fn named(_ bag: U8[:], _ keyId: U8[:]) -> U8[] {
+    return write { (writer) throws(AsnError) in
+        var reader = AsnReader(bag, rules: .Der)
+        var parts = try reader.readSequence()
+        try writer.beginSequence()
+        try writer.writeEncoded(try parts.readEncoded())
+        try writer.writeEncoded(try parts.readEncoded())
+        try writer.beginSetOf()
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier("1.2.840.113549.1.9.21")
+        try writer.beginSetOf()
+        try writer.writeOctetString(keyId)
+        try writer.endSetOf()
+        try writer.endSequence()
+        try writer.endSetOf()
+        try writer.endSequence()
+    }
+}
+
+fn certificateBag(_ certificate: Certificate) -> U8[] {
+    return bag("1.2.840.113549.1.12.10.1.3", write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier("1.2.840.113549.1.9.22.1")
+        try writer.beginExplicit(.context(0))
+        try writer.writeOctetString(certificate.der)
+        try writer.endExplicit()
+        try writer.endSequence()
+    })
+}
+
+// What a file says of whose key it is chooses between certificates of the
+// key alone.
+@test
+fn theCertificateIsOfTheKeyWhateverTheNamesSay() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let stranger = Ed25519PrivateKey.generate().anyKey
+    let other = try CertificateBuilder(subject: DistinguishedName(commonName: "Other")).selfSigned(with: stranger)
+    let own = try CertificateBuilder(subject: DistinguishedName(commonName: "Own")).selfSigned(with: key)
+    let renewed = try CertificateBuilder(subject: DistinguishedName(commonName: "Renewed")).selfSigned(with: key)
+    fn read(_ certificates: (Certificate, U8[]?)[]) throws -> Pkcs12 {
+        var items = [named(keyBag(key), [1])]
+        for (certificate, keyId) in certificates {
+            items.append(keyId.map({ named(certificateBag(certificate), $0) }) ?? certificateBag(certificate))
+        }
+
+        return try .parse(der: pfx([dataInfo(bags(items))]), password: "")
+    }
+
+    // All of one name, the name of another's, and none.
+    for (first, second) in [([1], [1]), ([1], [2]), ([1], none), (none, none)] as (U8[]?, U8[]?)[] {
+        let file = try read([(other, first), (own, second)])
+        expect(file.certificate == own && file.chain == [other], "\(first:?) \(second:?)")
+    }
+
+    expect(try read([(own, [2]), (renewed, [1])]).certificate == renewed)
+    expect(try read([(own, [1]), (renewed, [1])]).certificate == own)
+    expect(try read([(own, none), (renewed, [2])]).certificate == own)
+    // None of the key's.
+    let without = try read([(other, [1])])
+    expect(without.certificate == none && without.chain == [other])
+}
+
+// OpenSSL's, made with no password at all (NULL), which its command reads
+// with the empty one: its MAC and its Triple DES alike.
+@test
+fn aFileOfNoPasswordIsReadWithTheEmptyOne() throws {
+    let file = try Pkcs12.parse(der: fixture("ec-null-3des.p12"), password: "")
+    expect(file.privateKey == try PrivateKey.parse(pem: text("ec.key")))
+    expect(file.certificate == try Certificate.parse(pem: text("ec.crt")))
+    expect(file.chain == [try Certificate.parse(pem: text("root.crt"))])
+    expectThrows(CertificateError.InvalidPassword) { _ = try Pkcs12.parse(der: fixture("ec-null-3des.p12"), password: "x") }
+}
+
+// RFC 7292 Appendix B, of a key of 16 bytes, which SHA-1 gives in one turn.
+fn rc4Key(_ password: U8[:], salt: U8[:], iterations: Int) -> U8[] {
+    var input = U8[](repeating: 1, count: 64)
+    for part in [salt, password] {
+        var i = 0
+        while i < (part.count + 63) / 64 * 64 {
+            input.append(part[i % part.count])
+            i += 1
+        }
+    }
+
+    for _ in 0..<iterations {
+        input = Insecure.Sha1.hash(input).bytes
+    }
+
+    return input[..<16].toArray()
+}
+
+// An encrypted private key, by pbeWithSHAAnd128BitRC4, under a password as
+// PKCS #12 takes it: nothing for none.
+fn rc4Bag(_ key: PrivateKey, _ password: U8[:]) -> U8[] {
+    let salt: U8[] = [1, 2, 3, 4, 5, 6, 7, 8]
+    var cipher = try! Insecure.Rc4(key: rc4Key(password, salt: salt, iterations: 3))
+    let ciphertext = cipher.process(key.pkcs8())
+    return bag("1.2.840.113549.1.12.10.1.2", write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier("1.2.840.113549.1.12.1.1")
+        try writer.beginSequence()
+        try writer.writeOctetString(salt)
+        try writer.writeInt(3)
+        try writer.endSequence()
+        try writer.endSequence()
+        try writer.writeOctetString(ciphertext)
+        try writer.endSequence()
+    })
+}
+
+// Nothing says which of the two it is but what is deciphered.
+@test
+fn withoutAMacBothNoPasswordAndTheEmptyOneAreTried() throws {
+    // Always the same, as a wrong password gives a key once in many times.
+    let key = try Ed25519PrivateKey(seed: U8[](repeating: 7, count: 32)).anyKey
+    for password in [[], [0, 0]] as U8[][] {
+        let file = pfx([dataInfo(bags([rc4Bag(key, password)]))])
+        expect(try Pkcs12.parse(der: file, password: "").privateKey == key)
+        expectThrows(CertificateError.InvalidPassword) { _ = try Pkcs12.parse(der: file, password: "x") }
+        // Each derivation counts.
+        if password.isEmpty {
+            expect(try Pkcs12.parse(der: file, password: "", iterationLimit: 6).privateKey == key)
+            expectThrows(CertificateError.LimitExceeded(reason: "an encryption of 3 iterations after 3 others, more than the 5 allowed")) { _ = try Pkcs12.parse(der: file, password: "", iterationLimit: 5) }
+        }
+    }
+
+    let other = pfx([dataInfo(bags([rc4Bag(key, [0, 65, 0, 0])]))])
+    expect(try Pkcs12.parse(der: other, password: "A").privateKey == key)
+    expectThrows(CertificateError.InvalidPassword) { _ = try Pkcs12.parse(der: other, password: "") }
+}

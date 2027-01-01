@@ -368,6 +368,22 @@ fn ignoringCaseFoldsUnicodeSimpleCases(_ pattern: String, _ text: String, _ expe
     ("(?sm)^.$", "\n", "0-1"),
     ("(?#a comment)a", "a", "0-1"),
     ("(?i-i:a)A", "aA", "0-2"),
+    ("(?i:a)A", "AA", "0-2"),
+    ("a(?#one)*", "aaa", "0-3"),
+    ("a(?#one)(?#two){2}", "aaa", "0-2"),
+    ("(?x)a (?#one) # two\n (?#three) +b", "aab", "0-3"),
+    ("a(?#one)|(?#two)b", "b", "0-1"),
+    ("(?x)[a - c]+", "abc-", "0-3"),
+    ("(?x)[a -c]+", "abc-", "0-3"),
+    ("(?x)[a- c]+", "abc-", "0-3"),
+    ("(?x)[a # from\n - # to\n c]+", "abc-", "0-3"),
+    ("(?x)[a - ]+", "ab-", "0-1"),
+    ("(?x)[a - ]+", "a- ", "0-2"),
+    ("(?x)[ - a]+", "a-b", "0-2"),
+    ("(?x)[a-c -- b]+", "ab", "0-1"),
+    (#"(?x)[\  - !]+"#, " !a", "0-2"),
+    (#"(?x)[a\ -]+"#, "a -", "0-3"),
+    (#"\0[\0-\x01]"#, "\u{0}\u{1}", "0-2"),
 ])
 fn flagsAndOptions(_ pattern: String, _ text: String, _ expected: String) throws(RegexError) {
     try checkSearch(pattern, text, expected)
@@ -486,6 +502,17 @@ fn backtrackingAddsBackReferencesAndLookaround(_ pattern: String, _ text: String
     ("(?z)", .InvalidFlag, 2),
     ("(?i-)", .InvalidFlag, 4),
     ("(?i--m)", .InvalidFlag, 4),
+    ("(?i-:x)", .InvalidFlag, 4),
+    ("(?-:x)", .InvalidFlag, 3),
+    ("(?)", .InvalidFlag, 2),
+    ("(?#c)*", .NothingToRepeat, 5),
+    ("a*(?#c)*", .NothingToRepeat, 7),
+    ("a(?#c", .UnclosedGroup, 1),
+    ("a\\012", .InvalidEscape, 1),
+    ("\\08", .InvalidEscape, 0),
+    ("[a\\012]", .InvalidEscape, 2),
+    ("(?x)[\\d - z]", .InvalidRange, 5),
+    ("(?x)[z - a]", .InvalidRange, 5),
     ("(a)\\1", .NeedsBacktracking, 3),
     ("\\k<a>", .NeedsBacktracking, 0),
     ("(?=a)", .NeedsBacktracking, 0),
@@ -653,7 +680,7 @@ fn templatesNameGroups() {
     assertEqual("hello world".replacing(swap, with: "$second$$"), "world$")
     assertEqual("hello world".replacing(swap, with: "[$3][$nope]"), "[][]")
     assertEqual("hello world".replacing(swap, with: "$ ${ $"), "$ ${ $")
-    assertEqual("hello world".replacing(swap, with: "${}x"), "$x")
+    assertEqual("hello world".replacing(swap, with: "${}x"), "${}x")
     assertEqual("hello world".replacing(swap, with: "${1}0"), "hello0")
     let found = swap.captures(in: "a b")!
     assertEqual(found.expand("$first-$second"), "a-b")
@@ -762,6 +789,11 @@ fn unescapeRejectsWhatIsNoCharacter(_ text: String, _ offset: Int) {
     ("[$_]", "x[xyz]z"),
     ("[$+]", "x[y]z"),
     ("[$$']", "x[$']z"),
+    ("[$&]", "x[y]z"),
+    ("[$&&]", "x[y&]z"),
+    ("x${}y$&", "xx${}yyz"),
+    ("${}", "x${}z"),
+    ("$", "x$z"),
     ("[$_x]", "x[]z"),
     ("[${_}]", "x[]z"),
 ])
@@ -1377,4 +1409,125 @@ fn scriptsAreCombinedAsOtherClasses() {
     let two = try! Regex(#"^[\p{Latin}\p{scx=Arab}]+$"#)
     expect(two.isMatch("aب،") && !two.isMatch("aя"))
     expect((try! Regex(#"(?i)^\p{Greek}$"#)).isMatch("Ω"))
+}
+
+// #4740: what a group names in itself is what it matched the turn before.
+@test(arguments: [
+    (#"^(a|b\1)+"#, "abc", "0-1 0-1"),
+    (#"^(a|b\1)+"#, "aba", "0-3 1-3"),
+    (#"^(a|b\1)+"#, "ab", "0-1 0-1"),
+    (#"(?i)^(a|b\1)+"#, "abc", "0-1 0-1"),
+    (#"(?i)^(a|b\1)+"#, "aBA", "0-3 1-3"),
+    (#"(?i)^(a|b\1)+"#, "Ab", "0-1 0-1"),
+    (#"^(?:(a|b\1)-)+"#, "a-ba-bba-c", "0-9 5-8"),
+    (#"^(?<x>a|b\k<x>)+$"#, "ababba", "0-6 3-6"),
+    (#"(a\1)"#, "aaa", "none"),
+    (#"^((a|b\2)|c\1)+"#, "aca", "0-3 1-3 0-1"),
+    (#"^(a|b(?=\1)a)+"#, "aba", "0-3 1-3"),
+    (#"^(?:(a|b\1){2}c)+"#, "abac", "0-4 1-3"),
+    (#"^(a|b\1)+?a$"#, "abaa", "0-4 1-3"),
+])
+fn aGroupThatNamesItselfIsWhatItMatchedBefore(_ pattern: String, _ text: String, _ expected: String) throws(RegexError) {
+    try checkBacktracking(pattern, text, expected)
+}
+
+// #4742: a range so wide that its characters are not gone through.
+@test
+fn aWideRangeHasTheOtherCasesOfItsCharacters() throws(RegexError) {
+    let small = try Regex(#"(?i)[\u{2000}-\u{2FFF}]"#)
+    let wide = try Regex(#"(?i)[\u{2000}-\u{10FFFF}]"#)
+    let wider = try Regex(#"(?i)[\u{100}-\u{10FFFF}]"#)
+    for text in ["k", "K", "\u{E5}", "\u{C5}"] {
+        expect(small.isMatch(text) && wide.isMatch(text) && wider.isMatch(text))
+    }
+
+    for text in ["s", "S", "\u{FF}"] {
+        expect(!small.isMatch(text) && !wide.isMatch(text) && wider.isMatch(text))
+    }
+
+    expect(!wider.isMatch("a") && !wider.isMatch("1") && !wider.isMatch("\u{F7}"))
+}
+
+@test
+fn aRangeOfAnyWidthHasTheSameCases() throws {
+    // The same characters in one range, and in many that are gone through
+    // one by one.
+    for (low, high) in [(0x80, 0x1000), (0x100, 0x2200), (0xA640, 0xD7FF), (0xF900, 0xFFFF), (0x10000, 0x1F000)] {
+        let whole = classOfRange(low, high, by: high - low + 1)
+        let pieces = classOfRange(low, high, by: 0x100)
+        for code in 0..<0x20000 {
+            if let character = Char.fromCodePoint(code) {
+                let text = String.fromChar(character)
+                expect(whole.isMatch(text) == pieces.isMatch(text), "\(code:x) of \(low:x)-\(high:x)")
+            }
+        }
+    }
+}
+
+fn classOfRange(_ low: Int, _ high: Int, by step: Int) -> Regex {
+    var classes: String[] = []
+    var from = low
+    while from <= high {
+        let to = from + step - 1 < high ? from + step - 1 : high
+        classes.append("[\\x{\(from:x)}-\\x{\(to:x)}]")
+        from = to + 1
+    }
+
+    return try! Regex("(?i)[\(classes.joined())]")
+}
+
+// #4743: '.Extended' skips white space.
+@test(arguments: ["a b #c", " ", "\t\n\r\u{B}\u{C}", "a\u{85}b\u{A0}\u{2028}", "x\n  y", "\\ \\n"])
+fn escapedTextMatchesItselfInExtendedMode(_ text: String) throws(RegexError) {
+    let escaped = Regex.escape(text)
+    for options in [RegexOptions.None, .Extended] {
+        expect(try Regex(escaped, options: options).wholeMatch(text) != none)
+    }
+
+    expect(try Regex.unescape(escaped) == text)
+}
+
+@test
+fn whiteSpaceIsEscapedByItsName() {
+    expect(Regex.escape(" \t\n\r\u{B}\u{C}") == #"\ \t\n\r\v\f"#)
+}
+
+// #4745: the backtracker is kept for the next search, and its text is not.
+@test
+fn aSearchKeepsNoText() throws(RegexError) {
+    let regex = try Regex("(x)", options: .Backtracking)
+    for end in ["x", "y"] {
+        var text = "b".repeated(1000)
+        text += end
+        expect(regex.isMatch(text) == (end == "x"))
+        _ = regex.captures(in: text)?.count
+        _ = regex.wholeMatch(text)?.count
+        // Nobody else holds it, so it grows where it is.
+        expect(allocations(during: { text += "c" }) == 0)
+    }
+}
+
+// #4799: each operator made the class a level deeper.
+@test(arguments: ["&&", "--", "~~"])
+fn aClassOfManyOperatorsIsMatchedWithoutRecursion(_ sign: String) throws(RegexError) {
+    let pattern = "[a" + "\(sign)a".repeated(200_000) + "]"
+    let regex = try Regex(pattern)
+    expect(!regex.isMatch("é"))
+    // 'a' once more is taken out, left in, or in and out by turns.
+    expect(regex.isMatch("a") == (sign != "--"))
+}
+
+@test
+fn operatorsOfAClassAreAppliedInTheirOrder() throws(RegexError) {
+    for (pattern, inside) in [
+        ("[a-zé-ü--é-ê&&a-é~~x-z]", "abcdefghijklmnopqrstuvw"),
+        ("[é~~é~~é]", "é"),
+        ("[^á-é--é&&á-ę]", "abcdefghijklmnopqrstuvwxyzéêëü"),
+        ("(?i)[é-ë--Ê~~k]", "kéë"),
+    ] {
+        let regex = try Regex(pattern)
+        for character in "abcdefghijklmnopqrstuvwxyzáéêëü" {
+            expect(regex.isMatch(String.fromChar(character)) == inside.contains(character), "\(pattern) of \(character)")
+        }
+    }
 }

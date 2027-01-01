@@ -87,7 +87,8 @@ fn theLibrarysSignaturesAreChecked() throws {
     }
 
     let x = X25519PrivateKey.generate().anyKey
-    let issued = try CertificateBuilder(subject: DistinguishedName(commonName: "X")).issued(to: x.publicKey, by: certificate, signingKey: key)
+    let authority = try CertificateBuilder(subject: DistinguishedName(commonName: "Ed"), isAuthority: true).selfSigned(with: key)
+    let issued = try CertificateBuilder(subject: DistinguishedName(commonName: "X")).issued(to: x.publicKey, by: authority, signingKey: key)
     expectThrows(CertificateError.Unsupported(reason: "a key that does not sign")) { _ = try CmsSignedData.sign(content, key: x, certificate: issued) }
     expectThrows { _ = try CmsSignedData.sign(content, key: rsaKey, certificate: rsaCertificate, algorithm: .RsaPkcs1(.Sha1)) }
     expectThrows { _ = try CmsSignedData.sign(content, key: rsaKey, certificate: rsaCertificate, algorithm: .Ecdsa(.Sha256)) }
@@ -481,7 +482,7 @@ fn whatCannotBeWrittenIsNotSignedWith(_ algorithm: SignatureAlgorithm) throws {
     let name = DistinguishedName(commonName: "x")
     let authority = try CertificateBuilder(subject: name, isAuthority: true).selfSigned(with: key)
     expectThrows(why) { _ = try CertificateBuilder(subject: name).selfSigned(with: key, algorithm: algorithm) }
-    expectThrows(why) { _ = try CertificateBuilder(subject: name).issued(to: key.publicKey, by: certificate, signingKey: key, algorithm: algorithm) }
+    expectThrows(why) { _ = try CertificateBuilder(subject: name).issued(to: key.publicKey, by: authority, signingKey: key, algorithm: algorithm) }
     expectThrows(why) { _ = try CertificateRequest.make(subject: name, names: [], key: key, algorithm: algorithm) }
     expectThrows(why) { _ = try CertificateRevocationListBuilder(number: 1).issued(by: authority, signingKey: key, algorithm: algorithm) }
     let now = UtcDateTime.fromUnix(1_900_000_000)
@@ -727,4 +728,163 @@ fn sha1IsTakenOnlyWhereItIsAskedFor(_ isRsa: Bool, _ hash: HashAlgorithm, _ iden
             expect(try message.verify(digest: digest, hash: hash, allowsSha1: true) == [certificate])
         }
     }
+}
+
+// A signer of a hash the library has not (SHA-224, here) is read, and so are
+// the message's content, its certificates and its other signer.
+@test
+fn aSignerOfAnUnknownHashIsReadAndNotVerified() throws {
+    let sha224 = ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, 4])
+    let ecdsaOfSha224 = ObjectIdentifier([1, 2, 840, 10045, 4, 3, 1])
+    let attributes = try attributesOf(U8[](repeating: 7, count: 28), dataType)
+    let alone = try CmsSignedData.parse(der: try signedMessage(content, dataType, [1, 2, 3], ecCertificate, hash: sha224, algorithm: ecdsaOfSha224, attributes: attributes))
+    let both = try CmsSignedData.parse(der: (try alone.addingSigner(key: rsaKey, certificate: rsaCertificate)).der)
+    expect(both.content == content && both.signers.count == 2)
+    expect(both.certificates.contains(ecCertificate) && both.certificates.contains(rsaCertificate))
+    let unknown = require(both.signers.first(where: { $0.certificate == ecCertificate }))
+    expect(unknown.digestAlgorithm == none && unknown.digestIdentifier == sha224 && unknown.signatureAlgorithm == .Unknown(ecdsaOfSha224))
+    let known = require(both.signers.first(where: { $0.certificate == rsaCertificate }))
+    expect(known.digestAlgorithm == .Sha256 && known.digestIdentifier == sha256Identifier)
+    for message in [alone, both] {
+        let error = CertificateError.Unsupported(reason: "a digest by 2.16.840.1.101.3.4.2.4")
+        expectThrows(error) { _ = try message.verify() }
+        expectThrows(error) { _ = try message.verify(allowsSha1: true) }
+    }
+
+    expectThrows(CertificateError.Unsupported(reason: "a digest by 2.16.840.1.101.3.4.2.4")) {
+        _ = try alone.verify(digest: HashAlgorithm.Sha256.digest(of: content).bytes, hash: .Sha256)
+    }
+
+    // RSA's and EC's key identifiers, whose hash is the digest's, are then
+    // unknown too, and the signature without attributes is not checked.
+    for identifier in [ObjectIdentifier([1, 2, 840, 113549, 1, 1, 1]), ObjectIdentifier([1, 2, 840, 10045, 2, 1])] {
+        let message = try CmsSignedData.parse(der: try signedMessage(content, dataType, [1], ecCertificate, hash: sha224, algorithm: identifier))
+        expect(message.signers[0].signatureAlgorithm == .Unknown(identifier))
+        expectThrows(CertificateError.Unsupported(reason: "a digest by 2.16.840.1.101.3.4.2.4")) { _ = try message.verify() }
+    }
+}
+
+@test(arguments: [(8, HashAlgorithm.Sha3_256), (9, .Sha3_384), (10, .Sha3_512)])
+fn aDigestBySha3IsVerified(_ last: U128, _ hash: HashAlgorithm) throws {
+    let digest = hash.digest(of: content).bytes
+    let attributes = try attributesOf(digest, dataType)
+    guard case .P256(let key) = ecKey else {
+        fail("the key is of P-256")
+    }
+
+    let signature = key.sign(attributes, hash: .Sha256).der
+    let der = try signedMessage(
+        content,
+        dataType,
+        signature,
+        ecCertificate,
+        hash: ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, last]),
+        algorithm: ObjectIdentifier([1, 2, 840, 10045, 4, 3, 2]),
+        attributes: attributes
+    )
+    let message = try CmsSignedData.parse(der: der)
+    expect(message.signers[0].digestAlgorithm == hash)
+    expect(try message.verify() == [ecCertificate])
+    expect(try message.verify(digest: digest, hash: hash) == [ecCertificate])
+    expectThrows { _ = try message.verify(content: [1]) }
+}
+
+// RFC 5652 §6.2.2: one ephemeral key, and the content's key wrapped for each
+// of several certificates of its curve, the last named by its key's
+// identifier and a date.
+@test
+fn eachRecipientOfOneAgreementDecrypts() throws {
+    let keys = [EcdhPrivateKey<P256>.generate(), EcdhPrivateKey<P256>.generate(), EcdhPrivateKey<P256>.generate()]
+    let certificates = try keys.map { (key) throws in
+        try CertificateBuilder(subject: DistinguishedName(commonName: "Recipient")).selfSigned(with: key.anyKey)
+    }
+
+    let ephemeral = EcdhPrivateKey<P256>.generate()
+    let contentKey = SymmetricKey.random(byteCount: 16)
+    let box = try AesGcm(key: contentKey).seal(content)
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 5]))
+    try writer.endSequence()
+    let wrapAlgorithm = try writer.bytes()
+    writer.reset()
+    try writer.beginSequence()
+    try writer.writeEncoded(wrapAlgorithm)
+    try writer.beginExplicit(.context(2))
+    try writer.writeOctetString([0, 0, 0, 128])
+    try writer.endExplicit()
+    try writer.endSequence()
+    let sharedInfo = try writer.bytes()
+    writer.reset()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 1, 23]))
+    try writer.beginExplicit(.context(0))
+    try writer.beginSequence()
+    try writer.writeInt(0)
+    try writer.beginSetOf()
+    try writer.beginSequence(tag: .context(1))
+    try writer.writeInt(3)
+    try writer.beginExplicit(.context(0))
+    try writer.beginSequence(tag: .context(1))
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 10045, 2, 1]))
+    try writer.endSequence()
+    try writer.writeBitString(AsnBitString(bytes: ephemeral.publicKey.bytes))
+    try writer.endSequence()
+    try writer.endExplicit()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 3, 132, 1, 11, 1]))
+    try writer.writeEncoded(wrapAlgorithm)
+    try writer.endSequence()
+    try writer.beginSequence()
+    for i in 0..<3 {
+        // X9.63's derivation (RFC 5753 §7.2), of one block.
+        var derived = ephemeral.sharedSecret(with: keys[i].publicKey).bytes()
+        derived.append(contentsOf: [0, 0, 0, 1])
+        derived.append(contentsOf: sharedInfo)
+        let wrapping = SymmetricKey(Sha256.hash(derived).bytes[..<16])
+        try writer.beginSequence()
+        if i == 2 {
+            try writer.beginSequence(tag: .context(0))
+            try writer.writeOctetString(require(certificates[i].subjectKeyIdentifier))
+            try writer.writeGeneralizedTime(UtcDateTime.fromUnix(1_900_000_000).withOffset(.utc))
+            try writer.endSequence()
+        } else {
+            try writer.beginSequence()
+            try writer.writeEncoded(certificates[i].issuer.der)
+            try writer.writeIntegerBytes(certificates[i].serialNumber)
+            try writer.endSequence()
+        }
+
+        try writer.writeOctetString(try AesKeyWrap(key: wrapping).wrap(contentKey))
+        try writer.endSequence()
+    }
+
+    try writer.endSequence()
+    try writer.endSequence()
+    try writer.endSetOf()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(dataType)
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 6]))
+    try writer.beginSequence()
+    try writer.writeOctetString(box.nonce)
+    try writer.writeInt(16)
+    try writer.endSequence()
+    try writer.endSequence()
+    try writer.writeOctetString(box.ciphertext, tag: .context(0))
+    try writer.endSequence()
+    try writer.writeOctetString(box.tag)
+    try writer.endSequence()
+    try writer.endExplicit()
+    try writer.endSequence()
+    let message = try CmsEnvelopedData.parse(der: try writer.bytes())
+    for i in 0..<3 {
+        let key = keys[i].anyKey
+        expect(try message.decrypt(with: key) == content)
+        expect(try message.decrypt(with: key, certificate: certificates[i]) == content)
+        expectThrows { _ = try message.decrypt(with: key, certificate: certificates[(i + 1) % 3]) }
+    }
+
+    expectThrows { _ = try message.decrypt(with: EcdsaPrivateKey<P256>.generate().anyKey) }
 }

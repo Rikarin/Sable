@@ -225,7 +225,7 @@ public final class RevocationChecker {
 
     /// What the certificate's responders say, or else its lists.
     fn evidence(_ certificate: Certificate, _ issuer: Certificate, _ budget: FetchBudget) async throws(CertificateError) -> RevocationEvidence {
-        var reason: String? = none
+        var reason: NoAnswer? = none
         for uri in certificate.ocspLocations {
             do {
                 let request = try OcspRequest(for: certificate, issuer: issuer)
@@ -262,13 +262,14 @@ public final class RevocationChecker {
             }
         }
 
-        return .Unknown(reason: reason.map { "whether \(certificate.subject) is revoked is not known: \($0)" } ?? "\(certificate.subject) names no responder and no list")
+        return .Unknown(reason: reason.map { "whether \(certificate.subject) is revoked is not known: \($0.text)" } ?? "\(certificate.subject) names no responder and no list")
     }
 
-    /// The first reason there was no answer, where the error is one: that the
-    /// certificate is revoked is an answer, and a task that is canceled has
-    /// no use for the next.
-    fn passed(_ error: CertificateError, _ reason: String?, _ uri: String) throws(CertificateError) -> String {
+    /// The first reason there was no answer, where the error is one: of a URI
+    /// that could be asked before that of one passed over, such as an `ldap:`
+    /// one. That the certificate is revoked is an answer, and a task that is
+    /// canceled has no use for the next.
+    fn passed(_ error: CertificateError, _ reason: NoAnswer?, _ uri: String) throws(CertificateError) -> NoAnswer {
         if case .Revoked(_) = error {
             throw error
         }
@@ -277,7 +278,12 @@ public final class RevocationChecker {
             throw .RevocationUnknown(reason: "the check was canceled")
         }
 
-        return reason ?? "\(Url.redact(uri)): \(error.description())"
+        let isAsked = RevocationChecker.url(uri) != none
+        if let reason, reason.isAsked || !isAsked {
+            return reason
+        }
+
+        return NoAnswer(text: "\(Url.redact(uri)): \(error.description())", isAsked: isAsked)
     }
 
     /// Whether issuers that were missing were fetched, and are now among
@@ -371,10 +377,19 @@ public final class RevocationChecker {
         return try CmsSignedData.parse(der: bytes).certificates
     }
 
+    /// The URI as one that can be asked: a URL of http or https.
+    static fn url(_ uri: String) -> Url? {
+        guard let url = try? Url.parse(uri), url.scheme == "http" || url.scheme == "https" else {
+            return none
+        }
+
+        return url
+    }
+
     /// What is at the URI, or answers what is posted there: within the
     /// budget, and in no more bytes than the most.
     fn fetch(_ uri: String, _ budget: FetchBudget, _ most: Int, posting body: U8[]? = none) async throws(CertificateError) -> U8[] {
-        guard let url = try? Url.parse(uri), url.scheme == "http" || url.scheme == "https" else {
+        guard let url = RevocationChecker.url(uri) else {
             throw .RevocationUnknown(reason: "not a URL of http or https")
         }
 
@@ -441,4 +456,10 @@ final class FetchBudget {
     fn asks(_ uri: String) -> Bool {
         return asked.insert(uri)
     }
+}
+
+/// Why a URI gave no answer, and whether it was one to ask.
+struct NoAnswer {
+    let text: String
+    let isAsked: Bool
 }

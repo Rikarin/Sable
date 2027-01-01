@@ -17,6 +17,9 @@ struct FluentParser {
     let source: String
     var at: Int = 0
 
+    // How many placeables and calls are open here.
+    var depth: Int = 0
+
     init(_ text: String, _ source: String) {
         let given = text.trimmingPrefix("\u{FEFF}").toString().utf8Bytes()
         var bytes: U8[] = []
@@ -87,7 +90,7 @@ struct FluentParser {
             if c == '\n' {
                 at += 1
             } else if c == '#' {
-                skipLine()
+                try comment()
             } else if c == ' ' || c == '\t' {
                 // A line of blanks alone is a blank line; anything after an
                 // indentation outside a pattern is not where it can be.
@@ -104,7 +107,18 @@ struct FluentParser {
         return entries
     }
 
-    mutating fn skipLine() {
+    // A comment, a group's or the file's: one to three '#', and then a blank
+    // or the line's end.
+    mutating fn comment() throws(LocalizationError) {
+        let start = at
+        while current == '#' && at < start + 3 {
+            at += 1
+        }
+
+        if let c = current, c != ' ' && c != '\n' {
+            throw error("a comment begins with '#', '##' or '###' and a blank", at: at)
+        }
+
         skip(to: fluentLineEnd)
         if at < bytes.count {
             at += 1
@@ -123,7 +137,7 @@ struct FluentParser {
         try expect('=')
         let value = try optionalPattern()
         var attributes: FluentAttribute[] = []
-        while let pattern = try attribute() {
+        while let pattern = try attribute(after: attributes) {
             attributes.append(pattern)
         }
 
@@ -134,8 +148,9 @@ struct FluentParser {
         return FluentEntry(id: id, isTerm: isTerm, value: value, attributes: attributes)
     }
 
-    // An attribute on the lines after an entry: '.name = pattern'.
-    mutating fn attribute() throws(LocalizationError) -> FluentAttribute? {
+    // An attribute on the lines after an entry and those it has already:
+    // '.name = pattern'.
+    mutating fn attribute(after others: FluentAttribute[]) throws(LocalizationError) -> FluentAttribute? {
         let start = at
         skipBlankBlock()
         skipBlankInline()
@@ -144,8 +159,15 @@ struct FluentParser {
             return none
         }
 
+        let dot = at
         at += 1
         let name = try identifier()
+        for other in others {
+            if other.name == name {
+                throw error("the attribute '.\(name)' is given twice", at: dot)
+            }
+        }
+
         skipBlankInline()
         try expect('=')
         guard let pattern = try optionalPattern() else {
@@ -247,20 +269,41 @@ struct FluentParser {
     // ---- Placeables and expressions ------------------------------------------
 
     mutating fn placeable() throws(LocalizationError) -> FluentExpression {
+        try nest()
         try expect('{')
         skipBlank()
+        let start = at
         let expression = try inlineExpression()
         skipBlank()
         if current == '-' && char(at + 1) == '>' {
             at += 2
+            if char(start) == '{' {
+                throw error("a placeable in braces of its own cannot be chosen by", at: start)
+            }
+
             let selected = try select(expression)
             skipBlank()
             try expect('}')
+            depth -= 1
             return selected
         }
 
+        if case .Term(let id, .Some(let attribute), _) = expression {
+            throw error("a term's attribute can be chosen by, not written: '-\(id).\(attribute)'", at: start)
+        }
+
         try expect('}')
+        depth -= 1
         return expression
+    }
+
+    // One placeable or call more in those that are open.
+    mutating fn nest() throws(LocalizationError) {
+        if depth == fluentNestingLimit {
+            throw error("placeables and calls are nested more than \(fluentNestingLimit) deep", at: at)
+        }
+
+        depth += 1
     }
 
     mutating fn inlineExpression() throws(LocalizationError) -> FluentExpression {
@@ -277,7 +320,13 @@ struct FluentParser {
         }
 
         if c.isAsciiDigit || c == '-' && (char(at + 1)?.isAsciiDigit ?? false) {
-            return .Number(try numberLiteral())
+            let start = at
+            let number = try numberLiteral()
+            if wholePart(number).toInt() == none {
+                throw error("the number is too large", at: start)
+            }
+
+            return .Number(number)
         }
 
         if c == '$' {
@@ -338,6 +387,7 @@ struct FluentParser {
 
     // The positional arguments, the named ones, and where each of these is.
     mutating fn callArguments() throws(LocalizationError) -> (FluentExpression[], FluentArgument[], Int[]) {
+        try nest()
         try expect('(')
         var positional: FluentExpression[] = []
         var named: FluentArgument[] = []
@@ -348,17 +398,18 @@ struct FluentParser {
             let value = try inlineExpression()
             skipBlank()
             if current == ':' {
-                guard case .Message(let name, none) = value else {
+                guard case .Message(let name, none) = value, char(start) != '{' else {
                     throw error("an argument's name is an identifier", at: start)
                 }
 
                 at += 1
                 skipBlank()
+                let isBraced = current == '{'
                 let literal = try inlineExpression()
                 match literal {
-                    case .Literal(_) => { }
-                    case .Number(_)  => { }
-                    case _           => throw error("a named argument's value is a literal", at: start)
+                    case .Literal(_) where !isBraced => { }
+                    case .Number(_) where !isBraced  => { }
+                    case _                           => throw error("a named argument's value is a literal", at: start)
                 }
 
                 for argument in named {
@@ -387,6 +438,7 @@ struct FluentParser {
         }
 
         at += 1
+        depth -= 1
         return (positional, named, places)
     }
 
@@ -638,6 +690,10 @@ struct FluentParser {
     }
 }
 
+// How deep placeables and calls may be in one another: each is a few calls of
+// the reader's, and of what shows a message.
+let fluentNestingLimit = 100
+
 // What ends a line, a run of text, a name and a run in a string.
 let fluentLineEnd: U8[] = [0x0A]
 let fluentTextEnds: U8[] = [0x0A, 0x7B, 0x7D, 0x0A, 0x7B, 0x7D]
@@ -663,6 +719,14 @@ fn fluentFirst(of stops: U8[], in bytes: U8[], from start: Int) -> Int {
     }
 
     return bytes.count
+}
+
+// The digits of a number before its '.', and its sign.
+fn wholePart(_ number: String) -> String {
+    return match number.splitOnce('.') {
+        case .Some((let whole, _)) => whole.toString()
+        case .None                 => number
+    }
 }
 
 // The options a function has; none for a function there is not.

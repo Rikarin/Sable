@@ -16,7 +16,8 @@
 # each module is left in target/stdlib-coverage/, with report.tsv, a row a
 # file, which tools/ci/coverage-report.py makes tables of: module, file,
 # lines run, lines, branches run, branches, least lines, least branches,
-# verdict (ok or UNDER), and a row of the module alone, its verdict
+# verdict (ok; UNDER; or RAISE, a "raise me" line whose file is 10 points or
+# more over it, which is listed at the end and fails nothing), and a row of the module alone, its verdict
 # FAILED, where its tests failed.
 set -euo pipefail
 
@@ -43,6 +44,8 @@ report="$out/report.tsv"
 : > "$report"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
+raise="$scratch/raise"
+: > "$raise"
 
 failed=0
 for module in "${modules[@]}"; do
@@ -86,7 +89,7 @@ for module in "${modules[@]}"; do
 
     # Each file's lines and branches, against the last line of the
     # thresholds that names it (a glob; '*' is the default).
-    if ! awk -v thresholds="$thresholds" -v module="$module" -v report="$report" '
+    if ! awk -v thresholds="$thresholds" -v module="$module" -v report="$report" -v raise="$raise" '
         function percent(part, whole) { return whole == 0 ? 100 : 100 * part / whole }
         BEGIN {
             count = 0; defaultLines = 85; defaultBranches = 70
@@ -103,6 +106,7 @@ for module in "${modules[@]}"; do
                     print "stdlib-coverage: " field[1] ": an override needs a reason (a # comment)" > "/dev/stderr"; bad = 1
                 }
                 count++
+                asked[count] = reason ~ /^[ \t]*raise me/
                 pattern[count] = field[1]; minLines[count] = field[2]; minBranches[count] = field[3]
                 if (field[1] == "*") { defaultLines = field[2]; defaultBranches = field[3] }
             }
@@ -120,17 +124,20 @@ for module in "${modules[@]}"; do
         /^BRF:/ { brf = substr($0, 5) + 0; next }
         /^BRH:/ { brh = substr($0, 5) + 0; next }
         /^end_of_record/ {
-            wantLines = defaultLines; wantBranches = defaultBranches; overridden = 0
+            wantLines = defaultLines; wantBranches = defaultBranches; overridden = 0; raised = 0
             for (i = 1; i <= count; i++) {
                 if (matches(file, pattern[i])) {
-                    wantLines = minLines[i]; wantBranches = minBranches[i]; overridden = pattern[i] != "*"
+                    wantLines = minLines[i]; wantBranches = minBranches[i]; overridden = pattern[i] != "*"; raised = asked[i]
                 }
             }
             lines = percent(lh, lf); branches = percent(brh, brf)
             verdict = "ok"
             if (lines + 0.05 < wantLines || branches + 0.05 < wantBranches) { verdict = "UNDER"; under = 1 }
             else if (overridden && lines + 0.05 >= defaultLines && branches + 0.05 >= defaultBranches) { verdict = "ok (meets the default: drop its override)" }
-            printf "%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n", module, file, lh, lf, brh, brf, wantLines, wantBranches, (verdict == "UNDER" ? "UNDER" : "ok") >> report
+            # A file with no branches has none over the line.
+            well = raised && verdict != "UNDER" && (lines >= wantLines + 10 || (brf > 0 && branches >= wantBranches + 10))
+            if (well) printf "  %s: %d %d (its line says %s %s)\n", file, int(lines), (brf == 0 ? wantBranches : int(branches)), wantLines, wantBranches >> raise
+            printf "%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n", module, file, lh, lf, brh, brf, wantLines, wantBranches, (verdict == "UNDER" ? "UNDER" : well ? "RAISE" : "ok") >> report
             printf "  %-48s lines %5.1f%% (%d/%d)  branches %5.1f%% (%d/%d)  min %d/%d  %s\n", file, lines, lh, lf, branches, brh, brf, wantLines, wantBranches, verdict
         }
         END { exit (bad || under) ? 1 : 0 }
@@ -138,6 +145,11 @@ for module in "${modules[@]}"; do
         failed=1
     fi
 done
+
+if [[ -s "$raise" ]]; then
+    echo "stdlib-coverage: raise these lines of $thresholds to what their files have now, or drop the line of one that meets the default:"
+    cat "$raise"
+fi
 
 if [[ $failed -ne 0 ]]; then
     echo "stdlib-coverage: failed; see above (thresholds: $thresholds)" >&2

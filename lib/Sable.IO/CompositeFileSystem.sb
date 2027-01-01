@@ -87,23 +87,13 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     /// What every layer that has the directory holds there, each name once.
+    /// Where the first that has the path has something else there, it is
+    /// `.NotADirectory`, as `metadata` says; below a directory, what is no
+    /// directory is passed over. Any other error of a layer but `.NotFound`
+    /// is thrown.
     public fn list(_ path: some PathLike) throws(IoError) -> String[] {
         var all: String[] = []
-        var found = false
-        var failure: IoError? = none
-        for layer in layers {
-            do {
-                all.append(contentsOf: try layer.list(path))
-                found = true
-            } catch {
-                failure = failure ?? error
-            }
-        }
-
-        if !found {
-            throw failure!
-        }
-
+        try eachDirectory(path) { (layer) throws(IoError) in all.append(contentsOf: try layer.list(path)) }
         all.sort()
         var names: String[] = []
         for name in all where names.last != name {
@@ -114,25 +104,13 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     /// What every layer that has the directory holds there, each name once,
-    /// as the first of them that has it says.
+    /// as the first of them that has it says; an error where `list` is one.
     public fn entries(_ path: some PathLike) throws(IoError) -> (name: String, kind: FileKind)[] {
         var kinds: [String: FileKind] = [:]
-        var found = false
-        var failure: IoError? = none
-        for layer in layers {
-            do {
-                for (name, kind) in try layer.entries(path) where kinds[name] == none {
-                    kinds[name] = kind
-                }
-
-                found = true
-            } catch {
-                failure = failure ?? error
+        try eachDirectory(path) { (layer) throws(IoError) in
+            for (name, kind) in try layer.entries(path) where kinds[name] == none {
+                kinds[name] = kind
             }
-        }
-
-        if !found {
-            throw failure!
         }
 
         var all: (name: String, kind: FileKind)[] = []
@@ -142,6 +120,35 @@ public final class CompositeFileSystem: FileSystem {
 
         all.sort(by: { $0.name < $1.name })
         return all
+    }
+
+    // The body given each layer, to list the directory at the path as that
+    // one has it: an error where none has, or the first with something at the
+    // path has no directory there.
+    fn eachDirectory(_ path: some PathLike, _ body: (any FileSystem) throws(IoError) -> Void) throws(IoError) {
+        var found = false
+        var failure: IoError? = none
+        for layer in layers {
+            do {
+                try body(layer)
+                found = true
+            } catch .NotFound(let missing) {
+                failure = failure ?? .NotFound(path: missing)
+            } catch .NotADirectory(let other) {
+                // Of this path, or of one above it, which is as if it had none.
+                if !found && (try? layer.metadata(path)) != none {
+                    throw .NotADirectory(path: other)
+                }
+
+                failure = failure ?? .NotADirectory(path: other)
+            }
+        }
+
+        if let error = failure {
+            if !found {
+                throw error
+            }
+        }
     }
 
     /// Removes the file from the first layer, the only one written.
@@ -175,20 +182,108 @@ public final class CompositeFileSystem: FileSystem {
         try layers[0].rename(from: source, to: target, overwrite: overwrite)
     }
 
-    /// Copies into the first layer, from whichever has the file. Unless
-    /// 'overwrite', what any layer has at the new path is an error.
+    /// Copies into the first layer, from whichever has the file: by that
+    /// layer's own `copy` where it is the first. From another, the copy has the
+    /// file's permissions, as far as the first layer has any, and is put in
+    /// place once it is whole. Unless 'overwrite', what any layer has at the
+    /// new path is an error, and a file copied to itself always is.
     public fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
         if !overwrite {
             try checkFree(target)
         }
 
-        let bytes = try readBytes(source)
-        try makeParent(target.filePath)
-        try layers[0].writeBytes(target, bytes)
+        let from = source.filePath
+        let to = target.filePath
+        let isDirectory = (try metadata(from)).isDirectory
+        if layers.count == 1 || (try? layers[0].metadata(from)) != none {
+            try makeParent(to)
+            try layers[0].copy(from: from, to: to, overwrite: overwrite)
+            return
+        }
+
+        if isDirectory {
+            throw .IsDirectory(path: Path.text(from))
+        }
+
+        if from == to {
+            throw .InvalidInput(path: Path.text(to))
+        }
+
+        if directoryExists(to) {
+            throw .IsDirectory(path: Path.text(to))
+        }
+
+        try bring(from, to)
+    }
+
+    // The file that only a layer below has copied into the first, with its
+    // permissions: a part at a time where the layer has it open to be read, so
+    // that it is never whole in memory. It is written beside its place and
+    // renamed there, as a part of it would hide the whole one below.
+    fn bring(_ source: FilePath, _ target: FilePath) throws(IoError) {
+        let holder = holder(source) ?? layers[0]
+        let permissions = (try holder.metadata(source, followLinks: true)).permissions
+        guard let file = try holder.openFile(source) else {
+            let bytes = try holder.readBytes(source)
+            try makeParent(target)
+            try layers[0].replaceBytes(target, bytes, permissions: permissions, sync: false)
+            return
+        }
+
+        defer {
+            file.close()
+        }
+
+        let most = 1 << 20
+        var part = try file.read(upTo: most)
+        if part.count < most || (permissions.mode & 0o200) == 0 {
+            // At hand, or nothing that can be added to once it is made.
+            while !part.isEmpty {
+                let more = try file.read(upTo: most)
+                if more.isEmpty {
+                    break
+                }
+
+                part.append(contentsOf: more)
+            }
+
+            try makeParent(target)
+            try layers[0].replaceBytes(target, part, permissions: permissions, sync: false)
+            return
+        }
+
+        try makeParent(target)
+        // A name no other writer of the file has.
+        let partial = (target.parent ?? target).appending((target.fileName ?? "") + Temp.name(".", ".partial"))
+        var isReading = false
+        do {
+            try layers[0].writeBytes(partial, part, permissions: permissions)
+            while true {
+                isReading = true
+                part = try file.read(upTo: most)
+                isReading = false
+                if part.isEmpty {
+                    break
+                }
+
+                try layers[0].appendBytes(partial, part)
+            }
+
+            try layers[0].rename(from: partial, to: target, overwrite: true)
+        } catch {
+            try? layers[0].removeFile(partial)
+            // Of the file asked for, and not of the one beside it.
+            throw isReading ? error : error.said(of: Path.text(target))
+        }
     }
 
     /// A token canceled the first time something the filter matches
-    /// changes in any layer.
+    /// changes in any layer. Where a layer has not the directory the filter's
+    /// first parts name, which the disk must have to be watched, the nearest
+    /// above it is watched for the next one's being made: the token is then
+    /// canceled by that, which may be before anything the filter matches is
+    /// there. A layer that cannot be watched is passed over as long as another
+    /// can; where none can, the first's error is thrown.
     ///
     /// ```sable
     /// let site = InMemoryFileSystem(["www/index.html": "mine"])
@@ -198,12 +293,64 @@ public final class CompositeFileSystem: FileSystem {
     /// assert(changed.isCancellationRequested)
     /// ```
     public fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        // What is wrong with the filter is not a layer's error.
+        _ = try WatchFilter(filter)
         var tokens: CancellationToken[] = []
+        var failure: IoError? = none
         for layer in layers {
-            tokens.append(try layer.watch(filter))
+            do {
+                tokens.append(try CompositeFileSystem.watch(layer, filter))
+            } catch {
+                failure = failure ?? error
+            }
+        }
+
+        if let error = failure {
+            if tokens.isEmpty {
+                throw error
+            }
         }
 
         return CancellationTokenSource.linked(tokens).token
+    }
+
+    // The layer watched, or the nearest directory above the filter's that it
+    // has, for the one below to be made in it.
+    static fn watch(_ layer: any FileSystem, _ filter: String) throws(IoError) -> CancellationToken {
+        var asked = filter
+        var tries = 0
+        while true {
+            do {
+                let token = try layer.watch(asked)
+                if asked == filter || !layer.directoryExists(asked) {
+                    return token
+                }
+
+                // Made before it was watched for: from the start, unless it
+                // comes and goes.
+                tries += 1
+                if tries == 8 {
+                    return token
+                }
+
+                asked = filter
+            } catch .NotFound(let path) {
+                asked = try CompositeFileSystem.directory(of: asked, or: .NotFound(path: path))
+            } catch .NotADirectory(let path) {
+                asked = try CompositeFileSystem.directory(of: asked, or: .NotADirectory(path: path))
+            }
+        }
+    }
+
+    // The directory the filter is watched in, as a filter for itself, or the
+    // error where none is above it: '.', '/' and Windows' 'C:/'.
+    static fn directory(of filter: String, or error: IoError) throws(IoError) -> String {
+        let directory = (try WatchFilter(filter)).directory
+        if directory == "." || directory.hasSuffix("/") {
+            throw error
+        }
+
+        return directory
     }
 
     // The first layer that has something at the path.
@@ -270,9 +417,7 @@ public final class CompositeFileSystem: FileSystem {
         }
 
         if !(try holder.metadata(path, followLinks: true)).isDirectory {
-            let bytes = try holder.readBytes(path)
-            try makeParent(path.filePath)
-            try layers[0].writeBytes(path, bytes)
+            try bring(path.filePath, path.filePath)
         }
     }
 }

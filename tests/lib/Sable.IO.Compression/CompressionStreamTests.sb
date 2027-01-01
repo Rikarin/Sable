@@ -74,6 +74,51 @@ async fn nothingIsUnreadBeforeTheEndWasRead() throws {
     expect(waiting.unread.count == source.position - (packed.count - 3))
 }
 
+/// A decoder of a program's own: bytes as they are, up to a 0, which it takes.
+struct ToZero: Decompressor {
+    var isFinished: Bool
+    static var isConcatenable: Bool => false
+
+    init() {
+        isFinished = false
+    }
+
+    mutating fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int = Int.max) throws(CompressionError) -> CompressionProgress {
+        var room = U8[](repeating: 0, count: source.count < limit ? source.count : limit)
+        let step = try decompress(source, into: &room[0...])
+        output.write(room[..<step.produced])
+        return step
+    }
+
+    mutating fn decompress(_ source: U8[:], into target: inout U8[:]) throws(CompressionError) -> CompressionProgress {
+        var count = 0
+        while count < source.count && !isFinished {
+            if source[count] == 0 {
+                isFinished = true
+                return CompressionProgress { consumed: count + 1, produced: count, status: .Finished }
+            }
+
+            if count == target.count {
+                return CompressionProgress { consumed: count, produced: count, status: .NeedsOutput }
+            }
+
+            target[count] = source[count]
+            count += 1
+        }
+
+        return CompressionProgress { consumed: count, produced: count, status: isFinished ? .Finished : .NeedsInput }
+    }
+}
+
+// One that takes no byte too many has none to say: what its reader read past
+// the end is there all the same.
+@test
+fn aDecoderOfOnesOwnNeedsNoUnread() throws {
+    var reader = DecompressingReader(MemoryStream([1, 2, 3, 0, 7, 8]), decoder: ToZero())
+    expect(try reader.readToEnd() == [1, 2, 3])
+    expect(reader.decoder.unread.isEmpty && reader.unread.toArray() == [7, 8])
+}
+
 @test
 fn aReaderGivesItsInputBackAtTheEnd() throws {
     let bytes = sample(3, 20_000)
@@ -730,4 +775,179 @@ fn aFailedWriteOfATaskIsThrownFromThenOn() async throws {
     await expectThrows(saying: IoError.TimedOut.description()) { try await bzip2.write([1]) }
     await expectThrows(saying: IoError.TimedOut.description()) { try await bzip2.finish() }
     expect(written.calls == 1)
+}
+
+// ---- After an error -------------------------------------------------------------------
+
+/// What a decoder that has thrown does when it is called again, with more,
+/// with nothing, and with the start of a stream: the same error, and no byte.
+fn staysThrown<D: Decompressor>(_ name: String, _ given: D, _ packed: U8[]) -> Bool {
+    var decoder = given
+    var bytes = ByteBuffer()
+    var first: CompressionError? = none
+    do {
+        try decoder.decompress(packed, into: &bytes)
+    } catch {
+        first = error
+    }
+
+    guard let error = first else {
+        return false
+    }
+
+    let count = bytes.count
+    expect(!decoder.isFinished, "\(name): finished after \(error)")
+    var room = U8[](repeating: 0xEE, count: 100)
+    for more in [packed[packed.count / 2...].toArray(), [], packed] {
+        expectThrows(error, "\(name)") { _ = try decoder.decompress(more, into: &bytes) }
+        expectThrows(error, "\(name)") { _ = try decoder.decompress(more, into: &room[0...]) }
+        expect(bytes.count == count && room.allSatisfy { $0 == 0xEE } && !decoder.isFinished, "\(name): \(bytes.count - count) bytes after \(error)")
+    }
+
+    return true
+}
+
+/// The bytes compressed as they come, so that the stream does not say how
+/// many they are.
+fn streamed<C: Compressor>(_ given: C, _ bytes: U8[]) -> U8[] {
+    var encoder = given
+    var packed = ByteBuffer()
+    encoder.compress(bytes, into: &packed)
+    encoder.finish(into: &packed)
+    return packed.takeBytes()
+}
+
+fn staysThrown<D: Decompressor>(_ name: String, _ packed: U8[], limited: U8[][], _ make: (DecompressionLimits) -> D) {
+    for stream in limited {
+        expect(staysThrown("\(name), limited", make(DecompressionLimits(maximumLength: 1000)), stream), "\(name): no limit was passed")
+    }
+
+    var refused = 0
+    for i in 0..<60 {
+        var changed = packed
+        changed[i * packed.count / 60] ^= 0x55
+        if staysThrown("\(name), damaged at \(i * packed.count / 60)", make(DecompressionLimits()), changed) {
+            refused += 1
+        }
+    }
+
+    expect(refused > 10, "\(name): \(refused) refused")
+}
+
+@test
+fn aDecoderThatHasThrownThrowsTheSameFromThenOn() {
+    let text = sample(4, 3000)
+    let long = [U8[](repeating: 65, count: 300_000), noise(100_000)]
+    staysThrown("deflate", Deflate.compress(text), limited: long.map { Deflate.compress($0) }) { DeflateDecoder(limits: $0) }
+    staysThrown("zlib", Zlib.compress(text), limited: long.map { Zlib.compress($0) }) { ZlibDecoder(limits: $0) }
+    staysThrown("gzip", Gzip.compress(text), limited: long.map { Gzip.compress($0) }) { GzipDecoder(limits: $0) }
+    staysThrown("brotli", Brotli.compress(text), limited: long.map { Brotli.compress($0) }) { BrotliDecoder(limits: $0) }
+    staysThrown("zstd", Zstd.compress(text), limited: long.map { streamed(ZstdEncoder(), $0) }) { ZstdDecoder(limits: $0) }
+    staysThrown("lz4", Lz4.compress(text), limited: long.map { streamed(Lz4Encoder(), $0) }) { Lz4Decoder(limits: $0) }
+    staysThrown("snappy", Snappy.compress(text, framed: true), limited: long.map { Snappy.compress($0, framed: true) }) { SnappyDecoder(limits: $0) }
+    staysThrown("bzip2", Bzip2.compress(text), limited: long.map { Bzip2.compress($0) }) { Bzip2Decoder(limits: $0) }
+    staysThrown("xz", Xz.compress(text), limited: long.map { Xz.compress($0) }) { XzDecoder(limits: $0) }
+    staysThrown("lzma", Lzma.compress(text), limited: long.map { Lzma.compress($0) }) { LzmaDecoder(format: .Alone, limits: $0) }
+    staysThrown("lzip", Lzma.compress(text, format: .Lzip), limited: long.map { Lzma.compress($0, format: .Lzip) }) { LzmaDecoder(format: .Lzip, limits: $0) }
+    // LZMA2 alone: a stored chunk, and one of no known kind.
+    let chunk = join([0x01, 0x07, 0xCF], U8[](repeating: 5, count: 2000))
+    expect(staysThrown("lzma2, limited", Lzma2Decoder(dictionarySize: 65536, limits: DecompressionLimits(maximumLength: 1000)), join(chunk, [0])))
+    expect(staysThrown("lzma2, damaged", Lzma2Decoder(), join(chunk, [0x7F, 1, 2, 3])))
+}
+
+@test
+fn aReaderReadAgainAfterDamageThrowsAgain() {
+    var reader = DecompressingReader(MemoryStream(streamed(ZstdEncoder(), noise(100_000))), decoder: ZstdDecoder(limits: DecompressionLimits(maximumLength: 10_000)))
+    var room = U8[](repeating: 0, count: 100)
+    for _ in 0..<3 {
+        expectThrows(saying: "more would be decompressed than the limits allow") { _ = try reader.read(into: &room[0...]) }
+    }
+}
+
+@test
+fn aDecoderGivenBackByOneThatThrewIsAsNew() throws {
+    // Deflate's state is kept for the thread's next decoder.
+    expect(staysThrown("deflate", DeflateDecoder(), [0xFF, 0xFF]))
+    expect(try Deflate.decompress(Deflate.compress([1, 2, 3])) == [1, 2, 3])
+    // And zstd's is begun again when asked.
+    let decoder = ZstdDecoder()
+    var bytes = ByteBuffer()
+    expectThrows(CompressionError.Corrupt("no zstd frame")) { _ = try decoder.decompress([1, 2, 3, 4], into: &bytes) }
+    decoder.reset()
+    try decoder.decompress(Zstd.compress([1, 2, 3]), into: &bytes)
+    expect(decoder.isFinished && bytes.bytes == [1, 2, 3])
+}
+
+// ---- What comes after the data ----------------------------------------------------------
+
+/// What is left after a stream, however it comes: by a decoder that is given
+/// so many bytes at a time, and by both kinds of reader.
+fn leaves<D: Decompressor>(_ name: String, _ packed: U8[], _ after: U8[], _ bytes: U8[], _ make: () -> D) async throws {
+    let whole = join(packed, after)
+    for size in [1, 2, 3, 5, whole.count] {
+        var decoder = make()
+        var back = ByteBuffer()
+        var at = 0
+        var steps = 0
+        while at < whole.count && steps < 3 * whole.count {
+            let step = try decoder.decompress(whole[at..<(at + size < whole.count ? at + size : whole.count)], into: &back)
+            at += step.consumed
+            steps += 1
+            if step.status == .Finished && step.consumed == 0 {
+                break
+            }
+        }
+
+        let left = join(decoder.unread, whole[at...].toArray())
+        expect(decoder.isFinished && back.bytes == bytes && left == after, "\(name), \(size) at a time: \(left) for \(after)")
+    }
+
+    var atOnce = DecompressingReader(MemoryStream(whole), decoder: make())
+    expect((try atOnce.readToEnd()) == bytes && atOnce.unread.toArray() == after, "\(name): \(atOnce.unread.toArray()) for \(after)")
+    var slow = DecompressingReader(Trickle(bytes: whole), decoder: make())
+    expect((try slow.readToEnd()) == bytes)
+    // What was read, and no more; the rest is its reader's.
+    expect(slow.unread.toArray() == after[..<slow.unread.count].toArray(), "\(name): \(slow.unread.toArray()) for \(after)")
+    expect(join(slow.unread.toArray(), try slow.inner.readToEnd()) == after, "\(name): \(slow.unread.toArray()) for \(after)")
+    let source = AsyncTrickle(whole)
+    let waiting = AsyncDecompressingReader(source, decoder: make())
+    expect((try await waiting.readToEnd()) == bytes)
+    expect(join(waiting.unread.toArray(), whole[source.position...].toArray()) == after, "async \(name): \(waiting.unread.toArray()) for \(after)")
+}
+
+@test
+async fn bytesThatBeginAsAnotherStreamAreLeft() throws {
+    let bytes: U8[] = [1, 2, 3]
+    for after in [[0x42, 0x5A, 7, 8, 9], [0x42, 7], [0x42, 0x5A, 0x68, 0x41, 1], [7]] as U8[][] {
+        try await leaves("bzip2", Bzip2.compress(bytes), after, bytes) { Bzip2Decoder() }
+    }
+
+    for after in [[0x1F, 7, 8, 9], [0x1F], [7, 0x1F]] as U8[][] {
+        try await leaves("gzip", Gzip.compress(bytes), after, bytes) { GzipDecoder() }
+    }
+
+    for after in [[0x04, 0x22, 0x4D, 7, 8, 9], [0x02, 0x21, 0x4C, 7], [0x50, 7], [7]] as U8[][] {
+        try await leaves("lz4", Lz4.compress(bytes), after, bytes) { Lz4Decoder() }
+    }
+
+    for after in [[0x28, 0xB5, 0x2F, 7, 8, 9], [0x28, 7], [0x50, 0x2A, 7, 8], [7]] as U8[][] {
+        try await leaves("zstd", Zstd.compress(bytes), after, bytes) { ZstdDecoder() }
+    }
+
+    for after in [[0x4C, 0x5A, 7, 8, 9], [0x4C, 7], [7]] as U8[][] {
+        try await leaves("lzip", Lzma.compress(bytes, format: .Lzip), after, bytes) { LzmaDecoder(format: .Lzip) }
+    }
+
+    for after in [[0xFD, 0x37, 0x7A, 7, 8], [0, 0, 7, 8, 9], [0, 0xFD, 0x37, 0x7A, 1], [7]] as U8[][] {
+        try await leaves("xz", Xz.compress(bytes), after, bytes) { XzDecoder() }
+    }
+
+    // After these no other stream comes.
+    for after in [[7, 8, 9], Deflate.compress(bytes)] as U8[][] {
+        try await leaves("deflate", Deflate.compress(bytes), after, bytes) { DeflateDecoder() }
+        try await leaves("zlib", Zlib.compress(bytes), after, bytes) { ZlibDecoder() }
+        try await leaves("brotli", Brotli.compress(bytes), after, bytes) { BrotliDecoder() }
+        try await leaves("lzma", Lzma.compress(bytes), after, bytes) { LzmaDecoder() }
+        try await leaves("lzma2", [0x01, 0, 2, 1, 2, 3, 0], after, bytes) { Lzma2Decoder() }
+    }
 }

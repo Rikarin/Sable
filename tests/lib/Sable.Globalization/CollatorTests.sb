@@ -493,3 +493,123 @@ fn manyTasksMakeOneCollatorsTables() async {
 
     assertEqual(orders, (0..<16).map { expected[$0 % 4] }.sorted())
 }
+
+// #5705: only what the collator ignores matches the empty text.
+@test
+fn aPatternOfMarksAloneMatchesSuchAMark() {
+    for strength in [CollationStrength.Secondary, .Tertiary, .Identical] {
+        let acute = Collator(.invariant, strength: strength).pattern("\u{301}")
+        expect(!"abc".contains(acute) && !"abc".hasPrefix(acute) && !"abc".hasSuffix(acute), "\(strength)")
+        assertEqual("abc".count(of: acute), 0)
+        assertEqual("abc".lastRange(of: acute), none)
+        // Not in a letter's cluster, as no letter is found in one.
+        expect(!"\u{E1}a\u{301}".contains(acute))
+        // A mark that is a cluster, and not another mark.
+        let text = "a\n\u{301}b\n\u{300}"
+        assertEqual(found(text, acute), "2-4")
+        assertEqual(text.lastRange(of: acute)!.lowerBound.utf8Offset, 2)
+        expect("\u{301}a".hasPrefix(acute) && "a\n\u{301}".hasSuffix(acute) && !"\u{300}a".hasPrefix(acute))
+    }
+
+    let loose = Collator(.invariant, strength: .Primary).pattern("\u{301}")
+    assertEqual(found("abc", loose), "0-0")
+    assertEqual("abc".count(of: loose), 4)
+    expect("abc".hasPrefix(loose) && "abc".hasSuffix(loose))
+    // The identical strength ignores nothing but no text.
+    expect(!"abc".contains(Collator(.invariant, strength: .Identical).pattern("\u{AD}")))
+}
+
+/// Every text of so many of the pieces, and of fewer.
+fn textsOf(_ pieces: String[], upTo count: Int) -> String[] {
+    var all = [""]
+    var from = 0
+    for _ in 0..<count {
+        let end = all.count
+        for i in from..<end {
+            for piece in pieces {
+                all.append(all[i] + piece)
+            }
+        }
+
+        from = end
+    }
+
+    return all
+}
+
+// A match is what the collator finds equal to the pattern, asked of every
+// piece of the text between two clusters.
+@test
+fn aSearchFindsWhatTheCollatorFindsEqual() {
+    let texts = textsOf(["a", "A", "b\u{301}", "\u{1}", "\u{301}", "-"], upTo: 3)
+    for strength in [CollationStrength.Primary, .Secondary, .Tertiary, .Identical] {
+        for shifted in [false, true] {
+            let collator = Collator(.invariant, strength: strength, ignorePunctuation: shifted)
+            for wanted in ["a", "b", "aA", "\u{301}", "\u{301}a", "a-b\u{301}", "-", "a\u{1}"] {
+                let pattern = collator.pattern(wanted)
+                if collator.compare(wanted, "") == .Equal {
+                    continue
+                }
+
+                for text in texts {
+                    var bounds = [text.startIndex]
+                    while bounds[bounds.count - 1] < text.endIndex {
+                        bounds.append(text.graphemeEnd(from: bounds[bounds.count - 1]))
+                    }
+
+                    // The match that ends first and the one that begins last,
+                    // each as short as it may be.
+                    var first: Range<String.Index>? = none
+                    var last: Range<String.Index>? = none
+                    var isPrefix = false
+                    var isSuffix = false
+                    for j in 0..<bounds.count {
+                        for i in 0..<j {
+                            if collator.compare(text[bounds[i]..<bounds[j]].toString(), wanted) == .Equal {
+                                if first == none || first!.upperBound == bounds[j] {
+                                    first = bounds[i]..<bounds[j]
+                                }
+
+                                if last == none || bounds[i] > last!.lowerBound {
+                                    last = bounds[i]..<bounds[j]
+                                }
+
+                                isPrefix = isPrefix || i == 0
+                                isSuffix = isSuffix || j == bounds.count - 1
+                            }
+                        }
+                    }
+
+                    let about = "\(strength) \(shifted) \(wanted:?) in \(text:?)"
+                    require(text.firstRange(of: pattern) == first, about)
+                    require(text.lastRange(of: pattern) == last, about)
+                    require(text.hasPrefix(pattern) == isPrefix && text.hasSuffix(pattern) == isSuffix, about)
+                }
+            }
+        }
+    }
+}
+
+// #5706: a piece one cluster longer was read whole again, as long as all it
+// had more was passed over.
+@test
+fn whatIsPassedOverIsReadOnce() {
+    let loose = Collator(.invariant, strength: .Primary, ignorePunctuation: true)
+    for passedOver in ["\u{1}", "\u{AD}", " ", "\u{1}\u{301}"] {
+        for (before, after, wanted) in [("a", "", "b"), ("a", "", "ab"), ("", "b", "ab"), ("a", "B", "abc"), ("", "", "ab")] {
+            let pattern = loose.pattern(wanted)
+            let short = before + passedOver.repeated(500) + after
+            let long = before + passedOver.repeated(1000) + after
+            for (name, work) in [
+                ("first", { text in _ = text.firstRange(of: pattern) }),
+                ("last", { text in _ = text.lastRange(of: pattern) }),
+                ("prefix", { text in _ = text.hasPrefix(pattern) }),
+                ("suffix", { text in _ = text.hasSuffix(pattern) }),
+            ] as (String, (String) -> ())[] {
+                let once = allocated { work(short) }
+                let twice = allocated { work(long) }
+                expect(10 * twice <= 25 * once, "\(name) \(wanted) \(passedOver:?): \(once), then \(twice)")
+            }
+        }
+    }
+}

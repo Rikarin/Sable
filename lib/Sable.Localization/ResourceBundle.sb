@@ -12,7 +12,10 @@ import Sable.Time
 /// A message is named by its id, and one of its attributes by the id, a dot
 /// and the attribute's name: `login.placeholder`. What a message needs and
 /// is not given is written as Fluent writes it, in braces: a variable not
-/// given as `{$name}`, a message or term that is not there as `{id}`.
+/// given as `{$name}`, a message or term that is not there as `{id}`. So is
+/// one that refers to itself, and each one after the first 100 that a message
+/// refers to, those they refer to counted, so that a few lines cannot make a
+/// text without end.
 /// Unlike Fluent's bundles, placeables are not isolated with U+2068 and
 /// U+2069: the text is what the translator wrote.
 ///
@@ -122,7 +125,7 @@ public struct ResourceBundle {
             return none
         }
 
-        var scope = FluentScope(bundle: self, arguments: arguments, visiting: ["{\(key)}"])
+        var scope = FluentScope(bundle: self, arguments: arguments, numbers: [:], visiting: ["{\(key)}"])
         return scope.text(found)
     }
 
@@ -136,6 +139,11 @@ public struct ResourceBundle {
 }
 
 // ---- Formatting ----------------------------------------------------------
+
+/// The most messages and terms one formatting writes where they are referred
+/// to, those in them too: as many as Fluent's own implementations write
+/// placeables.
+const fluentReferenceLimit = 100
 
 /// What a placeable stands for, before it is written.
 union FluentValue {
@@ -198,7 +206,14 @@ struct FluentMoment {
 struct FluentScope {
     let bundle: ResourceBundle
     var arguments: [String: MessageArgument]
+
+    /// The numbers a term is called with, which keep the digits they are
+    /// written with.
+    var numbers: [String: FluentNumber]
     var visiting: String[]
+
+    /// How many messages and terms were referred to so far.
+    var references: Int = 0
 
     mutating fn text(_ pattern: FluentPattern) -> String {
         // A message that is only text is that text.
@@ -244,10 +259,10 @@ struct FluentScope {
                 }
 
                 if let name = attribute {
-                    return reference(message.attribute(name), "{\(id).\(name)}", arguments)
+                    return reference(message.attribute(name), "{\(id).\(name)}", arguments, numbers)
                 }
 
-                return reference(message.value, "{\(id)}", arguments)
+                return reference(message.value, "{\(id)}", arguments, numbers)
             }
             case .Term(let id, let attribute, let given) => {
                 guard let term = bundle.terms[id] else {
@@ -256,20 +271,21 @@ struct FluentScope {
 
                 // A term sees only what it is called with.
                 var own: [String: MessageArgument] = [:]
+                var ownNumbers: [String: FluentNumber] = [:]
                 for argument in given {
                     match resolve(argument.value) {
                         case .Text(let text)     => { own[argument.name] = .Text(text) }
-                        case .Number(let number) => { own[argument.name] = number.value }
+                        case .Number(let number) => { ownNumbers[argument.name] = number }
                         case .Moment(let moment) => { own[argument.name] = moment.value }
                         case .Missing(_)         => { }
                     }
                 }
 
                 if let name = attribute {
-                    return reference(term.attribute(name), "{-\(id).\(name)}", own)
+                    return reference(term.attribute(name), "{-\(id).\(name)}", own, ownNumbers)
                 }
 
-                return reference(term.value, "{-\(id)}", own)
+                return reference(term.value, "{-\(id)}", own, ownNumbers)
             }
             case .Call(let function, let positional, let named) => return call(function, positional, named)
             case .Select(let selector, let variants, let defaultIndex) => {
@@ -280,6 +296,10 @@ struct FluentScope {
     }
 
     fn variable(_ name: String) -> FluentValue {
+        if !numbers.isEmpty, let number = numbers[name] {
+            return .Number(number)
+        }
+
         guard let argument = arguments[name] else {
             return .Missing("{$\(name)}")
         }
@@ -291,29 +311,33 @@ struct FluentScope {
     }
 
     // A message's or a term's pattern, formatted with the variables; what
-    // stands for it when it is not there, or when references go round.
-    mutating fn reference(_ pattern: FluentPattern?, _ missing: String, _ scope: [String: MessageArgument]) -> FluentValue {
+    // stands for it when it is not there, when references go round, or when
+    // there were too many.
+    mutating fn reference(_ pattern: FluentPattern?, _ missing: String, _ arguments: [String: MessageArgument], _ numbers: [String: FluentNumber]) -> FluentValue {
         guard let found = pattern else {
             return .Missing(missing)
         }
 
-        if visiting.contains(missing) {
+        if references == fluentReferenceLimit || visiting.contains(missing) {
             return .Missing(missing)
         }
 
-        var inner = FluentScope(bundle: bundle, arguments: scope, visiting: visiting)
+        var inner = FluentScope(bundle: bundle, arguments: arguments, numbers: numbers, visiting: visiting, references: references + 1)
         inner.visiting.append(missing)
-        return .Text(inner.text(found))
+        let text = inner.text(found)
+        references = inner.references
+        return .Text(text)
     }
 
     fn numberLiteral(_ text: String) -> FluentNumber {
         var format = NumberFormat.decimal
         if let (_, fraction) = text.splitOnce('.') {
             format.minimumFractionDigits = fraction.count
-            return FluentNumber(value: .Float((try? F64.parse(text)) ?? 0), format: format)
+            return FluentNumber(value: .Float(try! F64.parse(text)), format: format)
         }
 
-        return FluentNumber(value: .Integer((try? Int.parse(text)) ?? 0), format: format)
+        // The reader takes none that is too large.
+        return FluentNumber(value: .Integer(try! Int.parse(text)), format: format)
     }
 
     // The functions there are; what is given one that it cannot take is

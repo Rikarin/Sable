@@ -13,14 +13,16 @@ import Sable.Text
 /// starts there. What the collator passes over beside a match (punctuation,
 /// where it ignores that, or a soft hyphen) is not part of it, from the
 /// front or the back; a prefix may have such before it and a suffix after
-/// it, so that every text has itself as both. A pattern of characters the collator ignores alone, or an
-/// empty one, matches the empty text where the search starts, as in .NET.
+/// it, so that every text has itself as both. A pattern the collator finds
+/// equal to the empty text, of characters it ignores alone or of none, matches
+/// the empty text where the search starts, as in .NET; a mark alone does so at
+/// the `.Primary` strength, and at the others matches such a mark.
 ///
 /// It is a `Pattern`, so String's and Substring's searches take one:
 /// `contains`, `firstRange(of:)`, `hasPrefix`, `hasSuffix`, `split`,
-/// `replacing` and the rest. A search tries the pattern at each cluster, a
-/// few clusters longer than it each time: time in the text's length up to the
-/// match times the pattern's, squared.
+/// `replacing` and the rest. A search tries the pattern at each cluster until a
+/// weight differs: time in the text's length up to the match, times the
+/// pattern's at most.
 ///
 /// ```sable
 /// let loose = Collator(Locale.of("de")!, strength: .Primary)
@@ -37,23 +39,56 @@ public struct CollationPattern: Pattern {
     /// The text searched for.
     public let text: String
 
-    // How many weights of the first level the text has.
-    let primaries: Int
+    // The collator without the switches that fold a text before it is
+    // compared, which the pieces of a text are folded for first.
+    let plain: Collator
+    let folds: Bool
 
-    // Whether its first and its last element have none, as a mark that
-    // stands alone, or the collator tells even what has no element apart:
-    // only then may a match begin or end with such.
-    let beginsBare: Bool
-    let endsBare: Bool
+    // Whether white space and punctuation are passed over.
+    let shifted: Bool
+
+    // The pattern's weights that are not zero, of each level the collator
+    // compares; at the identical strength, which the others say nothing
+    // beside, its code points instead, as the first.
+    let primaries: Int[]
+    let secondaries: Int[]
+    let tertiaries: Int[]
 
     init(_ collator: Collator, _ text: String) {
         self.collator = collator
         self.text = text
-        let elements = collator.elements(text).filter { $0 != 0 }
-        primaries = elements.count { $0 >> 20 != 0 }
-        beginsBare = collator.strength == .Identical || !elements.isEmpty && elements[0] >> 20 == 0
-        endsBare = collator.strength == .Identical || !elements.isEmpty && elements[elements.count - 1] >> 20 == 0
+        folds = collator.ignoreKanaType || collator.ignoreWidth
+        plain = folds ? collator.unfolding() : collator
+        shifted = collator.ignorePunctuation && collator.strength != .Identical
+        var first: Int[] = []
+        var second: Int[] = []
+        var third: Int[] = []
+        let folded = folds ? collator.folded(text) : text
+        if collator.strength == .Identical {
+            first = identicalWeights(folded)
+        } else {
+            for e in plain.elements(folded) {
+                if e >> 20 != 0 {
+                    first.append(e >> 20)
+                }
+
+                if collator.strength != .Primary && (e >> 10 & 1023) != 0 {
+                    second.append(e >> 10 & 1023)
+                }
+
+                if collator.strength == .Tertiary && plain.tertiary(e) != 0 {
+                    third.append(plain.tertiary(e))
+                }
+            }
+        }
+
+        primaries = first
+        secondaries = second
+        tertiaries = third
     }
+
+    /// Whether the collator finds the pattern equal to the empty text.
+    var isIgnored: Bool => primaries.isEmpty && secondaries.isEmpty && tertiaries.isEmpty
 
     public fn firstMatch(in text: Substring, from start: String.Index) -> Range<String.Index>? {
         let low = start < text.startIndex ? text.startIndex : start
@@ -61,16 +96,16 @@ public struct CollationPattern: Pattern {
             return none
         }
 
-        if primaries == 0 {
+        if isIgnored {
             return low..<low
         }
 
         var bounds = ClusterBounds(text, from: low)
         var i = 0
         while bounds.has(i + 1) {
-            if (beginsBare || !isBare(bounds, i)) && splitsNothing(&bounds, i) {
-                if let j = endOfMatch(&bounds, i, i + 1) {
-                    return trimmed(&bounds, i, j)
+            if counts(&bounds, i) && splitsNothing(&bounds, i) {
+                if let j = endOfMatch(&bounds, i) {
+                    return String.Index(utf8Offset: bounds[i])..<String.Index(utf8Offset: bounds[j])
                 }
             }
 
@@ -86,15 +121,15 @@ public struct CollationPattern: Pattern {
             return none
         }
 
-        if primaries == 0 {
+        if isIgnored {
             return high..<high
         }
 
         var (bounds, j) = ClusterBounds.around(text, high, splitting: false)
         while bounds.has(j - 1) {
-            if endsBare || !isBare(bounds, j - 1) {
-                if let i = startOfMatch(&bounds, j) {
-                    return trimmed(&bounds, i, j)
+            if counts(&bounds, j - 1) {
+                if let i = startOfMatch(&bounds, j, trimmed: true) {
+                    return String.Index(utf8Offset: bounds[i])..<String.Index(utf8Offset: bounds[j])
                 }
             }
 
@@ -109,19 +144,12 @@ public struct CollationPattern: Pattern {
             return none
         }
 
-        if primaries == 0 {
+        if isIgnored {
             return start
         }
 
         var bounds = ClusterBounds(text, from: start)
-        // No match ends before the first cluster with a weight of the first
-        // level.
-        var from = 0
-        while bounds.has(from + 1) && isBare(bounds, from) {
-            from += 1
-        }
-
-        return endOfMatch(&bounds, 0, from + 1).map { String.Index(utf8Offset: bounds[$0]) }
+        return endOfMatch(&bounds, 0).map { String.Index(utf8Offset: bounds[$0]) }
     }
 
     public fn matchStart(in text: Substring, endingAt end: String.Index) -> String.Index? {
@@ -129,29 +157,46 @@ public struct CollationPattern: Pattern {
             return none
         }
 
-        if primaries == 0 {
+        if isIgnored {
             return end
         }
 
         // Where the end is not between clusters, as if one ended there.
         var (bounds, j) = ClusterBounds.around(text, end, splitting: true)
-        return startOfMatch(&bounds, j).map { String.Index(utf8Offset: bounds[$0]) }
+        return startOfMatch(&bounds, j, trimmed: false).map { String.Index(utf8Offset: bounds[$0]) }
     }
 
     /// The bound at which the shortest match from the bound 'i' on ends, or
-    /// none: the pieces from it to the bound 'from' and on are tried, until
-    /// one has more weights of the first level than the pattern.
-    fn endOfMatch(_ bounds: inout ClusterBounds, _ i: Int, _ from: Int) -> Int? {
-        var j = from
+    /// none. The pattern's weights are gone through with the text's, and the
+    /// first that differs ends it.
+    fn endOfMatch(_ bounds: inout ClusterBounds, _ i: Int) -> Int? {
+        var place = PatternPlace()
+        var afterVariable = false
+        var read = i
+        var j = i + 1
         while bounds.has(j) {
-            let candidate = bounds.piece(i, j)
-            if collator.compare(candidate, self.text) == .Equal && splitsNothing(&bounds, j) {
-                return j
-            }
+            // The elements up to where no string of the collator's goes on.
+            if splitsNothing(&bounds, j) {
+                addElements(&bounds, read, j)
+                read = j
+                for e in bounds.elements {
+                    if shifted && isVariable(e) {
+                        afterVariable = true
+                        continue
+                    }
 
-            // More characters may join its last ones, and have fewer weights.
-            if collator.primaryCount(candidate) > primaries && splitsNothing(&bounds, j) {
-                return none
+                    if e >> 20 != 0 {
+                        afterVariable = false
+                    }
+
+                    if !afterVariable && !goesOn(&place, e, fromEnd: false) {
+                        return none
+                    }
+                }
+
+                if isWhole(place) {
+                    return j
+                }
             }
 
             j += 1
@@ -161,21 +206,49 @@ public struct CollationPattern: Pattern {
     }
 
     /// The bound at which the shortest match that ends at the bound 'j'
-    /// starts, or none.
-    fn startOfMatch(_ bounds: inout ClusterBounds, _ j: Int) -> Int? {
+    /// starts, or none. Of a trimmed one, no mark at the end is one that is
+    /// passed over with punctuation before it: a match that ends before both
+    /// is the same.
+    fn startOfMatch(_ bounds: inout ClusterBounds, _ j: Int, trimmed: Bool) -> Int? {
         if !splitsNothing(&bounds, j) {
             return none
         }
 
+        // The place with the marks read since the last letter, and without
+        // them, as punctuation before them has them passed over too; and
+        // whether the marks are the pattern's.
+        var place = PatternPlace()
+        var letters = place
+        var isMatching = true
+        var read = j
         var i = j - 1
         while bounds.has(i) {
-            let candidate = bounds.piece(i, j)
-            if collator.compare(candidate, self.text) == .Equal && splitsNothing(&bounds, i) {
-                return i
-            }
+            if splitsNothing(&bounds, i) {
+                addElements(&bounds, i, read)
+                read = i
+                var k = bounds.elements.count - 1
+                while k >= 0 {
+                    let e = bounds.elements[k]
+                    k -= 1
+                    if shifted && isVariable(e) {
+                        place = letters
+                        isMatching = true
+                        continue
+                    }
 
-            if collator.primaryCount(candidate) > primaries && splitsNothing(&bounds, i) {
-                return none
+                    isMatching = isMatching && goesOn(&place, e, fromEnd: true)
+                    if !isMatching && (!shifted || e >> 20 != 0 || trimmed && letters.primaries == 0) {
+                        return none
+                    }
+
+                    if e >> 20 != 0 {
+                        letters = place
+                    }
+                }
+
+                if isMatching && isWhole(place) {
+                    return i
+                }
             }
 
             i -= 1
@@ -184,34 +257,78 @@ public struct CollationPattern: Pattern {
         return none
     }
 
-    /// The match between the two bounds without the clusters at its ends that
-    /// the collator passes over.
-    fn trimmed(_ bounds: inout ClusterBounds, _ from: Int, _ to: Int) -> Range<String.Index> {
-        var i = from
-        var k = from
-        while k + 1 < to && isBare(bounds, k) {
-            k += 1
-            if splitsNothing(&bounds, k) && collator.compare(bounds.piece(k, to), self.text) == .Equal {
-                i = k
-            }
-        }
-
-        var j = to
-        k = to
-        while k - 1 > i && isBare(bounds, k - 1) {
-            k -= 1
-            if splitsNothing(&bounds, k) && collator.compare(bounds.piece(i, k), self.text) == .Equal {
-                j = k
-            }
-        }
-
-        return String.Index(utf8Offset: bounds[i])..<String.Index(utf8Offset: bounds[j])
+    /// Goes past the element's weights in the pattern's, from its start or its
+    /// end: whether they are those that come next there.
+    fn goesOn(_ place: inout PatternPlace, _ element: Int, fromEnd: Bool) -> Bool {
+        let e = shifted ? placed(element, plain.moves) : element
+        return takes(primaries, &place.primaries, e >> 20, fromEnd) && (collator.strength == .Primary || collator.strength == .Identical || takes(secondaries, &place.secondaries, e >> 10 & 1023, fromEnd)
+            && (collator.strength == .Secondary || takes(tertiaries, &place.tertiaries, plain.tertiary(e), fromEnd)))
     }
 
-    /// Whether the cluster from the bound 'i' has no weight of the first
-    /// level.
-    fn isBare(_ bounds: ClusterBounds, _ i: Int) -> Bool {
-        return collator.primaryCount(bounds.piece(i, i + 1)) == 0
+    fn takes(_ weights: Int[], _ taken: inout Int, _ weight: Int, _ fromEnd: Bool) -> Bool {
+        if weight == 0 {
+            return true
+        }
+
+        if taken == weights.count || weights[fromEnd ? weights.count - 1 - taken : taken] != weight {
+            return false
+        }
+
+        taken += 1
+        return true
+    }
+
+    /// Whether all the pattern's weights have been gone past.
+    fn isWhole(_ place: PatternPlace) -> Bool {
+        return place.primaries == primaries.count && place.secondaries == secondaries.count && place.tertiaries == tertiaries.count
+    }
+
+    /// Whether the cluster from the bound 'i' has a weight the collator
+    /// compares: a match neither begins nor ends with one that has none.
+    fn counts(_ bounds: inout ClusterBounds, _ i: Int) -> Bool {
+        addElements(&bounds, i, i + 1)
+        var afterVariable = false
+        for e in bounds.elements {
+            if shifted && isVariable(e) {
+                afterVariable = true
+            } else if e >> 20 != 0 {
+                return true
+            } else if !afterVariable && collator.strength != .Primary && ((e >> 10 & 1023) != 0 || collator.strength != .Secondary && plain.tertiary(e) != 0) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Puts the elements of the text between two bounds there are into the
+    /// bounds' own.
+    fn addElements(_ bounds: inout ClusterBounds, _ i: Int, _ j: Int) {
+        bounds.elements.removeAll(keepingCapacity: true)
+        let start = bounds[i]
+        let end = bounds[j]
+        if collator.strength == .Identical {
+            for weight in identicalWeights(folded(bounds.piece(i, j))) {
+                bounds.elements.append(weight << 20)
+            }
+
+            return
+        }
+
+        // A character that stands alone, as most do.
+        if end - start <= 2 {
+            let entry = plain.common.entry(of: bounds.base, at: start)
+            if entry >= 0 && end - start == (bounds.base.utf8[start] < 0x80 ? 1 : 2) {
+                plain.common.add(entry, into: &bounds.elements)
+                return
+            }
+        }
+
+        plain.addElements(folded(bounds.piece(i, j)), into: &bounds.elements)
+    }
+
+    fn folded(_ text: String) -> String {
+        return folds ? collator.folded(text) : text
     }
 
     /// Whether the bound 'k' is between the collator's elements, not inside
@@ -222,11 +339,51 @@ public struct CollationPattern: Pattern {
             return true
         }
 
-        let together = collator.elements(bounds.piece(k - 1, k + 1))
-        var apart = collator.elements(bounds.piece(k - 1, k))
-        apart.append(contentsOf: collator.elements(bounds.piece(k, k + 1)))
+        // The characters either side of it, where they stand alone.
+        let at = bounds[k]
+        let after = plain.common.entry(of: bounds.base, at: at)
+        if after >= 0 {
+            if (after & collationGoesOn) == 0 {
+                return true
+            }
+
+            let last = bounds.base.utf8[at - 1] < 0x80 ? at - 1 : at - 2
+            if last == at - 1 || bounds.base.utf8[last] >= 0xC0 {
+                let before = plain.common.entry(of: bounds.base, at: last)
+                if before >= 0 && (before & collationBegins) == 0 {
+                    return true
+                }
+            }
+        }
+
+        var together: Int[] = []
+        plain.addElements(folded(bounds.piece(k - 1, k + 1)), into: &together)
+        var apart: Int[] = []
+        plain.addElements(folded(bounds.piece(k - 1, k)), into: &apart)
+        plain.addElements(folded(bounds.piece(k, k + 1)), into: &apart)
+        // A character the collator has nothing for has no element, or a zero.
+        together.removeAll(where: { $0 == 0 })
+        apart.removeAll(where: { $0 == 0 })
         return together == apart
     }
+}
+
+/// How many of a pattern's weights of each level a piece of a text has had.
+struct PatternPlace {
+    var primaries: Int = 0
+    var secondaries: Int = 0
+    var tertiaries: Int = 0
+}
+
+/// The text's code points, decomposed, as the weights the identical strength
+/// compares: each one more, as a weight of zero is none.
+fn identicalWeights(_ text: String) -> Int[] {
+    var codes: Int[] = []
+    for c in text.normalized(.NFD) {
+        codes.append(c.codePoint + 1)
+    }
+
+    return codes
 }
 
 /// The places between a text's grapheme clusters, found as they are asked
@@ -243,6 +400,9 @@ struct ClusterBounds {
     /// The bounds from number 0 on, and from number -1 back.
     var after: Int[]
     var before: Int[] = []
+
+    /// The elements of the piece last asked for.
+    var elements: Int[] = []
 
     /// Those from the index on alone, whatever is before it.
     init(_ text: Substring, from start: String.Index) {
@@ -331,17 +491,5 @@ extension Collator {
     /// ```
     public fn pattern(_ text: String) -> CollationPattern {
         return CollationPattern(self, text)
-    }
-
-    /// How many weights of the first level the text has.
-    fn primaryCount(_ text: String) -> Int {
-        var count = 0
-        for e in elements(text) {
-            if e >> 20 != 0 {
-                count += 1
-            }
-        }
-
-        return count
     }
 }

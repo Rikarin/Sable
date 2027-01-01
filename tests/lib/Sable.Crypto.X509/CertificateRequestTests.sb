@@ -138,3 +138,71 @@ fn whatABuilderIsGivenIsWritten() {
     builder.keyUsage = .None
     expect((try! builder.selfSigned(with: key)).keyUsage == none)
 }
+
+@test
+fn aBuilderMakesNoCertificateThatIsNotAllowed() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let name = DistinguishedName(commonName: "x")
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    let builder = CertificateBuilder(subject: name)
+    fn refused(_ reason: String, _ change: (inout CertificateBuilder) -> Void) {
+        var changed = builder
+        change(&changed)
+        let error = CertificateError.Invalid(reason: reason)
+        expectThrows(error) { _ = try changed.selfSigned(with: key) }
+        expectThrows(error) { _ = try changed.issued(to: key.publicKey, by: root, signingKey: key) }
+    }
+
+    // RFC 5280 §4.1.2.2, of the number as it is written: a first bit that is
+    // set takes a byte more.
+    for wrong in [[], [0], [0, 0], U8[](repeating: 1, count: 21), U8[](repeating: 0x80, count: 20)] as U8[][] {
+        refused("a certificate's serial number is positive, and of at most 20 bytes") { $0.serialNumber = wrong }
+    }
+
+    for right in [[1], [0, 0x80], U8[](repeating: 0x7F, count: 20), U8[](repeating: 0xFF, count: 19)] as U8[][] {
+        var changed = builder
+        changed.serialNumber = right
+        expect(try changed.selfSigned(with: key).serialNumber.count <= 20)
+    }
+
+    refused("a certificate that ends before it begins") { $0.notAfter = $0.notBefore.adding(.seconds(-1)) }
+    var moment = builder
+    moment.notAfter = moment.notBefore
+    expect(try moment.selfSigned(with: key).notAfter == moment.notBefore)
+    refused("a path length of a certificate that is no authority's") { $0.basicConstraints = BasicConstraints(isAuthority: false, pathLength: 3) }
+    refused("a path length of -1") { $0.basicConstraints = BasicConstraints(isAuthority: true, pathLength: -1) }
+}
+
+@test
+fn anAuthorityAloneIssuesCertificates() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let builder = CertificateBuilder(subject: DistinguishedName(commonName: "x"))
+    let leaf = try CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).selfSigned(with: key)
+    var authority = CertificateBuilder(subject: DistinguishedName(commonName: "Lists"), isAuthority: true)
+    authority.keyUsage = .CrlSign
+    let lists = try authority.selfSigned(with: key)
+    for (issuer, reason) in [(leaf, "CN=Leaf is no authority"), (lists, "the key of CN=Lists is not for signing certificates")] {
+        expectThrows(CertificateError.NotForPurpose(reason: reason)) { _ = try builder.issued(to: key.publicKey, by: issuer, signingKey: key) }
+        // For tests, such as this library's own.
+        var wrong = builder
+        wrong.allowsInvalid = true
+        wrong.serialNumber = [0]
+        let made = try wrong.issued(to: key.publicKey, by: issuer, signingKey: key)
+        expect(made.issuer == issuer.subject && made.serialNumber == [0])
+    }
+
+    // Without a key usage the key is for anything (RFC 5280 §4.2.1.3).
+    authority.keyUsage = .None
+    expect(try builder.issued(to: key.publicKey, by: authority.selfSigned(with: key), signingKey: key).issuer == authority.subject)
+}
+
+// RFC 7468 §7: the label that Windows' certreq writes.
+@test
+fn aRequestOfTheOlderLabelIsRead() throws {
+    let request = try CertificateRequest.parse(pem: opensslRequest)
+    let older = PemBlock(label: "NEW CERTIFICATE REQUEST", bytes: request.der).text
+    expect(try CertificateRequest.parse(pem: older).der == request.der)
+    expectThrows(CertificateError.Malformed(reason: "no CERTIFICATE REQUEST in the PEM")) {
+        _ = try CertificateRequest.parse(pem: PemBlock(label: "OLD CERTIFICATE REQUEST", bytes: request.der).text)
+    }
+}

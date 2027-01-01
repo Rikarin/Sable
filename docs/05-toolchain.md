@@ -774,7 +774,9 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
   process is ended a little later if it does not. The limit is the test
   process's own (`Runtime.watchdog`), so it holds when the harness is run by
   itself too — and not while a debugger is attached.
-- `traps`, or `traps: "text"`: it passes by trapping.
+- `traps`, or `traps: "text"`: it passes by trapping, with the text in what the
+  trap said, not only in something else the test wrote; what a panic hook of
+  the test's own wrote counts too. `expectPanic("text")` looks the same way.
 - `leaks: "why"`: it leaks by design (what a panic `Task.catchingPanic`
   caught held). Under `SABLE_CHECK_LEAKS` what it leaves alive is reported
   and does not fail it; leaking nothing does, so that the mark comes off
@@ -901,7 +903,8 @@ often a `for` turns, if ever, is no decision: a body that never ran is lines
 not run.
 It prints the share of lines and of branches run per file, the lines never
 run, and each decision some of whose outcomes never happened
-(`12:5 'if' never: true`), and writes `target/coverage/lcov.info` — `DA`
+(`12:5 'if' never: true`; code run while compiling, for a constant or a
+call computed there, counts as run once), and writes `target/coverage/lcov.info` — `DA`
 records for lines, `BRDA`/`BRF`/`BRH` for branches, numbered by decision
 within a line — which genhtml and editors read. The counters go into the
 code before the optimizer, so `--release` counts the same, and the SIL
@@ -991,7 +994,9 @@ there were too few samples to tell of one or nothing was compared: no baseline
 is kept, or none of the benchmarks run is in it. A file that is no baseline of
 this format, or has no benchmark in it, is an error (exit 1) that names it, and
 a baseline beside several jobs, which are compared with the first of them, is
-refused (exit 2). What a benchmark computed (`Bencher.check`) must be
+refused (exit 2), as `--save-baseline` is: a baseline is of one job, `--job
+fast=-O3 --save-baseline fast`, and a later run of that job is held against
+it. What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
 `--apart` builds each benchmark chosen as a program that has no other
@@ -3932,6 +3937,16 @@ link's ThinLTO optimizes no more modules at once than `-j` says either, and
 as many as the machine has cores where nothing does. A link for Windows uses
 every core whatever `-j` says: lld-link writes the options it is given into
 the PDB, so the number would make two builds of one package differ.
+What the link of compiler/ takes, on Windows with 24 hardware threads
+(#6778, 110 modules, `--timings`): about 1,100 to 1,300 s of CPU time and a
+peak of 9.5 GB, of which the build holds 1.6 GB before the link starts; with
+four threads the peak is 4.0 GB, and the link three times as long (361 s for
+120 s). So each thread more adds about 0.3 GB. Of the modules' time 20 % is
+the import of functions, 46 % the optimizer and 34 % code generation. A
+second build after a one-line change takes 13 of the 110 modules anew, the
+others from the cache: 28 s, 216 s of CPU time and 6.2 GB. The first change
+after a build from nothing takes them all, as it is the one that splits the
+units.
 Whether the SIL passes inline across a unit's files: they do — the inliner
 copies in what the unit has the body of, its own functions from any file
 and the instances of generic ones it uses — and LLVM inlines what is left

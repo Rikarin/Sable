@@ -7,8 +7,10 @@
 TESTS/catalog.xml). Each case of the catalog is run: a "standard" one must
 give the reference output (as xslt-answer.sb compares them), an
 "execution-error" one must be an error. Cases whose output is to be
-compared by hand are skipped, and so are those KNOWN lists, by the reason
-they are not claimed. A case that crashes the program, or takes it past
+compared by hand are skipped. Those KNOWN lists, by the reason they are not
+claimed, are to fail: one that passes is a failure, and to be taken out of
+the list. With --only, the answer to each case is said, whatever it is
+listed as or compared by. A case that crashes the program, or takes it past
 TIMEOUT seconds, fails; the rest go on in a new process."""
 
 import argparse
@@ -36,7 +38,7 @@ OUTPUT = "serialization done otherwise: encodings, HTML's escaping and entities,
 SPACE = "white space kept or stripped otherwise than the reference"
 OTHER = "output that differs from the reference, not yet examined"
 
-# The cases not claimed, by id, and why.
+# The cases not claimed, by id, and why: each is run, and fails.
 KNOWN = {
     "AVTs__77562": RECOVERED,
     "AVTs__77574": OTHER,
@@ -487,11 +489,12 @@ KNOWN = {
 
 def cases(root, only=""):
     """(part, id, kind, stylesheet, source, reference) of each case to run,
-    of those whose id starts with `only`."""
+    of those whose id starts with `only`; with one, those compared by hand
+    too, whose reference is "-" where there is none."""
     tests = root / "TESTS"
     catalog = ElementTree.parse(tests / "catalog.xml").getroot()
     tally = Tally()
-    found = []
+    found, by_hand = [], set()
     for submitter in catalog.iter("test-catalog"):
         major = tests / submitter.find("major-path").text.strip()
         for case in submitter.iter("test-case"):
@@ -502,23 +505,22 @@ def cases(root, only=""):
             scenario = case.find("scenario")
             kind = scenario.get("operation")
             part = f"{submitter.get('submitter')} {kind}"
-            reason = KNOWN.get(name)
-            if reason:
-                tally.skip(part, reason)
-                continue
             inputs = {each.get("role"): each.text.strip() for each in scenario.findall("input-file")}
             output = scenario.find("output-file")
             if output is not None and output.get("compare") == "manual":
                 tally.skip(part, "compared by hand")
-                continue
+                if not only:
+                    continue
+                by_hand.add(name)
             if "principal-stylesheet" not in inputs or "principal-data" not in inputs:
-                tally.skip(part, "no stylesheet or source named")
+                if name not in by_hand:
+                    tally.skip(part, "no stylesheet or source named")
                 continue
             reference = "-"
             if output is not None:
                 reference = str(major / "REF_OUT" / case.find("file-path").text.strip() / output.text.strip())
             found.append((part, name, kind, str(directory / inputs["principal-stylesheet"]), str(directory / inputs["principal-data"]), reference))
-    return tally, found
+    return tally, found, by_hand
 
 
 def answers(executable, requests):
@@ -548,12 +550,19 @@ def main():
     parser.add_argument("--only", default="")
     arguments = parser.parse_args()
     root = pathlib.Path(arguments.testsuite).resolve()
-    tally, found = cases(root, arguments.only)
+    tally, found, by_hand = cases(root, arguments.only)
     executable = build(pathlib.Path(__file__).resolve().parent / "xslt-answer.sb")
     got = answers(executable, ["\t".join(each[2:]) for each in found])
     tally.shown = 200 - arguments.show
     for (part, name, *_), answer in zip(found, got):
-        tally.check(part, answer == "ok", f"{name}: {answer[:300]}")
+        if arguments.only:
+            print(f"{name}: {answer}")
+        if name in by_hand:
+            continue
+        if name in KNOWN:
+            tally.known(part, answer == "ok", KNOWN[name], name)
+        else:
+            tally.check(part, answer == "ok", f"{name}: {answer[:300]}")
     tally.finish()
 
 

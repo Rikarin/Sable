@@ -503,3 +503,170 @@ fn readsGiveWhatIsThereWhateverIsHeld() async throws {
         }
     }
 }
+
+// Less than one byte is none, at once: nothing is waited for (#4859).
+@test(arguments: [0, -1])
+fn readingNoBytesWaitsForNone(_ count: Int) async throws {
+    let pipe = Pipe()
+    assertEqual(try await pipe.reader.read(upTo: count), [])
+    try await pipe.writer.write([5])
+    assertEqual(try await pipe.reader.read(upTo: count), [])
+    assertEqual(try await pipe.reader.read(upTo: 1), [5])
+}
+
+// The retains, allocations and time-independent cost of so many segments
+// written first and then read one at a time; 'kept' where the reader holds
+// each result until the next has come.
+fn costOfReadingSegments(_ segments: Int, kept: Bool) async throws -> (retains: Int, bytes: Int) {
+    let pipe = Pipe(pauseWriterThreshold: .max, resumeWriterThreshold: .max, segmentSize: 256)
+    for i in 0..<segments {
+        try await pipe.writer.write(U8[](repeating: U8(i % 251), count: 256))
+    }
+
+    let before = MemoryStatistics.current()
+    var last: ReadResult? = none
+    for i in 0..<segments {
+        let result = await pipe.reader.read()
+        assertEqual(result.buffer.segmentCount, segments - i)
+        assertEqual(result.buffer[255], U8(i % 251))
+        await pipe.reader.advance(consumed: 256)
+        last = kept ? result : none
+    }
+
+    let after = MemoryStatistics.current()
+    if let last {
+        assertEqual(last.buffer.toArray(), U8[](repeating: U8((segments - 1) % 251), count: 256))
+    }
+
+    assertEqual(pipe.length, 0)
+    return (after.retains - before.retains, after.bytesAllocated - before.bytesAllocated)
+}
+
+// Those that are not consumed are not listed again once one is (#4979).
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn readingASegmentAtATimeIsLinear() async throws {
+    if Runtime.environment("SABLE_TEST_PIPE") != "1" {
+        let child = try await Command(Runtime.executablePath())
+            .arguments(["--run-test", "PipeTests.readingASegmentAtATimeIsLinear"])
+            .environment("SABLE_TEST_PIPE", "1")
+            .environment("SABLE_STATS", "1")
+            .stdout(.Piped)
+            .stderr(.Piped)
+            .output()
+        expect(child.status.success, "\(child.output)\(child.errors)")
+        return
+    }
+
+    for kept in [false, true] {
+        _ = try await costOfReadingSegments(500, kept: kept)
+        let small = try await costOfReadingSegments(500, kept: kept)
+        let large = try await costOfReadingSegments(4000, kept: kept)
+        expect(small.retains > 0, "retains are not counted")
+        expect(large.retains < small.retains * 12, "\(small) and \(large), kept: \(kept)")
+        expect(large.bytes < small.bytes * 20 + 1_000_000, "\(small) and \(large), kept: \(kept)")
+    }
+}
+
+// Consumed by whole segments, by parts of them and by several at once, with
+// some of the results held: what is read is what was written.
+@test
+fn whatIsLeftIsReadWhateverWasConsumed() async throws {
+    var random = SeededRandomNumberGenerator(seed: 4979)
+    for _ in 0..<60 {
+        let pipe = Pipe(pauseWriterThreshold: .max, resumeWriterThreshold: .max, segmentSize: 16)
+        var there: U8[] = []
+        var next: U8 = 0
+        var held: (result: ReadResult, bytes: U8[])[] = []
+        for _ in 0..<120 {
+            if there.count < 200 || .random(in: 0...3, using: &random) == 0 {
+                var written: U8[] = []
+                for _ in 0..<.random(in: 1...900, using: &random) {
+                    written.append(next)
+                    next = next &+ 1
+                }
+
+                try await pipe.writer.write(written)
+                there.append(contentsOf: written)
+            }
+
+            let result = await pipe.reader.read()
+            assertEqual(result.buffer.toArray(), there)
+            let middle = there.count / 2
+            assertEqual(result.buffer.slice(from: middle, count: there.count - middle).toArray(), there[middle...].toArray())
+            var reader = ByteSequenceReader(result.buffer)
+            try reader.skip(middle)
+            assertEqual(reader.unread.toArray(), there[middle...].toArray())
+            assertEqual(result.buffer.firstIndex(of: there[0]), 0)
+            held.append((result: result, bytes: there))
+            while held.count > .random(in: 0...3, using: &random) {
+                held.remove(at: 0)
+            }
+
+            for one in held {
+                assertEqual(one.result.buffer.toArray(), one.bytes)
+            }
+
+            let consumed = .random(in: 0...1, using: &random) == 0 ? there.count.min(other: 16 * .random(in: 0...6, using: &random)) : .random(in: 0...there.count, using: &random)
+            await pipe.reader.advance(consumed: consumed)
+            there = there[consumed...].toArray()
+            if there.isEmpty {
+                there = [next]
+                try await pipe.writer.write(there)
+                next = next &+ 1
+            }
+        }
+    }
+}
+
+// A writer that waited for less than nothing would wait for ever (#4882).
+@test(traps: "a pipe's resumeWriterThreshold of -1")
+fn aPipeThatNeverResumesIsRefused() {
+    _ = Pipe(resumeWriterThreshold: -1)
+}
+
+@test(traps: "a pipe's segmentSize of 0")
+fn aPipeOfNoRoomIsRefused() {
+    _ = Pipe(segmentSize: 0)
+}
+
+// What is written after the writer's end would be lost in silence (#4856).
+@test(traps: "a pipe written after its writer completed")
+fn aWriteAfterTheWritersEndIsRefused() async throws {
+    let pipe = Pipe()
+    await pipe.writer.complete()
+    try await pipe.writer.write([1])
+}
+
+@test(traps: "a pipe written after its writer completed")
+fn bytesBufferedAfterTheWritersEndAreRefused() async {
+    let pipe = Pipe()
+    await pipe.writer.complete()
+    await pipe.writer.buffer([1])
+}
+
+@test(traps: "a pipe written after its writer completed")
+fn aSegmentCommittedAfterTheWritersEndIsRefused() async {
+    let pipe = Pipe()
+    var segment = await pipe.writer.rentBuffer(minimumCapacity: 1)
+    segment.append(1)
+    await pipe.writer.complete(throwing: .Disconnected)
+    await pipe.writer.commit(move segment)
+}
+
+@test(traps: "a pipe written after its writer completed")
+fn aBufferRentedAfterTheWritersEndIsRefused() async {
+    let pipe = Pipe()
+    await pipe.writer.complete()
+    _ = await pipe.writer.rentBuffer(minimumCapacity: 1)
+}
+
+@test
+fn aWriterMayCompleteAndFlushAgain() async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write([1])
+    await pipe.writer.complete()
+    await pipe.writer.complete()
+    expect(!(await pipe.writer.flush()).isCompleted)
+    assertEqual(try await pipe.reader.read(upTo: 2), [1])
+    assertEqual(try await pipe.reader.read(upTo: 2), [])
+}

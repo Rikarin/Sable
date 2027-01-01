@@ -50,12 +50,12 @@ PSNR at most 1 dB under, and a size at most a quarter over, libwebp's own
 encoding at the quality.
 
 <webp> is libwebp's test data (README.md says where it is from). Where
-libwebp's dwebp is on PATH, each WebP, lossless (VP8L) or lossy (VP8, with
-ALPH or without), simple or extended, must decode to exactly what
-`dwebp -pam` makes of it (fancy upsampling, as dwebp's default), and come
-back the same from the WebP encoder; each that dwebp refuses must be
+libwebp's dwebp is on PATH, or else Pillow has libwebp, each WebP, lossless
+(VP8L) or lossy (VP8, with ALPH or without), simple or extended, must decode
+to exactly what libwebp makes of it (fancy upsampling, as its default), and
+come back the same from the WebP encoder; each that libwebp refuses must be
 refused. Where a lossy one is not the same, the largest difference of a
-channel is said. Without dwebp they are skipped.
+channel is said. Without either they are skipped.
 
 <tiff> is libtiff's test/images (README.md says where it is from). Each
 TIFF, and where tiffcp is on PATH each copy tiffcp makes of those it reads
@@ -763,21 +763,28 @@ def jpeg_info(program, paths, tally):
 
 
 def reference_webp(path, scratch):
-    """A WebP decoded by dwebp, or else by Pillow's libwebp, as 8-bit RGBA;
-    and which: none without either."""
+    """A WebP decoded by dwebp, or else by Pillow's libwebp: its size, its
+    pixels as 8-bit RGBA, and which did it. Of one that is refused the size
+    and the pixels are none; without either, so is the last."""
     if shutil.which("dwebp"):
         out = scratch / (path.stem + ".ref.pam")
-        subprocess.run(["dwebp", "-quiet", "-pam", str(path), "-o", str(out)], check=True)
-        pam = out.read_bytes()
-        return pam[pam.index(b"ENDHDR\n") + 7:], "dwebp"
+        if subprocess.run(["dwebp", "-quiet", "-pam", str(path), "-o", str(out)], stderr=subprocess.DEVNULL).returncode != 0:
+            return None, None, "dwebp"
+        header, pixels = out.read_bytes().split(b"ENDHDR\n", 1)
+        width, height = (int(header.split(name)[1].split()[0]) for name in (b"WIDTH ", b"HEIGHT "))
+        return (width, height), pixels, "dwebp"
     try:
         from PIL import Image, features
     except ImportError:
-        return None, None
+        return None, None, None
     if not features.check("webp"):
-        return None, None
-    with Image.open(path) as image:
-        return image.convert("RGBA").tobytes(), f"libwebp {features.version('webp')} through Pillow"
+        return None, None, None
+    by = f"libwebp {features.version('webp')} through Pillow"
+    try:
+        with Image.open(path, formats=["WEBP"]) as image:
+            return image.size, image.convert("RGBA").tobytes(), by
+    except (OSError, ValueError, SyntaxError, EOFError):
+        return None, None, by
 
 
 def reference_encode(ppm, quality, scratch):
@@ -826,8 +833,8 @@ def webp_lossy(program, data, tally, scratch):
             continue
         sizes.append(path.stat().st_size)
         made = (scratch / (path.name + ".rgba")).read_bytes()
-        decoded, by = reference_webp(path, scratch)
-        if decoded is None:
+        _, decoded, by = reference_webp(path, scratch)
+        if by is None:
             tally.skip("WebP lossy encoder, decoded by libwebp", "no dwebp on PATH, nor Pillow with WebP")
         else:
             tally.check("WebP lossy encoder, decoded by libwebp", decoded == made, f"quality {q}: other pixels from {by} than from WebP.decode")
@@ -836,7 +843,7 @@ def webp_lossy(program, data, tally, scratch):
             tally.skip("WebP lossy encoder, against libwebp's", "no cwebp on PATH, nor Pillow with WebP")
             continue
         (scratch / "theirs.webp").write_bytes(theirs)
-        their_pixels, _ = reference_webp(scratch / "theirs.webp", scratch)
+        _, their_pixels, _ = reference_webp(scratch / "theirs.webp", scratch)
         ours, them = psnr(made, rgba), psnr(their_pixels, rgba)
         size, their_size = path.stat().st_size, len(theirs)
         print(f"WebP quality {q}: {size} bytes, {ours:.2f} dB; libwebp's {their_size} bytes, {them:.2f} dB")
@@ -866,39 +873,34 @@ def webp_kind(data):
 
 
 def webp(program, data, tally, scratch):
-    """libwebp's test data, against dwebp."""
+    """libwebp's test data, against libwebp (reference_webp)."""
     paths = sorted(data.glob("*.webp"))
     if not paths:
         sys.exit(f"no WebP in {data}")
-    if shutil.which("dwebp") is None:
-        tally.skip("WebP lossless", "no dwebp on PATH")
-        tally.skip("WebP lossy", "no dwebp on PATH")
+    expected = {path: reference_webp(path, scratch) for path in paths}
+    if expected[paths[0]][2] is None:
+        tally.skip("WebP lossless", "no dwebp on PATH, nor Pillow with WebP")
+        tally.skip("WebP lossy", "no dwebp on PATH, nor Pillow with WebP")
         return
-    expected = {}
-    for path in paths:
-        reference = scratch / (path.stem + ".pam")
-        done = subprocess.run(["dwebp", "-quiet", "-pam", str(path), "-o", str(reference)], stderr=subprocess.DEVNULL)
-        expected[path] = reference.read_bytes() if done.returncode == 0 else None
     replies = ask(program, [f"webp\t{path}\t{scratch / (path.stem + '.rgba')}" for path in paths])
     for path, reply in zip(paths, replies):
-        kind = webp_kind(path.read_bytes())
-        reference = expected[path]
-        if reference is None:
-            tally.check("WebP refused as dwebp refuses", reply.startswith("error ImageError."), f"{path.name}: {reply}")
+        content = path.read_bytes()
+        kind = webp_kind(content)
+        if content[12:16] == b"VP8X" and content[20] & 2:
+            tally.skip("WebP animation", "dwebp reads none")
+            continue
+        size, pixels, by = expected[path]
+        if size is None:
+            tally.check("WebP refused as libwebp refuses", reply.startswith("error ImageError."), f"{path.name}: {reply}, which {by} refuses")
             continue
         part = "WebP lossy" if kind == "lossy" else "WebP lossless"
         if reply.startswith("error") or reply.startswith("other"):
             tally.check(part, False, f"{path.name}: {reply}")
             continue
-        end = reference.index(b"ENDHDR\n") + 7
-        header = reference[:end].decode()
-        width = int(header.split("WIDTH ")[1].split()[0])
-        height = int(header.split("HEIGHT ")[1].split()[0])
-        made = (scratch / (path.stem + ".rgba")).read_bytes()[:width * height * 4]
-        pixels = reference[end:]
-        same = reply.split()[1:3] == [str(width), str(height)] and made == pixels
+        made = (scratch / (path.stem + ".rgba")).read_bytes()[:size[0] * size[1] * 4]
+        same = reply.split()[1:3] == [str(side) for side in size] and made == pixels
         worst = max((abs(a - b) for a, b in zip(made, pixels)), default=0) if len(made) == len(pixels) else "?"
-        tally.check(part, same, f"{path.name}: {reply}, {'the same' if same else f'other pixels, by at most {worst}'}")
+        tally.check(part, same, f"{path.name}: {reply}, {'the same' if same else f'other pixels than from {by}, by at most {worst}'}")
 
 
 TIFF_TYPES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}

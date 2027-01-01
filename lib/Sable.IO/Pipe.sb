@@ -26,6 +26,11 @@ import Sable.Concurrency
 /// An end whose work went wrong completes with the error, and the other end
 /// is thrown it: a message cut short is not taken for a whole one.
 ///
+/// An end is used no more once it has completed: a read after the reader's
+/// `complete()`, or a write, a buffer rented or one committed after the
+/// writer's, ends the program. Completing again does nothing more, and a flush
+/// then only waits for the reader.
+///
 /// `reader` and `writer` are its two ends.
 ///
 /// ```sable
@@ -58,8 +63,12 @@ public final class Pipe {
     let readers: WaitList
     let writers: WaitList
 
+    /// An empty pipe. Both thresholds are 0 or more, the one it resumes at no
+    /// greater than the one it pauses at, and a segment has room for a byte.
     public init(pauseWriterThreshold: Int = 65536, resumeWriterThreshold: Int = 32768, segmentSize: Int = 4096) {
-        precondition(resumeWriterThreshold <= pauseWriterThreshold && segmentSize > 0, "a pipe resumes at or under where it pauses")
+        precondition(resumeWriterThreshold >= 0, "a pipe's resumeWriterThreshold of \(resumeWriterThreshold), which no pipe holds as little as")
+        precondition(resumeWriterThreshold <= pauseWriterThreshold, "a pipe resumes at or under where it pauses")
+        precondition(segmentSize > 0, "a pipe's segmentSize of \(segmentSize)")
         self.pauseWriterThreshold = pauseWriterThreshold
         self.resumeWriterThreshold = resumeWriterThreshold
         self.segmentSize = segmentSize
@@ -93,21 +102,31 @@ public final class Pipe {
     // ---- Writing -----------------------------------------------------------
 
     fn copyIn(_ bytes: U8[:]) {
-        state.withLock { $0.copyIn(bytes, segmentSize) }
+        state.withLock { (state: inout PipeState) in
+            state.checkWriting()
+            state.copyIn(bytes, segmentSize)
+        }
     }
 
     fn takeIn(_ segment: U8[]) {
-        state.withLock { $0.takeIn(segment) }
+        state.withLock { (state: inout PipeState) in
+            state.checkWriting()
+            state.takeIn(segment)
+        }
     }
 
     fn flushWritten() async -> FlushResult {
-        return await flushed([])
+        return await flushed([], isWrite: false)
     }
 
     // The bytes copied in and flushed, with whatever was before them: under
     // the lock once, unless the flush must wait.
-    fn flushed(_ bytes: U8[:]) async -> FlushResult {
+    fn flushed(_ bytes: U8[:], isWrite: Bool = true) async -> FlushResult {
         let (wakes, ended) = state.withLock { (state: inout PipeState) in
+            if isWrite {
+                state.checkWriting()
+            }
+
             let onto = state.copyOn(bytes)
             state.copyIn(bytes[onto..<bytes.count], segmentSize)
             let published = state.publish()
@@ -161,7 +180,10 @@ public final class Pipe {
 
     fn rentBuffer(_ minimumCapacity: Int) -> U8[] {
         let least = minimumCapacity < segmentSize ? segmentSize : minimumCapacity
-        return state.withLock { $0.rent(least) }
+        return state.withLock { (state: inout PipeState) in
+            state.checkWriting()
+            return state.rent(least)
+        }
     }
 
     // ---- Reading -----------------------------------------------------------
@@ -234,19 +256,13 @@ struct PipeState {
     // 'head' on, 'buffered' bytes in all.
     var segments: U8[][]
 
-    // The list of segments the reader was given last, and the one before:
-    // each those from 'first' on, as far as there were any then. A reader
-    // that holds a result until it has the next is given them in turn.
-    var lent: U8[][]
-    var spare: U8[][]
+    // The list of segments the reader was given last, and the one before. A
+    // reader that holds a result until it has the next is given them in turn.
+    var lent: LentSegments
+    var spare: LentSegments
     var first: Int
     var head: Int
     var buffered: Int
-
-    // How many segments there were when the reader was last given them: it
-    // holds those until it advances, and the ones after are the writer's to
-    // go on filling.
-    var held: Int
 
     // How many of the buffered bytes the reader has looked at: a read waits
     // for more than these.
@@ -255,12 +271,12 @@ struct PipeState {
     // Written and not yet flushed: whole segments, and the one being filled.
     var unflushed: U8[][]
     var tail: U8[]
-    var writerCompleted: Bool
-    var readerCompleted: Bool
 
     // What an end that completed failed with, for the other.
     var writerError: IoError?
     var readerError: IoError?
+    var writerCompleted: Bool
+    var readerCompleted: Bool
     var readCanceled: Bool
     var flushCanceled: Bool
 
@@ -269,33 +285,35 @@ struct PipeState {
     var readerWaits: Bool
     var writerWaits: Bool
 
-    // Whether a list lent holds segments that were consumed since, and is of
-    // no more use; and whether one may hold the last segment, which is then
-    // not written on to until it is taken out.
-    var isStale: Bool
+    // Whether the reader was given the list in 'lent' and has not advanced
+    // since: the segments in it are not written on to meanwhile, and the ones
+    // after are the writer's to go on filling.
+    var isHeld: Bool
+
+    // Whether a list lent may hold the last segment, which is then not
+    // written on to until it is taken out.
     var isLastLent: Bool
 
     init() {
         pool = BufferPool(maximumPerSize: segmentsKept)
         segments = []
-        lent = []
-        spare = []
+        lent = LentSegments()
+        spare = LentSegments()
         first = 0
         head = 0
         buffered = 0
-        held = 0
         examined = 0
         unflushed = []
         tail = []
-        writerCompleted = false
-        readerCompleted = false
         writerError = none
         readerError = none
+        writerCompleted = false
+        readerCompleted = false
         readCanceled = false
         flushCanceled = false
         readerWaits = false
         writerWaits = false
-        isStale = false
+        isHeld = false
         isLastLent = false
     }
 
@@ -312,11 +330,17 @@ struct PipeState {
         return FlushResult { isCompleted: readerCompleted, isCanceled: canceled, error: readerError }
     }
 
+    // That the writer may write still: what comes after its last is a mistake,
+    // which its reader would not hear of.
+    fn checkWriting() {
+        precondition(!writerCompleted, "a pipe written after its writer completed")
+    }
+
     // As many of the bytes as the last segment flushed has room for, if the
     // reader does not hold it: flushed with it. How many.
     mutating fn copyOn(_ bytes: U8[:]) -> Int {
         let last = segments.count - 1
-        if last < first || last < held || readerCompleted || !tail.isEmpty || !unflushed.isEmpty {
+        if last < first || isHeld && last < lent.end || readerCompleted || !tail.isEmpty || !unflushed.isEmpty {
             return 0
         }
 
@@ -369,17 +393,8 @@ struct PipeState {
     @inline(never)
     mutating fn releaseLast() {
         release()
-        if !isStale {
-            let count = segments.count - first
-            if lent.count == count && lent.isUniquelyReferenced() {
-                lent.removeLast()
-            }
-
-            if spare.count == count && spare.isUniquelyReferenced() {
-                spare.removeLast()
-            }
-        }
-
+        lent.removeLast(of: segments.count)
+        spare.removeLast(of: segments.count)
         isLastLent = false
     }
 
@@ -407,36 +422,20 @@ struct PipeState {
 
     // The buffered bytes, in the list lent to the reader: added to in place
     // once the reader has let go of what it was given before, so that a read
-    // allocates nothing, and costs what was written since and not what is
-    // buffered.
+    // allocates nothing, and costs what was written and consumed since and not
+    // what is buffered.
     mutating fn current() -> ByteSequence {
         release()
-        if isStale {
-            // Held by the reader still, which keeps them alone.
-            lent = []
-            spare = []
-            isStale = false
-        } else if !lent.isUniquelyReferenced() {
+        if !lent.isFree() {
             Memory.swap(&lent, &spare)
-            if !lent.isUniquelyReferenced() {
-                lent = []
+            if !lent.isFree() {
+                lent = LentSegments()
             }
         }
 
-        let known = lent.count
-        if known > 0 && lent[known - 1].count != segments[first + known - 1].count {
-            // The last of them was written on to since.
-            lent.removeLast()
-        }
-
-        var i = first + lent.count
-        while i < segments.count {
-            lent.append(segments[i])
-            i += 1
-        }
-
+        lent.add(segments, from: first)
         isLastLent = true
-        return ByteSequence(segments: lent, start: head, end: lent.isEmpty ? 0 : lent[lent.count - 1].count, count: buffered)
+        return ByteSequence(segments: lent.segments, first: first - lent.from, start: head, count: buffered)
     }
 
     // A buffer for the writer to fill: the pool's, or the pipes' shared one's.
@@ -449,25 +448,11 @@ struct PipeState {
         return sharedSegments.withLock { $0.rent(minimumCapacity: minimumCapacity) }
     }
 
-    // The lists that hold what was consumed emptied, if the reader has let
-    // go of them, so that the segments in them are the pool's alone again.
+    // What was consumed taken out of the lists the reader has let go of, so
+    // that those segments are the pool's alone again.
     mutating fn release() {
-        if !isStale {
-            return
-        }
-
-        isStale = false
-        if lent.isEmpty || lent.isUniquelyReferenced() {
-            lent.removeAll(keepingCapacity: true)
-        } else {
-            isStale = true
-        }
-
-        if spare.isEmpty || spare.isUniquelyReferenced() {
-            spare.removeAll(keepingCapacity: true)
-        } else {
-            isStale = true
-        }
+        lent.drop(before: first)
+        spare.drop(before: first)
     }
 
     // The result of a read, or none while it must wait.
@@ -490,13 +475,13 @@ struct PipeState {
     }
 
     mutating fn result(_ canceled: Bool) -> ReadResult {
-        held = segments.count
+        isHeld = true
         return ReadResult { buffer: current(), isCompleted: writerCompleted, isCanceled: canceled, error: writerError }
     }
 
     mutating fn advance(_ consumed: Int, _ seen: Int) {
         precondition(consumed >= 0 && consumed <= seen && seen <= buffered, "a pipe advanced by \(consumed) consumed and \(seen) examined of \(buffered)")
-        held = 0
+        isHeld = false
         let was = first
         var left = consumed
         while left > 0 {
@@ -506,44 +491,46 @@ struct PipeState {
                 left = 0
             } else {
                 left -= inFirst
-                if first == was {
-                    isStale = true
-                    release()
-                    isLastLent = isStale
-                }
-
-                let done = segments[first]
-                segments[first] = []
-                pool.giveBack(move done)
                 first += 1
                 head = 0
+            }
+        }
+
+        if first > was {
+            // First, so that the pool has them alone where the reader does not
+            // hold them.
+            release()
+            for i in was..<first {
+                let done = segments[i]
+                segments[i] = []
+                pool.giveBack(move done)
             }
         }
 
         // Emptied, or mostly dropped: start again, so the list does not grow.
         if first == segments.count {
             segments.removeAll(keepingCapacity: true)
-            first = 0
+            moveFirst()
         } else if first > 32 && first * 2 > segments.count {
-            // Moved down in place, the emptied ones behind them cut off.
-            var i = first
-            while i < segments.count {
-                segments.swapAt(i - first, i)
-                i += 1
-            }
-
-            segments.removeLast(first)
-            first = 0
+            cutFront(&segments, first)
+            moveFirst()
         }
 
         buffered -= consumed
         examined = seen - consumed
     }
 
+    // The segments before the first cut off, which the lists lent count from.
+    mutating fn moveFirst() {
+        lent.from -= first
+        spare.from -= first
+        first = 0
+    }
+
     mutating fn completeReading() {
         readerCompleted = true
-        lent = []
-        spare = []
+        lent = LentSegments()
+        spare = LentSegments()
         for segment in segments {
             pool.giveBack(segment)
         }
@@ -562,7 +549,93 @@ struct PipeState {
         first = 0
         head = 0
         buffered = 0
-        held = 0
+        isHeld = false
         examined = 0
     }
+}
+
+// A list of a pipe's segments lent to its reader: those from index 'from' on,
+// which is below 0 for one that was cut off the pipe's since. The ones consumed
+// are empty here, as they are there. It is the pipe's to change once the reader
+// has let go of it.
+struct LentSegments {
+    var segments: U8[][] = []
+    var from: Int = 0
+
+    // The index after its last.
+    var end: Int => from + segments.count
+
+    // Whether nobody else has the list.
+    mutating fn isFree() -> Bool {
+        return segments.isEmpty || segments.isUniquelyReferenced()
+    }
+
+    // Those before the index taken out, once the list is free: each is taken
+    // out once, whatever is left.
+    mutating fn drop(before index: Int) {
+        let gone = index - from
+        if segments.isEmpty || gone <= 0 {
+            return
+        }
+
+        if gone >= segments.count {
+            if segments.isUniquelyReferenced() {
+                segments.removeAll(keepingCapacity: true)
+            }
+
+            return
+        }
+
+        // Those taken out before are the first.
+        var i = gone - 1
+        if segments[i].isEmpty || !segments.isUniquelyReferenced() {
+            return
+        }
+
+        while i >= 0 && !segments[i].isEmpty {
+            segments[i] = []
+            i -= 1
+        }
+
+        if gone > 32 && gone * 2 > segments.count {
+            cutFront(&segments, gone)
+            from = index
+        }
+    }
+
+    // The last one taken out, if it is the last of the pipe's so many and the
+    // list is free.
+    mutating fn removeLast(of count: Int) {
+        if !segments.isEmpty && end == count && segments.isUniquelyReferenced() {
+            segments.removeLast()
+        }
+    }
+
+    // The pipe's segments it has not, of those from 'first' on.
+    mutating fn add(_ all: U8[][], from first: Int) {
+        if segments.isEmpty {
+            from = first
+        } else if end > first && segments[segments.count - 1].count != all[end - 1].count {
+            // The last was written on to since.
+            segments.removeLast()
+        }
+
+        var i = end
+        while i < all.count {
+            segments.append(all[i])
+            i += 1
+        }
+    }
+}
+
+// The first so many of the segments, which are empty, cut off: the others
+// moved down in place.
+fn cutFront(_ segments: inout U8[][], _ gone: Int) {
+    var i = gone
+    while i < segments.count {
+        segments.swapAt(i - gone, i)
+        i += 1
+    }
+
+    segments.removeLast(gone)
 }

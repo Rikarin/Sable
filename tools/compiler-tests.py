@@ -1983,6 +1983,27 @@ def lsp_select(value, selector):
     return apply(value, steps)
 
 
+def lsp_edited(text, edits, name):
+    """The text of the file named with an array of edits made, each a place in
+    the text as it was: those of one place in the array's order, of which only
+    the last may replace anything, as the protocol says. Edits that overlap
+    are a problem of the case."""
+    lines = text.split("\n")
+
+    def offset(position):
+        before = sum(len(line) + 1 for line in lines[:position["line"]])
+        line = lines[position["line"]] if position["line"] < len(lines) else ""
+        return before + len(line.encode("utf-16-le")[:position["character"] * 2].decode("utf-16-le"))
+
+    made, done = [], 0
+    for start, end, new in sorted(((offset(e["range"]["start"]), offset(e["range"]["end"]), e["newText"]) for e in edits), key=lambda e: e[0]):
+        if start < done or end < start:
+            raise BadTest(f"session: the server's edits of {name} overlap, at character {start}, where it writes {json.dumps(new, ensure_ascii=False)}")
+        made += [text[done:start], new]
+        done = end
+    return "".join(made) + text[done:]
+
+
 class LspSession:
     """A language server, and the client the runner plays."""
 
@@ -2108,16 +2129,7 @@ class LspSession:
             if name not in texts:
                 texts[name] = read(uri)
                 order.append(name)
-            text = read(uri)
-            lines = text.split("\n")
-
-            def offset(position):
-                before = sum(len(line) + 1 for line in lines[:position["line"]])
-                line = lines[position["line"]] if position["line"] < len(lines) else ""
-                return before + len(line.encode("utf-16-le")[:position["character"] * 2].decode("utf-16-le"))
-
-            for each in sorted(edits, key=lambda e: offset(e["range"]["start"]), reverse=True):
-                text = text[:offset(each["range"]["start"])] + each["newText"] + text[offset(each["range"]["end"]):]
+            text = lsp_edited(read(uri), edits, name)
             with open(at(uri), "w", encoding="utf-8", newline="") as f:
                 f.write(text)
             if any("annotationId" in each for each in edits):

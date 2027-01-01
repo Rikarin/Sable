@@ -29,7 +29,8 @@ public struct CertificateBuilder {
     /// Until when it holds: 90 days from now.
     public var notAfter: UtcDateTime
 
-    /// Its number, positive and of at most 20 bytes: a random one of 16.
+    /// Its number, most significant byte first, positive and of at most 20
+    /// bytes, one of them for a first bit that is set: a random one of 16.
     public var serialNumber: U8[]
 
     /// Whether it is an authority's.
@@ -52,6 +53,12 @@ public struct CertificateBuilder {
 
     /// Other extensions.
     public var extensions: CertificateExtension[] = []
+
+    /// Whether a certificate that RFC 5280 does not allow is made too, for
+    /// tests of what refuses it: one of a serial number that is none, that
+    /// ends before it begins, of a path length that is none, or issued by what
+    /// is no authority.
+    public var allowsInvalid: Bool = false
 
     /// A certificate of a subject with no names; an authority's, if it is
     /// to be one.
@@ -82,16 +89,23 @@ public struct CertificateBuilder {
         purposes = [.serverAuth]
     }
 
-    /// The certificate of the key, signed with it: its own issuer.
+    /// The certificate of the key, signed with it: its own issuer. `Invalid`
+    /// where RFC 5280 does not allow what it is to say.
     public fn selfSigned(with key: PrivateKey, algorithm: SignatureAlgorithm? = none) throws(CertificateError) -> Certificate {
         return try self.make(key.publicKey, subject, none, key, algorithm)
     }
 
     /// The certificate of a key, issued by an authority, whose own key is
-    /// the one to sign with.
+    /// the one to sign with. `NotForPurpose` where the issuer is no
+    /// authority, or its key is not for signing certificates; `Invalid` where
+    /// RFC 5280 does not allow what the certificate is to say.
     public fn issued(to key: PublicKey, by issuer: Certificate, signingKey: PrivateKey, algorithm: SignatureAlgorithm? = none) throws(CertificateError) -> Certificate {
         if try issuer.publicKey() != signingKey.publicKey {
             throw .Invalid(reason: "the key to sign with is not that of \(issuer.subject)")
+        }
+
+        if !allowsInvalid {
+            try CertificateBuilder.checkAuthority(issuer)
         }
 
         // The authority's key named as the authority names it, or, where it
@@ -99,6 +113,48 @@ public struct CertificateBuilder {
         // key's name, which says it signed itself.
         let authority = issuer.subjectKeyIdentifier ?? CertificateBuilder.identifier(try issuer.publicKey().spki)
         return try self.make(key, issuer.subject, authority, signingKey, algorithm)
+    }
+
+    /// That certificates may be issued with the certificate's key (RFC 5280
+    /// §4.2.1.9 and §4.2.1.3).
+    static fn checkAuthority(_ issuer: Certificate) throws(CertificateError) {
+        if issuer.basicConstraints?.isAuthority != true {
+            throw .NotForPurpose(reason: "\(issuer.subject) is no authority")
+        }
+
+        if let usage = issuer.keyUsage {
+            if !usage.contains(.KeyCertSign) {
+                throw .NotForPurpose(reason: "the key of \(issuer.subject) is not for signing certificates")
+            }
+        }
+    }
+
+    /// That what the certificate is to say is allowed (RFC 5280 §4.1.2.2,
+    /// §4.1.2.5 and §4.2.1.9).
+    fn check() throws(CertificateError) {
+        var start = 0
+        while start < serialNumber.count && serialNumber[start] == 0 {
+            start += 1
+        }
+
+        let count = serialNumber.count - start
+        if count == 0 || count > 20 || count == 20 && serialNumber[start] >= 0x80 {
+            throw .Invalid(reason: "a certificate's serial number is positive, and of at most 20 bytes")
+        }
+
+        if notAfter.secondsSinceEpoch < notBefore.secondsSinceEpoch {
+            throw .Invalid(reason: "a certificate that ends before it begins")
+        }
+
+        if let length = basicConstraints.pathLength {
+            if !basicConstraints.isAuthority {
+                throw .Invalid(reason: "a path length of a certificate that is no authority's")
+            }
+
+            if length < 0 {
+                throw .Invalid(reason: "a path length of \(length)")
+            }
+        }
     }
 
     /// A name of a key: the first 20 bytes of the SHA-256 of what is in its
@@ -116,6 +172,10 @@ public struct CertificateBuilder {
     }
 
     fn make(_ key: PublicKey, _ issuer: DistinguishedName, _ authority: U8[]?, _ signingKey: PrivateKey, _ given: SignatureAlgorithm?) throws(CertificateError) -> Certificate {
+        if !allowsInvalid {
+            try self.check()
+        }
+
         let algorithm = try SignatureAlgorithm.chosen(given, for: signingKey)
         var signed: U8[] = []
         do {
@@ -170,9 +230,10 @@ public struct CertificateBuilder {
             try writer.beginSequence()
             if basicConstraints.isAuthority {
                 try writer.writeBool(true)
-                if let length = basicConstraints.pathLength {
-                    try writer.writeInt(length)
-                }
+            }
+
+            if let length = basicConstraints.pathLength {
+                try writer.writeInt(length)
             }
 
             try writer.endSequence()

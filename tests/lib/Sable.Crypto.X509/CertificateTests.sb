@@ -29,7 +29,7 @@ fn everyPartIsRead() {
         names.append("\(name)")
     }
 
-    assertEqual(names.joined(separator: " "), "DNS:www.example.com DNS:*.apps.example.com IP:192.0.2.1 IP:2001:db8:0:0:0:0:0:1 email:a@example.com URI:https://example.com/x registered:1.2.3.4 other:1.2.3.5 directory:CN=inner")
+    assertEqual(names.joined(separator: " "), "DNS:www.example.com DNS:*.apps.example.com IP:192.0.2.1 IP:2001:db8::1 email:a@example.com URI:https://example.com/x registered:1.2.3.4 other:1.2.3.5 directory:CN=inner")
     let inter = try! Certificate.parse(pem: interPem)
     expect(inter.basicConstraints == BasicConstraints(isAuthority: true, pathLength: 0))
     expect(inter.keyUsage! == [KeyUsage.KeyCertSign, KeyUsage.CrlSign])
@@ -334,4 +334,45 @@ fn contains(_ bytes: U8[], _ part: U8[]) -> Bool {
     }
 
     return false
+}
+
+@test
+fn anAddressAndAConstraintOfAddressesAreWrittenAsTheyAreRead() {
+    fn six(_ head: U8[], _ tail: U8[] = []) -> U8[] {
+        var bytes = head
+        bytes.append(repeating: 0, count: 16 - head.count - tail.count)
+        bytes.append(contentsOf: tail)
+        return bytes
+    }
+
+    fn both(_ address: U8[], _ mask: U8[]) -> U8[] {
+        var bytes = address
+        bytes.append(contentsOf: mask)
+        return bytes
+    }
+
+    // RFC 5952's text of an address, and RFC 5280 §4.2.1.10's pair.
+    for (bytes, text) in [
+        ([192, 0, 2, 1], "192.0.2.1"), (six([], [1]), "::1"), (six([0x20, 1, 0xD, 0xB8], [1]), "2001:db8::1"), (six([]), "::"),
+        ([10, 0, 0, 0, 255, 0, 0, 0], "10.0.0.0/8"), ([192, 0, 2, 128, 255, 255, 255, 128], "192.0.2.128/25"), ([192, 0, 2, 1, 255, 255, 255, 255], "192.0.2.1/32"),
+        ([0, 0, 0, 0, 0, 0, 0, 0], "0.0.0.0/0"), ([10, 0, 1, 0, 255, 0, 255, 0], "10.0.1.0/255.0.255.0"),
+        (both(six([0x20, 1, 0xD, 0xB8]), six([255, 255, 255, 255])), "2001:db8::/32"), (both(six([]), six([])), "::/0"),
+        (both(six([0x20, 1], [1]), six([255, 255], [255])), "2001::1/ffff::ff"), ([1, 2, 255], "0102ff"), ([], ""),
+    ] as (U8[], String)[] {
+        assertEqual("\(GeneralName.Ip(bytes))", "IP:\(text)")
+    }
+}
+
+@test
+fn theFirstCertificateIsReadWhateverIsAfterIt() throws {
+    let first = try CertificateBuilder(subject: DistinguishedName(commonName: "First")).selfSigned(with: Ed25519PrivateKey.generate().anyKey)
+    let broken = PemBlock(label: "CERTIFICATE", bytes: [0x30, 0x00]).text
+    let other = PemBlock(label: "X509 CRL", bytes: [0x30, 0x00]).text
+    expect(try Certificate.parse(pem: first.pem + broken) == first)
+    expect(try Certificate.parse(pem: other + first.pem) == first)
+    // The first is it also where it cannot be read, and all are read where all
+    // are asked for.
+    expectThrows(CertificateError.Malformed(reason: "not a certificate: byte 2: the bytes end inside a value")) { _ = try Certificate.parse(pem: broken + first.pem) }
+    expectThrows { _ = try Certificate.parseAll(pem: first.pem + broken) }
+    expectThrows(CertificateError.Malformed(reason: "no CERTIFICATE in the PEM")) { _ = try Certificate.parse(pem: other) }
 }

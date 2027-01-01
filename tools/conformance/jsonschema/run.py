@@ -6,8 +6,10 @@
 Each test's data must be valid or not as the suite says, with the suite's
 remotes/ served as http://localhost:1234/. The tests of optional/ — formats
 asserted, ECMA-262's own regular expressions, big numbers — run only with
---optional. A test that refers to the draft's meta-schema, which the suite
-does not have, is skipped."""
+--optional. The draft's directory is the suite's tests/draft2020-12, or a
+draft2020-12 elsewhere in it, and what is in a directory of its own there is
+optional. A test that refers to the draft's meta-schema, which the suite does
+not have, is skipped."""
 
 import argparse
 import json
@@ -34,22 +36,36 @@ def refers_to_meta(schema):
     return False
 
 
+def tests_of(data, optional):
+    """The files of the draft's tests, each with its name there."""
+    # Beside the tests, a directory of that name is of the remotes, or of what a validator prints.
+    others = {"remotes", "output-tests"}
+    found = [path for path in sorted(data.rglob("draft2020-12")) if others.isdisjoint(path.relative_to(data).parts) and any(path.glob("*.json"))]
+    files = []
+    for directory in found[:1]:
+        for path in sorted(directory.rglob("*.json")):
+            if optional or path.parent == directory:
+                files.append((path.relative_to(directory).as_posix().removesuffix(".json"), path))
+    return files
+
+
+def remotes_of(data):
+    """The suite's documents, by the address its schemas name them by."""
+    directory = next((path for path in sorted(data.rglob("remotes")) if path.is_dir()), data / "remotes")
+    return {"http://localhost:1234/" + path.relative_to(directory).as_posix(): json.loads(path.read_text(encoding="utf-8")) for path in sorted(directory.rglob("*.json"))}
+
+
 def main():
+    # A case's name may have a character the system's encoding does not.
+    sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=pathlib.Path)
     parser.add_argument("--optional", action="store_true")
     arguments = parser.parse_args()
-    remotes = {}
-    for path in sorted((arguments.data / "remotes").rglob("*.json")):
-        remotes["http://localhost:1234/" + path.relative_to(arguments.data / "remotes").as_posix()] = json.loads(path.read_text(encoding="utf-8"))
-    tests_directory = arguments.data / "tests" / "draft2020-12"
-    files = sorted(tests_directory.glob("*.json"))
-    if arguments.optional:
-        files += sorted((tests_directory / "optional").rglob("*.json"))
+    remotes = remotes_of(arguments.data)
     tally = Tally()
     cases = []
-    for path in files:
-        part = path.relative_to(tests_directory).as_posix().removesuffix(".json")
+    for part, path in tests_of(arguments.data, arguments.optional):
         for group in json.loads(path.read_text(encoding="utf-8")):
             for test in group["tests"]:
                 if refers_to_meta(group["schema"]):
@@ -65,4 +81,5 @@ def main():
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -5,11 +5,13 @@ module Sable.Text
 // (RegexProgram.sb) turns into instructions.
 //
 //   a  \.  \n  \x41  \x{1F600}  é      a character
+//   \t \n \v \f \r \a \e \0  \xHH  \uHHHH  \UHHHHHHHH  \x{H…}      one by its name or number
 //   .  [a-z]  [^\d\s]  [\w&&[^_]]  [[:alpha:]]  \d \w \s  \p{Lu} \PL \p{Greek}      classes
 //   ^  $  \A  \z  \b  \B                                    assertions
 //   (a)  (?<name>a)  (?P<name>a)  (?:a)  (?i)  (?i-s:a)     groups and flags
 //   a*  a+  a?  a{2}  a{2,}  a{2,5}  a{,5}, each lazy with ?   repetition
 //   a|b                                                     alternation
+//   (?#a)                                                   a comment
 //   \1  \k<name>  (?=a) (?!a) (?<=a) (?<!a)  (?>a)  a*+      backtracking only
 //
 // Classes are Unicode's: \d is any decimal digit, \w any word character,
@@ -76,6 +78,9 @@ final class RegexParser {
     var extended: Bool
     var swapGreed: Bool = false
     let backtracking: Bool
+
+    // Whether the patterns are a RegexSet's, which backtracks with no option.
+    let inSet: Bool
     var initialFlags: Int
     var depth: Int = 0
     var classes: RegexCharClass[] = []
@@ -84,12 +89,13 @@ final class RegexParser {
     // Each group's name by its number, "" for none; the whole match is 0.
     var names: String[] = [""]
 
-    init(_ options: RegexOptions) {
+    init(_ options: RegexOptions, inSet: Bool = false) {
+        self.inSet = inSet
         ignoreCase = options.contains(.IgnoreCase)
         multiline = options.contains(.Multiline)
         dotAll = options.contains(.DotAll)
         extended = options.contains(.Extended)
-        backtracking = options.contains(.Backtracking)
+        backtracking = options.contains(.Backtracking) && !inSet
         initialFlags = 0
         initialFlags = flags()
     }
@@ -155,7 +161,7 @@ final class RegexParser {
     fn parseConcat() throws(RegexError) -> RegexNode {
         var items: RegexNode[] = []
         while true {
-            skipExtended()
+            try skipIgnored()
             if atEnd() {
                 break
             }
@@ -191,7 +197,7 @@ final class RegexParser {
 
     /// The atom with the quantifier after it applied, if there is one.
     fn parseQuantifiers(_ atom: RegexNode) throws(RegexError) -> RegexNode {
-        skipExtended()
+        try skipIgnored()
         let start = at
         var min = -1
         var max = -1
@@ -234,7 +240,7 @@ final class RegexParser {
             node = .Atomic(node: node)
         }
 
-        skipExtended()
+        try skipIgnored()
         let after = peek(0)
         if after == '*'.codePoint || after == '+'.codePoint || after == '?'.codePoint || (after == '{'.codePoint && looksLikeCount()) {
             throw error(.NothingToRepeat, at, "a quantifier cannot follow another")
@@ -311,12 +317,12 @@ final class RegexParser {
 
     fn requireBacktracking(_ start: Int, _ what: String) throws(RegexError) {
         if !backtracking {
-            throw error(.NeedsBacktracking, start, "\(what) needs the Backtracking option")
+            throw error(.NeedsBacktracking, start, inSet ? "a RegexSet cannot match \(what), whatever its options" : "\(what) needs the Backtracking option")
         }
     }
 
     /// One atom, or none for what matches nothing and cannot be repeated:
-    /// a group of flags, a comment.
+    /// a group of flags.
     fn parseAtom() throws(RegexError) -> RegexNode? {
         let c = codes[at]
         if c == '('.codePoint {
@@ -413,19 +419,6 @@ final class RegexParser {
             return .Atomic(node: try parseGroupBody(opening))
         }
 
-        if c == '#'.codePoint {
-            while !atEnd() && codes[at] != ')'.codePoint {
-                at += 1
-            }
-
-            if atEnd() {
-                throw error(.UnclosedGroup, opening, "unclosed comment")
-            }
-
-            at += 1
-            return none
-        }
-
         if c == '<'.codePoint || c == '\''.codePoint || (c == 'P'.codePoint && peek(1) == '<'.codePoint) {
             at += c == 'P'.codePoint ? 2 : 1
             let name = try parseName(c == '\''.codePoint ? '\''.codePoint : '>'.codePoint, opening)
@@ -445,11 +438,11 @@ final class RegexParser {
         var sawFlag = false
         while !atEnd() {
             let flag = codes[at]
-            if flag == ')'.codePoint {
-                if !on && !sawFlag {
-                    throw error(.InvalidFlag, at, "expected a flag after '-'")
-                }
+            if (flag == ')'.codePoint || flag == ':'.codePoint) && !sawFlag {
+                throw error(.InvalidFlag, at, on ? "expected a flag" : "expected a flag after '-'")
+            }
 
+            if flag == ')'.codePoint {
                 at += 1
                 return none
             }
@@ -692,6 +685,10 @@ final class RegexParser {
         }
 
         if c == '0'.codePoint {
+            if isDigit(peek(0)) {
+                throw error(.InvalidEscape, start, "\\0 is a NUL and takes no digits after it: a character by its number is hexadecimal, \\x0A")
+            }
+
             return 0
         }
 
@@ -758,7 +755,26 @@ final class RegexParser {
         return value
     }
 
-    /// Skips white space and comments, in extended mode.
+    /// Skips what stands for nothing outside a class: the comments '(?#…)',
+    /// and what extended mode skips.
+    fn skipIgnored() throws(RegexError) {
+        skipExtended()
+        while peek(0) == '('.codePoint && peek(1) == '?'.codePoint && peek(2) == '#'.codePoint {
+            let opening = at
+            while !atEnd() && codes[at] != ')'.codePoint {
+                at += 1
+            }
+
+            if atEnd() {
+                throw error(.UnclosedGroup, opening, "unclosed comment")
+            }
+
+            at += 1
+            skipExtended()
+        }
+    }
+
+    /// Skips white space and comments to the end of a line, in extended mode.
     fn skipExtended() {
         if !extended {
             return
@@ -796,6 +812,7 @@ final class RegexParser {
         }
 
         var result = try parseClassUnion(opening, first: true)
+        var isCombined = false
         while true {
             skipExtended()
             if atEnd() {
@@ -811,11 +828,15 @@ final class RegexParser {
             let c = codes[at]
             let operation = c == '&'.codePoint ? classIntersection : c == '-'.codePoint ? classDifference : classSymmetricDifference
             at += 2
-            result.finish()
+            if !isCombined {
+                result.finish()
+                result = RegexCharClass(first: result)
+                isCombined = true
+            }
+
             let right = try parseClassUnion(opening, first: false)
             right.finish()
-            result = RegexCharClass(operation, result, right)
-            result.ignoreCase = ignoreCase
+            result.combine(operation, right)
         }
 
         depth -= 1
@@ -873,7 +894,7 @@ final class RegexParser {
                 }
 
                 if let escaped = try parseClassEscape() {
-                    if peek(0) == '-'.codePoint && peek(1) >= 0 && peek(1) != ']'.codePoint && peek(1) != '-'.codePoint {
+                    if takeRangeDash() {
                         throw error(.InvalidRange, itemStart, "a range cannot start with a class")
                     }
 
@@ -893,9 +914,7 @@ final class RegexParser {
                 at += 1
             }
 
-            // A range, unless the '-' is last, or doubled as an operator.
-            if peek(0) == '-'.codePoint && peek(1) != ']'.codePoint && peek(1) != '-'.codePoint && peek(1) >= 0 {
-                at += 1
+            if takeRangeDash() {
                 var high = codes[at]
                 if high == '\\'.codePoint {
                     let escapeStart = at
@@ -924,6 +943,25 @@ final class RegexParser {
                 chars.add(low)
             }
         }
+    }
+
+    /// Whether the '-' of a range comes next: one that is not the class's last,
+    /// nor doubled as an operator. It and, in extended mode, the white space at
+    /// both sides of it are passed over then; else 'at' stays where it is.
+    fn takeRangeDash() -> Bool {
+        let start = at
+        skipExtended()
+        if peek(0) == '-'.codePoint {
+            at += 1
+            skipExtended()
+            let after = peek(0)
+            if after >= 0 && after != ']'.codePoint && after != '-'.codePoint {
+                return true
+            }
+        }
+
+        at = start
+        return false
     }
 
     /// [:alpha:] or [:^alpha:], ASCII's classes; none, with 'at' left at

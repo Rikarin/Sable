@@ -230,10 +230,12 @@ public struct Hyphenator {
     /// is no letter (nor a mark on one): an apostrophe (' or U+2019), a '-',
     /// a full stop, a digit. "project's" is so "project", which has no
     /// break, and "well-known" two words, with no break beside the '-',
-    /// where a line may end without a hyphen. None that leaves fewer letters
-    /// (scalars) of its word before it than 'leastBefore' or the language's, whichever
-    /// is more, or fewer after it than 'leastAfter' or the language's (CSS's
-    /// `hyphenate-limit-chars`). A word of more than 62 scalars, as TeX
+    /// where a line may end without a hyphen. No break comes between a letter
+    /// and the marks on it, as the accent of a decomposed "é", nor elsewhere
+    /// in a grapheme cluster, and a mark is no letter of its own. None leaves
+    /// fewer letters of its word before it than 'leastBefore' or the
+    /// language's, whichever is more, or fewer after it than 'leastAfter' or
+    /// the language's (CSS's `hyphenate-limit-chars`). A word of more than 62 scalars, as TeX
     /// has it, is not broken. For one word, nothing is allocated but the answer, a word of
     /// a larger text given as a slice of it among them.
     ///
@@ -267,14 +269,18 @@ public struct Hyphenator {
         places[0] = 0
         var count = 0
         var origin = 0
+        // A bit for each scalar of the word that goes on with the grapheme
+        // cluster of the one before, as a mark does.
+        var marks: U64 = 0
         var index = text.startIndex
         while index < text.endIndex {
             let scalar = text[index]
             let letter = scalar.simpleLowercase.codePoint
             let place = placeIn(alphabet, letter)
             if place == 0 || (place == 255 && endsWord(scalar)) {
-                breakWord(origin, &letters, &places, starts, count, before, after, &breaks)
+                breakWord(origin, &letters, &places, starts, count, marks, before, after, &breaks)
                 count = 0
+                marks = 0
             } else {
                 if count == 0 {
                     origin = index.utf8Offset
@@ -284,6 +290,10 @@ public struct Hyphenator {
                     letters[count + 1] = U32(letter)
                     places[count + 1] = place
                     starts[count] = U8(index.utf8Offset - origin)
+                    // Nothing before the combining marks goes on with a cluster.
+                    if letter >= 0x300 && !text.isGraphemeBoundary(index) {
+                        marks = marks | 1 << U64(count)
+                    }
                 }
 
                 count += 1
@@ -292,15 +302,36 @@ public struct Hyphenator {
             index = text.index(after: index)
         }
 
-        breakWord(origin, &letters, &places, starts, count, before, after, &breaks)
+        breakWord(origin, &letters, &places, starts, count, marks, before, after, &breaks)
         return breaks
     }
 
-    /// Adds the places of one word of 'count' letters, which begins at byte
-    /// 'origin'.
-    fn breakWord(_ origin: Int, _ letters: inout SIMD<U32, 64>, _ places: inout SIMD<U8, 64>, _ starts: SIMD<U8, 64>, _ count: Int, _ before: Int, _ after: Int, _ breaks: inout String.Index[]) {
-        if count > 62 || count < before + after {
+    /// Adds the places of one word of 'count' scalars, which begins at byte
+    /// 'origin' and has a bit in 'marks' for each that is no letter.
+    fn breakWord(_ origin: Int, _ letters: inout SIMD<U32, 64>, _ places: inout SIMD<U8, 64>, _ starts: SIMD<U8, 64>, _ count: Int, _ marks: U64, _ before: Int, _ after: Int, _ breaks: inout String.Index[]) {
+        let marked = marks.popCount
+        if count > 62 || before > count - marked || after > count - marked - before {
             return
+        }
+
+        // The first place with enough letters before it, and the last with
+        // enough after it.
+        var first = before
+        var last = count - after
+        if marks != 0 {
+            first = 0
+            var seen = 0
+            while seen < before {
+                seen += ((marks >> U64(first)) & 1) == 0 ? 1 : 0
+                first += 1
+            }
+
+            last = count
+            seen = 0
+            while seen < after {
+                last -= 1
+                seen += ((marks >> U64(last)) & 1) == 0 ? 1 : 0
+            }
         }
 
         letters[count + 1] = 0x2E
@@ -313,8 +344,8 @@ public struct Hyphenator {
         // The answer, allocated once for one word: as many as there are odd
         // levels.
         var odd = 0
-        for j in before...(count - after) {
-            odd += Int(levels[j + 1] % 2)
+        for j in first...last {
+            odd += breaksBefore(j, levels, marks) ? 1 : 0
         }
 
         if odd == 0 {
@@ -325,11 +356,18 @@ public struct Hyphenator {
             breaks.reserveCapacity(odd)
         }
 
-        for j in before...(count - after) {
-            if levels[j + 1] % 2 == 1 {
+        for j in first...last {
+            if breaksBefore(j, levels, marks) {
                 breaks.append(String.Index(utf8Offset: origin + Int(starts[j])))
             }
         }
+    }
+
+    /// Whether the levels have a break before the scalar of the word, which is
+    /// no mark on the one before it.
+    @inline(always)
+    fn breaksBefore(_ index: Int, _ levels: SIMD<U8, 64>, _ marks: U64) -> Bool {
+        return levels[index + 1] % 2 == 1 && ((marks >> U64(index)) & 1) == 0
     }
 
     /// The word cut where it may be broken (`breaks(in:)`): its parts.

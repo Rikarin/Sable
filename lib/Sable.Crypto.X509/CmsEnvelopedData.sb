@@ -62,13 +62,7 @@ public struct CmsEnvelopedData: Sendable {
 
     /// The text's first message in PEM ("CMS", or "PKCS7").
     public static fn parse(pem: String) throws(CertificateError) -> CmsEnvelopedData {
-        for block in try PemText.blocks(pem) {
-            if block.label == "CMS" || block.label == "PKCS7" {
-                return try .parse(der: block.bytes)
-            }
-        }
-
-        throw .Malformed(reason: "no CMS in the PEM")
+        return try .parse(der: try PemText.first(pem, ["CMS", "PKCS7"]).bytes)
     }
 
     /// The message in PEM.
@@ -94,9 +88,7 @@ public struct CmsEnvelopedData: Sendable {
         var recipients: CmsRecipient[] = []
         var set = try enveloped.readSetOf()
         while !set.isAtEnd {
-            if let recipient = try CmsRecipient.read(&set) {
-                recipients.append(recipient)
-            }
+            try CmsRecipient.read(&set, into: &recipients)
         }
 
         var encrypted = try enveloped.readSequence()
@@ -400,33 +392,34 @@ struct CmsRecipient: Sendable {
         ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 5]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 25]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 45]),
     ]
 
-    /// The next RecipientInfo, or none for one of a kind the library has
-    /// not: none, too, of each key an agreement has but the first.
-    static fn read(_ reader: inout AsnReader) throws(AsnError) -> CmsRecipient? {
+    /// The recipients of the next RecipientInfo, added to those found: one,
+    /// or each that shares an agreement (RFC 5652 §6.2.2), or none of a kind
+    /// the library has not.
+    static fn read(_ reader: inout AsnReader, into found: inout CmsRecipient[]) throws(AsnError) {
         if reader.isNext(.sequence) {
             var info = try reader.readSequence()
             _ = try info.readInt()
             let identifier = try CmsIdentifier(reading: &info)
             var algorithm = try info.readSequence()
             let kind = try algorithm.readObjectIdentifier()
-            var found: RsaEncryptionPadding? = none
+            var padding: RsaEncryptionPadding? = none
             if kind == CmsIdentifiers.rsaEncryption {
-                found = .Pkcs1
+                padding = .Pkcs1
             } else if kind == rsaOaep {
-                found = try CmsRecipient.oaep(&algorithm)
+                padding = try CmsRecipient.oaep(&algorithm)
             }
 
             let encryptedKey = (try info.readOctetString()).toArray()
-            if found == none {
-                return none
+            if padding != none {
+                found.append(CmsRecipient(identifier: identifier, padding: padding, point: [], kdfHash: .Sha1, wrapAlgorithm: [], wrapCount: 0, ukm: none, encryptedKey: encryptedKey))
             }
 
-            return CmsRecipient(identifier: identifier, padding: found, point: [], kdfHash: .Sha1, wrapAlgorithm: [], wrapCount: 0, ukm: none, encryptedKey: encryptedKey)
+            return
         }
 
         if !reader.isNext(.context(1)) {
             _ = try reader.readEncoded()
-            return none
+            return
         }
 
         var info = try reader.readSequence(tag: .context(1))
@@ -434,7 +427,7 @@ struct CmsRecipient: Sendable {
         var originator = try info.readExplicit(.context(0))
         if !originator.isNext(.context(1)) {
             // A certificate's key, not one made for the message.
-            return none
+            return
         }
 
         var key = try originator.readSequence(tag: .context(1))
@@ -453,24 +446,39 @@ struct CmsRecipient: Sendable {
         let wrapIdentifier = try wrap.readObjectIdentifier()
         guard let hashIndex = stdDh.firstIndex(of: scheme), let wrapIndex = aesWrap.firstIndex(of: wrapIdentifier) else {
             _ = try info.readEncoded()
-            return none
+            return
         }
 
-        var keys = try info.readSequence()
-        var first = try keys.readSequence()
-        let identifier = try CmsIdentifier(reading: &first)
-        let encryptedKey = (try first.readOctetString()).toArray()
         let hashes: HashAlgorithm[] = [.Sha1, .Sha256, .Sha384, .Sha512]
-        return CmsRecipient(
-            identifier: identifier,
-            padding: none,
-            point: point,
-            kdfHash: hashes[hashIndex],
-            wrapAlgorithm: wrapAlgorithm,
-            wrapCount: 16 + 8 * wrapIndex,
-            ukm: ukm,
-            encryptedKey: encryptedKey
-        )
+        var keys = try info.readSequence()
+        while !keys.isAtEnd {
+            var each = try keys.readSequence()
+            let identifier = try CmsRecipient.agreementIdentifier(&each)
+            found.append(
+                CmsRecipient(
+                    identifier: identifier,
+                    padding: none,
+                    point: point,
+                    kdfHash: hashes[hashIndex],
+                    wrapAlgorithm: wrapAlgorithm,
+                    wrapCount: 16 + 8 * wrapIndex,
+                    ukm: ukm,
+                    encryptedKey: (try each.readOctetString()).toArray()
+                )
+            )
+        }
+    }
+
+    /// A KeyAgreeRecipientIdentifier: of one by its key's identifier, which
+    /// is in a sequence there, its date and what else may be after it passed
+    /// over.
+    static fn agreementIdentifier(_ reader: inout AsnReader) throws(AsnError) -> CmsIdentifier {
+        if !reader.isNext(.context(0)) {
+            return try CmsIdentifier(reading: &reader)
+        }
+
+        var sequence = try reader.readSequence(tag: .context(0))
+        return .KeyIdentifier((try sequence.readOctetString()).toArray())
     }
 
     /// RSAES-OAEP-params (RFC 4055 §4.1) of one hash for both, or none.

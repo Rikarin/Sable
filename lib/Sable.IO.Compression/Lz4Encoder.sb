@@ -29,6 +29,11 @@ public final class Lz4Encoder: Compressor {
     var next: Int
     var end: Int
     var base: Int
+
+    /// How long the dictionary is that each block may match, where the blocks
+    /// are independent: it stays at the window's start, and each block is put
+    /// straight after it, in place of the last. Else 0.
+    let shared: Int
     let room: Block
     var hash: XxHash32
     var hasBegun: Bool
@@ -45,7 +50,8 @@ public final class Lz4Encoder: Compressor {
     /// 256 KiB, 1 MiB or 4 MiB, each matching those before it or not; with
     /// each block's checksum and the content's, or not; matching the last 64
     /// KiB of a dictionary that the decoder is given too, if with one, which
-    /// the frame names by an id if with one.
+    /// the frame names by an id if with one: blocks that match none before
+    /// them each match the dictionary.
     public convenience init(level: Int, acceleration: Int = 1, blockSize: Int = 65536, independentBlocks: Bool = false, blockChecksum: Bool = false,
         contentChecksum: Bool = true, dictionary: U8[:]? = none, dictionaryId: U32? = none) {
         self.init(level: level, acceleration: acceleration, blockSize: blockSize, independentBlocks: independentBlocks, blockChecksum: blockChecksum,
@@ -75,6 +81,8 @@ public final class Lz4Encoder: Compressor {
         hasBegun = false
         isFinished = false
         length = 0
+        let known = dictionary?.count ?? 0
+        shared = isIndependent ? (known < 65536 ? known : 65536) : 0
         if let given = dictionary {
             let kept = given.count < 65536 ? given : given[given.count - 65536...]
             unsafe {
@@ -83,6 +91,10 @@ public final class Lz4Encoder: Compressor {
                 next = end
                 clearAfter(end)
                 matcher.prime(from: window.address, to: end, base: base)
+            }
+
+            if shared > 0 {
+                matcher.keep()
             }
         }
     }
@@ -191,8 +203,10 @@ public final class Lz4Encoder: Compressor {
         }
 
         unsafe {
-            let low = isIndependent ? next : (next - 65536 > window.address ? next - 65536 : window.address)
-            if isIndependent {
+            let low = isIndependent ? next - shared : (next - 65536 > window.address ? next - 65536 : window.address)
+            if shared > 0 {
+                matcher.restore()
+            } else if isIndependent {
                 matcher.reset()
             }
 
@@ -205,6 +219,10 @@ public final class Lz4Encoder: Compressor {
             if hasBlockChecksum {
                 output.writeU32(XxHash32.hash(at: from, count: size), endian: .Little)
             }
+        }
+
+        if shared > 0 {
+            end = window.address + shared
         }
 
         next = end

@@ -20,9 +20,10 @@ import Sable.Time
 /// or twice its number in the locale's week), `G` the era, `h` and `a` the
 /// hour of twelve and its half of the day (`B` its part, where the locale
 /// speaks of those), `H` of twenty-four (`K` and `k` count them from 0 and
-/// 1), `m`, `s`, `S` the fraction, `z`, `O`, `x` and `X` the offset; a
-/// letter twice pads with a zero, and text in '…' is written as it is.
-/// Another letter traps.
+/// 1), `m`, `s`, `S` the fraction, `z`, `O`, `Z`, `x` and `X` the
+/// offset (its seconds where it has any, but of `x` and `X` only in four and
+/// five); a letter twice pads with a zero, and text in '…' is written as it
+/// is. Another letter traps.
 ///
 /// ```sable
 /// let formatter = DateTimeFormatter(date: .Long, time: .Short, locale: Locale.of("pt")!)
@@ -305,46 +306,63 @@ public struct DateTimeFormatter {
         }
     }
 
+    /// The offset as the letters say (UTS #35's table of fields). Its seconds
+    /// are written where it has some and the field has a place for them, and
+    /// one of zeros alone as it is written has no minus.
     fn offsetField(_ token: DateToken, _ offset: UtcOffset, _ data: LocaleData) -> String {
         let n = token.count
-        let seconds = offset.totalSeconds
-        let magnitude = seconds < 0 ? 0 - seconds : seconds
+        let magnitude = offset.totalSeconds.abs()
         let hours = magnitude / 3600
         let minutes = magnitude / 60 % 60
+        let seconds = magnitude % 60
         let letter = token.letter
-        if letter == 'X' && seconds == 0 {
-            return "Z"
-        }
-
-        if letter == 'x' || letter == 'X' || letter == 'Z' && n < 4 {
-            // ISO 8601's: "+01", "+0100" and "+01:00".
-            let sign = seconds < 0 ? "-" : "+"
-            let hh = "\(hours)".paddedStart(toWidth: 2, with: '0')
-            let mm = "\(minutes)".paddedStart(toWidth: 2, with: '0')
-            if n == 1 && letter != 'Z' {
-                return sign + hh + (minutes == 0 ? "" : mm)
+        if letter == 'x' || letter == 'X' || letter == 'Z' && (n < 4 || n == 5) {
+            // ISO 8601's: "+01", "+0100" and "+01:00", and with the seconds,
+            // "+005744" and "+00:57:44". 'Z' is 'xxxx', and five are 'XXXXX'.
+            let hasSeconds = seconds != 0 && (n >= 4 || letter == 'Z')
+            let isZero = hours == 0 && minutes == 0 && !hasSeconds
+            if isZero && (letter == 'X' || letter == 'Z' && n == 5) {
+                return "Z"
             }
 
-            return sign + hh + (n == 2 || n == 4 || letter == 'Z' ? "" : ":") + mm
+            let sign = offset.totalSeconds < 0 && !isZero ? "-" : "+"
+            let between = n == 3 && letter != 'Z' || n == 5 ? ":" : ""
+            var text = sign + "\(hours:>02)"
+            if n > 1 || letter == 'Z' || minutes != 0 {
+                text += between + "\(minutes:>02)"
+            }
+
+            return hasSeconds ? text + between + "\(seconds:>02)" : text
         }
 
         // The locale's: "GMT+1", or "GMT+01:00" at length.
         let formats = data.items("gmt")
-        if seconds == 0 {
+        if magnitude == 0 {
             return formats[1]
         }
 
         let signs = formats[2].split(';')
-        var pattern = seconds < 0 ? signs[1] : signs[0]
-        if n >= 4 {
-            pattern = pattern.replacing("HH", with: number(hours, 2)).replacing("H", with: number(hours, 1)).replacing("mm", with: number(minutes, 2))
-        } else {
-            let at = pattern.indexOf('m') ?? pattern.count
-            let lead = pattern.slice(from: 0, to: at - 1).replacing("HH", with: number(hours, 1)).replacing("H", with: number(hours, 1))
-            pattern = minutes == 0 ? lead : lead + pattern.slice(from: at - 1, to: pattern.count).replacing("mm", with: number(minutes, 2))
+        let pattern = offset.totalSeconds < 0 ? signs[1] : signs[0]
+        let at = pattern.indexOf('m') ?? pattern.count
+        let between = pattern.slice(from: at - 1, to: at)
+        var text = pattern.slice(from: 0, to: at - 1)
+        // Two digits of the hours at length and as few as do in short, however
+        // many the pattern has ("+H.mm", in Finnish).
+        text = text.replacing("HH", with: "H").replacing("H", with: number(hours, n >= 4 ? 2 : 1))
+        if n >= 4 || minutes != 0 || seconds != 0 {
+            text += between + number(minutes, 2)
         }
 
-        return formats[0].replacing("{0}", with: pattern)
+        if seconds != 0 {
+            text += between + number(seconds, 2)
+        }
+
+        if n >= 4 || minutes != 0 || seconds != 0 {
+            // A mark of the way it runs, in Hebrew.
+            text += pattern.slice(from: at + 2, to: pattern.count)
+        }
+
+        return formats[0].replacing("{0}", with: text)
     }
 }
 

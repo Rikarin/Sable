@@ -386,3 +386,44 @@ fn aTimestampOfASha1DigestIsTakenOnlyWhereItIsAskedFor() throws {
     expect(try token.verify(request, allowsSha1: true) == authority)
     expect(try token.verify(message: content, allowsSha1: true) == authority)
 }
+
+// RFC 5652 §5.1: 3 where the content is of another type than id-data, else 1.
+@test
+fn aTokensMessageIsOfVersion3AndAPlainOnes1() throws {
+    fn version(of message: CmsSignedData) throws -> Int {
+        var reader = AsnReader(message.der, rules: .Ber)
+        var info = try reader.readSequence()
+        _ = try info.readObjectIdentifier()
+        var explicit = try info.readExplicit(.context(0))
+        var signed = try explicit.readSequence()
+        return try signed.readInt()
+    }
+
+    let token = try TimestampToken.issue(for: try TimestampRequest(hashing: content), key: authorityKey, certificate: authority, serialNumber: [1], policy: ObjectIdentifier([1, 2]))
+    expect(try version(of: token.signedData) == 3)
+    expect(try version(of: CmsSignedData.sign(content, key: authorityKey, certificate: authority)) == 1)
+}
+
+// A GeneralizedTime's year has four digits, and a signing time's is one a
+// certificate's may be.
+@test
+fn aTimeThatCannotBeWrittenIsRefused() throws {
+    let request = try TimestampRequest(hashing: content)
+    for (year, reason) in [
+        (10_000, "a timestamp that cannot be written: a time has four digits for a year, and 10000 does not fit them"),
+        (1949, "a signing time that cannot be written: a UTCTime has no year 1949, only 1950 to 2049"),
+    ] {
+        let time = require(UtcDateTime.of(year: year, month: 1, day: 1, hour: 0, minute: 0, second: 0))
+        expectThrows(CertificateError.Invalid(reason: reason)) {
+            _ = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [1], time: time, policy: ObjectIdentifier([1, 2]))
+        }
+
+        expectThrows(CertificateError.self) { _ = try CmsSignedData.sign(content, key: authorityKey, certificate: authority, signingTime: time) }
+    }
+
+    for year in [1950, 2049, 2050, 9999] {
+        let time = require(UtcDateTime.of(year: year, month: 12, day: 31, hour: 23, minute: 59, second: 59))
+        let token = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [1], time: time, policy: ObjectIdentifier([1, 2]))
+        expect(token.time == time && token.signedData.signers[0].signingTime == time)
+    }
+}

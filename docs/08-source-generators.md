@@ -230,6 +230,7 @@ not the compiler's symbols:
 | `moduleName` | The module of the file it is in: `Main` for a script, a file with statements and no `module` line |
 | `isPublic`, `isStatic` | Its modifiers |
 | `isPackage` | Whether every module of its package sees it: it and each type it is in is `public` or `package`. A `Member` has it too |
+| `isPrivate` | Whether only its own file sees it, so that no generated file can name it: it or a type it is in is `private` |
 | `typeParameters` | Its generic parameters' names, in order |
 | `conformances` | Its base list, each as written |
 | `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere: `"Source"` for `Source<Int>`, whose arguments `supertypes` has |
@@ -265,7 +266,7 @@ compiler resolved it to:
 | `text` | The whole type, as the compiler writes it |
 | `arguments` | Its generic arguments; an optional's or an array's element; a dictionary's key and value; a function's parameters, then its result |
 | `qualifiedName` | Its name with those of the types it is in: `Outer.Inner` |
-| `suffix` | An array's brackets, `[]` or `[:]`; a function's `async` and `throws` |
+| `suffix` | An array's brackets, `[]` or `[:]`, or `[4]` or `[..4]` of one held inline; a function's `async` and `throws` |
 | `argumentMarks` | What it says of each of its `arguments`: a tuple's label, or a function parameter's `inout`, `@escaping` and `@Sendable`; else `""` |
 | `thrown` | The one type a function says that it throws; empty for `throws` alone |
 | `isPublic`, `isFinal` | Whether it and all it is made of is public, and whether nothing derives from it |

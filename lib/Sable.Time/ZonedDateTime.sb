@@ -53,10 +53,13 @@ public struct ZonedDateTime: Comparable, Hashable {
     }
 
     /// The date and time the fields name, made a moment in the zone by the
-    /// policy; none when a field is out of range.
+    /// policy; none when a field is out of range, or when the moment is
+    /// before or after those a `UtcDateTime` holds: the first 26 days of the
+    /// first year a `Date` has are, and the last 27 of its last.
     public static fn of(year: Int, month: Int, day: Int, hour: Int = 0, minute: Int = 0, second: Int = 0, nanosecond: Int = 0, zone: TimeZone, _ disambiguation: Disambiguation = .Compatible) -> ZonedDateTime? {
         if let local = LocalDateTime.of(year: year, month: month, day: day, hour: hour, minute: minute, second: second, nanosecond: nanosecond) {
-            return local.zoned(in: zone, disambiguation)
+            let offset = local.offset(in: zone, disambiguation)
+            return local.withOffset(offset).heldInstant.map { zone.at($0) }
         }
 
         return none
@@ -148,6 +151,8 @@ public struct ZonedDateTime: Comparable, Hashable {
 
     /// The first moment of the day in the zone: midnight, or where the
     /// zone's clocks skip midnight, the first moment they show of the day.
+    /// The day the first moment a `UtcDateTime` holds is in began before it,
+    /// at a moment there is none of: that stops the program.
     ///
     /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
     /// // Santiago's clocks went from 23:59:59 to 01:00 on 2024-09-08.
@@ -160,7 +165,9 @@ public struct ZonedDateTime: Comparable, Hashable {
     }
 
     /// The last nanosecond of the day in the zone: a nanosecond before the
-    /// next day's first moment.
+    /// next day's first moment. The day the last moment a `UtcDateTime`
+    /// holds is in ends after it, at a moment there is none of: that stops
+    /// the program.
     public fn endOfDay() -> ZonedDateTime {
         return date.adding(days: 1).startOfDay(in: zone).adding(.nanoseconds(-1))
     }
@@ -217,7 +224,8 @@ extension ZonedDateTime: Parsable {
     /// the zone has for the local time picks between the two of a fold;
     /// one it has not is `.Invalid`. `Z`, or `-00:00`, says that the moment
     /// is in UTC and the zone's offset is not known, so the zone gives it.
-    /// Without either, the compatible policy picks.
+    /// Without either, the compatible policy picks. A moment before the
+    /// first there is, or after the last, is `.Invalid` at 0.
     ///
     /// What the brackets hold is what `toString()` writes there: an offset,
     /// `[+05:30]`, for the zone `TimeZone.fixed` makes of it; an id of the
@@ -253,8 +261,12 @@ extension ZonedDateTime: Parsable {
         try scanner.tags()
         if let zone = zone(inBrackets: bracket.text.toString()) {
             if let offset = parsed.offset {
+                guard let instant = parsed.local.withOffset(offset).heldInstant else {
+                    throw .Invalid(at: 0)
+                }
+
                 if parsed.isOffsetUnknown {
-                    return zone.at(parsed.local.withOffset(offset).instant)
+                    return zone.at(instant)
                 }
 
                 let found = match zone.offsets(for: parsed.local) {
@@ -267,10 +279,14 @@ extension ZonedDateTime: Parsable {
                     throw .Invalid(at: parsed.offsetAt)
                 }
 
-                return ZonedDateTime(instant: parsed.local.withOffset(offset).instant, zone: zone, offset: offset)
+                return ZonedDateTime(instant: instant, zone: zone, offset: offset)
             }
 
-            return parsed.local.zoned(in: zone)
+            guard let instant = parsed.local.withOffset(parsed.local.offset(in: zone, .Compatible)).heldInstant else {
+                throw .Invalid(at: 0)
+            }
+
+            return zone.at(instant)
         }
 
         throw .Invalid(at: scanner.position(bracket.at))

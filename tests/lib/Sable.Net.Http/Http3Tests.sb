@@ -3677,6 +3677,158 @@ fn aFrameThatMayNotBeInATunnelEndsTheConnection(_ what: String) async throws {
     await listener.close()
 }
 
+/// A handler that trusts the PKI and takes so many pushes, their streams all
+/// open at once.
+fn pushHandler(_ pki: TestPki, _ most: Int) -> HttpClientHandler {
+    var quic = QuicConnectionOptions()
+    quic.maxInboundUnidirectionalStreams = most + 3
+    return directHandler { options in
+        options.tls = pki.clientOptions()
+        options.maxPushes = most
+        options.quic = quic
+    }
+}
+
+// RFC 9114 §7.2.7: a MAX_PUSH_ID lower than one before is a connection error.
+// Each of the pushes is taken by a task of its own, all at once.
+@test(timeout: .seconds(60))
+fn theMostPushIdsAllowedOnlyRise() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let count = 48
+    let read = Oneshot<Bool>()
+    let server = Task.spawn { () -> Int[] in
+        guard let connection = try? await listener.accept(), let control = try? await opensControl(connection), let (stream, others) = await nextRequest(connection) else {
+            read.send(true)
+            return []
+        }
+
+        let head = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
+        var pushes: QuicStream[] = []
+        for id in 0..<count {
+            try? await stream.write(promise(id, "GET", "/\(id)", authority: "localhost:\(listener.localAddress.port)").encoded())
+            if let push = try? await connection.openStream(bidirectional: false) {
+                var bytes = [U8(Http3Frame.pushStream)]
+                QuicVarint.append(id, to: &bytes)
+                bytes.append(contentsOf: head.encoded())
+                try? await push.write(bytes)
+                push.finishWriting()
+                pushes.append(push)
+            }
+        }
+
+        try? await stream.write(head.encoded())
+        stream.finishWriting()
+
+        // The client's control stream, until as many more are allowed as were
+        // taken. The request may have come before some of its own three.
+        var ids: Int[] = []
+        var own = others
+        while own.count < 3, let other = try? await connection.acceptStream() {
+            own.append(other)
+        }
+
+        for other in own {
+            let reader = Http3FrameReader(other)
+            if (try? await reader.varint(atStart: true)) != Http3Frame.controlStream {
+                continue
+            }
+
+            while (ids.max() ?? 0) < 2 * count - 1, let frame = try? await reader.next() {
+                var at = 0
+                if frame.type == Http3Frame.maxPushId, let id = QuicVarint.read(frame.payload, at: &at) {
+                    ids.append(id)
+                }
+            }
+        }
+
+        read.send(true)
+        while (try? await connection.acceptStream()) != none { }
+        _ = (control.id, pushes.count)
+        return ids
+    }
+
+    let connections = pushHandler(pki, count)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    expect(try await connections.send(http3Request(.get, url)).status == .ok)
+    var asking: Task<Bool>[] = []
+    for id in 0..<count {
+        asking.append(Task.spawn { (try? await connections.send(http3Request(.get, url + "\(id)")))?.status == .ok })
+    }
+
+    for one in asking {
+        expect(await one.value)
+    }
+
+    // What the client says of pushes may still be on its way when it has every
+    // answer, and a connection that is closed drops it.
+    _ = await read.receive()
+    connections.closeConnections()
+    let ids = await server.value
+    expect(ids == ids.sorted() && ids.last == 2 * count - 1, "\(ids)")
+    await listener.close()
+}
+
+// A server may give a push up at any time (RFC 9114 §7.2.3). Nothing of the
+// request it was to answer was sent, which goes on a stream of its own: where
+// the push's stream is reset before its head, and where it is reset before it
+// said which push it is of.
+@test(arguments: ["before its head", "before its ID"], timeout: .seconds(60))
+fn aRequestWhosePushIsResetIsSentItself(_ what: String) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let server = Task.spawn {
+        guard let connection = try? await listener.accept(), let control = try? await opensControl(connection) else {
+            return 0
+        }
+
+        let answer = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
+        var answered = 0
+        var kept: QuicStream[] = []
+        var pushing: Task<()>? = none
+        while let stream = try? await connection.acceptStream() {
+            kept.append(stream)
+            if !stream.isBidirectional {
+                continue
+            }
+
+            if answered == 0 {
+                try? await stream.write(promise(0, authority: "localhost:\(listener.localAddress.port)").encoded())
+                if let push = try? await connection.openStream(bidirectional: false) {
+                    pushing = Task.spawn {
+                        if what == "before its head" {
+                            // Reset once the client has read its ID, as it has
+                            // once more than its window has come.
+                            try? await push.write([U8(Http3Frame.pushStream), 0])
+                            await abortOnceRead(push, Http3Frame.controlStream)
+                        } else {
+                            push.abortWrite(errorCode: Http3ErrorCode.requestCanceled.code)
+                        }
+                    }
+                }
+            }
+
+            answered += 1
+            try? await stream.write(frames([answer, Http3Frame(Http3Frame.data, payload: "\(answered)".utf8Bytes())]))
+            stream.finishWriting()
+        }
+
+        await pushing?.value
+        _ = (control.id, kept.count)
+        return answered
+    }
+
+    let connections = pushHandler(pki, 2)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)"
+    expect(try await client.send(http3Request(.get, url + "/")).body.text() == "1")
+    expect(try await client.send(http3Request(.get, url + "/pushed")).body.text() == "2")
+    expect(try await client.send(http3Request(.get, url + "/pushed")).body.text() == "3")
+    connections.closeConnections()
+    expect(await server.value == 3)
+    await listener.close()
+}
+
 // RFC 9114 §9: a frame of an extension is passed over, whatever its length,
 // before a response's head and on the control stream as in a body; the limit
 // is that of the frames that are read.

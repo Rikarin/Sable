@@ -65,6 +65,11 @@ struct Http3State {
     var pushes: Http3Push[] = []
     var maxPushId: Int = -1
 
+    /// Whether a stream of the server's was reset before it said what it is:
+    /// perhaps that of a push, so that no request waits for one that has not
+    /// come.
+    var hasLostPush: Bool = false
+
     /// The push IDs allowed and neither taken nor canceled, as many as the
     /// options say: of the others nothing is kept, however many there were.
     var openPushes: Int[] = []
@@ -386,9 +391,10 @@ final class Http3ClientConnection {
     }
 
     /// The instructions sent on one of this end's streams, after those before
-    /// them. It is called with QPACK's lock held, under which they were
-    /// taken: written after, an entry could come before another task's, or
-    /// before the table's capacity. No request waits for the server to read
+    /// them. It is called with the lock held under which they were taken,
+    /// QPACK's or the state's: written after, an entry could come before
+    /// another task's or before the table's capacity, and a MAX_PUSH_ID after
+    /// a higher one. No request waits for the server to read
     /// them, and one that does not has the connection ended
     /// (H3_EXCESSIVE_LOAD, RFC 9114 §8.1). A write that fails is the
     /// connection's end, which the reads find.
@@ -442,6 +448,7 @@ final class Http3ClientConnection {
         do {
             type = try await reader.varint(atStart: true)
         } catch {
+            pushLost()
             return
         }
 
@@ -490,6 +497,7 @@ final class Http3ClientConnection {
         let read = try await reader.varint(atStart: false) catch { none }
         guard let id = read else {
             stream.abortRead(errorCode: Http3ErrorCode.requestCanceled.code)
+            pushLost()
             return
         }
 
@@ -528,6 +536,15 @@ final class Http3ClientConnection {
         // Of a push canceled.
         if over {
             stream.abortRead(errorCode: Http3ErrorCode.requestCanceled.code)
+        }
+    }
+
+    /// A stream given up before its push ID came: the requests that wait for
+    /// a push's stream go on without.
+    fn pushLost() {
+        state.withLock { all in
+            all.hasLostPush = true
+            all.wakePushWaiters()
         }
     }
 
@@ -578,7 +595,7 @@ final class Http3ClientConnection {
         }
 
         if cancel {
-            await cancelPush(id)
+            cancelPush(id)
         }
     }
 
@@ -589,23 +606,22 @@ final class Http3ClientConnection {
 
     /// The push canceled by this end: the server told (CANCEL_PUSH), its
     /// stream let go if it has come, and another push allowed.
-    fn cancelPush(_ id: Int) async {
+    fn cancelPush(_ id: Int) {
         let stream = state.withLock { $0.endPush(id) }
         stream?.abortRead(errorCode: Http3ErrorCode.requestCanceled.code)
         instruct(control, Http3Frame.pushIdFrame(Http3Frame.cancelPush, id).encoded())
-        await letGo()
+        letGo()
     }
 
     /// A push taken or canceled: the server allowed another, as many as
-    /// the options say ahead of those let go.
-    fn letGo() async {
-        let most = state.withLock { (all: inout Http3State) in
+    /// the options say ahead of those let go. It is told under the lock, as
+    /// an ID lower than one before ends the connection (RFC 9114 §7.2.7).
+    fn letGo() {
+        state.withLock { (all: inout Http3State) in
             all.maxPushId += 1
             all.openPushes.append(all.maxPushId)
-            return all.maxPushId
+            instruct(control, Http3Frame.pushIdFrame(Http3Frame.maxPushId, all.maxPushId).encoded())
         }
-
-        instruct(control, Http3Frame.pushIdFrame(Http3Frame.maxPushId, most).encoded())
     }
 
     /// The stream of a push that promised a GET of the target at the
@@ -630,12 +646,16 @@ final class Http3ClientConnection {
                     return unsafe { ((stream, reader), false) }
                 }
 
+                if all.hasLostPush {
+                    return (none, false)
+                }
+
                 all.pushes[index].waiters.append(waiter)
                 return (none, true)
             }
 
             if let taken = found {
-                await letGo()
+                letGo()
                 return taken
             }
 
@@ -797,7 +817,7 @@ final class Http3ClientConnection {
                 }
 
                 if isEnded {
-                    await letGo()
+                    letGo()
                 }
             }
 
@@ -875,7 +895,22 @@ final class Http3ClientConnection {
         if maxPushes > 0 && request.method == .get && request.body == none {
             if let (pushStream, pushReader) = try await takePush(request.authority, request.target) {
                 pushReader.maxFrameSize = maxFieldSectionSize
-                return (try await response(request, pushStream, pushReader, pushed: true), false)
+                do {
+                    return (try await response(request, pushStream, pushReader, pushed: true), false)
+                } catch {
+                    // The server may give a push up at any time (RFC 9114
+                    // §7.2.3), and nothing of this request was sent: it goes
+                    // on a stream of its own, unless the connection is over.
+                    if case .Canceled = error {
+                        throw error
+                    }
+
+                    if quic.isClosed || state.withLock({ $0.failure != none }) {
+                        throw error
+                    }
+
+                    abandon(pushStream)
+                }
             }
         }
 

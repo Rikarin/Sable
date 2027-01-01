@@ -3855,3 +3855,54 @@ fn aLongFrameOfAnExtensionIsPassedOver() async throws {
     expect((try await reader.next())?.type == 0x21)
     expect(try await reader.next() == none)
 }
+
+// What ends the connection as the client opens its own streams is the
+// request's error: the server's code, as of one that refuses the client's
+// certificate once its handshake is over, and a cancellation. The server
+// allows no stream, so that the client waits for one.
+@test(arguments: ["closed", "canceled"], timeout: .seconds(60))
+fn whatEndsAConnectionAsItsStreamsOpenIsSaid(_ what: String) async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 0
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let accepted = Channel<Bool>(capacity: 1)
+    let gate = Channel<Bool>(capacity: 1)
+    let server = Task.spawn {
+        if let connection = try? await listener.accept() {
+            await accepted.send(true)
+            _ = await gate.receive()
+            await connection.close(errorCode: 0x1234, reason: "no certificate of ours")
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let asking = Task.spawn { () -> HttpError? in
+        do {
+            _ = try await connections.send(http3Request(.get, url))
+            return none
+        } catch {
+            return error
+        }
+    }
+
+    require(await accepted.receive() == true)
+    if what == "closed" {
+        await gate.send(true)
+    } else {
+        asking.cancel()
+    }
+
+    let thrown = await asking.value
+    if what == "closed" {
+        expect(code(thrown)?.code == 0x1234 && thrown!.description().contains("no certificate of ours"), "\(thrown:?)")
+    } else {
+        expect(thrown?.description() == HttpError.Canceled.description(), "\(thrown:?)")
+        await gate.send(true)
+    }
+
+    await server.value
+    connections.closeConnections()
+    await listener.close()
+}

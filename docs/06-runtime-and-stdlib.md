@@ -5072,6 +5072,9 @@ parts; "No" is not done, and "—" does not apply.
   has each name once: the value given last, a call's over its scopes', the
   inner one's over the outer one's, and those over the logger's. So has a
   destructured structure, where a map flattened into it names a field of its.
+- **Whole numbers are exact.** One past `Int.max` is a `LogValue.UInt`, which
+  text and JSON write with all of its digits; an attribute
+  (OpenTelemetry's whole numbers are 64 bits with a sign) is their text.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
   context; `FilterExpression` is the part of Serilog.Expressions' language a

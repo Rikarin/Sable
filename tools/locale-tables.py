@@ -82,7 +82,8 @@ run. It holds, for LocaleTables.sb's locales (its localeTags):
   not find it the same, and every field is checked after.
 - calendarPreferences (a region's calendar where it is not the
   Gregorian), regionHours (the hours a region writes first, where they are
-  not 'H'), regionWeeks (the day a region's weeks begin on, weekData.json's
+  not 'H', and a language in a region, 'fr-CA', where they are not the
+  region's), regionWeeks (the day a region's weeks begin on, weekData.json's
   firstDay, where it is not Monday), regionWeekends and regionMinimumDays
   (the same file's, where they are not Saturday and Sunday, and 1),
   rightToLeftScripts (scriptMetadata.json's rtl), rightToLeftLanguages (those
@@ -483,7 +484,13 @@ def write_calendars(base):
     preferred = [f"{r}={c[0]}" for r, c in sorted(preferences.items()) if c[0] != world]
     hours = read_json(supplemental, "timeData.json")["supplemental"]["timeData"]
     default_hour = hours["001"]["_allowed"].split()[0]
-    allowed = [f"{r}={h['_allowed'].split()[0]}" for r, h in sorted(hours.items()) if h["_allowed"].split()[0] != default_hour]
+    first_hour = {r.replace("_", "-"): h["_allowed"].split()[0] for r, h in hours.items()}
+    allowed = []
+    for place, first in sorted(first_hour.items()):
+        # A language in a region goes on from what the region itself writes.
+        usual = first_hour.get(place.split("-")[1], default_hour) if "-" in place else default_hour
+        if first != usual:
+            allowed.append(f"{place}={first}")
     # 'GB-alt-variant' is another opinion of a region, which ICU leaves out too.
     weeks = read_json(supplemental, "weekData.json")["supplemental"]["weekData"]["firstDay"]
     assert weeks["001"] == "mon"
@@ -516,7 +523,7 @@ def write_calendars(base):
            + "".join(("// " + l).rstrip() + "\n" for l in notice.strip().split("\n")) + "\n"]
     out.append(f"/// The version of the Unicode CLDR the calendars' data is from.\nconst calendarCldrVersion = \"{version}\"\n\n")
     out.append("// A region's calendar, where it is not the Gregorian.\n" + block("calendarPreferences", preferred) + "\n")
-    out.append(f"// The hours a region writes first ('C'), where they are not '{default_hour}'.\n" + block("regionHours", allowed) + "\n")
+    out.append(f"// The hours a region writes first ('C'), where they are not '{default_hour}', and those a\n// language writes first in a region, where they are not the region's.\n" + block("regionHours", allowed) + "\n")
     out.append("// The day a region's weeks begin on, where it is not Monday.\n" + block("regionWeeks", first_days) + "\n")
     words = lambda items: [" ".join(items[i:i + 16]) for i in range(0, len(items), 16)]
     out.append("// The first and last day of a region's weekend, where they are not Saturday and Sunday.\n"

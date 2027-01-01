@@ -1,0 +1,236 @@
+module Sable.Math.Tensors
+
+import Sable.Math
+
+/// The eigenvalues and eigenvectors of any square matrix, NumPy's
+/// `linalg.eig`: A V = V Λ, real values or conjugate pairs of them in the
+/// order `eigenvalues()` has them, V's columns their vectors, each of length
+/// 1. What factor of magnitude 1 a vector has is the algorithm's, which need
+/// not be LAPACK's. A matrix without n independent vectors has some nearly
+/// alike. `SymmetricEigendecomposition` is for a symmetric matrix, whose
+/// vectors are orthonormal.
+///
+/// ```sable
+/// import Sable.Math
+///
+/// // A rotation by a quarter turn.
+/// let a = Tensor<F64>(shape: [2, 2], elements: [0, -1, 1, 0])
+/// let e = Eigendecomposition.factor(a)!
+/// assert((e.values[1] - Complex(0, 1)).magnitude < 1e-15)
+/// // (1, -i), by whatever it is.
+/// assert((e.vectors[1, 1] / e.vectors[0, 1] - Complex(0, -1)).magnitude < 1e-15)
+/// ```
+public struct Eigendecomposition<T: BinaryFloatingPoint & ElementaryFunctions> {
+    /// The eigenvalues, ordered by their real parts and then their imaginary
+    /// parts, each from the least up.
+    public let values: Complex<T>[]
+
+    /// The eigenvectors, as the columns of an n x n matrix, in the order of
+    /// the values.
+    public let vectors: Tensor<Complex<T>>
+
+    /// The decomposition of a square matrix; none if the QR steps do not
+    /// settle, or an element is infinite or NaN. Traps unless it is square.
+    public static fn factor(_ matrix: Tensor<T>) -> Eigendecomposition<T>? {
+        let (n, _, elements) = matrixElements(matrix, square: true, "the eigendecomposition")
+        guard let (values, packed, powers) = generalEigen(elements, n, vectors: true) else {
+            return none
+        }
+
+        let order = (0..<n).sorted(by: { isOrderedBefore(values[$0], values[$1]) })
+        var vectors = Complex<T>[](repeating: .zero, count: n * n)
+        for (place, j) in order.enumerated() {
+            // A pair's first column is the real parts, its second the imaginary
+            // ones, of the vector of the value above the real axis.
+            let imaginary = values[j].imaginary
+            let isReal = imaginary == T.zero
+            let first = isReal || imaginary < T.zero ? j : j - 1
+            // The balancing's powers of two, so that the greatest part is near 1.
+            var most: Int? = none
+            for i in 0..<n {
+                for c in first..<(isReal ? first + 1 : first + 2) {
+                    let x = packed[i * n + c]
+                    if x != T.zero {
+                        let power = x.exponent + powers[i]
+                        most = most.map { $0.max(power) } ?? power
+                    }
+                }
+            }
+
+            let taken = most ?? 0
+            var length = T.zero
+            for i in 0..<n {
+                let real = packed[i * n + first].scaled(byPowerOfTwo: powers[i] - taken)
+                let other = isReal ? T.zero : packed[i * n + first + 1].scaled(byPowerOfTwo: powers[i] - taken)
+                vectors[i * n + place] = Complex(real, imaginary < T.zero ? -other : other)
+                length = length + real * real + other * other
+            }
+
+            length = length.squareRoot()
+            for i in 0..<n {
+                let x = vectors[i * n + place]
+                vectors[i * n + place] = Complex(x.real / length, x.imaginary / length)
+            }
+        }
+
+        return Eigendecomposition(values: order.map { values[$0] }, vectors: Tensor(shape: [n, n], elements: vectors))
+    }
+}
+
+/// Turns rows and columns k and k + 1 so that their block, of two real
+/// eigenvalues, is upper triangular, and the vectors' columns with them: z is
+/// what the block's first value is over its last diagonal element.
+fn splitBlock<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int, _ k: Int, _ z: T, _ vectors: inout T[]) {
+    let below = a[(k + 1) * n + k]
+    let size = below.abs() + z.abs()
+    if size == T.zero {
+        return
+    }
+
+    var p = below / size
+    var q = z / size
+    let root = (p * p + q * q).squareRoot()
+    p = p / root
+    q = q / root
+    for j in k..<n {
+        let x = a[k * n + j]
+        a[k * n + j] = q * x + p * a[(k + 1) * n + j]
+        a[(k + 1) * n + j] = q * a[(k + 1) * n + j] - p * x
+    }
+
+    for i in 0..<(k + 2) {
+        let x = a[i * n + k]
+        a[i * n + k] = q * x + p * a[i * n + k + 1]
+        a[i * n + k + 1] = q * a[i * n + k + 1] - p * x
+    }
+
+    for i in 0..<n {
+        let x = vectors[i * n + k]
+        vectors[i * n + k] = q * x + p * vectors[i * n + k + 1]
+        vectors[i * n + k + 1] = q * vectors[i * n + k + 1] - p * x
+    }
+}
+
+/// The eigenvectors of the quasi-triangular matrix h by back substitution,
+/// times z, in z's columns (the second half of EISPACK's hqr2): a real value's
+/// in its own; a pair's in its two, the real parts and the imaginary parts of
+/// that of the value above the real axis, which comes second. h is written
+/// over.
+fn triangularVectors<T: BinaryFloatingPoint & ElementaryFunctions>(_ h: inout T[], _ n: Int, _ values: Complex<T>[:], _ z: inout T[]) {
+    var norm = T.zero
+    for i in 0..<n {
+        for j in (i - 1).max(0)..<n {
+            norm = norm + h[i * n + j].abs()
+        }
+    }
+
+    // What stands for a difference of two values that are one.
+    let least = norm == T.zero ? T.epsilon : T.epsilon * norm
+    var en = n - 1
+    while en >= 0 {
+        let p = values[en].real
+        // Of a pair, whose two values are at en - 1 and en: -|imaginary part|.
+        let isReal = values[en].imaginary == T.zero
+        let q = -values[en].imaginary.abs()
+        let first = isReal ? en : en - 1
+        var l = first
+        if isReal {
+            h[en * n + en] = T.one
+        } else {
+            let below = h[en * n + en - 1]
+            let start: Complex<T>
+            if below.abs() > h[(en - 1) * n + en].abs() {
+                start = Complex(q / below, -(h[en * n + en] - p) / below)
+            } else {
+                start = Complex(T.zero, -h[(en - 1) * n + en]) / Complex(h[(en - 1) * n + en - 1] - p, q)
+            }
+
+            h[(en - 1) * n + en - 1] = start.real
+            h[(en - 1) * n + en] = start.imaginary
+            h[en * n + en - 1] = T.zero
+            h[en * n + en] = T.one
+        }
+
+        // Of a block of two the second row, which is met first: its diagonal
+        // less p, and its sums.
+        var (z1, r1, s1) = (T.zero, T.zero, T.zero)
+        var i = first - 1
+        while i >= 0 {
+            var r = T.zero
+            var s = T.zero
+            for j in l...en {
+                r = r + h[i * n + j] * h[j * n + first]
+                s = s + h[i * n + j] * h[j * n + en]
+            }
+
+            let w = h[i * n + i] - p
+            let other = values[i].imaginary
+            if other > T.zero {
+                (z1, r1, s1) = (w, r, s)
+                i -= 1
+                continue
+            }
+
+            l = i
+            if other == T.zero {
+                if isReal {
+                    h[i * n + en] = -r / (w == T.zero ? least : w)
+                } else {
+                    let x = Complex(-r, -s) / Complex(w, q)
+                    h[i * n + first] = x.real
+                    h[i * n + en] = x.imaginary
+                }
+            } else {
+                let x = h[i * n + i + 1]
+                let y = h[(i + 1) * n + i]
+                let apart = values[i].real - p
+                if isReal {
+                    let t = (x * s1 - z1 * s) / (apart * apart + other * other)
+                    h[i * n + en] = t
+                    h[(i + 1) * n + en] = x.abs() > z1.abs() ? (-s - w * t) / x : (-s1 - y * t) / z1
+                } else {
+                    var divisor = Complex(apart * apart + other * other - q * q, apart * constant(2.0) * q)
+                    if divisor.real == T.zero && divisor.imaginary == T.zero {
+                        divisor = Complex(least * (w.abs() + q.abs() + x.abs() + y.abs() + z1.abs()), T.zero)
+                    }
+
+                    let t = Complex(x * r1 - z1 * r + q * s, x * s1 - z1 * s - q * r) / divisor
+                    h[i * n + first] = t.real
+                    h[i * n + en] = t.imaginary
+                    let under = x.abs() > z1.abs() + q.abs()
+                        ? Complex((-r - w * t.real + q * t.imaginary) / x, (-s - w * t.imaginary - q * t.real) / x)
+                        : Complex(-r1 - y * t.real, -s1 - y * t.imaginary) / Complex(z1, q)
+                    h[(i + 1) * n + first] = under.real
+                    h[(i + 1) * n + en] = under.imaginary
+                }
+            }
+
+            // So that none overflows.
+            let t = h[i * n + first].abs().maximum(h[i * n + en].abs())
+            if T.epsilon * t * t > T.one {
+                for j in i...en {
+                    h[j * n + first] = h[j * n + first] / t
+                    if !isReal {
+                        h[j * n + en] = h[j * n + en] / t
+                    }
+                }
+            }
+
+            i -= 1
+        }
+
+        en = first - 1
+    }
+
+    // z times them, from the last column, as each reads none after its own.
+    for j in (0..<n).reversed() {
+        for i in 0..<n {
+            var sum = T.zero
+            for k in 0...j {
+                sum = sum + z[i * n + k] * h[k * n + j]
+            }
+
+            z[i * n + j] = sum
+        }
+    }
+}

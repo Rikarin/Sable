@@ -1823,13 +1823,13 @@ Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     functions of them
 Sable.Math.Tensors  Tensor<T> (n-dimensional, row- or column-major), TensorView
                     and MutableTensorView (strided, no copy), NumPy's
-                    broadcasting and basic indexing, reductions along an axis,
-                    matmul, softmax, reshape, transpose, permute, squeeze,
+                    broadcasting and basic indexing, reductions along one or
+                    several axes, comparisons to masks, matmul, softmax, reshape, transpose, permute, squeeze,
                     concatenate, stack, split, gather; DLPack in and out;
                     exp, log, tanh, sigmoid, abs, squareRoot by name;
-                    dense linear algebra (LU, Cholesky, QR, SVD, symmetric
-                    eigendecomposition, eigenvalues, determinant, inverse,
-                    solve, least squares); Array2D, Array3D (below)
+                    dense linear algebra (LU, Cholesky, QR, SVD, symmetric and
+                    general eigendecomposition, determinant, inverse and
+                    pseudoinverse, solve, least squares, norm); Array2D, Array3D (below)
 Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
                     Quaternion, Plane and Transform of F32s, Int2 to Int4,
                     Vector3D (F64); Ray, BoundingBox, BoundingSphere,
@@ -4470,13 +4470,17 @@ A `Tensor` owns its elements and is a value, copied on write.
 - **Linear algebra** of a matrix of F32s or F64s (generic over
   `BinaryFloatingPoint`), NumPy's linalg on rank 2: `LUFactorization` (partial
   pivoting, getrf's), `CholeskyFactorization` (none unless positive definite),
+  both with a `logDeterminant`,
   `QRFactorization` (Householder, geqrf's reflections, so R's signs are
   LAPACK's; Q reduced; a least-squares `solve`), `SingularValueDecomposition`
-  (one-sided Jacobi, reduced, with `rank`) and `SymmetricEigendecomposition`
-  (cyclic Jacobi, values from the least up), each made by a static `factor`
+  (one-sided Jacobi, reduced, with `rank`, `conditionNumber`, `pseudoinverse()`
+  and the least-squares `solve` of least norm, whatever the shape and rank),
+  `SymmetricEigendecomposition` (cyclic Jacobi, values from the least up) and
+  `Eigendecomposition` (any square matrix's values and vectors, as `Complex`es,
+  EISPACK's hqr2), each made by a static `factor`
   as Sable.Math.Sparse's are; on the tensor, `determinant()`,
   `logDeterminant()` (NumPy's `slogdet`, a sign and a logarithm), `inverse()` and
-  `Tensor.solve` by LU, and `eigenvalues()` of any square matrix (balanced,
+  `Tensor.solve` by LU, `norm()`, `trace()`, `diagonal()` (a view), and `eigenvalues()` of any square matrix (balanced,
   reduced to Hessenberg form, then Francis' double-shift QR, EISPACK's as
   Numerical Recipes gives them) as `Complex`es ordered by their parts.
   `tools/conformance/tensors/numpy_linalg_cases.py` writes

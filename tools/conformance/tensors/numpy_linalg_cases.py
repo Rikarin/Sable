@@ -5,7 +5,8 @@
 
 Writes the Sable test file of determinants, inverses, solves, the Cholesky, QR
 and singular value decompositions, symmetric eigendecompositions, eigenvalues,
-least squares and ranks: each case's matrix (small multiples of an eighth, so
+eigenvectors, least squares, ranks, norms, traces, pseudoinverses and condition
+numbers: each case's matrix (small multiples of an eighth, so
 exact in any float), and NumPy's float64 results to 10 significant digits, so
 that what one LAPACK build and another round differently does not change the
 file. The tests compare within tolerances they state. CI's NumPy job runs this
@@ -138,6 +139,16 @@ fn expectOrthonormalColumns(_ q: Tensor<F64>, file: String = #file, line: Int = 
     expectClose(product.toArray(), Tensor<F64>(shape: [n, n]) {{ $0[0] == $0[1] ? 1.0 : 0.0 }}.toArray(), file: file, line: line)
 }}
 
+/// Fails unless A V = V Λ and V's columns are of length 1.
+fn expectEigenvectors(_ a: Tensor<F64>, _ e: Eigendecomposition<F64>, file: String = #file, line: Int = #line) {{
+    let product = Tensor.matmul(a.map {{ Complex($0, 0) }}, e.vectors)
+    let scaled = Tensor<Complex<F64>>(shape: a.shape) {{ e.vectors[$0[0], $0[1]] * e.values[$0[1]] }}
+    expectClose(product.toArray().map {{ $0.real }}, scaled.toArray().map {{ $0.real }}, file: file, line: line)
+    expectClose(product.toArray().map {{ $0.imaginary }}, scaled.toArray().map {{ $0.imaginary }}, file: file, line: line)
+    let squares = e.vectors.map {{ $0.real * $0.real + $0.imaginary * $0.imaginary }}
+    expectClose(squares.sum(axis: 0).toArray(), F64[](repeating: 1, count: e.values.count), file: file, line: line)
+}}
+
 /// The diagonal matrix of the values.
 fn diagonal(_ values: F64[:]) -> Tensor<F64> => Tensor(shape: [values.count, values.count]) {{ $0[0] == $0[1] ? values[$0[0]] : 0.0 }}
 
@@ -165,6 +176,10 @@ fn {name}DeterminantInverseAndSolve() {{
     expectClose(Tensor.solve(a, Tensor(shape: [{n}, 2], elements: {exact(bb)}))!.toArray(), {elements(np.linalg.solve(a, bb))})
     expectClose([narrowed(a).determinant()], [{number(det)}])
     expectClose(narrowed(a).inverse()!.toArray(), {elements(inv)})
+    let (sign, logarithm) = LUFactorization.factor(a).logDeterminant
+    expectClose([sign, logarithm], {elements(np.linalg.slogdet(a))})
+    let (sign32, logarithm32) = LUFactorization.factor(narrowed(a)).logDeterminant
+    expectClose([sign32, logarithm32], {elements(np.linalg.slogdet(a))})
     // P A = L U.
     let lu = LUFactorization.factor(a)
     let rows = a.toArray()
@@ -189,6 +204,7 @@ fn {name}SymmetricCholeskyAndEigen() {{
     let a = {matrix(a)}
     expectClose(CholeskyFactorization.factor(a)!.lower.toArray(), {elements(chol)})
     expectClose(CholeskyFactorization.factor(narrowed(a))!.lower.toArray(), {elements(chol)})
+    expectClose([CholeskyFactorization.factor(a)!.logDeterminant.logarithm], [{number(np.linalg.slogdet(a)[1])}])
     let e = SymmetricEigendecomposition.factor(a)
     expectClose(e.values, {elements(values)})
     expectClose(SymmetricEigendecomposition.factor(narrowed(a)).values, {elements(values)})
@@ -204,6 +220,11 @@ for name, a in square + rectangular + [("deficient", deficient)]:
     s = np.linalg.svd(a, compute_uv=False)
     q, r = np.linalg.qr(a)
     rank = np.linalg.matrix_rank(a)
+    inverse = np.linalg.pinv(a, rcond=1e-12)
+    b = np.arange(1, m + 1, dtype=np.float64) * 0.5 - 1
+    bb = np.stack([b, b[::-1] * 2 + 0.5], axis=1)
+    # What is infinite but for rounding.
+    condition = f"expectClose([svd.conditionNumber], [{number(np.linalg.cond(a))}])" if rank == k else "expect(svd.conditionNumber > 1e14)"
     emit(f"""
 @test
 fn {name}QRAndSingularValues() {{
@@ -212,6 +233,13 @@ fn {name}QRAndSingularValues() {{
     expectClose(svd.singularValues, {elements(s)})
     expectClose(SingularValueDecomposition.factor(narrowed(a)).singularValues, {elements(s)})
     expect(svd.rank() == {rank})
+    {condition}
+    expectClose(svd.pseudoinverse().toArray(), {elements(inverse)})
+    expectClose(svd.solve(Tensor(shape: [{m}], elements: {exact(b)})).toArray(), {elements(np.linalg.lstsq(a, b, rcond=None)[0])})
+    expectClose(svd.solve(Tensor(shape: [{m}, 2], elements: {exact(bb)})).toArray(), {elements(np.linalg.lstsq(a, bb, rcond=None)[0])})
+    expectClose([a.norm(), a.trace()], {elements([np.linalg.norm(a), np.trace(a)])})
+    expectClose([narrowed(a).norm(), narrowed(a).trace()], {elements([np.linalg.norm(a), np.trace(a)])})
+    expect(a.diagonal().toArray() == {exact(np.diagonal(a))} && a.view.transposed().diagonal() == a.diagonal())
     expect(svd.u.shape == [{m}, {k}] && svd.vt.shape == [{k}, {n}])
     expectOrthonormalColumns(svd.u)
     expectOrthonormalColumns(svd.vt.transposed())
@@ -271,6 +299,10 @@ fn {name}Eigenvalues() {{
     }}
 
     expectClose(real32, {elements([v.real for v in values])})
+    let e = Eigendecomposition.factor(a)!
+    expectClose(e.values.map {{ $0.real }}, real)
+    expectClose(e.values.map {{ $0.imaginary }}, imaginary)
+    expectEigenvectors(a, e)
 }}
 """)
 

@@ -62,6 +62,10 @@ public struct TlsClientConnection: Sendable {
     /// over.
     var resumptionSecret: SymmetricKey? = none
 
+    /// Why the options can make no ClientHello, if they cannot: nothing is
+    /// sent then.
+    package private(set) var fault: TlsError? = none
+
     /// Where the last ClientHello is in the transcript.
     var helloAt: Int = 0
 
@@ -153,7 +157,9 @@ public struct TlsClientConnection: Sendable {
     /// A client of the host, its ClientHello ready to be taken: a key share
     /// of the options' first group, and X25519's beside the hybrid's
     /// (`TlsClientOptions.groups`), the others named as groups it takes, and
-    /// a session of the host from the options' cache, if it has one.
+    /// a session of the host from the options' cache, if it has one. Of
+    /// options that can make none (`TlsClientOptions.validate`) it has
+    /// nothing to send, and `receive` throws why.
     public init(host: String, options: TlsClientOptions = TlsClientOptions()) {
         self.init(host: host, options: options, quic: none)
     }
@@ -177,6 +183,15 @@ public struct TlsClientConnection: Sendable {
     }
 
     init(host: String, options: TlsClientOptions, quic: TlsQuic?) {
+        do {
+            try options.check(host: host, quic: quic != none)
+        } catch {
+            self.init(host: host, options: options, clientHello: [], keyShares: [], session: none, quic: quic)
+            fault = error
+            records.isClosedForWriting = true
+            return
+        }
+
         let shares = TlsClientConnection.firstShares(options, quic: quic != none)
         let time = options.time()
         var session = TlsClientConnection.offers(.Tls13, options, quic: quic != none) ? options.sessionCache?.take(host: host, at: time, for: options) : none
@@ -235,6 +250,11 @@ public struct TlsClientConnection: Sendable {
         let at = 4 + 2 + 32
         let length = clientHello.count > at ? Int(clientHello[at]) : 0
         self.sessionId = clientHello.count > at + length ? clientHello[at + 1..<at + 1 + length].toArray() : []
+        if clientHello.isEmpty {
+            records.quic = quic
+            return
+        }
+
         if options.keyLog != none {
             self.options.keyLog = options.keyLog!.bound(clientHello: clientHello)
         }
@@ -291,6 +311,10 @@ public struct TlsClientConnection: Sendable {
     /// than `readLevel` are unexpected. A fault throws, and its alert is
     /// QUIC's CRYPTO_ERROR to close with.
     public mutating fn receive(_ bytes: U8[:], at level: TlsEncryptionLevel) throws(TlsError) {
+        if let why = fault {
+            throw why
+        }
+
         try receiveQuic(&records, bytes, at: level)
         try receive([])
     }
@@ -312,6 +336,10 @@ public struct TlsClientConnection: Sendable {
     /// what to answer is queued. A fault sends its alert and throws, and the
     /// connection is of no more use.
     public mutating fn receive(_ bytes: U8[:]) throws(TlsError) {
+        if let why = fault {
+            throw why
+        }
+
         if records.isFailed {
             throw .Closed
         }

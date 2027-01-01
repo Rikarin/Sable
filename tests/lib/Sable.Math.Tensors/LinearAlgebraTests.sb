@@ -293,3 +293,93 @@ fn eigenvaluesOfAColumnWhoseSumIsInfinite() {
     expect(close(sizes, [-1.4142135623730951, 0, 1.4142135623730951], 1e-12), "\(values)")
     expect(values.allSatisfy({ $0.imaginary.abs() < 1e140 }), "\(values)")
 }
+
+// How far Q of a QR factorization is from orthonormal columns, and how far
+// Q R is from the matrix: of each column, relative to its greatest element,
+// less what rounding R to so small a number may have cost. In F64, each column
+// of R and of the matrix brought near 1 first, which is exact.
+fn errors<T: BinaryFloatingPoint>(_ a: Tensor<T>, _ wide: (T) -> F64) -> (F64, F64) {
+    let qr = QRFactorization.factor(a)
+    let (m, n) = (a.shape[0], a.shape[1])
+    let k = m.min(other: n)
+    let (q, r) = (qr.q, qr.r)
+    var fromOrthonormal = 0.0
+    for i in 0..<k {
+        for j in 0..<k {
+            var dot = i == j ? -1.0 : 0
+            for row in 0..<m {
+                dot += wide(q[row, i]) * wide(q[row, j])
+            }
+
+            fromOrthonormal = fromOrthonormal.maximum(dot.abs())
+        }
+    }
+
+    var fromMatrix = 0.0
+    for j in 0..<n {
+        var greatest = T.zero
+        for row in 0..<m {
+            greatest = greatest.maximum(a[row, j].abs())
+        }
+
+        let power = greatest == T.zero ? 0 : -greatest.exponent
+        let rounding = wide(T.leastNonzeroMagnitude.scaled(byPowerOfTwo: power))
+        for row in 0..<m {
+            var sum = -wide(a[row, j].scaled(byPowerOfTwo: power))
+            for i in 0..<k {
+                sum += wide(q[row, i]) * wide(r[i, j].scaled(byPowerOfTwo: power))
+            }
+
+            fromMatrix = fromMatrix.maximum(sum.abs() - 8 * rounding)
+        }
+    }
+
+    return (fromOrthonormal, fromMatrix)
+}
+
+// #5861: each column of a size of its own, subnormal or near the greatest.
+@test(arguments: [[1e-310], [5e307], [5e-324], [1, 1e-310], [1e-310, 1], [1, 1e-310, 3e-320], [1e300, 1e-310, 1, 1e-160], [1e-200, 1e-310],
+    [1e-308, 1e-307, 1e-309]])
+fn eachColumnHasItsReflectionWhateverItsSize(_ sizes: F64[]) {
+    var random = SeededRandomNumberGenerator(seed: 41)
+    for m in [2, 3, 5, 9] {
+        let a = Tensor<F64>(shape: [m, sizes.count]) { at in
+            let part = F64(Int(random.next(upperBound: 2000)) - 1000) / 1000
+            return (at[0] == 0 ? 1 : part) * sizes[at[1]]
+        }
+
+        let (fromOrthonormal, fromMatrix) = errors(a) { $0 }
+        expect(fromOrthonormal < 2e-15, "\(m) rows of \(sizes): Q is \(fromOrthonormal) from orthonormal")
+        expect(fromMatrix < 4e-15, "\(m) rows of \(sizes): Q R is \(fromMatrix) from the matrix")
+    }
+
+    // Two alike, as the issue has them.
+    let q = QRFactorization.factor(Tensor(shape: [2, 1], elements: [sizes[0], sizes[0]])).q.toArray()
+    expect(close(q, [-F64(0.5).squareRoot(), -F64(0.5).squareRoot()], 1e-15))
+}
+
+@test(arguments: [[1e-39], [6e37], [1e-45], [1, 1e-39], [1e-39, 1], [1e30, 1e-39, 1e-20], [1, 1e-44, 1e-39]])
+fn eachColumnOfF32sHasItsReflectionWhateverItsSize(_ sizes: F32[]) {
+    for m in [2, 3, 5, 9] {
+        let a = Tensor<F32>(shape: [m, sizes.count]) { at in F32((at[0] * 7 + at[1] * 5 + at[0] * at[0] * (at[1] + 1)) % 11 - 5) / 5 * sizes[at[1]] }
+        let (fromOrthonormal, fromMatrix) = errors(a) { F64($0) }
+        expect(fromOrthonormal < 1e-6, "\(m) rows of \(sizes): Q is \(fromOrthonormal) from orthonormal")
+        expect(fromMatrix < 2e-6, "\(m) rows of \(sizes): Q R is \(fromMatrix) from the matrix")
+    }
+
+    let q = QRFactorization.factor(Tensor(shape: [2, 1], elements: [sizes[0], sizes[0]])).q
+    expect((q[0, 0] + F32(0.5).squareRoot()).abs() < 1e-7 && (q[1, 0] + F32(0.5).squareRoot()).abs() < 1e-7)
+}
+
+// A column whose length is all but the greatest number; and one that is
+// nothing beside such a one, both taken down together, which still has its
+// column of Q.
+@test
+fn aHugeColumnHasItsReflectionAndATinyOneBesideIt() {
+    let huge = QRFactorization.factor(Tensor(shape: [2, 1], elements: [1.2e308, 1.2e308]))
+    let half = F64(0.5).squareRoot()
+    expect(close(huge.q.toArray(), [-half, -half], 1e-15))
+    expect((huge.r[0, 0] / 1.2e308 + 2 * half).abs() < 1e-15)
+    let a = Tensor(shape: [3, 2], elements: [1.5e308, 1e-310, 1e308, 3e-310, -1e308, 2e-310])
+    expect(errors(a) { $0 }.0 < 2e-15)
+}

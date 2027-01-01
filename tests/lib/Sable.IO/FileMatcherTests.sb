@@ -497,3 +497,140 @@ fn aDirectoryThatMayNotBeReadIsAnErrorOfTheList(temp: TemporaryFiles) throws {
     expectIoError("PermissionDenied") { _ = try files.entries(closed) }
 }
 #endif
+
+// A file system of the files below a directory of the disk, as a layer that is
+// not the disk's root: it copies as the disk does, and counts what is asked.
+@immutable
+final class Rooted: FileSystem {
+    let root: FilePath
+    let disk: DiskFileSystem = DiskFileSystem()
+    let read: Atomic<Int> = Atomic(0)
+    let copied: Atomic<Int> = Atomic(0)
+    let appended: Atomic<Int> = Atomic(0)
+
+    init(_ root: FilePath) {
+        self.root = root
+    }
+
+    fn at(_ path: some PathLike) -> FilePath => root.appending(path.filePath)
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] {
+        read.add(1)
+        return try disk.readBytes(at(path))
+    }
+
+    fn openFile(_ path: some PathLike) throws(IoError) -> FileHandle? => try disk.openFile(at(path))
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try disk.writeBytes(at(path), bytes)
+    }
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions) throws(IoError) {
+        try disk.writeBytes(at(path), bytes, permissions: permissions)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        appended.add(1)
+        try disk.appendBytes(at(path), bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata => try disk.metadata(at(path), followLinks: followLinks)
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try disk.createDirectory(at(path), recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] => try disk.list(at(path))
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try disk.removeFile(at(path))
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try disk.removeDirectory(at(path), recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try disk.rename(from: at(source), to: at(target), overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        copied.add(1)
+        try disk.copy(from: at(source), to: at(target), overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        throw .Unsupported(what: "watching")
+    }
+}
+
+// What is in the first layer is copied by it (#4808).
+@test
+fn aCompositeCopiesAsItsFirstLayerDoes(temp: TemporaryFiles) throws {
+    let top = Rooted(temp.path)
+    let files = CompositeFileSystem([top, InMemoryFileSystem(["dir/b": "b"])])
+    try files.write("a", "text")
+    try File.setPermissions(temp.path.appending("a"), FilePermissions(mode: 0o755))
+    try files.copy(from: "a", to: "dir/c")
+    expect(top.copied.load() == 1 && top.read.load() == 0)
+    expect(try File.read(temp.path.appending("dir/c")) == "text")
+    if Platform.operatingSystem != .Windows && Platform.operatingSystem != .Wasi {
+        assertEqual((try files.metadata("dir/c")).permissions.mode & 0o777, 0o755)
+    }
+
+    for path in ["a", "dir/b"] {
+        expectIoError("InvalidInput") { try files.copy(from: path, to: path) }
+    }
+
+    expect(try files.read("a") == "text")
+    expect(!top.exists("dir/b"))
+    expectIoError("NotFound") { try files.copy(from: "none", to: "new/none") }
+    expect(!top.directoryExists("new"))
+}
+
+// From a layer below, a large file goes by parts, and keeps its permissions.
+@test
+fn aCompositeBringsAFileUpByParts(temp: TemporaryFiles) throws {
+    try Directory.create(temp.path.appending("top"))
+    try Directory.create(temp.path.appending("below"))
+    let below = Rooted(temp.path.appending("below"))
+    let bytes = (0..<((5 << 19) + 3)).map { U8($0 * 7 % 251) }
+    try below.createDirectory("bin")
+    try below.createDirectory("out")
+    for (name, mode) in [("run", 0o755), ("fixed", 0o555)] {
+        try below.writeBytes("bin/" + name, bytes)
+        try File.setPermissions(temp.path.appending("below/bin").appending(name), FilePermissions(mode: mode))
+    }
+
+    try below.write("bin/small", "s")
+    for isDisk in [true, false] {
+        let top: any FileSystem = isDisk ? Rooted(temp.path.appending("top")) : InMemoryFileSystem()
+        let files = CompositeFileSystem([top, below])
+        let has = !isDisk || Platform.operatingSystem != .Windows && Platform.operatingSystem != .Wasi
+        for (name, mode) in [("run", 0o755), ("fixed", 0o555)] {
+            try files.copy(from: "bin/" + name, to: "out/" + name)
+            expect(try top.readBytes("out/" + name) == bytes)
+            if has && Platform.operatingSystem != .Windows {
+                assertEqual((try top.metadata("out/" + name)).permissions.mode & 0o777, mode)
+            }
+        }
+
+        // What `append` and `rename` lift is the same.
+        try files.append("bin/run", "+")
+        expect((try top.readBytes("bin/run")).count == bytes.count + 1)
+        try files.rename(from: "bin/fixed", to: "moved")
+        expect(try top.readBytes("moved") == bytes)
+        if has && Platform.operatingSystem != .Windows {
+            assertEqual((try top.metadata("bin/run")).permissions.mode & 0o777, 0o755)
+            assertEqual((try top.metadata("moved")).permissions.mode & 0o777, 0o555)
+        }
+
+        try files.copy(from: "bin/small", to: "out/small")
+        expect(try top.list("out") == ["fixed", "run", "small"])
+        expect(try top.list("bin") == ["run"])
+        expectIoError("IsDirectory") { try CompositeFileSystem([InMemoryFileSystem(), below]).copy(from: "bin", to: "other") }
+        expectIoError("IsDirectory") { try files.copy(from: "bin/small", to: "out") }
+    }
+
+    expect(below.read.load() == 0)
+}

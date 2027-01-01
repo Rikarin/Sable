@@ -182,16 +182,99 @@ public final class CompositeFileSystem: FileSystem {
         try layers[0].rename(from: source, to: target, overwrite: overwrite)
     }
 
-    /// Copies into the first layer, from whichever has the file. Unless
-    /// 'overwrite', what any layer has at the new path is an error.
+    /// Copies into the first layer, from whichever has the file: by that
+    /// layer's own `copy` where it is the first. From another, the copy has the
+    /// file's permissions, as far as the first layer has any, and is put in
+    /// place once it is whole. Unless 'overwrite', what any layer has at the
+    /// new path is an error, and a file copied to itself always is.
     public fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
         if !overwrite {
             try checkFree(target)
         }
 
-        let bytes = try readBytes(source)
-        try makeParent(target.filePath)
-        try layers[0].writeBytes(target, bytes)
+        let from = source.filePath
+        let to = target.filePath
+        let isDirectory = (try metadata(from)).isDirectory
+        if layers.count == 1 || (try? layers[0].metadata(from)) != none {
+            try makeParent(to)
+            try layers[0].copy(from: from, to: to, overwrite: overwrite)
+            return
+        }
+
+        if isDirectory {
+            throw .IsDirectory(path: Path.text(from))
+        }
+
+        if from == to {
+            throw .InvalidInput(path: Path.text(to))
+        }
+
+        if directoryExists(to) {
+            throw .IsDirectory(path: Path.text(to))
+        }
+
+        try bring(from, to)
+    }
+
+    // The file that only a layer below has copied into the first, with its
+    // permissions: a part at a time where the layer has it open to be read, so
+    // that it is never whole in memory. It is written beside its place and
+    // renamed there, as a part of it would hide the whole one below.
+    fn bring(_ source: FilePath, _ target: FilePath) throws(IoError) {
+        let holder = holder(source) ?? layers[0]
+        let permissions = (try holder.metadata(source, followLinks: true)).permissions
+        guard let file = try holder.openFile(source) else {
+            let bytes = try holder.readBytes(source)
+            try makeParent(target)
+            try layers[0].replaceBytes(target, bytes, permissions: permissions, sync: false)
+            return
+        }
+
+        defer {
+            file.close()
+        }
+
+        let most = 1 << 20
+        var part = try file.read(upTo: most)
+        if part.count < most || (permissions.mode & 0o200) == 0 {
+            // At hand, or nothing that can be added to once it is made.
+            while !part.isEmpty {
+                let more = try file.read(upTo: most)
+                if more.isEmpty {
+                    break
+                }
+
+                part.append(contentsOf: more)
+            }
+
+            try makeParent(target)
+            try layers[0].replaceBytes(target, part, permissions: permissions, sync: false)
+            return
+        }
+
+        try makeParent(target)
+        // A name no other writer of the file has.
+        let partial = (target.parent ?? target).appending((target.fileName ?? "") + Temp.name(".", ".partial"))
+        var isReading = false
+        do {
+            try layers[0].writeBytes(partial, part, permissions: permissions)
+            while true {
+                isReading = true
+                part = try file.read(upTo: most)
+                isReading = false
+                if part.isEmpty {
+                    break
+                }
+
+                try layers[0].appendBytes(partial, part)
+            }
+
+            try layers[0].rename(from: partial, to: target, overwrite: true)
+        } catch {
+            try? layers[0].removeFile(partial)
+            // Of the file asked for, and not of the one beside it.
+            throw isReading ? error : error.said(of: Path.text(target))
+        }
     }
 
     /// A token canceled the first time something the filter matches
@@ -334,9 +417,7 @@ public final class CompositeFileSystem: FileSystem {
         }
 
         if !(try holder.metadata(path, followLinks: true)).isDirectory {
-            let bytes = try holder.readBytes(path)
-            try makeParent(path.filePath)
-            try layers[0].writeBytes(path, bytes)
+            try bring(path.filePath, path.filePath)
         }
     }
 }

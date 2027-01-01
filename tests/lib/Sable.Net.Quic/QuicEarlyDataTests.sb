@@ -578,3 +578,99 @@ fn datagramsAServerStillTakesGoAfterItRefusedEarlyData() throws {
 
     expect(read == pattern(100) && pair.client.error == none && pair.server.error == none)
 }
+
+/// A session of the server's for the next connection, by a TLS handshake
+/// alone, which remembers other transport parameters than the server now
+/// gives: the ticket says it is of those, so that early data is taken.
+fn remember(_ resuming: Resuming, _ change: (inout QuicTransportParameters) -> Void) throws {
+    let given = resuming.server().connection
+    var parameters = QuicTransportParameters()
+    parameters.initialMaxData = given.connectionReceiveWindow
+    parameters.initialMaxStreamDataBidiLocal = given.streamReceiveWindow
+    parameters.initialMaxStreamDataBidiRemote = given.streamReceiveWindow
+    parameters.initialMaxStreamDataUni = given.streamReceiveWindow
+    parameters.initialMaxStreamsBidi = given.maxInboundBidirectionalStreams
+    parameters.initialMaxStreamsUni = given.maxInboundUnidirectionalStreams
+    parameters.activeConnectionIdLimit = 4
+    var context: U8[] = []
+    for number in [parameters.initialMaxData, given.streamReceiveWindow, given.streamReceiveWindow, given.streamReceiveWindow, parameters.initialMaxStreamsBidi, parameters.initialMaxStreamsUni, 4, (given.maxDatagramFrameSize ?? -1) + 1] {
+        QuicVarint.append(number, to: &context)
+    }
+
+    change(&parameters)
+    var client = TlsClientConnection(host: "localhost", options: resuming.client().tls, quicTransportParameters: QuicTransportParameters().encoded())
+    var server = TlsServerConnection(options: resuming.server().tls, quicTransportParameters: parameters.encoded(), earlyDataContext: context)
+    for _ in 0..<4 {
+        for data in client.takeHandshakeData() {
+            try server.receive(data.bytes, at: data.level)
+        }
+
+        for data in server.takeHandshakeData() {
+            try client.receive(data.bytes, at: data.level)
+        }
+    }
+
+    require(resuming.sessions.count(host: "localhost") >= 1)
+}
+
+@test
+fn aStreamOpenedEarlyHasTheLimitOfAServerThatRaisedIt() throws {
+    // The server need not say so again: it gave it in the handshake, and
+    // little of it is used.
+    let resuming = Resuming()
+    try remember(resuming) { parameters in
+        parameters.initialMaxStreamDataUni = 1000
+        parameters.initialMaxStreamDataBidiRemote = 1000
+    }
+
+    for bidirectional in [false, true] {
+        try remember(resuming) { parameters in
+            parameters.initialMaxStreamDataUni = 1000
+            parameters.initialMaxStreamDataBidiRemote = 1000
+        }
+
+        var pair = QuicPair(clientOptions: resuming.client(), serverOptions: resuming.server(), prepare: { client in
+            expect(client.canSendEarlyData)
+            if let id = try? client.openStream(bidirectional: bidirectional) {
+                _ = try? client.write(id, pattern(50_000))
+                _ = try? client.finish(id)
+            }
+        })
+
+        var got: U8[] = []
+        var stream: Int? = none
+        expect(pair.run { pair in
+            stream = stream ?? pair.server.acceptStream()
+            if let id = stream, let more = try? pair.server.read(id, upTo: 100_000) {
+                got.append(contentsOf: more)
+            }
+
+            return got.count == 50_000
+        }, "\(got.count) bytes came")
+
+        expect(pair.client.isEarlyDataAccepted && got == pattern(50_000))
+    }
+}
+
+@test(arguments: ["a stream's data", "connection ids", "datagrams"])
+fn aServerThatTookEarlyDataMayNotLowerALimit(_ which: String) throws {
+    // RFC 9000 §7.4.1, RFC 9221 §3.
+    let resuming = Resuming()
+    try remember(resuming) { parameters in
+        match which {
+            case "a stream's data" => {
+                parameters.initialMaxStreamDataUni = 1 << 40
+            }
+            case "connection ids" => {
+                parameters.activeConnectionIdLimit = 5
+            }
+            default => {
+                parameters.maxDatagramFrameSize = 1200
+            }
+        }
+    }
+
+    var pair = QuicPair(clientOptions: resuming.client(), serverOptions: resuming.server(), prepare: { client in sendEarly(&client, [1, 2, 3]) })
+    pair.exchange()
+    expect(same(pair.client.error, .Transport(.protocolViolation, reason: "a server that took early data and lowered its limits", byPeer: false)), "\(pair.client.error:?)")
+}

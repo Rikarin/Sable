@@ -50,7 +50,12 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
     var depth = 0
     var inString = false
     var escaped = false
-    var dropped = 0
+
+    // Where in the text the buffer begins; and the bytes of a byte order mark
+    // it begins with, which no position counts.
+    var droppedTo = Position(offset: 0, line: 1, column: 1)
+    var markEnd = 0
+    var isBegun = false
 
     // Within a comment, where the options let there be any: 0 in none, 1
     // after its '/', 2 in one to the line's end, 3 in one to a '*/' and 4
@@ -64,8 +69,25 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
         self.options = options
     }
 
-    fn syntax(_ reason: String) -> JsonStreamError {
-        return .Value(at: "byte \(dropped + at)", error: .Syntax(reason: reason))
+    // A reader of the bytes there are, which says where in them one is and
+    // what an error there is: as a reader of the whole text does, once moved
+    // to where they begin.
+    fn held() -> JsonReader {
+        return JsonReader(buffer[markEnd...], options, isFinal: true, isText: false)
+    }
+
+    fn position(_ index: Int) -> Position {
+        return jsonPosition(droppedTo, buffer, markEnd, index)
+    }
+
+    // What is at a byte is not what was expected there; nothing is thrown
+    // where the bytes there are end in the scalar that is, and more may come.
+    fn refuse(_ index: Int, _ expected: String) throws(JsonStreamError) {
+        let reader = held()
+        let from = index - markEnd
+        if ended || from >= reader.bytes.count || from + reader.scalarWidth(from) <= reader.bytes.count {
+            throw .Syntax(error: reader.unexpected(from, expected).moved(to: droppedTo))
+        }
     }
 
     /// The next element, reading as much as that takes; none after the ']'.
@@ -76,8 +98,13 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
             }
 
             if ended {
+                // What is wrong in an element that does not end comes first.
+                if elementStart >= 0 {
+                    _ = try parseElement(elementStart, buffer.count)
+                }
+
                 if comment == 1 || comment > 2 {
-                    throw syntax("the text ends inside a comment")
+                    try refuse(buffer.count, comment == 1 ? "'/' or '*' after '/'" : "the end of the comment")
                 }
 
                 if comment == 2 {
@@ -88,7 +115,7 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
                     return none
                 }
 
-                throw syntax(state == 4 ? "text after the array" : "the text ends inside the array")
+                try refuse(at, elementStart >= 0 || state == 3 ? "',' or ']'" : "a value")
             }
 
             // What is behind the element being scanned, or behind 'at', goes.
@@ -98,8 +125,10 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
 
             let keep = elementStart >= 0 ? elementStart : comment != 0 ? unchecked : at
             if keep > 0 {
+                droppedTo = position(keep)
+                markEnd = 0
+                isBegun = true
                 jsonDropFront(&buffer, keep)
-                dropped += keep
                 at -= keep
                 unchecked -= keep
                 if elementStart >= 0 {
@@ -125,16 +154,13 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
                     let start = elementStart
                     elementStart = -1
                     state = 3
+                    try checkLength(start, at)
+                    let value = try decodeElement(start, end)
                     index += 1
-                    try checkLength(at - start, index - 1)
-                    do {
-                        return try Json.decode(T.self, fromBytes: buffer[start..<end], options: options, reusing: input)
-                    } catch {
-                        throw .Value(at: "$[\(index - 1)]", error: error)
-                    }
+                    return value
                 }
 
-                try checkLength(at - elementStart, index)
+                try checkLength(elementStart, at)
                 return none
             }
 
@@ -148,19 +174,28 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
             } else if state == 0 {
                 // A byte order mark the source begins with, once all of it
                 // is there.
-                if b == 0xEF && at == 0 && dropped == 0 {
+                if b == 0xEF && at == 0 && !isBegun {
                     if buffer.count < 3 && !ended {
                         return none
                     }
 
                     if let found = TextEncoding.detect(byteOrderMark: buffer) {
                         at = found.length
+                        markEnd = at
+                        isBegun = true
                         continue
                     }
                 }
 
                 if b != 0x5B {
-                    throw syntax("found something other than an array")
+                    // A value of another kind, or no value.
+                    if b == 0x7B || b == 0x22 || b == 0x2D || b >= 0x30 && b <= 0x39 || b == 0x74 || b == 0x66 || b == 0x6E {
+                        let error = SerializeError.TypeMismatch(path: "$", expected: "an array", found: jsonKindName(b))
+                        throw .Value(at: describePosition(position(at)), error: error)
+                    }
+
+                    try refuse(at, "a value")
+                    return none
                 }
 
                 at += 1
@@ -170,16 +205,17 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
                 state = 4
             } else if state == 3 {
                 if b != 0x2C {
-                    throw syntax("',' or ']' was expected")
+                    try refuse(at, "',' or ']'")
+                    return none
                 }
 
                 at += 1
                 state = 2
             } else if state == 4 {
-                throw syntax("text after the array")
+                throw .Syntax(error: .TrailingText(at: position(at)))
             } else {
                 if b == 0x5D || b == 0x2C {
-                    throw syntax("a value was expected")
+                    try refuse(at, "a value")
                 }
 
                 elementStart = at
@@ -207,7 +243,10 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
             let b = buffer[at]
             if comment == 1 {
                 if b != 0x2F && b != 0x2A {
-                    throw syntax("'/' or '*' was expected after '/'")
+                    // At the '/', which may be let go already.
+                    let after = position(at)
+                    let slash = Position(offset: after.offset - 1, line: after.line, column: after.column - 1)
+                    throw .Syntax(error: .UnexpectedCharacter(at: slash, found: '/', expected: "a comment"))
                 }
 
                 comment = b == 0x2F ? 2 : 3
@@ -236,14 +275,56 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
         let bad = Runtime.validateUtf8(bytes: buffer[unchecked..<at])
         unchecked = bad < 0 ? at : unchecked + bad
         if bad >= 0 && (isWhole || at - unchecked > 3) {
-            at = unchecked
-            throw syntax("ill-formed UTF-8")
+            throw .Syntax(error: .InvalidUtf8(at: position(unchecked)))
         }
     }
 
-    fn checkLength(_ count: Int, _ index: Int) throws(JsonStreamError) {
-        if let limit = options.maxTokenBytes, count > limit {
-            throw .Value(at: "$[\(index)]", error: .Syntax(reason: "longer than \(limit) bytes"))
+    fn checkLength(_ from: Int, _ to: Int) throws(JsonStreamError) {
+        if let limit = options.maxTokenBytes, to - from > limit {
+            throw .Syntax(error: .TooLong(at: position(from), limit: limit))
+        }
+    }
+
+    // The element read through, or where in the whole text it is not JSON.
+    fn parseElement(_ start: Int, _ end: Int) throws(JsonStreamError) -> JsonDecoder {
+        do {
+            return try .checked(buffer[start..<end], options, isText: false, reusing: input)
+        } catch {
+            input.reset([], comments: false)
+            // What ends the element does not end the text, and more in it is
+            // no more after it.
+            match error {
+                case .UnexpectedEnd(_, let expected) => try refuse(end, expected)
+                case .TrailingText(let at)           => try refuse(index(at.offset, from: start), "',' or ']'")
+                case _                               => { }
+            }
+
+            throw .Syntax(error: error.moved(to: position(start)))
+        }
+    }
+
+    // The byte so many characters on.
+    fn index(_ characters: Int, from start: Int) -> Int {
+        var index = start
+        var left = characters
+        while left > 0 {
+            index += 1
+            left -= index < buffer.count && (buffer[index] & 0xC0) == 0x80 ? 0 : 1
+        }
+
+        return index
+    }
+
+    // The value of the element last begun.
+    fn decodeElement(_ start: Int, _ end: Int) throws(JsonStreamError) -> T {
+        let decoder = try parseElement(start, end)
+        do {
+            let value = try Json.whole(T.self, of: decoder)
+            input.reset([], comments: false)
+            return value
+        } catch {
+            input.reset([], comments: false)
+            throw .Value(at: "$[\(index)]", error: error)
         }
     }
 
@@ -256,13 +337,26 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
         }
 
         while at < buffer.count {
+            if inString && !escaped {
+                // To what may end the string, in a loop of its own.
+                var i = at
+                while i < buffer.count && buffer[i] != 0x22 && buffer[i] != 0x5C {
+                    i += 1
+                }
+
+                at = i
+                if i == buffer.count {
+                    break
+                }
+            }
+
             let b = buffer[at]
             if inString {
                 if escaped {
                     escaped = false
                 } else if b == 0x5C {
                     escaped = true
-                } else if b == 0x22 {
+                } else {
                     inString = false
                 }
             } else if b == 0x22 {
@@ -300,4 +394,30 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
 
         return end
     }
+}
+
+// Where the byte at 'to' is, the one at 'from' being there: the characters and the
+// line feeds counted in a loop of sums, which is vectorized, and the last
+// line's gone over once more.
+fn jsonPosition(_ start: Position, _ bytes: U8[], _ from: Int, _ to: Int) -> Position {
+    var characters = 0
+    var lines = 0
+    for i in from..<to {
+        let byte = bytes[i]
+        characters += (byte & 0xC0) == 0x80 ? 0 : 1
+        lines += byte == 0x0A ? 1 : 0
+    }
+
+    if lines == 0 {
+        return Position(offset: start.offset + characters, line: start.line, column: start.column + characters)
+    }
+
+    var column = 1
+    var i = to - 1
+    while bytes[i] != 0x0A {
+        column += (bytes[i] & 0xC0) == 0x80 ? 0 : 1
+        i -= 1
+    }
+
+    return Position(offset: start.offset + characters, line: start.line + lines, column: column)
 }

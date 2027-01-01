@@ -1,0 +1,143 @@
+module Sable.IO.Compression
+
+/// The last four distances of a brotli stream, and what a copy is worth of one
+/// of them, or near one of the last two: each has a symbol of its own, with no
+/// more bits.
+struct BrotliDistances {
+    var one: Int
+    var two: Int
+    var three: Int
+    var four: Int
+
+    @inline(always)
+    mutating fn take(_ distance: Int) {
+        if distance != one {
+            four = three
+            three = two
+            two = one
+            one = distance
+        }
+    }
+
+    /// The distance of a symbol below 16.
+    @inline(always)
+    fn near(_ symbol: Int) -> Int {
+        if symbol < 4 {
+            return symbol < 2 ? (symbol == 0 ? one : two) : (symbol == 2 ? three : four)
+        }
+
+        let base = symbol < 10 ? one : two
+        let off = (symbol < 10 ? symbol &- 2 : symbol &- 8) >> 1
+        return (symbol & 1) == 0 ? base &- off : base &+ off
+    }
+
+    /// What a copy is worth, about: more the longer it is and the nearer.
+    @inline(always)
+    static fn worth(_ length: Int, _ distance: Int) -> Int {
+        return 1920 &+ 135 &* length &- 30 &* (63 &- distance.leadingZeroCount)
+    }
+
+    /// The same of a symbol below 16.
+    @inline(always)
+    static fn worth(_ length: Int, near symbol: Int) -> Int {
+        return 1935 &+ 135 &* length &- (symbol == 0 ? 0 : 39 &+ symbol)
+    }
+
+    /// What a copy is worth at least to be taken.
+    static var least: Int => 2020
+}
+
+/// A copy, and what it is worth.
+struct BrotliCopy {
+    var length: Int
+    var distance: Int
+    var worth: Int
+}
+
+extension ZstdParser {
+    /// The parse of `parseLazy` by what brotli's distances cost: the last four,
+    /// and with more symbols 'tried' those near the last two, are tried at each
+    /// place. A copy of one may be of three bytes, others of four.
+    unsafe fn parseNear(_ start: Int, _ end: Int, low: Int, base: Int, tried: Int, distances: inout BrotliDistances, into sequences: inout ZstdSequences) {
+        if inserted < low &- base {
+            inserted = low &- base
+        }
+
+        let depth = 1 << level.searchLog
+        let wait = level.strategy == .Lazy ? 1 : 2
+        var made = sequences
+        var near = distances
+        var at = start
+        var anchor = start
+        let last = end &- 8
+        while at < last {
+            var copy = self.worthiest(at, end, low: low, base: base, tried: tried, near, depth: depth)
+            if copy.length == 0 {
+                at = at &+ 1 &+ ((at &- anchor) >> 8)
+                continue
+            }
+
+            // A better one a byte on, or two.
+            var left = wait
+            var from = at
+            while left > 0 && at &+ 1 < last {
+                at = at &+ 1
+                let next = self.worthiest(at, end, low: low, base: base, tried: tried, near, depth: depth)
+                if next.worth >= copy.worth &+ 175 {
+                    copy = next
+                    from = at
+                    left = wait
+                } else {
+                    left = left &- 1
+                }
+            }
+
+            let distance = copy.distance
+            var length = copy.length
+            if distance != near.one {
+                while from > anchor && from &- distance > low && load8(from &- 1) == load8(from &- distance &- 1) {
+                    from = from &- 1
+                    length = length &+ 1
+                }
+            }
+
+            made.add(from: anchor, literals: from &- anchor, length: length, offset: distance)
+            near.take(distance)
+            at = from &+ length
+            anchor = at
+        }
+
+        made.addLast(from: anchor, literals: end &- anchor)
+        sequences = made
+        distances = near
+    }
+
+    /// The copy worth the most at a place, or one of no bytes.
+    @inline(always)
+    unsafe fn worthiest(_ at: Int, _ end: Int, low: Int, base: Int, tried: Int, _ near: BrotliDistances, depth: Int) -> BrotliCopy {
+        var best = BrotliCopy(length: 0, distance: 0, worth: BrotliDistances.least)
+        let held = at &- low < level.reach ? at &- low : level.reach
+        let word = load32(at)
+        var symbol = 0
+        while symbol < tried {
+            let distance = near.near(symbol)
+            if distance > 0 && distance <= held && ((load32(at &- distance) ^ word) & 0xFF_FFFF) == 0 {
+                let length = matchEnd(at &- distance, at, end) &- at
+                let worth = BrotliDistances.worth(length, near: symbol)
+                best = worth > best.worth ? BrotliCopy(length: length, distance: distance, worth: worth) : best
+            }
+
+            symbol = symbol &+ 1
+        }
+
+        let found = self.longest(at, end, low: low, base: base, shortest: best.length > 3 ? best.length : 3, depth: depth)
+        if found != 0 {
+            let length = found >> 32
+            let distance = found & 0xFFFF_FFFF
+            let worth = BrotliDistances.worth(length, distance)
+            best = worth > best.worth ? BrotliCopy(length: length, distance: distance, worth: worth) : best
+        }
+
+        return best
+    }
+}

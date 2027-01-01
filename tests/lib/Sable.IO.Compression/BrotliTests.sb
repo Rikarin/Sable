@@ -36,7 +36,7 @@ fn everyQualityRoundTrips(_ quality: Int) throws {
     }
 }
 
-@test(arguments: [0, 1, 3, 4, 6, 8, 9], tags: ["slow"], timeout: .minutes(3))
+@test(arguments: [0, 1, 3, 4, 6, 8, 9, 10, 11], tags: ["slow"], timeout: .minutes(3))
 fn longStreamsRoundTrip(_ quality: Int) throws {
     for kind in [0, 3, 4, 5, 6, 7] {
         let bytes = sample(kind, 700_000, seed: U64(quality + 70))
@@ -525,4 +525,96 @@ fn whatCameBeforeTheTablesGrewIsFound(_ quality: Int) throws {
     encoder.finish(into: &packed)
     expect(sizes[0] > 400 && sizes[2] < 60, "\(sizes) bytes")
     expect((try Brotli.decompress(packed.bytes)) == [first, bytes[1], first].flatMap { $0 })
+}
+
+/// A page, a list of records and some text, each of little.
+fn smallTexts() -> U8[][] {
+    let page = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <title>Not found</title>
+        <link rel="stylesheet" href="/css/site.css">
+        </head>
+        <body>
+        <h1>Page not found</h1>
+        <p>The page you are looking for does not exist, or it was moved. Please check the address, or go back to the <a href="/">home page</a> and try again.</p>
+        <p>If you think this is a mistake, <a href="mailto:help@example.com">contact us</a>.</p>
+        </body>
+        </html>
+        """
+    var records = "["
+    for id in 0..<12 {
+        records += "{\"id\": \(id), \"name\": \"item \(id)\", \"description\": \"The best item in this category\", \"price\": \(id * 7 % 5), \"tags\": [\"new\", \"sale\"]},\n"
+    }
+
+    let prose = "However, the International Association of Universities said that THE GOVERNMENT, in particular, would not support the development of new technology. "
+    return [page.utf8Bytes(), records.utf8Bytes(), prose.utf8Bytes(), (prose + page + records).utf8Bytes()]
+}
+
+@test
+fn qualityElevenIsTheSmallestOfLittleToo() throws {
+    for bytes in smallTexts() {
+        let nine = Brotli.compress(bytes, quality: 9)
+        for quality in [10, 11] {
+            let packed = Brotli.compress(bytes, quality: quality)
+            expect(packed.count < nine.count, "\(bytes.count) bytes: \(packed.count) at \(quality), \(nine.count) at 9")
+            expect((try Brotli.decompress(packed)) == bytes)
+        }
+    }
+}
+
+@test
+fn aSmallPageIsMostlyWordsOfTheDictionary() {
+    // The reference encoder's is 171 bytes, and 224 at quality 9.
+    expect(Brotli.compress(smallTexts()[0], quality: 11).count < 190)
+}
+
+@test(arguments: [(" government ", 11), ("Government, ", 11), ("GOVERNMENT.", 11), ("information of the ", 12), (", government ", 11), ("Internationa", 12)])
+fn aWordOfTheDictionaryIsPutThroughATransform(_ text: String, _ most: Int) throws {
+    // Alone it is one copy, where as literals it would be four bytes more than
+    // it is.
+    let bytes = text.utf8Bytes()
+    let packed = Brotli.compress(bytes, quality: 11)
+    expect((try Brotli.decompress(packed)) == bytes)
+    expect(packed.count <= most, "\(packed.count) bytes for \(text.debugDescription)")
+}
+
+@test(arguments: [10, 11], tags: ["slow"], timeout: .minutes(3))
+fn theBestQualitiesTakePiecesToo(_ quality: Int) throws {
+    for kind in 0..<8 {
+        let bytes = sample(kind, 150_000, seed: U64(quality))
+        for isFlushed in [false, true] {
+            var encoder = BrotliEncoder(quality: quality, windowLog: 16)
+            let packed = compressInPieces(&encoder, bytes, seed: U64(kind), flushing: isFlushed)
+            expect(try Brotli.decompress(packed) == bytes, "kind \(kind)")
+        }
+    }
+}
+
+/// Numbers of 32 bits, each about twelve more than the last; and corners of a
+/// mesh, two to a cell.
+fn numbers(_ kind: Int) -> U8[] {
+    var walk = Walk(9)
+    var bytes: U8[] = []
+    var last = 0
+    for i in 0..<20_000 {
+        last += 7 + walk.next(11)
+        let number = kind == 0 ? last : i / 6 + [0, 1, 100, 1, 101, 100][i % 6]
+        for shift in [0, 8, 16, 24] {
+            bytes.append(U8(number >> shift & 0xFF))
+        }
+    }
+
+    return bytes
+}
+
+@test(arguments: [(0, 5), (0, 7), (0, 9), (0, 11), (1, 5), (1, 7), (1, 9), (1, 11)])
+fn recordsOfNumbersAreMatchedAtTheLastDistances(_ kind: Int, _ quality: Int) throws {
+    // The upper bytes of each are those of the last, four bytes before.
+    let bytes = numbers(kind)
+    let packed = Brotli.compress(bytes, quality: quality)
+    expect((try Brotli.decompress(packed)) == bytes)
+    expect(packed.count < bytes.count * (kind == 0 ? 35 : 20) / 100, "\(packed.count) of \(bytes.count)")
 }

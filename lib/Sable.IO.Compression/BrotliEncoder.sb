@@ -27,6 +27,9 @@ public final class BrotliEncoder: Compressor {
     var parser: ZstdParser?
     var parserRoom: Int
 
+    /// The parse of least bits, at 10 and 11.
+    var best: BrotliBestParse?
+
     /// The window, which grows with what comes up to `largestWindow`.
     var window: Block
 
@@ -62,6 +65,10 @@ public final class BrotliEncoder: Compressor {
     static var most: Int => 524288
 
     static var part: Int => 131072
+
+    /// How many commands a meta-block of so many bytes has at most: the parse of
+    /// least bits takes copies of two bytes, the others of three.
+    static fn commandRoom(_ count: Int, _ quality: Int) -> Int => count / (quality > 9 ? 2 : 3) + 16
 
     /// At quality 4, with a window of 4 MiB.
     public convenience init() {
@@ -110,12 +117,14 @@ public final class BrotliEncoder: Compressor {
         before = 0
         parser = none
         parserRoom = 0
+        best = none
         blockRoom = count == none || count! < 1024 ? 1024 : (count! < BrotliEncoder.most ? count! : BrotliEncoder.most)
-        writer = BrotliBlockWriter(maxCommands: blockRoom / 3 + 16)
+        let commandRoom = BrotliEncoder.commandRoom(blockRoom, quality)
+        writer = BrotliBlockWriter(maxCommands: commandRoom)
         let part = blockRoom < BrotliEncoder.part ? blockRoom : BrotliEncoder.part
         room = Block(count: 16 * (part / 3 + 2) + part + 128)
         literals = room.address + 16 * (part / 3 + 2)
-        commands = Block(count: 16 * (blockRoom / 3 + 16))
+        commands = Block(count: 16 * commandRoom)
         target = Block(count: 2 * blockRoom + 65536)
         bits = BitWriter(bits: 0, count: 0, position: target.address)
         lastDistances = (4, 11, 15, 16)
@@ -199,11 +208,12 @@ public final class BrotliEncoder: Compressor {
 
         let doubled = 2 * blockRoom < BrotliEncoder.most ? 2 * blockRoom : BrotliEncoder.most
         blockRoom = count > doubled ? count : doubled
-        writer.makeRoom(maxCommands: blockRoom / 3 + 16)
+        let commandRoom = BrotliEncoder.commandRoom(blockRoom, quality)
+        writer.makeRoom(maxCommands: commandRoom)
         let part = blockRoom < BrotliEncoder.part ? blockRoom : BrotliEncoder.part
         room = Block(count: 16 * (part / 3 + 2) + part + 128)
         literals = room.address + 16 * (part / 3 + 2)
-        commands = Block(count: 16 * (blockRoom / 3 + 16))
+        commands = Block(count: 16 * commandRoom)
         // What was written has been drained: what is left is a few bits, which
         // the writer holds.
         target = Block(count: 2 * blockRoom + 65536)
@@ -233,8 +243,7 @@ public final class BrotliEncoder: Compressor {
         }
 
         let levels = [-1, 1, 2, 3, 5, 7, 8, 9, 11, 12, 16, 19]
-        // Of few bytes, the parse of least bits knows too little of their codes.
-        let number = isWhole && most < 8192 && quality > 9 ? 12 : levels[quality]
+        let number = levels[quality]
         var level = ZstdLevel(level: number, expecting: most)
         if !isWhole {
             // Only the tables are for few bytes: the least match stays that of
@@ -255,13 +264,19 @@ public final class BrotliEncoder: Compressor {
 
         let made = ZstdParser(level: level, block: block)
         made.inserted = low - base
+        if let found = made.best {
+            let wider = BrotliBestParse(part: block, found: found)
+            if let last = best {
+                wider.take(last)
+            }
+
+            best = wider
+        }
+
         if let last = parser {
             let from = next - low < reach ? low : next - reach
             made.inserted = from - base
             made.insert(from: from, to: next, base: base)
-            if let prices = last.best, let best = made.best {
-                best.take(prices)
-            }
         }
 
         parser = made
@@ -435,7 +450,18 @@ public final class BrotliEncoder: Compressor {
 
         // Its own while it is used, so that it is not counted for each part.
         let parser = self.parser.take()!
+        if quality > 9 {
+            let made = self.findBest(parser)
+            self.parser = move parser
+            return made
+        }
+
         var made = 0
+        // How many of the near distances' symbols are tried, from quality 5 on. Of
+        // few bytes, those but the last four's cost more than they save.
+        let isFew = before + (end - next) < 16384
+        let near = quality < 5 ? 0 : (quality < 7 || isFew ? 4 : (quality < 9 ? 10 : 16))
+        var distances = BrotliDistances(one: lastDistances.0, two: lastDistances.1, three: lastDistances.2, four: lastDistances.3)
         // Literals since the last command's copy.
         var pending = 0
         var at = next
@@ -451,7 +477,11 @@ public final class BrotliEncoder: Compressor {
                 offset3: offset3,
             )
             if stop - at > 15 {
-                parser.parse(at, stop, low: low, base: base, into: &sequences)
+                if near > 0 {
+                    parser.parseNear(at, stop, low: low, base: base, tried: near, distances: &distances, into: &sequences)
+                } else {
+                    parser.parse(at, stop, low: low, base: base, into: &sequences)
+                }
             }
 
             offset1 = sequences.offset1
@@ -486,6 +516,43 @@ public final class BrotliEncoder: Compressor {
         }
 
         self.parser = move parser
+        return made
+    }
+
+    /// The same by the parse of least bits.
+    unsafe fn findBest(_ parser: ZstdParser) -> Int {
+        let best = self.best.take()!
+        var last = lastDistances
+        var made = 0
+        var pending = 0
+        var at = next
+        while at < end {
+            let stop = at + BrotliEncoder.part < end ? at + BrotliEncoder.part : end
+            if parser.inserted < low - base {
+                parser.inserted = low - base
+            }
+
+            made += best.parse(
+                at,
+                stop,
+                low: low,
+                base: base,
+                known: before + (at - next),
+                pending: &pending,
+                last: &last,
+                parser: parser,
+                into: commands.address + 16 * made,
+            )
+            at = stop
+        }
+
+        if pending > 0 {
+            store32(pending unchecked as U32, commands.address + 16 * made)
+            self.endCommand(made, copy: 2, made: 0, distance: 0)
+            made += 1
+        }
+
+        self.best = move best
         return made
     }
 

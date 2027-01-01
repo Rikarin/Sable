@@ -3969,13 +3969,18 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   whole run of commands. The static dictionary, its transforms and its context
   tables are RFC 7932's, made into a source file by
   `tools/brotli-dictionary.py`, packed, and unpacked when first needed. The
-  encoder has qualities 0 to 11 over the zstd encoder's match finders (at 10
-  and 11 its parse of least bits, by zstd's costs rather than brotli's), and
-  codes of its own: a literal's chosen by the bytes before it, contexts alike
-  sharing one (from 5), by the best of up to four modes; a distance's by the
-  copy's length. A meta-block all of the byte before it is one copy, with
-  nothing looked for. It does not split meta-blocks into block types, and uses two
-  of the dictionary's transforms.
+  encoder has qualities 0 to 11 over the zstd encoder's match finders. From 5
+  on it also tries the last four distances at each place, and from 7 those near
+  the last two, which have codes with no more bits, for copies of three bytes
+  too: in records of numbers most are there. At 10 and 11 it finds the least
+  bits to each place by what brotli's own codes take, the dictionary's words
+  through any transform but those that leave out a word's start among the
+  choices; the costs of the first bytes are the better of two guesses. Its
+  codes are a literal's chosen by the bytes before it, contexts alike sharing
+  one (from 5), by the best of up to four modes; and a distance's by the copy's
+  length. A meta-block all of the byte before it is one copy, with nothing
+  looked for. It does not split meta-blocks into block types, and below 10 it
+  uses two of the dictionary's transforms.
 - **LZ4** has its frames (`Lz4`), what the `lz4` command writes, their blocks'
   and their content's checksums checked, and its blocks alone (`Lz4Block`),
   which say nothing of their length; levels 1 to 12, and dictionaries. Each
@@ -4033,9 +4038,24 @@ Apple M1 Max that was busy (the best of three runs; MB/s, and the ratio):
 
 Of the rest: zstd's levels 5 to 12 are at two thirds of its speed for the same
 ratios, 14 to 19 at about its own, within 1.5 % of its ratio; gzip 9 is 4.6 %
-smaller than .NET's and a third as fast; brotli 11 is 2.6 % (dickens) and
-6.5 % (xml) larger than the reference's, and slower. Dictionaries trained are
-as good as `zstd --train`'s.
+smaller than .NET's and a third as fast. Dictionaries trained are as good as
+`zstd --train`'s.
+
+Brotli's bytes beside those of the reference encoder, 1.2.0 (window 22):
+
+| | bytes | Sable 5 | reference 5 | Sable 9 | reference 9 | Sable 11 | reference 11 |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| a page of HTML | 431 | 243 | 221 | 243 | 224 | 183 | 171 |
+| Markdown | 8,000 | 3,522 | 3,547 | 3,507 | 3,538 | 3,114 | 3,095 |
+| Markdown | 486,081 | 165,340 | 170,285 | 162,271 | 164,505 | 151,923 | 150,818 |
+| Sable source | 1,736,381 | 363,918 | 368,967 | 350,087 | 349,172 | 320,229 | 311,882 |
+| a library's machine code | 2,000,000 | 369,242 | 365,129 | 355,665 | 360,564 | 334,198 | 326,774 |
+| rising numbers of 32 bits | 400,000 | 122,558 | 117,856 | 120,525 | 117,848 | 120,503 | 149,300 |
+| vertices (F32, F32, I32) | 240,000 | 88,023 | 90,998 | 79,635 | 88,563 | 78,846 | 74,598 |
+| a smooth RGB image | 300,000 | 258,712 | 240,154 | 250,626 | 232,999 | 208,408 | 176,292 |
+| indices of a mesh, 32 bits | 240,000 | 35,151 | 36,494 | 34,785 | 36,479 | 38,222 | 30,442 |
+
+Quality 11 takes as long as the reference's, 10 two thirds.
 
 ### Archives
 

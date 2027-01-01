@@ -16,6 +16,7 @@
 // symbol and offset, as they always were.
 
 #if !defined(_WIN32) && !defined(__wasi__)
+#include <sys/mman.h>
 
 // What a cursor over a section reads; 'end' is past its last byte, and a
 // read past it leaves the cursor at the end, failed.
@@ -292,220 +293,393 @@ static bool line_file(const uint8_t *header, const uint8_t *end, int version, in
     return true;
 }
 
-// One unit's line program run until the row holding 'address': its file,
-// line and column, in 'parts' too where it is given. False when the unit
-// has no such row.
-static bool line_unit(LineCursor *unit, const LineSections *sections, uint64_t address, char *place, size_t size, FramePlace *parts) {
-    uint64_t length = line_read(unit, 4);
-    int offset_size = 4;
+// One unit of the line table: what its header says, and where its entries
+// (directories and files) and its program are.
+typedef struct LineUnit {
+    int version, offset_size, address_size, minimum_length, line_base, line_range, opcode_base;
+    uint8_t lengths[256];
+    const uint8_t *entries, *program, *end;
+} LineUnit;
+
+// The unit's header read, the cursor left at the next one's. False where it
+// is none this can read.
+static bool line_header(LineCursor *units, LineUnit *unit) {
+    uint64_t length = line_read(units, 4);
+    unit->offset_size = 4;
     if (length == 0xffffffff) {
-        length = line_read(unit, 8);
-        offset_size = 8;
+        length = line_read(units, 8);
+        unit->offset_size = 8;
     }
 
-    if (unit->failed || length > (uint64_t)(unit->end - unit->at)) {
-        unit->at = unit->end;
+    if (units->failed || length > (uint64_t)(units->end - units->at)) {
+        units->at = units->end;
         return false;
     }
 
-    LineCursor cursor = { unit->at, unit->at + length, false };
-    unit->at += length;
+    LineCursor cursor = { units->at, units->at + length, false };
+    units->at += length;
 
-    int version = (int)line_read(&cursor, 2);
-    if (version < 2 || version > 5) {
+    unit->version = (int)line_read(&cursor, 2);
+    if (unit->version < 2 || unit->version > 5) {
         return false;
     }
 
-    int address_size = 8;
-    if (version >= 5) {
-        address_size = (int)line_read(&cursor, 1);
+    unit->address_size = 8;
+    if (unit->version >= 5) {
+        unit->address_size = (int)line_read(&cursor, 1);
         line_read(&cursor, 1); // the segment selector's size
     }
 
-    uint64_t header_length = line_read(&cursor, offset_size);
-    const uint8_t *program = cursor.at + header_length;
+    uint64_t header_length = line_read(&cursor, unit->offset_size);
+    unit->program = cursor.at + header_length;
+    unit->end = cursor.end;
     if (cursor.failed || header_length > (uint64_t)(cursor.end - cursor.at)) {
         return false;
     }
 
-    int minimum_length = (int)line_read(&cursor, 1);
-    if (version >= 4) {
+    unit->minimum_length = (int)line_read(&cursor, 1);
+    if (unit->version >= 4) {
         line_read(&cursor, 1); // operations per instruction: 1, but on VLIW
     }
 
-    bool default_is_stmt = line_read(&cursor, 1) != 0;
-    int line_base = (int8_t)line_read(&cursor, 1);
-    int line_range = (int)line_read(&cursor, 1);
-    int opcode_base = (int)line_read(&cursor, 1);
-    uint8_t lengths[256] = { 0 };
-    for (int i = 1; i < opcode_base; i++) {
-        lengths[i] = (uint8_t)line_read(&cursor, 1);
+    line_read(&cursor, 1); // whether a row is a statement's unless said
+    unit->line_base = (int8_t)line_read(&cursor, 1);
+    unit->line_range = (int)line_read(&cursor, 1);
+    unit->opcode_base = (int)line_read(&cursor, 1);
+    for (int i = 1; i < unit->opcode_base; i++) {
+        unit->lengths[i] = (uint8_t)line_read(&cursor, 1);
     }
 
-    if (cursor.failed || line_range == 0) {
-        return false;
-    }
+    unit->entries = cursor.at;
+    return !cursor.failed && unit->line_range != 0;
+}
 
-    const uint8_t *entries = cursor.at;
-    cursor.at = program;
+typedef struct LineRow {
+    uint64_t address, file, line, column;
+} LineRow;
 
-    // The rows, each against the one before it in its sequence: the row
-    // before the first past 'address' holds it.
-    uint64_t row_address = 0, file = 1, line = 1, column = 0;
+// A row its unit's program can be gone on from: what comes after it is at
+// 'next'. The address is first, as what sort_by_address asks for.
+typedef struct LineMark {
+    uint64_t address;
+    const uint8_t *unit, *next;
+    uint32_t file, line, column;
+} LineMark;
+
+// Every so many bytes of a program have a mark, and the first row of each
+// sequence: what is read to find an address is no more than that.
+enum { LINE_MARK_BYTES = 512 };
+
+// The program's line table by address, made as the first address is asked
+// for, in memory of its own (index_memory).
+static LineMark *line_marks;
+static size_t line_mark_count, line_mark_most;
+
+// The unit's line program run from 'mark', or from its start where that is
+// NULL, until the row holding 'address': each row holds what is from its
+// address to the next one's, in its sequence. Run from a mark it ends with the
+// sequence. With 'unit_start', the unit's place, nothing is looked for: the
+// program is run to its end and marked.
+static bool line_run(const LineUnit *unit, const LineMark *mark, uint64_t address, const uint8_t *unit_start, LineRow *found) {
+    LineCursor cursor = { mark == NULL ? unit->program : mark->next, unit->end, false };
+    LineRow row = { 0, 1, 1, 0 }, previous = { 0, 0, 0, 0 };
     bool started = false;
-    uint64_t previous_address = 0, previous_file = 0, previous_line = 0, previous_column = 0;
-    bool found = false;
-    uint64_t found_file = 0, found_line = 0, found_column = 0;
-    (void)default_is_stmt;
+    bool is_left_out = false; // a function the linker left out: it is at 0
+    const uint8_t *marked = NULL;
+    if (mark != NULL) {
+        row = (LineRow){ mark->address, mark->file, mark->line, mark->column };
+        previous = row;
+        started = true;
+    }
 
-#define LINE_ROW()                                                                            \
-    do {                                                                                      \
-        if (started && previous_address <= address && address < row_address) {                \
-            found = true;                                                                     \
-            found_file = previous_file;                                                       \
-            found_line = previous_line;                                                       \
-            found_column = previous_column;                                                   \
-        }                                                                                     \
-        started = true;                                                                       \
-        previous_address = row_address;                                                       \
-        previous_file = file;                                                                 \
-        previous_line = line;                                                                 \
-        previous_column = column;                                                             \
-    } while (0)
-
-    while (!found && cursor.at < cursor.end && !cursor.failed) {
+    while (cursor.at < cursor.end && !cursor.failed) {
         int opcode = (int)line_read(&cursor, 1);
-        if (opcode >= opcode_base) {
-            int adjusted = opcode - opcode_base;
-            row_address += (uint64_t)(adjusted / line_range) * (uint64_t)minimum_length;
-            line += (uint64_t)(int64_t)(line_base + adjusted % line_range);
-            LINE_ROW();
-            continue;
-        }
+        bool is_row = false, is_last = false;
+        if (opcode >= unit->opcode_base) {
+            int adjusted = opcode - unit->opcode_base;
+            row.address += (uint64_t)(adjusted / unit->line_range) * (uint64_t)unit->minimum_length;
+            row.line += (uint64_t)(int64_t)(unit->line_base + adjusted % unit->line_range);
+            is_row = true;
+        } else {
+            switch (opcode) {
+                case 0: { // extended
+                    uint64_t extended = line_uleb(&cursor);
+                    if (extended == 0 || extended > (uint64_t)(cursor.end - cursor.at)) {
+                        cursor.failed = true;
+                        break;
+                    }
 
-        switch (opcode) {
-            case 0: { // extended
-                uint64_t extended = line_uleb(&cursor);
-                if (extended == 0 || extended > (uint64_t)(cursor.end - cursor.at)) {
-                    cursor.failed = true;
+                    const uint8_t *next = cursor.at + extended;
+                    int sub = (int)line_read(&cursor, 1);
+                    if (sub == 1) { // the end of a sequence: a row past its last
+                        is_row = is_last = true;
+                    } else if (sub == 2) { // an address
+                        row.address = line_read(&cursor, unit->address_size);
+                    }
+
+                    cursor.at = next;
                     break;
                 }
 
-                const uint8_t *next = cursor.at + extended;
-                int sub = (int)line_read(&cursor, 1);
-                if (sub == 1) { // the end of a sequence: a row past its last
-                    LINE_ROW();
-                    started = false;
-                    row_address = 0;
-                    file = 1;
-                    line = 1;
-                    column = 0;
-                } else if (sub == 2) { // an address
-                    row_address = line_read(&cursor, address_size);
-                }
+                case 1: // copy
+                    is_row = true;
+                    break;
+                case 2: // advance the address
+                    row.address += line_uleb(&cursor) * (uint64_t)unit->minimum_length;
+                    break;
+                case 3: // advance the line
+                    row.line += (uint64_t)line_sleb(&cursor);
+                    break;
+                case 4:
+                    row.file = line_uleb(&cursor);
+                    break;
+                case 5:
+                    row.column = line_uleb(&cursor);
+                    break;
+                case 8: // the address a special opcode 255 would advance by
+                    row.address += (uint64_t)((255 - unit->opcode_base) / unit->line_range) * (uint64_t)unit->minimum_length;
+                    break;
+                case 9:
+                    row.address += line_read(&cursor, 2);
+                    break;
+                default:
+                    for (int i = 0; i < unit->lengths[opcode]; i++) {
+                        line_uleb(&cursor);
+                    }
 
-                cursor.at = next;
-                break;
+                    break;
+            }
+        }
+
+        if (!is_row) {
+            continue;
+        }
+
+        if (unit_start == NULL && started && !is_left_out && previous.address <= address && address < row.address) {
+            *found = previous;
+            return true;
+        }
+
+        if (is_last) {
+            if (mark != NULL) {
+                return false;
             }
 
-            case 1: // copy
-                LINE_ROW();
-                break;
-            case 2: // advance the address
-                row_address += line_uleb(&cursor) * (uint64_t)minimum_length;
-                break;
-            case 3: // advance the line
-                line += (uint64_t)line_sleb(&cursor);
-                break;
-            case 4:
-                file = line_uleb(&cursor);
-                break;
-            case 5:
-                column = line_uleb(&cursor);
-                break;
-            case 8: // the address a special opcode 255 would advance by
-                row_address += (uint64_t)((255 - opcode_base) / line_range) * (uint64_t)minimum_length;
-                break;
-            case 9:
-                row_address += line_read(&cursor, 2);
-                break;
-            default:
-                for (int i = 0; i < lengths[opcode]; i++) {
-                    line_uleb(&cursor);
-                }
-
-                break;
+            started = false;
+            row = (LineRow){ 0, 1, 1, 0 };
+            continue;
         }
+
+        is_left_out = started ? is_left_out : row.address == 0;
+        if (unit_start != NULL && !is_left_out && (!started || cursor.at - marked >= LINE_MARK_BYTES)) {
+            if (line_mark_count == line_mark_most) {
+                return false;
+            }
+
+            line_marks[line_mark_count++] = (LineMark){ row.address, unit_start, cursor.at, (uint32_t)row.file, (uint32_t)row.line, (uint32_t)row.column };
+            marked = cursor.at;
+        }
+
+        started = true;
+        previous = row;
     }
 
-#undef LINE_ROW
+    return unit_start != NULL;
+}
 
-    // Line 0 is code that is no line's: a place none of its own.
-    if (!found || found_line == 0) {
-        return false;
-    }
-
+// The row as a place, 'file:line:column', and in 'parts' too where it is
+// given. Line 0 is code that is no line's: a place none of its own.
+static bool line_place(const LineUnit *unit, const LineRow *row, const LineSections *sections, char *place, size_t size, FramePlace *parts) {
     char file_name[256];
-    if (!line_file(entries, program, version, offset_size, sections, found_file, file_name, sizeof file_name,
-            parts == NULL ? NULL : parts->file, parts == NULL ? 0 : sizeof parts->file)) {
+    if (row->line == 0 || !line_file(unit->entries, unit->program, unit->version, unit->offset_size, sections, row->file, file_name,
+            sizeof file_name, parts == NULL ? NULL : parts->file, parts == NULL ? 0 : sizeof parts->file)) {
         return false;
     }
 
     if (parts != NULL) {
-        parts->line = found_line;
-        parts->column = found_column;
+        parts->line = row->line;
+        parts->column = row->column;
     }
 
-    if (found_column != 0) {
-        snprintf(place, size, "%s:%llu:%llu", file_name, (unsigned long long)found_line, (unsigned long long)found_column);
+    if (row->column != 0) {
+        snprintf(place, size, "%s:%llu:%llu", file_name, (unsigned long long)row->line, (unsigned long long)row->column);
     } else {
-        snprintf(place, size, "%s:%llu", file_name, (unsigned long long)found_line);
+        snprintf(place, size, "%s:%llu", file_name, (unsigned long long)row->line);
     }
 
     return true;
 }
 
-// The program's line table, found once (line_sections), by whichever
-// thread first asks: 0 not yet looked for, 1 being looked for, 2 found, 3
-// there is none.
-static int line_state;
-static LineSections line_table;
+// Room for so many entries of an index, kept for as long as the program
+// runs; NULL where the system gives none. Not malloc's, whose heap may be what
+// a trap is about; and no page of it is there until it is written.
+static void *index_memory(size_t count, size_t size) {
+#ifdef MAP_NORESERVE
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#else
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
+    void *memory = mmap(NULL, count * size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    return memory == MAP_FAILED ? NULL : memory;
+}
 
-// The place in the source of the instruction at 'at' (a return address
-// less one: in the call), as 'file:line:column'; false where the program
-// has no line table, or the address is not in the program itself
-// ('image', where the system's dladdr says it is). In 'parts' too, where it
-// is given.
-static bool frame_place(const void *at, const void *image, char *place, size_t size, FramePlace *parts) {
-    int state = __atomic_load_n(&line_state, __ATOMIC_ACQUIRE);
-    if (state == 0) {
-        int expected = 0;
-        if (__atomic_compare_exchange_n(&line_state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            state = line_sections(&line_table) ? 2 : 3;
-            __atomic_store_n(&line_state, state, __ATOMIC_RELEASE);
+static uint64_t index_address(const char *entries, size_t size, size_t i) {
+    uint64_t address;
+    memcpy(&address, entries + i * size, sizeof address);
+    return address;
+}
+
+// The entries, each with its address first, sorted by it in place: a heap
+// sort, as qsort may ask malloc. Most come in order, and are left.
+static void sort_by_address(void *array, size_t count, size_t size) {
+    char *entries = array;
+    char moved[64];
+    size_t ordered = 1;
+    while (ordered < count && index_address(entries, size, ordered - 1) <= index_address(entries, size, ordered)) {
+        ordered++;
+    }
+
+    if (ordered >= count) {
+        return;
+    }
+
+    for (size_t end = count, top = count / 2; end > 1;) {
+        if (top > 0) {
+            top--;
+            memcpy(moved, entries + top * size, size);
+        } else {
+            end--;
+            memcpy(moved, entries + end * size, size);
+            memcpy(entries + end * size, entries, size);
+        }
+
+        uint64_t address = index_address(moved, size, 0);
+        size_t hole = top;
+        for (size_t child; (child = hole * 2 + 1) < end; hole = child) {
+            if (child + 1 < end && index_address(entries, size, child + 1) > index_address(entries, size, child)) {
+                child++;
+            }
+
+            if (index_address(entries, size, child) <= address) {
+                break;
+            }
+
+            memcpy(entries + hole * size, entries + child * size, size);
+        }
+
+        memcpy(entries + hole * size, moved, size);
+    }
+}
+
+// How many of the entries, sorted, are at the address or before it.
+static size_t index_until(const void *entries, size_t count, size_t size, uint64_t address) {
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (index_address(entries, size, middle) <= address) {
+            low = middle + 1;
+        } else {
+            high = middle;
         }
     }
 
-    while ((state = __atomic_load_n(&line_state, __ATOMIC_ACQUIRE)) == 1) {
+    return low;
+}
+
+// Something found or made once in the program, by whichever thread first
+// asks, the others waiting for it; whether there is one. 'state': 0 not yet
+// looked for, 1 being looked for, 2 found, 3 there is none.
+static bool line_once(int *state, bool (*find)(void)) {
+    int now = 0;
+    if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == 0
+        && __atomic_compare_exchange_n(state, &now, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(state, find() ? 2 : 3, __ATOMIC_RELEASE);
+    }
+
+    while ((now = __atomic_load_n(state, __ATOMIC_ACQUIRE)) == 1) {
         thread_yield();
     }
 
+    return now == 2;
+}
+
+static LineSections line_table;
+static int line_table_state, line_marks_state;
+
+static bool find_line_table(void) {
+    return line_sections(&line_table);
+}
+
+// The address as the program's debug information has it, unmoved; false
+// where the program has none, or the address is not in the program itself
+// ('image', where the system's dladdr says it is).
+static bool line_address(const void *at, const void *image, uint64_t *address) {
     // glibc's dladdr gives an image's first mapping, musl's its load bias.
-    if (state != 2 || (image != line_table.image && image != (const void *)line_table.slide)) {
+    if (!line_once(&line_table_state, find_line_table) || (image != line_table.image && image != (const void *)line_table.slide)) {
         return false;
     }
 
-    uint64_t address = (uint64_t)((uintptr_t)at - (uintptr_t)line_table.slide);
+    *address = (uint64_t)((uintptr_t)at - (uintptr_t)line_table.slide);
+    return true;
+}
+
+// The line table read through once. False where there is no memory for the
+// marks, or they do not all fit it.
+static bool make_line_marks(void) {
+    // A sequence takes some 16 bytes at the least: an address, a row, its end.
+    line_mark_most = line_table.line_size / 16 + 1;
+    line_marks = index_memory(line_mark_most, sizeof *line_marks);
+    if (line_marks == NULL) {
+        return false;
+    }
+
     LineCursor units = { line_table.line, line_table.line + line_table.line_size, false };
     while (units.at < units.end && !units.failed) {
-        if (line_unit(&units, &line_table, address, place, size, parts)) {
-            return true;
+        const uint8_t *start = units.at;
+        LineUnit unit;
+        if (line_header(&units, &unit) && !line_run(&unit, NULL, 0, start, NULL)) {
+            return false;
+        }
+    }
+
+    sort_by_address(line_marks, line_mark_count, sizeof *line_marks);
+    return true;
+}
+
+// The place in the source of the instruction at 'at' (a return address
+// less one: in the call), as 'file:line:column'; false where the program
+// has no line table, or the address is not in the program itself. In 'parts'
+// too, where it is given.
+static bool frame_place(const void *at, const void *image, char *place, size_t size, FramePlace *parts) {
+    uint64_t address;
+    if (!line_address(at, image, &address)) {
+        return false;
+    }
+
+    LineUnit unit;
+    LineRow row;
+    if (line_once(&line_marks_state, make_line_marks)) {
+        size_t i = index_until(line_marks, line_mark_count, sizeof *line_marks, address);
+        for (uint64_t from = i > 0 ? line_marks[i - 1].address : 0; i > 0 && line_marks[i - 1].address == from; i--) {
+            LineCursor units = { line_marks[i - 1].unit, line_table.line + line_table.line_size, false };
+            if (line_header(&units, &unit) && line_run(&unit, &line_marks[i - 1], address, NULL, &row)) {
+                return line_place(&unit, &row, &line_table, place, size, parts);
+            }
+        }
+
+        return false;
+    }
+
+    // No index: every unit read up to the address.
+    LineCursor units = { line_table.line, line_table.line + line_table.line_size, false };
+    while (units.at < units.end && !units.failed) {
+        if (line_header(&units, &unit) && line_run(&unit, NULL, address, NULL, &row)) {
+            return line_place(&unit, &row, &line_table, place, size, parts);
         }
     }
 
     return false;
 }
-
 
 // ---- Functions by their DWARF (#300) ----------------------------------------
 //
@@ -653,35 +827,66 @@ static bool dwarf_address(const DwarfValue *value, const DwarfUnit *unit, const 
     return true;
 }
 
+// Where each abbreviation of one table is, by its code less one, while every
+// DIE is read (make_dwarf_functions), if they are numbered from 1 in order,
+// as compilers number them; any other is looked for from the table's start.
+static const uint8_t **dwarf_abbreviations;
+static size_t dwarf_abbreviation_count;
+static uint64_t dwarf_abbreviations_at;
+
+// The next abbreviation of a table: its code, 0 at the table's end, and a
+// cursor at its tag.
+static uint64_t dwarf_next_abbreviation(LineCursor *cursor, LineCursor *found) {
+    uint64_t code = line_uleb(cursor);
+    if (code == 0 || cursor->failed) {
+        return 0;
+    }
+
+    *found = *cursor;
+    line_uleb(cursor); // the tag
+    line_skip(cursor, 1); // whether it has children
+    for (;;) {
+        uint64_t attribute = line_uleb(cursor), form = line_uleb(cursor);
+        if (form == 0x21) {
+            line_sleb(cursor);
+        }
+
+        if ((attribute == 0 && form == 0) || cursor->failed) {
+            return code;
+        }
+    }
+}
+
+static void dwarf_read_abbreviations(const LineSections *sections, uint64_t offset) {
+    if (offset == dwarf_abbreviations_at && dwarf_abbreviation_count > 0) {
+        return;
+    }
+
+    dwarf_abbreviations_at = offset;
+    dwarf_abbreviation_count = 0;
+    if (offset < sections->abbrev_size) {
+        LineCursor cursor = { sections->abbrev + offset, sections->abbrev + sections->abbrev_size, false }, found;
+        while (dwarf_next_abbreviation(&cursor, &found) == dwarf_abbreviation_count + 1) {
+            dwarf_abbreviations[dwarf_abbreviation_count++] = found.at;
+        }
+    }
+}
+
 // The abbreviation 'code' of the table at 'offset': a cursor at its tag.
 static bool dwarf_abbreviation(const LineSections *sections, uint64_t offset, uint64_t code, LineCursor *found) {
+    if (dwarf_abbreviations != NULL && offset == dwarf_abbreviations_at && code - 1 < dwarf_abbreviation_count) {
+        *found = (LineCursor){ dwarf_abbreviations[code - 1], sections->abbrev + sections->abbrev_size, false };
+        return true;
+    }
+
     if (offset >= sections->abbrev_size) {
         return false;
     }
 
     LineCursor cursor = { sections->abbrev + offset, sections->abbrev + sections->abbrev_size, false };
-    while (!cursor.failed) {
-        uint64_t each = line_uleb(&cursor);
-        if (each == 0) {
-            return false;
-        }
-
+    for (uint64_t each; (each = dwarf_next_abbreviation(&cursor, found)) != 0;) {
         if (each == code) {
-            *found = cursor;
             return true;
-        }
-
-        line_uleb(&cursor); // the tag
-        line_skip(&cursor, 1); // whether it has children
-        for (;;) {
-            uint64_t attribute = line_uleb(&cursor), form = line_uleb(&cursor);
-            if (form == 0x21) {
-                line_sleb(&cursor);
-            }
-
-            if ((attribute == 0 && form == 0) || cursor.failed) {
-                break;
-            }
         }
     }
 
@@ -788,95 +993,154 @@ static const char *dwarf_name_at(DwarfUnit *unit, uint64_t abbrev_offset, uint64
     return die.name != NULL || !die.has_origin ? die.name : dwarf_name_at(unit, abbrev_offset, die.origin, sections, depth + 1);
 }
 
-// The function whose code holds 'address' (an address as the debug
-// information has them, unmoved): its name and where it starts.
-static bool dwarf_function(const LineSections *sections, uint64_t address, const char **name, uint64_t *start) {
+// The header of a unit read, the cursor left at the next one's; 'cursor' at
+// its first DIE. False where it is not a unit compiled, as one of types.
+static bool dwarf_header(LineCursor *units, DwarfUnit *unit, LineCursor *cursor, uint64_t *abbrev_offset) {
+    *unit = (DwarfUnit){ units->at, 4, 8, 0, 0, 0 };
+    uint64_t length = line_read(units, 4);
+    if (length == 0xffffffff) {
+        unit->offset_size = 8;
+        length = line_read(units, 8);
+    }
+
+    if (units->failed || length > (uint64_t)(units->end - units->at)) {
+        units->failed = true;
+        return false;
+    }
+
+    *cursor = (LineCursor){ units->at, units->at + length, false };
+    units->at += length;
+    unit->version = (int)line_read(cursor, 2);
+    if (unit->version >= 5) {
+        uint64_t type = line_read(cursor, 1);
+        unit->address_size = (int)line_read(cursor, 1);
+        *abbrev_offset = line_read(cursor, unit->offset_size);
+        return type == 1; // DW_UT_compile
+    }
+
+    *abbrev_offset = line_read(cursor, unit->offset_size);
+    unit->address_size = (int)line_read(cursor, 1);
+    return true;
+}
+
+// A function of the program's: its code, from 'low' to 'high', and its DIE
+// and the unit that is in, as offsets in .debug_info.
+typedef struct DwarfFunction {
+    uint64_t low, high;
+    uint64_t unit, die;
+} DwarfFunction;
+
+static DwarfFunction *dwarf_functions;
+static size_t dwarf_function_count;
+static int dwarf_functions_state;
+
+// Each DIE of each unit read once, children among them; the unit's own first,
+// which gives the bases its indices are read from. Every function that has
+// code is kept, in no more than 'most' places: true if they all fit. With
+// 'found' none is: true as soon as the one at 'address' is read, which it is
+// then.
+static bool dwarf_read_functions(size_t most, uint64_t address, DwarfFunction *found) {
+    const LineSections *sections = &line_table;
     LineCursor units = { sections->info, sections->info + sections->info_size, false };
     while (units.at < units.end && !units.failed) {
-        DwarfUnit unit = { units.at, 4, 8, 0, 0, 0 };
-        uint64_t length = line_read(&units, 4);
-        if (length == 0xffffffff) {
-            unit.offset_size = 8;
-            length = line_read(&units, 8);
-        }
-
-        const uint8_t *end = units.at + length;
-        if (units.failed || length > (uint64_t)(units.end - units.at)) {
-            return false;
-        }
-
-        LineCursor cursor = { units.at, end, false };
-        unit.version = (int)line_read(&cursor, 2);
+        DwarfUnit unit;
+        LineCursor cursor;
         uint64_t abbrev_offset;
-        if (unit.version >= 5) {
-            uint64_t type = line_read(&cursor, 1);
-            unit.address_size = (int)line_read(&cursor, 1);
-            abbrev_offset = line_read(&cursor, unit.offset_size);
-            if (type != 1) { // DW_UT_compile only
-                units.at = end;
-                continue;
-            }
-        } else {
-            abbrev_offset = line_read(&cursor, unit.offset_size);
-            unit.address_size = (int)line_read(&cursor, 1);
+        if (!dwarf_header(&units, &unit, &cursor, &abbrev_offset)) {
+            continue;
         }
 
-        // Every DIE in order, children among them; the unit's own first,
-        // which gives the bases its indices are read from.
+        if (dwarf_abbreviations != NULL) {
+            dwarf_read_abbreviations(sections, abbrev_offset);
+        }
+
         while (cursor.at < cursor.end && !cursor.failed) {
             DwarfDie die;
+            const uint8_t *at = cursor.at;
             if (!dwarf_die(&cursor, &unit, abbrev_offset, sections, &die)) {
                 break;
             }
 
-            if (die.tag == 0) {
+            // One the linker left out is at 0.
+            if (die.tag != TAG_SUBPROGRAM || !die.low || !die.has_high || die.low_pc == 0) {
                 continue;
             }
 
-            if (die.tag == TAG_SUBPROGRAM && die.low && die.has_high) {
-                uint64_t high = die.high_is_offset ? die.low_pc + die.high_pc : die.high_pc;
-                if (address >= die.low_pc && address < high) {
-                    *name = die.name != NULL || !die.has_origin ? die.name : dwarf_name_at(&unit, abbrev_offset, die.origin, sections, 0);
-                    *start = die.low_pc;
-                    return *name != NULL;
+            DwarfFunction function = {
+                die.low_pc, die.high_is_offset ? die.low_pc + die.high_pc : die.high_pc,
+                (uint64_t)(unit.start - sections->info), (uint64_t)(at - sections->info),
+            };
+            if (found != NULL) {
+                if (function.low <= address && address < function.high) {
+                    *found = function;
+                    return true;
                 }
+            } else if (dwarf_function_count == most) {
+                return false;
+            } else {
+                dwarf_functions[dwarf_function_count++] = function;
             }
         }
-
-        units.at = end;
     }
 
-    return false;
+    return found == NULL;
+}
+
+// Every function by its address. False where there is no memory for them.
+static bool make_dwarf_functions(void) {
+    const LineSections *sections = &line_table;
+    // One has an abbreviation's code, an address or its index, a size and a
+    // name or an origin: 7 bytes and more.
+    size_t most = sections->info_size / 6 + 1;
+    dwarf_functions = index_memory(most, sizeof *dwarf_functions);
+    dwarf_abbreviations = index_memory(sections->abbrev_size / 4 + 1, sizeof *dwarf_abbreviations);
+    bool made = dwarf_functions != NULL && dwarf_abbreviations != NULL && dwarf_read_functions(most, 0, NULL);
+    if (dwarf_abbreviations != NULL) {
+        munmap(dwarf_abbreviations, (sections->abbrev_size / 4 + 1) * sizeof *dwarf_abbreviations);
+        dwarf_abbreviations = NULL;
+        dwarf_abbreviation_count = 0;
+    }
+
+    if (made) {
+        sort_by_address(dwarf_functions, dwarf_function_count, sizeof *dwarf_functions);
+    }
+
+    return made;
 }
 
 // The function at 'at' by the program's debug information, where its
 // symbol is gone (#300): its name, and where it starts in memory. False
 // where the program has none, or 'at' is not in the program itself.
 static bool frame_function(const void *at, const void *image, const char **name, const void **start) {
-    int state = __atomic_load_n(&line_state, __ATOMIC_ACQUIRE);
-    if (state == 0) {
-        int expected = 0;
-        if (__atomic_compare_exchange_n(&line_state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            state = line_sections(&line_table) ? 2 : 3;
-            __atomic_store_n(&line_state, state, __ATOMIC_RELEASE);
+    uint64_t address;
+    if (!line_once(&line_table_state, find_line_table) || !line_address(at, image == NULL ? line_table.image : image, &address) || line_table.info == NULL || line_table.abbrev == NULL) {
+        return false;
+    }
+
+    DwarfFunction function;
+    if (line_once(&dwarf_functions_state, make_dwarf_functions)) {
+        size_t i = index_until(dwarf_functions, dwarf_function_count, sizeof *dwarf_functions, address);
+        if (i == 0 || address >= dwarf_functions[i - 1].high) {
+            return false;
         }
-    }
 
-    while ((state = __atomic_load_n(&line_state, __ATOMIC_ACQUIRE)) == 1) {
-        thread_yield();
-    }
-
-    if (state != 2 || line_table.info == NULL || line_table.abbrev == NULL
-        || (image != NULL && image != line_table.image && image != (const void *)line_table.slide)) {
+        function = dwarf_functions[i - 1];
+    } else if (!dwarf_read_functions(0, address, &function)) { // no index: read up to it
         return false;
     }
 
-    uint64_t found = 0;
-    if (!dwarf_function(&line_table, (uint64_t)((uintptr_t)at - (uintptr_t)line_table.slide), name, &found)) {
+    // Its DIE read again, after its unit's own, which has the bases.
+    LineCursor units = { line_table.info + function.unit, line_table.info + line_table.info_size, false };
+    DwarfUnit unit;
+    LineCursor cursor;
+    uint64_t abbrev_offset;
+    DwarfDie die;
+    if (!dwarf_header(&units, &unit, &cursor, &abbrev_offset) || !dwarf_die(&cursor, &unit, abbrev_offset, &line_table, &die)) {
         return false;
     }
 
-    *start = (const void *)(uintptr_t)(found + (uint64_t)line_table.slide);
-    return true;
+    *name = dwarf_name_at(&unit, abbrev_offset, function.die - function.unit, &line_table, 0);
+    *start = (const void *)(uintptr_t)(function.low + (uint64_t)line_table.slide);
+    return *name != NULL;
 }
 #endif

@@ -19,22 +19,29 @@ import Sable.Text
 // a 5xx, no answer, and 401, 403 or 404, as a key or an address may be put
 // right. Its pipeline tries that again.
 
-// A batch of so many events posted, and the text of a success's reply: ""
-// where it cannot be read, or is longer than the limit in bytes.
+// A batch of so many events posted, and the text of a success's reply, or why
+// it could not be read: `ContentTooLarge` where it is longer than the limit in
+// bytes.
 @discardable
 fn posted(
     _ client: HttpClient, _ url: String, _ body: U8[], of count: Int, _ contentType: String, _ headers: HttpHeaders, limit: Int = 65536
-) async throws(LogSinkError) -> String {
+) async throws(LogSinkError) -> (reply: String, unread: HttpError?) {
     var isRefused = false
     var failure: String? = none
     var answer = ""
+    var unread: HttpError? = none
     do {
         // Each field a sink has of its own is a key, or was given for that
         // server alone: none follows a redirect to another.
         var request = HttpRequest(.post, try client.url(url), headers: headers, body: HttpBody(bytes: body, contentType: contentType))
         request.secretHeaders = headers.map { $0.name }
         let response = try await client.send(request)
-        answer = (try? await response.body.text(limit: limit)) ?? ""
+        do {
+            answer = try await response.body.text(limit: limit)
+        } catch {
+            unread = error
+        }
+
         if !response.isSuccess {
             let code = response.status.code
             isRefused = code == 400 || code == 413 || code == 415 || code == 422
@@ -48,7 +55,7 @@ fn posted(
         throw isRefused ? LogSinkError("\(Url.redact(url)): \(reason)", again: [], refused: count) : LogSinkError("\(Url.redact(url)): \(reason)")
     }
 
-    return answer
+    return (reply: answer, unread: unread)
 }
 
 /// A sink that posts its batches to Seq as CLEF (`ClefFormatter`), to the
@@ -104,6 +111,13 @@ public final class SeqSink: Debug, LogEventSink {
 /// again, alone; any other (400, a value the index's mapping does not
 /// take) never would be taken, so it is dropped, said to `SelfLog` and
 /// counted as failed. The documents taken are not sent again.
+///
+/// A reply that cannot be read — cut short, or not a bulk request's, as a
+/// proxy's page is — says nothing of the documents, and the whole batch is sent
+/// again, as where there was no reply: none is lost, and those that were
+/// indexed are so twice. One that is longer than is read (64 KiB, and 4 KiB a
+/// document) would be as long the next time: that it was not read is said to
+/// `SelfLog`, and nothing is sent again.
 @immutable
 public final class ElasticsearchSink: Debug, LogEventSink {
     public let url: String
@@ -125,35 +139,44 @@ public final class ElasticsearchSink: Debug, LogEventSink {
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
         // An item of the reply is some hundred bytes, or an error's reason.
-        let reply = try await posted(
+        let (reply, unread) = try await posted(
             client, url + "/_bulk", ElasticsearchSink.body(batch, index: index).utf8.toArray(), of: batch.count, "application/x-ndjson", headers,
             limit: 65536 + batch.count * 4096
         )
+        if let error = unread {
+            if case .ContentTooLarge(let most) = error {
+                SelfLog.write("\(Url.redact(url))/_bulk: the reply is longer than \(most) bytes, and not read: what was refused of \(batch.count) events is not known")
+                return
+            }
+
+            throw LogSinkError("\(Url.redact(url))/_bulk: the reply cannot be read: \(error.description())")
+        }
+
         if let error = ElasticsearchSink.refusals(reply, of: batch.count) {
-            throw LogSinkError("\(Url.redact(url))/_bulk: \(error.reason)", again: error.again ?? [], refused: error.refused)
+            let reason = "\(Url.redact(url))/_bulk: \(error.reason)"
+            throw error.again.map { LogSinkError(reason, again: $0, refused: error.refused) } ?? LogSinkError(reason)
         }
     }
 
     /// What a bulk request's reply says was not taken of so many documents:
     /// those to send again (429 and 5xx), and how many of the others are
-    /// refused; none where it says nothing was.
+    /// refused; none where it says nothing was. Of a reply that is not a bulk
+    /// request's, or says that documents were refused and not which, every
+    /// document is to be sent again.
     ///
     /// ```sable
     /// let reply = "{\"errors\":true,\"items\":[{\"create\":{\"status\":201}},{\"create\":{\"status\":429,\"error\":{\"type\":\"busy\",\"reason\":\"queue full\"}}}]}"
     /// let error = ElasticsearchSink.refusals(reply, of: 2)!
     /// assert(error.again == [1] && error.refused == 0 && error.reason == "429 busy: queue full")
     /// assert(ElasticsearchSink.refusals("{\"errors\":false,\"items\":[]}", of: 2) == none)
+    /// assert(ElasticsearchSink.refusals("<html>", of: 2)!.again == none)
     /// ```
     public static fn refusals(_ reply: String, of count: Int) -> LogSinkError? {
-        guard let json = try? JsonValue.parse(reply) else {
-            return none
+        guard let json = try? JsonValue.parse(reply), let errors = json["errors"]?.bool else {
+            return ElasticsearchSink.unreadable(reply)
         }
 
-        guard let errors = json["errors"] else {
-            return none
-        }
-
-        if errors.bool != true {
+        if !errors {
             return none
         }
 
@@ -192,7 +215,12 @@ public final class ElasticsearchSink: Debug, LogEventSink {
             }
         }
 
-        return again.isEmpty && refused == 0 ? none : LogSinkError(reasons.joined(separator: "; "), again: again, refused: refused)
+        return again.isEmpty && refused == 0 ? ElasticsearchSink.unreadable(reply) : LogSinkError(reasons.joined(separator: "; "), again: again, refused: refused)
+    }
+
+    // That the reply, by its beginning, says nothing of the documents.
+    static fn unreadable(_ reply: String) -> LogSinkError {
+        return LogSinkError("the reply cannot be read: \"\(LogText.escaped(String(reply.prefix(100))))\"")
     }
 
     // "400 document_parsing_exception: failed to parse field [n]".

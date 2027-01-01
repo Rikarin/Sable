@@ -2133,7 +2133,8 @@ Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
                     where it is something else. And JsonEncoder, and JsonDecoder over a one-pass index of
                     the document, every error at its path ($.items[3].name);
                     Json.encode/decode, JsonLines, JsonPath (RFC 9535),
-                    JsonSchema, JSON Pointer, merge patches, JsonLogFormatter
+                    JsonSchema, JSON Pointer, merge patches, JsonPatch
+                    (RFC 6902), JsonLogFormatter
 Sable.Serialize.Toml TOML 1.1 read, and written as 1.0 readers take it:
                     Toml, TomlValue, TomlEncoder and
                     TomlDecoder, and TomlDocument, which

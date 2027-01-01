@@ -1,0 +1,374 @@
+module Sable.Serialize.Json
+
+import Sable.Serialize
+
+/// A JSON Patch (RFC 6902, `application/json-patch+json`): operations that
+/// make one document of another, all of them or none. .NET's
+/// `JsonPatchDocument`, Rust's `json-patch`. A merge patch (RFC 7396) is
+/// simpler, and says less: `mergePatch`.
+///
+/// ```sable
+/// let patch = try! JsonPatch(JsonValue.parse("[{\"op\": \"test\", \"path\": \"/a\", \"value\": 1}, {\"op\": \"move\", \"from\": \"/a\", \"path\": \"/b/0\"}]"))
+/// let document = try! JsonValue.parse("{\"a\": 1, \"b\": [2]}")
+/// assert(try! patch.apply(to: document).text() == "{\"b\":[1,2]}")
+/// do {
+///     _ = try patch.apply(to: .Object(members: [Member("a", .Null)]))
+/// } catch {
+///     assert(error.description() == "operation 0: the value at '/a' is not the one tested for")
+/// }
+/// ```
+@derive(Equatable, Debug)
+public struct JsonPatch {
+    /// What it does, in turn.
+    public let operations: JsonPatchOperation[]
+
+    /// A patch of the operations, whose pointers are only looked at as they
+    /// are applied.
+    public init(operations: JsonPatchOperation[]) {
+        self.operations = operations
+    }
+
+    /// The patch the document is: an array of objects, each with an "op", a
+    /// "path", and a "value" or a "from" where the operation takes one. Any
+    /// other member of one is passed over, as the RFC says.
+    public init(_ document: JsonValue) throws(JsonPatchError) {
+        guard let items = document.items else {
+            throw .Malformed(operation: none, reason: "a patch is an array, and this is \(document.kindName)")
+        }
+
+        var operations: JsonPatchOperation[] = []
+        operations.reserveCapacity(items.count)
+        for (i, item) in items.enumerated() {
+            operations.append(try JsonPatchOperation(item, i))
+        }
+
+        self.operations = operations
+    }
+
+    /// A patch that makes `target` of `source`: of what they differ in alone,
+    /// but that an object with a key twice is replaced whole.
+    ///
+    /// ```sable
+    /// let source = try! JsonValue.parse("{\"a\": [1, 2, 3]}")
+    /// let target = try! JsonValue.parse("{\"a\": [1, 3], \"c\": null}")
+    /// let patch = JsonPatch(from: source, to: target)
+    /// assert(patch.toJson()[0]!.text() == "{\"op\":\"remove\",\"path\":\"/a/1\"}" && patch.operations.count == 2)
+    /// assert(try! patch.apply(to: source) == target)
+    /// ```
+    public init(from source: JsonValue, to target: JsonValue) {
+        var operations: JsonPatchOperation[] = []
+        addChanges(source, target, "", &operations)
+        self.operations = operations
+    }
+
+    /// The document the patch makes of this one, which is left as it is. The
+    /// first operation that cannot be done is an error.
+    ///
+    /// A few `copy` operations can make a document that is too large for any
+    /// memory, each copying the one before: `maxPlaced` is how many values
+    /// `copy` and `move` may put in their places in all, a long string counted
+    /// as several, and `maxDepth` how deep the document may come to nest. Give
+    /// `maxPlaced` none only to a patch of the program's own.
+    public fn apply(to document: JsonValue, maxDepth: Int = SerializeLimits.maximumDepth, maxPlaced: Int? = 10_000_000) throws(JsonPatchError) -> JsonValue {
+        var run = PatchRun(document: document, maxDepth: maxDepth, maxPlaced: maxPlaced, left: maxPlaced ?? .max)
+        for operation in operations {
+            try run.apply(operation)
+            run.index += 1
+        }
+
+        return run.document
+    }
+
+    /// The patch as the document that `init(_:)` reads.
+    ///
+    /// ```sable
+    /// let patch = JsonPatch(operations: [.Copy(from: "/a", path: "/b")])
+    /// assert(patch.toJson().text() == "[{\"op\":\"copy\",\"from\":\"/a\",\"path\":\"/b\"}]")
+    /// assert(try! JsonPatch(patch.toJson()) == patch)
+    /// ```
+    public fn toJson() -> JsonValue {
+        return .Array(items: operations.map({ $0.toJson() }))
+    }
+}
+
+/// One operation of a `JsonPatch`, each place in the document a JSON Pointer.
+@derive(Equatable, Debug)
+public union JsonPatchOperation {
+    /// Puts the value in an object, in the place of what it had of the key, or
+    /// in an array before the element at the index; '-' is an array's end.
+    Add(path: String, value: JsonValue)
+
+    /// Takes out what is there.
+    Remove(path: String)
+
+    /// Puts the value in the place of what is there.
+    Replace(path: String, value: JsonValue)
+
+    /// Takes out what is at `from`, and adds it at the path.
+    Move(from: String, path: String)
+
+    /// Adds what is at `from` at the path too.
+    Copy(from: String, path: String)
+
+    /// Does nothing, and is an error where anything but the value is there.
+    Test(path: String, value: JsonValue)
+
+    init(_ item: JsonValue, _ index: Int) throws(JsonPatchError) {
+        if item.members == none {
+            throw .Malformed(operation: index, reason: "an operation is an object, and this is \(item.kindName)")
+        }
+
+        fn text(_ name: String) throws(JsonPatchError) -> String {
+            guard let value = item[name] else {
+                throw .Malformed(operation: index, reason: "it has no '\(name)'")
+            }
+
+            guard let text = value.string else {
+                throw .Malformed(operation: index, reason: "its '\(name)' is \(value.kindName)")
+            }
+
+            return text
+        }
+
+        fn pointer(_ name: String) throws(JsonPatchError) -> String {
+            let pointer = try text(name)
+            do {
+                _ = try pointerTokens(pointer)
+            } catch {
+                throw .Pointer(operation: index, error: error)
+            }
+
+            return pointer
+        }
+
+        fn value() throws(JsonPatchError) -> JsonValue {
+            guard let value = item["value"] else {
+                throw .Malformed(operation: index, reason: "it has no 'value'")
+            }
+
+            return value
+        }
+
+        let name = try text("op")
+        match name {
+            case "add"     => self = .Add(path: try pointer("path"), value: try value())
+            case "remove"  => self = .Remove(path: try pointer("path"))
+            case "replace" => self = .Replace(path: try pointer("path"), value: try value())
+            case "move"    => self = .Move(from: try pointer("from"), path: try pointer("path"))
+            case "copy"    => self = .Copy(from: try pointer("from"), path: try pointer("path"))
+            case "test"    => self = .Test(path: try pointer("path"), value: try value())
+            case _ => {
+                throw .Malformed(operation: index, reason: "'\(name)' is no operation")
+            }
+        }
+    }
+
+    fn toJson() -> JsonValue {
+        fn object(_ op: String, _ first: Member, _ second: Member? = none) -> JsonValue {
+            var members = [Member("op", .Text(value: op)), first]
+            if let second = second {
+                members.append(second)
+            }
+
+            return .Object(members: members)
+        }
+
+        fn place(_ name: String, _ pointer: String) -> Member {
+            return Member(name, .Text(value: pointer))
+        }
+
+        return match self {
+            case .Add(let path, let value)     => object("add", place("path", path), Member("value", value))
+            case .Remove(let path)             => object("remove", place("path", path))
+            case .Replace(let path, let value) => object("replace", place("path", path), Member("value", value))
+            case .Move(let from, let path)     => object("move", place("from", from), place("path", path))
+            case .Copy(let from, let path)     => object("copy", place("from", from), place("path", path))
+            case .Test(let path, let value)    => object("test", place("path", path), Member("value", value))
+        }
+    }
+}
+
+/// Why a document is no JSON Patch, or a patch could not be applied: which of
+/// its operations, from 0, and why.
+@derive(Equatable, Debug)
+public union JsonPatchError: Error {
+    /// It is not one of RFC 6902's operations; `operation` is none where the
+    /// document is no array of them.
+    Malformed(operation: Int?, reason: String)
+
+    /// A pointer of it is none, or finds nothing in the document.
+    Pointer(operation: Int, error: PointerError)
+
+    /// A `test` found another value there.
+    TestFailed(operation: Int, pointer: String)
+
+    /// `copy` and `move` put more values in their places than `maxPlaced`.
+    TooManyValues(operation: Int, limit: Int)
+
+    /// The document would nest deeper than `maxDepth`.
+    TooDeep(operation: Int, limit: Int)
+
+    /// The operation, and what was wrong with it.
+    public fn description() -> String {
+        return match self {
+            case .Malformed(let operation, let reason) => (operation.map { "operation \($0): " } ?? "") + reason
+            case .Pointer(let operation, let error)    => "operation \(operation): \(error.description())"
+            case .TestFailed(let operation, let at)    => "operation \(operation): the value at '\(at)' is not the one tested for"
+            case .TooManyValues(let operation, let limit) =>
+                "operation \(operation): more than \(limit) values copied and moved"
+            case .TooDeep(let operation, let limit) =>
+                "operation \(operation): nested more than \(limit) deep"
+        }
+    }
+}
+
+// A document being patched: what the operations before made of it.
+struct PatchRun {
+    var document: JsonValue
+    let maxDepth: Int
+    let maxPlaced: Int?
+
+    // How many values may still be copied and moved.
+    var left: Int
+
+    // Which operation is being done.
+    var index = 0
+
+    mutating fn apply(_ operation: JsonPatchOperation) throws(JsonPatchError) {
+        match operation {
+            case .Add(let path, let value)     => try edit(path, .Insert(value: value), value)
+            case .Remove(let path)             => try edit(path, .Remove, .Null)
+            case .Replace(let path, let value) => try edit(path, .Replace(value: value), value)
+            case .Move(let from, let path) => {
+                if path.hasPrefix(from + "/") {
+                    throw .Malformed(operation: index, reason: "'\(from)' is moved into itself")
+                }
+
+                let value = try find(from)
+                try count(value)
+                if from != path {
+                    try edit(from, .Remove, .Null)
+                    try edit(path, .Insert(value: value), value)
+                }
+            }
+            case .Copy(let from, let path) => {
+                let value = try find(from)
+                try count(value)
+                try edit(path, .Insert(value: value), value)
+            }
+            case .Test(let path, let value) => {
+                if try find(path) != value {
+                    throw .TestFailed(operation: index, pointer: path)
+                }
+            }
+        }
+    }
+
+    fn steps(_ pointer: String) throws(JsonPatchError) -> String[] {
+        do {
+            return try pointerTokens(pointer)
+        } catch {
+            throw .Pointer(operation: index, error: error)
+        }
+    }
+
+    fn find(_ pointer: String) throws(JsonPatchError) -> JsonValue {
+        let steps = try steps(pointer)
+        let (found, step) = follow(document, steps)
+        guard let value = found else {
+            throw .Pointer(operation: index, error: notFound(pointer, steps, step))
+        }
+
+        return value
+    }
+
+    // Does that at the pointer, where the value is then to be.
+    mutating fn edit(_ pointer: String, _ change: PointerEdit, _ value: JsonValue) throws(JsonPatchError) {
+        let steps = try steps(pointer)
+        if steps.count > maxDepth || nests(value, deeperThan: maxDepth - steps.count) {
+            throw .TooDeep(operation: index, limit: maxDepth)
+        }
+
+        if let step = editAt(&document, steps, 0, change) {
+            throw .Pointer(operation: index, error: notFound(pointer, steps, step))
+        }
+    }
+
+    // Counts the value, and those in it, as put in place once more.
+    mutating fn count(_ value: JsonValue) throws(JsonPatchError) {
+        left -= 1 + weight(value, atMost: left)
+        if left < 0 {
+            throw .TooManyValues(operation: index, limit: maxPlaced ?? .max)
+        }
+    }
+}
+
+// Whether arrays and objects nest in the value, itself one of them, more than
+// so many deep.
+fn nests(_ value: JsonValue, deeperThan depth: Int) -> Bool {
+    return match value {
+        case .Array(let items)    => depth == 0 || items.contains(where: { nests($0, deeperThan: depth - 1) })
+        case .Object(let members) => depth == 0 || members.contains(where: { nests($0.value, deeperThan: depth - 1) })
+        default                   => false
+    }
+}
+
+// Adds what makes one value, there, of the other. Of arrays of two lengths the
+// elements alike at both ends stay as they are.
+fn addChanges(_ source: JsonValue, _ target: JsonValue, _ at: String, _ operations: inout JsonPatchOperation[]) {
+    if let xs = source.items, let ys = target.items {
+        let fewer = xs.count.min(ys.count)
+        var start = 0
+        var end = 0
+        if xs.count != ys.count {
+            while start < fewer && xs[start] == ys[start] {
+                start += 1
+            }
+
+            while end < fewer - start && xs[xs.count - 1 - end] == ys[ys.count - 1 - end] {
+                end += 1
+            }
+        }
+
+        let paired = fewer - end
+        for i in start..<paired {
+            addChanges(xs[i], ys[i], "\(at)/\(i)", &operations)
+        }
+
+        for i in (paired..<xs.count - end).reversed() {
+            operations.append(.Remove(path: "\(at)/\(i)"))
+        }
+
+        for i in paired..<ys.count - end {
+            operations.append(.Add(path: "\(at)/\(i)", value: ys[i]))
+        }
+
+        return
+    }
+
+    if let xs = source.members, let ys = target.members {
+        let (before, after) = (MemberIndex(xs), MemberIndex(ys))
+        if xs.enumerated().allSatisfy({ before.last($0.element.key) == $0.offset }) && ys.enumerated().allSatisfy({ after.last($0.element.key) == $0.offset }) {
+            for x in xs {
+                if after.last(x.key) == none {
+                    operations.append(.Remove(path: at + "/" + escapePointerToken(x.key)))
+                }
+            }
+
+            for y in ys {
+                let path = at + "/" + escapePointerToken(y.key)
+                if let i = before.last(y.key) {
+                    addChanges(xs[i].value, y.value, path, &operations)
+                } else {
+                    operations.append(.Add(path: path, value: y.value))
+                }
+            }
+
+            return
+        }
+    }
+
+    if source != target {
+        operations.append(.Replace(path: at, value: target))
+    }
+}

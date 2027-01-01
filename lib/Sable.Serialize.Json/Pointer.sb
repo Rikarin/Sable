@@ -1,5 +1,7 @@
 module Sable.Serialize.Json
 
+import Sable.Text
+
 // JSON Pointer (RFC 6901).
 
 /// Why a JSON pointer found nothing: an Error, so a bare 'throws' can throw it.
@@ -40,47 +42,52 @@ public union PointerError: Error {
 /// assert(try! pointerTokens("").isEmpty)
 /// ```
 public fn pointerTokens(_ pointer: String) throws(PointerError) -> String[] {
-    var tokens: String[] = []
     if pointer.isEmpty {
-        return tokens
+        return []
     }
 
-    if pointer.at(0) != '/' {
+    if !pointer.hasPrefix("/") {
         throw .Malformed(pointer: pointer)
     }
 
-    var current = newBuilder()
-    var i = 1
-    let n = pointer.count
-    while i < n {
-        let c = pointer.at(i)
-        if c == '/' {
-            tokens.append(current.build())
-            current = newBuilder()
-        } else if c == '~' {
-            if i + 1 >= n {
+    var tokens = pointer.slice(from: 1, to: pointer.count).split('/')
+    if pointer.contains('~') {
+        for i in 0..<tokens.count where tokens[i].contains('~') {
+            guard let token = unescapedPointerToken(tokens[i]) else {
                 throw .Malformed(pointer: pointer)
             }
 
-            let after = pointer.at(i + 1)
-            if after == '0' {
-                current.add("~")
-            } else if after == '1' {
-                current.add("/")
-            } else {
-                throw .Malformed(pointer: pointer)
-            }
-
-            i = i + 1
-        } else {
-            current.addChar(c)
+            tokens[i] = token
         }
-
-        i = i + 1
     }
 
-    tokens.append(current.build())
     return tokens
+}
+
+// The step with its '~0' and '~1' read, or none where a '~' is neither.
+fn unescapedPointerToken(_ token: String) -> String? {
+    let text = token.utf8
+    var read: U8[] = []
+    var i = 0
+    while i < text.count {
+        if text[i] == 0x7E {
+            i += 1
+            if i == text.count || text[i] != 0x30 && text[i] != 0x31 {
+                return none
+            }
+
+            read.append(text[i] == 0x30 ? 0x7E : 0x2F)
+        } else {
+            read.append(text[i])
+        }
+
+        i += 1
+    }
+
+    // Only whole ASCII characters were changed.
+    unsafe {
+        return .fromUtf8Unchecked(read)
+    }
 }
 
 // An array index as a pointer writes it: digits, and no leading zero.
@@ -116,16 +123,26 @@ fn arrayIndex(_ token: String) -> Int? {
 /// ```
 public fn resolve(_ document: JsonValue, _ pointer: String) throws(PointerError) -> JsonValue {
     let tokens = try pointerTokens(pointer)
+    let (found, step) = follow(document, tokens)
+    guard let value = found else {
+        throw notFound(pointer, tokens, step)
+    }
+
+    return value
+}
+
+// What the steps lead to, or none and the first that finds nothing.
+fn follow(_ document: JsonValue, _ tokens: String[]) -> (JsonValue?, Int) {
     var current = document
     for (i, token) in tokens.enumerated() {
         guard let found = step(current, token) else {
-            throw notFound(pointer, tokens, i)
+            return (none, i)
         }
 
         current = found
     }
 
-    return current
+    return (current, tokens.count)
 }
 
 // The error of a pointer whose step there, one of the tokens, found nothing.
@@ -164,59 +181,188 @@ fn stepIndex(_ value: JsonValue, _ token: String) -> JsonValue? {
 /// assert(try! replacing(value, "/b", .Bool(value: true)).text() == "{\"a\":[1],\"b\":true}")
 /// ```
 public fn replacing(_ document: JsonValue, _ pointer: String, _ value: JsonValue) throws(PointerError) -> JsonValue {
-    let tokens = try pointerTokens(pointer)
-    return try replaceAt(document, tokens, 0, value, pointer)
+    return try edited(document, pointer, .Put(value: value))
 }
 
-fn replaceAt(_ current: JsonValue, _ tokens: String[], _ depth: Int, _ value: JsonValue, _ pointer: String) throws(PointerError) -> JsonValue {
+/// A copy of the document with the value put at the pointer, as JSON Patch's
+/// "add" does: in an array before the element at the index, or at its end for
+/// '-', and in an object as the key's value.
+///
+/// ```sable
+/// let value = try! JsonValue.parse("{\"a\": [1, 2]}")
+/// assert(try! inserting(value, "/a/1", .Null).text() == "{\"a\":[1,null,2]}")
+/// assert(try! inserting(value, "/a", .Null).text() == "{\"a\":null}")
+/// ```
+public fn inserting(_ document: JsonValue, _ pointer: String, _ value: JsonValue) throws(PointerError) -> JsonValue {
+    return try edited(document, pointer, .Insert(value: value))
+}
+
+/// A copy of the document without the value at the pointer: of a key that its
+/// object has twice, without any of its values. Without the whole document (""),
+/// null is left.
+///
+/// ```sable
+/// let value = try! JsonValue.parse("{\"a\": [1, 2], \"b\": 3}")
+/// assert(try! removing(value, "/a/0").text() == "{\"a\":[2],\"b\":3}")
+/// assert(try! removing(value, "/b").text() == "{\"a\":[1,2]}")
+/// ```
+public fn removing(_ document: JsonValue, _ pointer: String) throws(PointerError) -> JsonValue {
+    return try edited(document, pointer, .Remove)
+}
+
+// What is done to the place a pointer names.
+union PointerEdit {
+    // The value is put there; added where there is none, as 'replacing' does.
+    Put(value: JsonValue)
+
+    // The same, but before an array's element and not in its place.
+    Insert(value: JsonValue)
+
+    // The value is put there in the place of one.
+    Replace(value: JsonValue)
+    Remove
+}
+
+fn edited(_ document: JsonValue, _ pointer: String, _ change: PointerEdit) throws(PointerError) -> JsonValue {
+    let tokens = try pointerTokens(pointer)
+    var result = document
+    if let step = editAt(&result, tokens, 0, change) {
+        throw notFound(pointer, tokens, step)
+    }
+
+    return result
+}
+
+// Does that to the place in the value that the steps from that one on lead
+// to: none, or the first step that finds nothing, and then the value is no
+// longer whole. An array or object that nothing else holds is changed where it
+// lies, which makes a patch of many operations linear in them.
+fn editAt(_ value: inout JsonValue, _ tokens: String[], _ depth: Int, _ change: PointerEdit) -> Int? {
     if depth == tokens.count {
-        return value
+        match change {
+            case .Put(let new)     => value = new
+            case .Insert(let new)  => value = new
+            case .Replace(let new) => value = new
+            case .Remove           => value = .Null
+        }
+
+        return none
     }
 
+    let isLast = depth + 1 == tokens.count
     let token = tokens[depth]
-    match current {
-        case .Object(let members) => {
-            var result: Member[] = []
-            let found = lastMember(members, token)
-            for (i, m) in members.enumerated() {
-                if i == found {
-                    result.append(Member { key: m.key, value: try replaceAt(m.value, tokens, depth + 1, value, pointer) })
+    var failed: Int? = none
+    if var members = takeMembers(&value) {
+        let found = lastMember(members, token)
+        if !isLast {
+            guard let i = found else {
+                return depth
+            }
+
+            failed = editAt(&members[i].value, tokens, depth + 1, change)
+        } else {
+            match change {
+                case .Put(let new)    => put(new, token, found, &members)
+                case .Insert(let new) => put(new, token, found, &members)
+                case .Replace(let new) => {
+                    if found == none {
+                        return depth
+                    }
+
+                    put(new, token, found, &members)
+                }
+                case .Remove => {
+                    if found == none {
+                        return depth
+                    }
+
+                    members.removeAll(where: { $0.key == token })
+                }
+            }
+        }
+
+        value = .Object(members: members)
+        return failed
+    }
+
+    guard var items = takeItems(&value) else {
+        return depth
+    }
+
+    let isEnd = isLast && token == "-"
+    guard let i = isEnd ? items.count : arrayIndex(token) else {
+        return depth
+    }
+
+    if !isLast {
+        if i >= items.count {
+            return depth
+        }
+
+        failed = editAt(&items[i], tokens, depth + 1, change)
+    } else {
+        match change {
+            case .Insert(let new) => {
+                if i > items.count {
+                    return depth
+                }
+
+                items.insert(new, at: i)
+            }
+            case .Put(let new) => {
+                if isEnd {
+                    items.append(new)
+                } else if i < items.count {
+                    items[i] = new
                 } else {
-                    result.append(m)
+                    return depth
                 }
             }
-
-            if found == none {
-                if depth + 1 != tokens.count {
-                    throw notFound(pointer, tokens, depth)
+            case .Replace(let new) => {
+                if i >= items.count {
+                    return depth
                 }
 
-                result.append(Member { key: token, value: value })
+                items[i] = new
             }
+            case .Remove => {
+                if i >= items.count {
+                    return depth
+                }
 
-            return .Object(members: result)
-        }
-        case .Array(let items) => {
-            if token == "-" && depth + 1 == tokens.count {
-                var appended = items
-                appended.append(value)
-                return .Array(items: appended)
+                items.remove(at: i)
             }
-
-            guard let index = arrayIndex(token) else {
-                throw notFound(pointer, tokens, depth)
-            }
-
-            if index >= items.count {
-                throw notFound(pointer, tokens, depth)
-            }
-
-            var changed = items
-            changed[index] = try replaceAt(items[index], tokens, depth + 1, value, pointer)
-            return .Array(items: changed)
-        }
-        default => {
-            throw notFound(pointer, tokens, depth)
         }
     }
+
+    value = .Array(items: items)
+    return failed
+}
+
+fn put(_ value: JsonValue, _ key: String, _ found: Int?, _ members: inout Member[]) {
+    if let i = found {
+        members[i].value = value
+    } else {
+        members.append(Member(key, value))
+    }
+}
+
+// An object's members, or an array's elements, taken out of it, which is left
+// null; none of another value, which stays.
+fn takeMembers(_ value: inout JsonValue) -> Member[]? {
+    guard let members = value.members else {
+        return none
+    }
+
+    value = .Null
+    return members
+}
+
+fn takeItems(_ value: inout JsonValue) -> JsonValue[]? {
+    guard let items = value.items else {
+        return none
+    }
+
+    value = .Null
+    return items
 }

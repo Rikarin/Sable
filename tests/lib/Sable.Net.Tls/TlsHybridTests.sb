@@ -252,3 +252,105 @@ fn aSharesGroupAndBytesAreTheHybrids() {
     expect(share.group == .X25519MlKem768 && share.publicBytes.count == 1216)
     expect(TlsGroup.of(code: 0x11EC) == .X25519MlKem768 && TlsGroup.X25519MlKem768.isHybrid)
 }
+
+// Each hybrid of NIST's curves, its number, and how long the client's share
+// is and the server's.
+@test(arguments: [(TlsGroup.SecP256r1MlKem768, 0x11EB, 1249, 1153), (TlsGroup.SecP384r1MlKem1024, 0x11ED, 1665, 1665)])
+fn aHybridOfNistsIsTakenWhereItIsAskedFor(_ group: TlsGroup, _ code: Int, _ clients: Int, _ servers: Int) throws {
+    expect(TlsGroup.of(code: code) == group && group.code == code && group.isHybrid && !TlsGroup.defaults.contains(group))
+    let pki = TestPki(key: .Ed25519(.generate()))
+    var options = pki.serverOptions()
+    options.groups = [group]
+    var client = hybridClient(pki, [group, .X25519])
+    var server = TlsServerConnection(options: options)
+    let sent = client.takeOutgoing()
+    let shares = clientShares(sent)
+    expect(shares.count == 6 && shares[0] == code && shares[1] == clients && shares[3] == 0x001D, "\(shares)")
+    expect(sent[shares[2]] == 4)
+    try server.receive(sent)
+    let hello = server.takeOutgoing()
+    let (answered, length) = serverShare(hello)
+    expect(answered == code && length == servers, "group \(answered), \(length) bytes")
+    try client.receive(hello)
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete)
+    expect(client.group == group && server.group == group)
+}
+
+/// A server of the defaults does not take one that is offered.
+@test
+fn aHybridOfNistsIsNotTakenByDefault() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    var client = hybridClient(pki, [.SecP256r1MlKem768, .P256])
+    var server = TlsServerConnection(options: pki.serverOptions())
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete)
+    expect(client.group == .P256 && server.group == .P256)
+}
+
+/// A client's share whose point is zeros, off the curve, or compressed's
+/// first byte, or whose ML-KEM key is none, is refused.
+@test(arguments: [(TlsGroup.SecP256r1MlKem768, 65), (TlsGroup.SecP384r1MlKem1024, 97)])
+fn aServerRefusesAShareOfNistsThatIsNoKey(_ group: TlsGroup, _ point: Int) {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    var options = pki.serverOptions()
+    options.groups = [group]
+    for damage in 0..<4 {
+        var client = hybridClient(pki, [group])
+        var hello = client.takeOutgoing()
+        let at = clientShares(hello)[2]
+        match damage {
+            case 0 => {
+                for i in at..<at + point {
+                    hello[i] = 0
+                }
+            }
+            case 1 => hello[at + point - 1] ^= 1
+            case 2 => hello[at] = 2
+            default => {
+                // ML-KEM's first coefficient is q itself.
+                hello[at + point] = 0x01
+                hello[at + point + 1] = (hello[at + point + 1] & 0xF0) | 0x0D
+            }
+        }
+
+        var server = TlsServerConnection(options: options)
+        let error = expectThrows(TlsError.self) { try server.receive(hello) }
+        expect(error?.alert == .illegalParameter, "\(damage): \(error:?)")
+    }
+}
+
+/// A server's share of a wrong length, of zeros or off the curve.
+@test(arguments: [(TlsGroup.SecP256r1MlKem768, 1249, 1153, 65), (TlsGroup.SecP384r1MlKem1024, 1665, 1665, 97)])
+fn aClientRefusesAShareOfNistsThatIsNone(_ group: TlsGroup, _ clients: Int, _ servers: Int, _ point: Int) {
+    let share = TlsKeyShare.generate(group)
+    expect(share.group == group && share.publicBytes.count == clients)
+    var offCurve = share.publicBytes[..<point].toArray()
+    offCurve.append(repeating: 7, count: servers - point)
+    offCurve[point - 1] ^= 1
+    for bytes in [[], U8[](repeating: 0, count: servers), U8[](repeating: 4, count: servers - 1), offCurve] {
+        let error = expectThrows(TlsError.self) { _ = try share.sharedSecret(with: bytes) }
+        expect(error?.alert == .illegalParameter, "\(error:?)")
+    }
+}
+
+/// A client's share of a wrong length: X25519's under the hybrid's number.
+@test(arguments: [TlsGroup.SecP256r1MlKem768, TlsGroup.SecP384r1MlKem1024])
+fn aServerRefusesAShareOfNistsOfAnotherLength(_ group: TlsGroup) {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    var options = pki.serverOptions()
+    options.groups = [group]
+    var client = hybridClient(pki, [group, .X25519])
+    var hello = client.takeOutgoing()
+    let shares = clientShares(hello)
+    for i in 0..<2 {
+        // Its number is before its length of two bytes: the two's, exchanged.
+        let first = hello[shares[2] - 4 + i]
+        hello[shares[2] - 4 + i] = hello[shares[5] - 4 + i]
+        hello[shares[5] - 4 + i] = first
+    }
+
+    var server = TlsServerConnection(options: options)
+    let error = expectThrows(TlsError.self) { try server.receive(hello) }
+    expect(error?.alert == .illegalParameter && "\(error:?)".contains("a share of 32 bytes"), "\(error:?)")
+}

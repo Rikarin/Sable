@@ -80,7 +80,7 @@ public struct CoseHeader {
     public subscript(label: String) -> CborValue? {
         get {
             for entry in entries {
-                if case .Text(let text) = entry.key, text == label {
+                if entry.key.string == label {
                     return entry.value
                 }
             }
@@ -115,7 +115,7 @@ public struct CoseHeader {
     /// 'alg' (1), if it is a number the library has.
     public var algorithm: CoseAlgorithm? {
         get {
-            if let value = self[1], let number = value.int {
+            if let number = self[1]?.int {
                 return CoseAlgorithm.numbered(number)
             }
 
@@ -130,15 +130,7 @@ public struct CoseHeader {
     public var iv: U8[]? => bytes(5)
 
     /// 'content type' (3), if it is text.
-    public var contentType: String? {
-        get {
-            if case .Text(let text) = self[3] ?? CborValue.Null {
-                return text
-            }
-
-            return none
-        }
-    }
+    public var contentType: String? => self[3]?.string
 
     /// The header with the algorithm, and with the key's id if it says none:
     /// both first, unless it has them elsewhere.
@@ -149,11 +141,7 @@ public struct CoseHeader {
     }
 
     fn bytes(_ label: Int) -> U8[]? {
-        if case .Bytes(let bytes) = self[label] ?? CborValue.Null {
-            return bytes
-        }
-
-        return none
+        return self[label]?.data
     }
 
     /// The header as a CBOR map.
@@ -162,7 +150,7 @@ public struct CoseHeader {
     /// The header read from a map; what is not a map is an error, and so is
     /// a label that is there twice (RFC 9052 §3).
     init(reading value: CborValue, _ what: String) throws(JoseError) {
-        guard case .Map(let entries) = value else {
+        guard let entries = value.entries else {
             throw .Malformed(reason: "\(what) is not a CBOR map")
         }
 
@@ -185,8 +173,8 @@ public struct CoseHeader {
         // By a set where they are more than a few, as whoever sends a message
         // chooses how many there are.
         if entries.count > 16 {
-            var seen = Set<CoseLabel>()
-            return entries.first(where: { !seen.insert(CoseLabel($0.key)) })?.key
+            var seen = Set<CborValue>()
+            return entries.first(where: { !seen.insert($0.key) })?.key
         }
 
         for i in 0..<entries.count {
@@ -223,9 +211,9 @@ public struct CoseHeader {
         // By a set of the one's labels where they are more than a few, as
         // whoever sends a message chooses how many there are.
         if protectedHeader.entries.count > 16 {
-            let labels = Set(protectedHeader.entries.map({ CoseLabel($0.key) }))
+            let labels = Set(protectedHeader.entries.map({ $0.key }))
             for entry in unprotectedHeader.entries {
-                if labels.contains(CoseLabel(entry.key)) {
+                if labels.contains(entry.key) {
                     throw .Malformed(reason: "\(what) has label \(entry.key.diagnostic()) in both its headers")
                 }
             }
@@ -250,64 +238,37 @@ public struct CoseHeader {
     /// protected header. A list that is not one is told from one that is not
     /// understood.
     fn checkCritical(_ critical: CborValue, _ what: String, _ understood: CborValue[:]) throws(JoseError) {
-        guard case .Array(let items) = critical, !items.isEmpty else {
+        guard let items = critical.items, !items.isEmpty else {
             throw .Malformed(reason: "'crit' of \(what) is not a list of labels")
         }
 
         // Sets, as whoever sends a message chooses how many there are.
-        var seen = Set<CoseLabel>()
-        let labels = Set(entries.map({ CoseLabel($0.key) }))
+        var seen = Set<CborValue>()
+        let labels = Set(entries.map({ $0.key }))
         for item in items {
             match item {
                 case .Unsigned(_) | .Negative(_) | .Text(_) => { }
                 default                                     => throw .Malformed(reason: "'crit' of \(what) is not a list of labels")
             }
 
-            let label = CoseLabel(item)
-            if !labels.contains(label) {
+            if !labels.contains(item) {
                 throw .Malformed(reason: "'crit' of \(what) names \(item.diagnostic()), which the protected header has not")
             }
 
-            if !seen.insert(label) {
+            if !seen.insert(item) {
                 throw .Malformed(reason: "'crit' of \(what) names \(item.diagnostic()) twice")
             }
         }
 
         for item in items {
             // 'alg' to 'counter signature', which every reader has to know.
-            if case .Unsigned(let number) = item, number >= 1 && number <= 7 {
+            if let number = item.int, number >= 1 && number <= 7 {
                 continue
             }
 
             if !understood.contains(item) {
                 throw .Unsupported(reason: "a critical header label that is not understood: \(item.diagnostic())")
             }
-        }
-    }
-}
-
-/// A label of a header that was read, which is a number or text, as a set
-/// takes it.
-@derive(Equatable, Hashable)
-struct CoseLabel {
-    let number: I128
-    let text: String?
-
-    init(_ key: CborValue) {
-        match key {
-            case .Unsigned(let value) => {
-                number = I128(value)
-                text = none
-            }
-            case .Negative(let n) => {
-                number = -1 - I128(n)
-                text = none
-            }
-            case .Text(let value) => {
-                number = 0
-                text = value
-            }
-            default => preconditionFailure("a label that is neither a number nor text")
         }
     }
 }

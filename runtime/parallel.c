@@ -180,6 +180,7 @@ typedef struct OsThread {
     PlatformMutex lock;            // of what follows
     PlatformCondition changed;
     bool ended;
+    bool refused;                  // ended, as the system did not start it
     bool token;                    // an unpark that no park has taken
 } OsThread;
 
@@ -304,15 +305,29 @@ static void os_thread_main(void *argument) {
     active_done();
 }
 
+// The thread was not started: it has ended, and run nothing.
+static void thread_refused(OsThread *thread, void *holder) {
+    sable_release(holder);
+    mutex_lock(&thread->lock);
+    thread->refused = true;
+    thread->ended = true;
+    condition_broadcast(&thread->changed);
+    mutex_unlock(&thread->lock);
+}
+
 // The thread started: it runs 'run(holder)', and then is done with the
-// holder. Until it ends the program has something to wait for.
+// holder. Until it ends the program has something to wait for. Where the
+// system has no thread to give, it has ended and the holder is let go of:
+// 'Thread.trySpawn' finds that nothing was run, and a join says why not
+// (sable_thread_join).
 void sable_thread_start(void (*run)(void *), void *holder, int64_t handle) {
-    thread_count(&current_thread()->threads_spawned, 1);
     OsThread *thread = (OsThread *)(intptr_t)handle;
     if (!PLATFORM_THREADS) {
-        sable_trap("this system has one thread: no other can be started");
+        thread_refused(thread, holder);
+        return;
     }
 
+    thread_count(&current_thread()->threads_spawned, 1);
     sable_threads_begin();
     sable_share(holder);
     thread->run = run;
@@ -324,16 +339,31 @@ void sable_thread_start(void (*run)(void *), void *holder, int64_t handle) {
     // asked for as the greatest, which is refused.
     uint64_t stack = thread->stack_size > 0 ? (uint64_t)thread->stack_size : THREAD_STACK;
     if (!thread_start_sized(os_thread_main, thread, stack > SIZE_MAX ? SIZE_MAX : (size_t)stack)) {
-        trap_no_thread("the system cannot start another thread");
+        thread_count(&current_thread()->threads_spawned, -1);
+        os_thread_release(thread);
+        active_begin();
+        __atomic_fetch_sub(&waits.blocking_running, 1, __ATOMIC_SEQ_CST);
+        active_done();
+        thread_refused(thread, holder);
     }
 }
 
 // Waits until the thread has ended, or, 'until' not negative, until that time
-// of the monotonic clock at the latest: whether it has.
+// of the monotonic clock at the latest: whether it has. Traps where the thread
+// was not started: with the system's reason, if the calling thread was the one
+// to start it, and has been refused no other since.
 bool sable_thread_join(int64_t handle, int64_t until) {
     OsThread *thread = (OsThread *)(intptr_t)handle;
     if (current_thread()->os == thread) {
         sable_trap("a thread waits for itself to end");
+    }
+
+    if (thread->refused) {
+        if (!PLATFORM_THREADS) {
+            sable_trap("this system has one thread: no other can be started");
+        }
+
+        trap_no_thread("the system cannot start another thread");
     }
 
     mutex_lock(&thread->lock);

@@ -9213,7 +9213,9 @@ actor or the task that started them may start or run any.
 - **Threads.** `Thread.spawn(name:stackSize:priority:)` starts one of the
   system's, and gives a `JoinHandle<T, E>`: `join()` and `join(within:)`
   block, `await value()` suspends, `isFinished` and `detach()`; what the body
-  throws, the join throws, and a trap stops the program as on any thread. A
+  throws, the join throws, and a trap stops the program as on any thread.
+  Where the system has no thread to give, `spawn` traps with its reason, and
+  `trySpawn` gives none. A
   thread ends by returning, and a program waits for every one it started,
   joined or not, as it does for its tasks (so a detached one runs to its end;
   .NET's foreground threads). What the library does every so often for as long

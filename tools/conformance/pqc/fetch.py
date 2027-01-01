@@ -11,10 +11,11 @@ testvectors_v1/<name>.json, as <data>/wycheproof/<name>.json), each at a
 fixed commit and checked against its SHA-256. Nothing is run; a file already
 there is not fetched again."""
 
-import hashlib
 import pathlib
 import sys
-import urllib.request
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[2]))
+import fetching  # noqa: E402
 
 ACVP = "c719d09ba78c58c8a2083f0967c23fafb2e088bc"
 WYCHEPROOF = "c0cfeee0654850a5f407628a00381e6e685227cd"
@@ -63,21 +64,9 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     data = pathlib.Path(sys.argv[1])
-    failed = False
     for name, digest in FILES.items():
-        path = data / f"{name}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            with urllib.request.urlopen(url(name), timeout=120) as response:
-                path.write_bytes(response.read())
-        found = hashlib.sha256(path.read_bytes()).hexdigest()
-        if found != digest:
-            path.unlink()
-            print(f"{name}: SHA-256 {found}, not {digest}")
-            failed = True
-            continue
+        fetching.fetch(url(name), digest, data / f"{name}.json")
         print(f"{name}: ok")
-    sys.exit(1 if failed else 0)
 
 
 main()

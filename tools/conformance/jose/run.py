@@ -8,7 +8,7 @@ examples and the COSE Working Group's examples, written from their data.
 
 fetch downloads into <data> (a new, empty directory) the JSON files of the
 ietf-jose/cookbook and cose-wg/Examples repositories at the commits COOKBOOK
-and COSE, as cookbook/ and cose/. The data is read as JSON, never run.
+and COSE, as cookbook/ and cose/, each archive held to its SHA-256. The data is read as JSON, never run.
 
 write makes of them tests/lib/Sable.Crypto.Jose/Cookbook.sb and
 CoseExamples.sb, which the module's tests (`sable test
@@ -39,15 +39,16 @@ import os
 import pathlib
 import re
 import sys
-import urllib.request
 import zipfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import common  # noqa: E402
+import fetching  # noqa: E402
 
-COOKBOOK = ("ietf-jose/cookbook", "13692b68bfc18b99557a5b1ed311fd5077bfff04")
-COSE = ("cose-wg/Examples", "53c9d634333bb4f529d78f5980fffa2667ee2c12")
+# Each repository's commit, and the SHA-256 of GitHub's archive of it.
+COOKBOOK = ("ietf-jose/cookbook", "13692b68bfc18b99557a5b1ed311fd5077bfff04", "fdb2114433c238699ebe8c4de33770a084a488f14be5cdc14f78729a76687d10")
+COSE = ("cose-wg/Examples", "53c9d634333bb4f529d78f5980fffa2667ee2c12", "f323f1d1906253d6ea68ab0992bfabc27b0076926cc86199f9d3c73a6c514031")
 TESTS = HERE.parents[2] / "tests" / "lib" / "Sable.Crypto.Jose"
 
 COSE_DIRECTORIES = [
@@ -67,10 +68,9 @@ COSE_RECIPIENTS = {"direct", "A128KW", "A192KW", "A256KW", "RSA-OAEP", "RSA-OAEP
 def fetch(data):
     if data.exists() and any(data.iterdir()):
         sys.exit(f"{data} is not empty")
-    for (repository, commit), into in [(COOKBOOK, "cookbook"), (COSE, "cose")]:
+    for (repository, commit, digest), into in [(COOKBOOK, "cookbook"), (COSE, "cose")]:
         url = f"https://codeload.github.com/{repository}/zip/{commit}"
-        with urllib.request.urlopen(url, timeout=120) as response:
-            archive = zipfile.ZipFile(io.BytesIO(response.read()))
+        archive = zipfile.ZipFile(io.BytesIO(fetching.fetched(url, digest)))
         count = 0
         for member in archive.namelist():
             parts = pathlib.PurePosixPath(member).parts[1:]

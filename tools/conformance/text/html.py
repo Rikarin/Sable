@@ -6,7 +6,8 @@ character references, every one of them.
     python3 -I tools/conformance/text/html.py run <data>
 
 fetch downloads entities.json from https://html.spec.whatwg.org/ into <data>
-(a new, empty directory): data, read and never run, and not committed.
+(a new, empty directory), held to its SHA-256, as the standard has it at no
+other address: data, read and never run, and not committed.
 run builds html.sb, asks it to read each reference, and checks what it
 reads as the standard's tokenizer reads it:
 
@@ -21,15 +22,17 @@ reads as the standard's tokenizer reads it:
 import json
 import pathlib
 import sys
-import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import common  # noqa: E402
+import fetching  # noqa: E402
 
 SOURCE = "https://html.spec.whatwg.org/entities.json"
+DIGEST = "d741d877ac77c4194c4ad526b5b4a19aef8dfe411ab840a466891cdbb9f362e6"
 
 
 def fetch(data):
-    data.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(SOURCE) as response:
-        (data / "entities.json").write_bytes(response.read())
+    fetching.fetch(SOURCE, DIGEST, data / "entities.json")
     print("fetched entities.json")
 
 
@@ -38,7 +41,6 @@ def codes(text):
 
 
 def run(data):
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
     from common import Tally, ask, build
 
     table = json.loads((data / "entities.json").read_text(encoding="utf-8"))

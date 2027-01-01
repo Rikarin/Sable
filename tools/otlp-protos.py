@@ -7,11 +7,11 @@ repositories' .proto files.
 
     tools/otlp-protos.py <scratch directory>
 
-It downloads the .proto files of OTLP_VERSION (common, resource, trace,
-metrics, logs and the three collector services) and jaeger-idl's
-api_v2/sampling.proto at JAEGER_IDL_COMMIT (its options of gogoproto and
-google.api, which change no message, taken out) into the scratch directory,
-which it makes a package of: an enum 'OtlpProto' with
+It downloads the .proto files of OTLP_VERSION at OTLP_COMMIT (common,
+resource, trace, metrics, logs and the three collector services) and
+jaeger-idl's api_v2/sampling.proto at JAEGER_IDL_COMMIT (its options of
+gogoproto and google.api, which change no message, taken out) into the scratch
+directory, each held to its SHA-256, and makes a package of it: an enum 'OtlpProto' with
 '@protobuf(file: "protos/otlp.proto")', a file that imports the three
 services. 'sable check' runs the generator there (target/generated/), and
 checks what it wrote; the messages and the clients are copied into the
@@ -20,7 +20,8 @@ need Sable.Web.Grpc, an extension, and the module is core.
 
 The library cannot run a generator itself (docs/05 §5.4: it would fall back
 to source), so the output is committed, as the tables of tools/*.py are. To
-move to a new OTLP version: set OTLP_VERSION, run this, and run
+move to a new OTLP version: set OTLP_VERSION, OTLP_COMMIT to the commit its
+tag names, and the digests in FILES; run this in a new directory, and run
 Sable.Diagnostics.OpenTelemetry's tests.
 
 The downloaded files are data: the generator reads them, nothing runs them.
@@ -30,23 +31,26 @@ import pathlib
 import re
 import subprocess
 import sys
-import urllib.request
 
 OTLP_VERSION = "v1.11.1"
-# The last commit to change proto/api_v2/sampling.proto.
+OTLP_COMMIT = "b3f75588eb23c5fca62264edd05d382de49beb1a"
+# The last commit to change proto/api_v2/sampling.proto, and the file's digest.
 JAEGER_IDL_COMMIT = "ca9d21aa7c2f1cabe00f6ac844ca10def9053923"
-FILES = [
-    "common/v1/common.proto",
-    "resource/v1/resource.proto",
-    "trace/v1/trace.proto",
-    "metrics/v1/metrics.proto",
-    "logs/v1/logs.proto",
-    "collector/trace/v1/trace_service.proto",
-    "collector/metrics/v1/metrics_service.proto",
-    "collector/logs/v1/logs_service.proto",
-]
+JAEGER_IDL_DIGEST = "3e4a1f96c0b1576b9259ba6f04f25d318f238be90e61a9d4d65d9e08d9e1b2b9"
+# Each file's SHA-256.
+FILES = {
+    "common/v1/common.proto": "0429795169e29089cc53490b541a0ae89fa7c80492ac58ed2b3c4171cce4ecee",
+    "resource/v1/resource.proto": "34fe1c26b8959f09d97656348ae03b105d15a5f07ada0f8f1614ef5dff7d1569",
+    "trace/v1/trace.proto": "45a33961142210add67d583cc525702fb985afdbae181e6daf2143929bad0613",
+    "metrics/v1/metrics.proto": "9663b2670f980041e73a71a7c09fdf4fe0bc64056be762f2fcbd2642c4d112a3",
+    "logs/v1/logs.proto": "0c9d0c45eea723d38ef28ee13135ff61c037387f41cacc476ccac3485d6c138a",
+    "collector/trace/v1/trace_service.proto": "03c8cc4e3e101087d884392d6eda32152ad5cd696e6344f50deaa59804a75c7a",
+    "collector/metrics/v1/metrics_service.proto": "2bb3c6adee5f7609c8a32c5e4b1ec57057320015e298e9cf136699a42abc24d7",
+    "collector/logs/v1/logs_service.proto": "0252687fc8f59d139ced709d383e83678e9bd4957bdbe76077242f1c32363fa5",
+}
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT / "tools"))
+import fetching  # noqa: E402
 import sable_executable  # noqa: E402
 
 SABLE = sable_executable.sable("Debug", missing_ok=True)
@@ -136,17 +140,13 @@ def main() -> None:
         sys.exit(__doc__)
     scratch = pathlib.Path(sys.argv[1]).resolve()
     protos = scratch / "protos"
-    for name in FILES:
-        target = protos / "opentelemetry" / "proto" / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        url = f"https://raw.githubusercontent.com/open-telemetry/opentelemetry-proto/{OTLP_VERSION}/opentelemetry/proto/{name}"
-        with urllib.request.urlopen(url) as response:
-            target.write_bytes(response.read())
+    for name, digest in FILES.items():
+        url = f"https://raw.githubusercontent.com/open-telemetry/opentelemetry-proto/{OTLP_COMMIT}/opentelemetry/proto/{name}"
+        fetching.fetch(url, digest, protos / "opentelemetry" / "proto" / name)
     jaeger = protos / "jaeger" / "api_v2" / "sampling.proto"
     jaeger.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://raw.githubusercontent.com/jaegertracing/jaeger-idl/{JAEGER_IDL_COMMIT}/proto/api_v2/sampling.proto"
-    with urllib.request.urlopen(url) as response:
-        jaeger.write_text(jaeger_sampling(response.read().decode("utf-8")), encoding="utf-8")
+    jaeger.write_text(jaeger_sampling(fetching.fetched(url, JAEGER_IDL_DIGEST).decode("utf-8")), encoding="utf-8")
     (protos / "otlp.proto").write_text(ROOT_PROTO, encoding="utf-8")
     (scratch / "package.sb").write_text(MANIFEST, encoding="utf-8")
     (scratch / "src").mkdir(exist_ok=True)

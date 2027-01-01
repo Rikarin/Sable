@@ -93,7 +93,7 @@ def run_seq(url, events):
     found = []
     query = urllib.parse.urlencode({"count": 100, "render": "true", "filter": f'Application = "clef-conformance" and Run = "{mark}"'})
     for _ in range(60):
-        with urllib.request.urlopen(f"{url}/api/events?{query}") as response:
+        with urllib.request.urlopen(f"{url}/api/events?{query}", timeout=60) as response:
             found = json.loads(response.read().decode("utf-8"))
         if len(found) >= len(wants):
             break

@@ -6,7 +6,7 @@ fixtures.
     python3 -I tools/conformance/semver/run.py run <data>
 
 fetch downloads into <data> (a new, empty directory) the files FILES of
-node-semver's test/fixtures/ at the tag TAG. They are JavaScript: run reads
+node-semver's test/fixtures/ at COMMIT, each held to its SHA-256. They are JavaScript: run reads
 the array of literal tuples in each as data with the parser below (strings,
 'a'.repeat(n) and '+' of strings, numbers, booleans, null, NaN, arrays,
 objects, regular expressions as objects, comments), never runs them, and
@@ -37,16 +37,23 @@ import pathlib
 import re
 import subprocess
 import sys
-import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-TAG = "v7.8.6"
-SOURCE = f"https://raw.githubusercontent.com/npm/node-semver/{TAG}/test/fixtures/"
-FILES = [
-    "valid-versions.js", "invalid-versions.js", "comparisons.js", "equality.js", "range-include.js", "range-exclude.js",
-    "range-parse.js", "range-intersection.js", "comparator-intersection.js",
-]
+# The commit of node-semver's v7.8.6.
+COMMIT = "b37b033b585ad5e575afeccadb426ea41bc6cea4"
+SOURCE = f"https://raw.githubusercontent.com/npm/node-semver/{COMMIT}/test/fixtures/"
+FILES = {
+    "valid-versions.js": "958aa77d9e3e95ed945230d404916fabec453c584fd037175b9b27f43a05f2aa",
+    "invalid-versions.js": "e2286a9de1554e3373d2589a930c68d826ba20bbf13a43f5ffa7089fa97e798e",
+    "comparisons.js": "bd632ee8a596cd04fae4752a290322a5e27e0c143356001bde4bc9e66b717509",
+    "equality.js": "ffc7ef18180a0f89ace2df1c89893774b22620743271be7fafd72e0ecdb8dac4",
+    "range-include.js": "7dfe7676a3d2f4f2ee79ef5063f8bfa2c6b2eacff1a6c1184c2cca9b2c380537",
+    "range-exclude.js": "c1bc56bd6de0f9d086ce7e93b5b59f2964338a05f28828e9835629b21477fcd2",
+    "range-parse.js": "2035bb7735f61c42c5ba23156930d238908606638b9e3852df6218b34d193d96",
+    "range-intersection.js": "5ef5471db2ced9ec09856e30cb234d9724a83f9fe27a124a137e4af3ea98b08f",
+    "comparator-intersection.js": "d110d0166026538ce995752c4ab8cc30bb57a007bd5c52cd3fd60485627dae07",
+}
 
 
 class RegExp:
@@ -333,10 +340,11 @@ def plain(text):
 
 
 def fetch(data):
-    data.mkdir(parents=True, exist_ok=True)
-    for file in FILES:
-        with urllib.request.urlopen(SOURCE + file) as response:
-            (data / file).write_bytes(response.read())
+    import common  # noqa: F401, finds tools/
+    import fetching
+
+    for file, digest in FILES.items():
+        fetching.fetch(SOURCE + file, digest, data / file)
         print(f"fetched {SOURCE + file}")
 
 

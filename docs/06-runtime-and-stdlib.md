@@ -4673,6 +4673,15 @@ it is (`AmbiguousOffset`). A time is rounded and truncated to a unit as a
 `Duration` is, the unit one that a day is a whole number of, counted from the
 local midnight.
 
+What the types share has one name on all of them: `durationSince(_:)` is how
+long after another this is (`-` of two instants of a clock), `adding` and
+`subtracting` move, `with(date:)` and `with(time:)` put one part in place of
+its own, `time` is the time of day, and `to(_:)` is the same moment in a zone or
+at an offset. `LocalDateTime`, which is no moment, has `zoned(in:)` and
+`withOffset(_:)` instead: the moment at which clocks there show it. Each has one
+ISO 8601 text, its `toString()`; `rfc3339()` is another only where that
+text may have what RFC 3339 has not, a zone or the seconds of an offset.
+
 **`DateTime` is renamed `UtcDateTime`.** Beside four other date-and-time
 types, a bare `DateTime` reads as the general one, which in .NET it is
 (and its Kind decides what it means); the name now says it is the UTC

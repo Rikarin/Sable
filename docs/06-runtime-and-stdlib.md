@@ -3918,8 +3918,8 @@ task's too. A CRC or an Adler-32 goes on from a value that was kept
   shorter chain than a vector's widening and horizontal sums.
 - **XXH3** accumulates eight 64-bit lanes as one `SIMD<U64, 8>`, 64 bytes a
   stripe: on NEON, four `umlal`s and an `ext` a stripe. A seed other than zero
-  makes a secret of 192 bytes for an input past 240 (allocated, where .NET
-  keeps it on the stack).
+  makes a secret of 192 bytes for an input past 240, in the frame for a hash
+  at once and kept by one given its bytes in parts.
 
 Against .NET 11's System.IO.Hashing 11.0 (`benchmarks/library/hashing`, Apple
 M1 Max): a megabyte is hashed in 0.50 (Adler-32) to 1.0 (XXH32, XXH64) of

@@ -48,20 +48,23 @@ unsafe fn xxh3InitialLanes() -> SIMD<U64, 8> {
 }
 
 /// The secret a seed makes of the default one: each pair of words, the first
-/// plus the seed and the second less it.
-fn xxh3Secret(seed: U64) -> U8[] {
-    var secret = U8[](repeating: 0, count: xxh3SecretBytes)
+/// plus the seed and the second less it. Three vectors, so that one made for
+/// a hash at once is in the frame.
+@inline(always)
+fn xxh3Secret(seed: U64) -> SIMD<U64, 8>[3] {
+    var pairs = SIMD<U64, 8>(repeating: seed)
+    pairs[1] = 0 &- seed
+    pairs[3] = 0 &- seed
+    pairs[5] = 0 &- seed
+    pairs[7] = 0 &- seed
     unsafe {
-        let base = xxh3DefaultSecret()
-        var i = 0
-        while i < xxh3SecretBytes {
-            secret.writeU64(load64(base &+ i) &+ seed, at: i, endian: .Little)
-            secret.writeU64(load64(base &+ i &+ 8) &- seed, at: i + 8, endian: .Little)
-            i += 16
-        }
+        let base = RawPtr<U8>(address: xxh3DefaultSecret())
+        return [
+            base.load(as: SIMD<U64, 8>.self) &+ pairs,
+            (base + 64).load(as: SIMD<U64, 8>.self) &+ pairs,
+            (base + 128).load(as: SIMD<U64, 8>.self) &+ pairs,
+        ]
     }
-
-    return secret
 }
 
 @inline(always)
@@ -322,11 +325,7 @@ unsafe fn xxh3Stripe(_ lanes: SIMD<U64, 8>, _ input: Int, _ secret: Int) -> SIMD
     let data = RawPtr<U8>(address: input).load(as: SIMD<U64, 8>.self)
     let keyed = data ^ RawPtr<U8>(address: secret).load(as: SIMD<U64, 8>.self)
     let product = (keyed & SIMD(repeating: 0xFFFF_FFFF)) &* (keyed >> 32)
-    // Each pair of lanes swapped: one shuffle, which a swizzle by an array
-    // literal's indices is not yet.
-    let halves = SIMD.unzip(data, data)
-    let swapped = SIMD.zip(halves.odd, halves.even).low
-    return lanes &+ swapped &+ product
+    return lanes &+ data.swizzled(SIMD<Int, 8>([1, 0, 3, 2, 5, 4, 7, 6])) &+ product
 }
 
 /// So many stripes from an address, the secret moving on 8 bytes a stripe.
@@ -383,10 +382,11 @@ struct Xxh3Lanes {
         stripesSoFar = 0
     }
 
-    /// Stripes from an address, scrambling at each block's end.
-    unsafe mutating fn consume(_ address: Int, _ count: Int, _ secret: Int) {
+    /// The lanes after stripes from an address, scrambled at each block's end.
+    unsafe fn after(_ address: Int, _ count: Int, _ secret: Int) -> Xxh3Lanes {
         var input = address
         var left = count
+        var result = self
         var lanes = self.lanes
         var first = secret &+ stripesSoFar &* 8
         if left >= xxh3StripesPerBlock &- stripesSoFar {
@@ -400,15 +400,16 @@ struct Xxh3Lanes {
                 first = secret
             } while left >= xxh3StripesPerBlock
 
-            stripesSoFar = 0
+            result.stripesSoFar = 0
         }
 
         if left > 0 {
             lanes = xxh3Stripes(lanes, input, left, first)
-            stripesSoFar = stripesSoFar &+ left
+            result.stripesSoFar = result.stripesSoFar &+ left
         }
 
-        self.lanes = lanes
+        result.lanes = lanes
+        return result
     }
 }
 
@@ -443,7 +444,16 @@ struct Xxh3Stream {
         buffer = []
         buffered = 0
         total = 0
-        secret = seed == 0 ? [] : xxh3Secret(seed: seed)
+        secret = seed == 0 ? [] : Xxh3Stream.kept(xxh3Secret(seed: seed))
+    }
+
+    static fn kept(_ secret: SIMD<U64, 8>[3]) -> U8[] {
+        var bytes = U8[](repeating: 0, count: xxh3SecretBytes)
+        for i in 0..<24 {
+            bytes.writeU64(secret[i / 8][i % 8], at: 8 * i, endian: .Little)
+        }
+
+        return bytes
     }
 
     mutating fn reset() {
@@ -454,28 +464,41 @@ struct Xxh3Stream {
 
     /// The bytes given, after those before.
     mutating fn update(_ bytes: U8[:]) {
-        let count = bytes.count
+        if bytes.isEmpty {
+            return
+        }
+
+        bytes.withPointer { start in
+            unsafe {
+                self.update(at: start.address, count: bytes.count)
+            }
+        }
+    }
+
+    /// The bytes at an address, after those before.
+    unsafe mutating fn update(at address: Int, count: Int) {
         total = total &+ (count unchecked as U64)
         if buffer.isEmpty {
             buffer = U8[](repeating: 0, count: xxh3BufferBytes)
         }
 
         if count <= xxh3BufferBytes - buffered {
-            copyInto(&buffer, at: buffered, from: bytes, 0, count)
+            self.keep(address, count, at: buffered)
             buffered += count
             return
         }
 
-        var at = 0
-        var state = self.state
-        let secretBytes = secret
+        var at = address
+        let end = address &+ count
         if buffered > 0 {
-            at = xxh3BufferBytes - buffered
-            copyInto(&buffer, at: buffered, from: bytes, 0, at)
-            xxh3WithSecret(seed, secretBytes) { key in
+            let taken = xxh3BufferBytes - buffered
+            self.keep(address, taken, at: buffered)
+            at = at &+ taken
+            let before = state
+            state = xxh3WithSecret(seed, secret) { key in
                 buffer.withPointer { room in
                     unsafe {
-                        state.consume(room.address, xxh3BufferBytes / xxh3StripeBytes, key)
+                        return before.after(room.address, xxh3BufferBytes / xxh3StripeBytes, key)
                     }
                 }
             }
@@ -483,49 +506,58 @@ struct Xxh3Stream {
             buffered = 0
         }
 
-        if count - at > xxh3BufferBytes {
-            let stripes = (count - 1 - at) / xxh3StripeBytes
+        if end &- at > xxh3BufferBytes {
             let from = at
-            xxh3WithSecret(seed, secretBytes) { key in
-                bytes.withPointer { start in
-                    unsafe {
-                        state.consume(start.address &+ from, stripes, key)
-                    }
+            let stripes = (end &- at &- 1) / xxh3StripeBytes
+            let before = state
+            state = xxh3WithSecret(seed, secret) { key in
+                unsafe {
+                    return before.after(from, stripes, key)
                 }
             }
 
-            at += stripes * xxh3StripeBytes
-            copyInto(&buffer, at: xxh3BufferBytes - xxh3StripeBytes, from: bytes, at - xxh3StripeBytes, xxh3StripeBytes)
+            at = at &+ stripes * xxh3StripeBytes
+            self.keep(at &- xxh3StripeBytes, xxh3StripeBytes, at: xxh3BufferBytes - xxh3StripeBytes)
         }
 
-        self.state = state
-        copyInto(&buffer, at: 0, from: bytes, at, count - at)
-        buffered = count - at
+        self.keep(at, end &- at, at: 0)
+        buffered = end &- at
+    }
+
+    /// So many bytes from an address copied into the buffer, from an offset.
+    @inline(always)
+    unsafe mutating fn keep(_ address: Int, _ count: Int, at offset: Int) {
+        precondition(offset >= 0 && count >= 0 && offset <= xxh3BufferBytes - count, "copying \(count) bytes")
+        buffer.withMutablePointer { room in
+            unsafe {
+                copyBytes(from: address, to: room.address &+ offset, count)
+            }
+        }
     }
 
     /// The lanes with the last stripes in them, for a total of more than 240.
     fn finalLanes(_ secret: Int) -> SIMD<U64, 8> {
-        var state = self.state
+        let state = self.state
         let buffered = self.buffered
         let last = secret &+ xxh3SecretBytes &- xxh3StripeBytes &- 7
-        if buffered >= xxh3StripeBytes {
-            return buffer.withPointer { room in
-                unsafe {
-                    state.consume(room.address, (buffered - 1) / xxh3StripeBytes, secret)
-                    return xxh3Stripe(state.lanes, room.address &+ buffered &- xxh3StripeBytes, last)
-                }
-            }
-        }
-
-        // The stripe ends with what is buffered and begins with the end of the
-        // one before, kept at the buffer's end.
-        let catchUp = xxh3StripeBytes - buffered
-        var stripe = U8[](repeating: 0, count: xxh3StripeBytes)
-        copyInto(&stripe, at: 0, from: buffer, xxh3BufferBytes - catchUp, catchUp)
-        copyInto(&stripe, at: catchUp, from: buffer, 0, buffered)
-        return stripe.withPointer { start in
+        return buffer.withPointer { room in
             unsafe {
-                return xxh3Stripe(state.lanes, start.address, last)
+                if buffered >= xxh3StripeBytes {
+                    let lanes = state.after(room.address, (buffered &- 1) / xxh3StripeBytes, secret).lanes
+                    return xxh3Stripe(lanes, room.address &+ buffered &- xxh3StripeBytes, last)
+                }
+
+                // The stripe ends with what is buffered and begins with the end
+                // of the one before, kept at the buffer's end.
+                let catchUp = xxh3StripeBytes &- buffered
+                var stripe = SIMD<U8, 64>()
+                return Memory.withPointer(to: &stripe) { whole in
+                    unsafe {
+                        copyBytes(from: room.address &+ xxh3BufferBytes &- catchUp, to: whole.address, catchUp)
+                        copyBytes(from: room.address, to: whole.address &+ catchUp, buffered)
+                        return xxh3Stripe(state.lanes, whole.address, last)
+                    }
+                }
             }
         }
     }

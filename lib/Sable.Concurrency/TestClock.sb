@@ -113,16 +113,29 @@ extension TestClock where I == Instant {
 
 // A task asleep on a test clock: woken through a list of its own, so that
 // no other is.
-struct TestSleeper<I> {
+@immutable
+final class TestSleeper<I: ClockInstant> {
+    // Which it is, of all that began to sleep.
     let id: Int
     let deadline: I
-    let woken: WaitList
+    let woken: WaitList = WaitList()
+
+    // Where it is among the sleepers, or -1: not asleep. Changed under their
+    // lock.
+    let place: Atomic<Int> = Atomic(-1)
+
+    init(_ id: Int, _ deadline: I) {
+        self.id = id
+        self.deadline = deadline
+    }
 }
 
+// The time, and who sleeps until when: a heap, of which the first is the next
+// to be woken, by deadline, those of one in the order they began. Each knows
+// its place, so that one is added, or taken out from anywhere, in as many
+// steps as the heap is deep.
 struct TestSleepers<I: ClockInstant> {
     var now: I
-
-    // By deadline, those of one in the order they began.
     var waiting: TestSleeper<I>[] = []
     var lastId: Int = 0
 
@@ -132,24 +145,68 @@ struct TestSleepers<I: ClockInstant> {
 
     mutating fn add(_ sleeper: TestSleeper<I>) {
         waiting.append(sleeper)
-        var at = waiting.count - 1
-        while at > 0 && sleeper.deadline < waiting[at - 1].deadline {
-            waiting[at] = waiting[at - 1]
-            at -= 1
-        }
-
-        waiting[at] = sleeper
+        raise(sleeper, waiting.count - 1)
     }
 
-    mutating fn remove(_ id: Int) {
-        var kept: TestSleeper<I>[] = []
-        for sleeper in waiting {
-            if sleeper.id != id {
-                kept.append(sleeper)
-            }
+    // Taken out, if it is there still.
+    mutating fn remove(_ sleeper: TestSleeper<I>) {
+        let place = sleeper.place.load()
+        if place < 0 {
+            return
         }
 
-        waiting = kept
+        sleeper.place.store(-1)
+        let last = waiting.removeLast()
+        if last !== sleeper {
+            sink(last, place)
+            raise(last, last.place.load())
+        }
+    }
+
+    static fn isBefore(_ a: TestSleeper<I>, _ b: TestSleeper<I>) -> Bool {
+        return a.deadline < b.deadline || !(b.deadline < a.deadline) && a.id < b.id
+    }
+
+    mutating fn put(_ sleeper: TestSleeper<I>, _ place: Int) {
+        waiting[place] = sleeper
+        sleeper.place.store(place)
+    }
+
+    // Put at the place, or above it where it goes before what is there.
+    mutating fn raise(_ sleeper: TestSleeper<I>, _ from: Int) {
+        var at = from
+        while at > 0 {
+            let above = waiting[(at - 1) / 2]
+            if !TestSleepers.isBefore(sleeper, above) {
+                break
+            }
+
+            put(above, at)
+            at = (at - 1) / 2
+        }
+
+        put(sleeper, at)
+    }
+
+    // Put at the place, or below it where what is there goes before it.
+    mutating fn sink(_ sleeper: TestSleeper<I>, _ from: Int) {
+        var at = from
+        while at * 2 + 1 < waiting.count {
+            var below = at * 2 + 1
+            if below + 1 < waiting.count && TestSleepers.isBefore(waiting[below + 1], waiting[below]) {
+                below += 1
+            }
+
+            let next = waiting[below]
+            if !TestSleepers.isBefore(next, sleeper) {
+                break
+            }
+
+            put(next, at)
+            at = below
+        }
+
+        put(sleeper, at)
     }
 }
 
@@ -167,7 +224,6 @@ final class TestClockState<I: ClockInstant> {
 
     // Asleep until the deadline, or canceled; which, the caller asks.
     fn sleep(until deadline: I) async {
-        let woken = WaitList()
         let id = sleepers.withLock { (s: inout TestSleepers<I>) in
             if deadline <= s.now {
                 return 0
@@ -183,43 +239,32 @@ final class TestClockState<I: ClockInstant> {
         }
 
         // It is among the sleepers only once a cancel would take it out.
+        let sleeper = TestSleeper(id, deadline)
         await withTaskCancellationHandler(operation: {
             self.sleepers.withLock { (s: inout TestSleepers<I>) in
                 if s.now < deadline {
-                    s.add(TestSleeper<I> { id: id, deadline: deadline, woken: woken })
+                    s.add(sleeper)
                 }
             }
 
             self.changed.wakeAll()
             while true {
-                let ticket = woken.ticket
-                if !self.isAsleep(id) || Task.isCanceled {
+                let ticket = sleeper.woken.ticket
+                if sleeper.place.load() < 0 || Task.isCanceled {
                     break
                 }
 
-                await woken.parkCancellably(since: ticket)
+                await sleeper.woken.parkCancellably(since: ticket)
             }
         }, onCancel: {
-            self.remove(id)
+            self.remove(sleeper)
         })
 
-        remove(id)
+        remove(sleeper)
     }
 
-    fn isAsleep(_ id: Int) -> Bool {
-        return sleepers.withLock { (s: inout TestSleepers<I>) in
-            for sleeper in s.waiting {
-                if sleeper.id == id {
-                    return true
-                }
-            }
-
-            return false
-        }
-    }
-
-    fn remove(_ id: Int) {
-        sleepers.withLock { $0.remove(id) }
+    fn remove(_ sleeper: TestSleeper<I>) {
+        sleepers.withLock { $0.remove(sleeper) }
     }
 
     fn advance(to instant: I) async {
@@ -241,7 +286,7 @@ final class TestClockState<I: ClockInstant> {
                 }
 
                 let first = s.waiting[0]
-                s.remove(first.id)
+                s.remove(first)
                 return first.woken
             }
 

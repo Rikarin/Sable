@@ -861,6 +861,11 @@ was ended from outside, as its status shows after Git Bash's `kill` or
 `timeout`, is not finished too; one that ends in any other way without saying
 how its test did has failed, with its exit status.
 
+A process that a test leaves running, a server or a daemon, has the test
+program's output and errors still. The run does not wait for it: it goes on as
+the test program ends, with all that it had written (#6819). So do `sable
+bench`, `sable fuzz` and the REPL.
+
 `--in-process` runs all of them in one process, one after another, up to the
 first that fails, with the same events, reports and `--timeout`: that a test is
 over its time ends the process, and with it the run. A harness for WASI, the

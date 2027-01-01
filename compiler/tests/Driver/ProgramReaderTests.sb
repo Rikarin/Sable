@@ -1,0 +1,82 @@
+module Main
+
+// What a program writes, read until it has ended and not until the last
+// process that has its streams has (#6819): ProgramReader, and what a test's
+// process is read with. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Sable.Concurrency
+import Sable.Process
+import Sable.Testing
+import Sable.Text
+
+/// What starts a process that has its output and its errors and goes on for
+/// ten minutes, says hello on both, and ends.
+fn leaving(_ mark: Int) -> (program: String, arguments: String[]) {
+    #if os(windows)
+    return (program: "cmd.exe", arguments: ["/D", "/C", "start /b ping -n 600 -w \(mark) 127.0.0.1 & echo hello& echo said>&2"])
+    #else
+    return (program: "sh", arguments: ["-c", "sleep 600 & echo $!; echo hello; echo said >&2"])
+    #endif
+}
+
+/// The process 'leaving' left, ended: none where it had ended before.
+fn endLeft(_ mark: Int, _ output: String) async throws -> Bool {
+    #if os(windows)
+    for process in try Process.find(named: "ping") {
+        if process.arguments?.contains("\(mark)") ?? false {
+            return try process.kill()
+        }
+    }
+
+    return false
+    #else
+    let number = try Int.parse(require(output.split("\n").first))
+    return try Process.find(id: number)?.kill() ?? false
+    #endif
+}
+
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter cannot call the runtime's list"))
+fn whatAProgramLeftRunningIsNotWaitedFor() async throws {
+    // How long ping waits for an answer, which it has at once.
+    let mark = 2_000_000 + Process.id()
+    let (program, arguments) = leaving(mark)
+    let (status, output, errors) = try await ProgramReader.run(Command(program).arguments(arguments).stdin(.Null).stdout(.Piped).stderr(.Piped))
+    let text = String.fromUtf8Lossy(output)
+    expect(try await endLeft(mark, text))
+    expect(status.success)
+    expect(text.contains("hello"), text)
+    assertEqual(String.fromUtf8Lossy(errors).trimmed(), "said")
+}
+
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter cannot call the runtime's list"))
+fn whatATestLeftRunningIsNotWaitedFor() async throws {
+    let mark = 3_000_000 + Process.id()
+    let (program, arguments) = leaving(mark)
+    let captured = await TestRunner.captureAsync(program, arguments, [], none, Mutex(Heard()), { child in
+        _ = try? await child.wait()
+        return 0
+    })
+
+    expect(try await endLeft(mark, captured.output))
+    expect(captured.started && captured.status == 0 && !captured.stuck)
+    expect(captured.output.contains("hello"), captured.output)
+    assertEqual(captured.errors.trimmed(), "said")
+}
+
+/// More than a pipe holds comes whole, from a program that waits for its
+/// reader until its end.
+@test
+fn allAProgramWroteIsRead() async throws {
+    #if os(windows)
+    let command = Command("cmd.exe").arguments(["/D", "/C", "for /L %i in (1,1,20000) do @echo line %i"])
+    #else
+    let command = Command("sh").arguments(["-c", "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); echo line $i; done"])
+    #endif
+    let (_, output, _) = try await ProgramReader.run(command.stdin(.Null).stdout(.Piped).stderr(.Null))
+    let lines = String.fromUtf8Lossy(output).lines()
+    expect(lines.count == 20_000)
+    expect(lines.last?.trimmed() == "line 20000")
+}

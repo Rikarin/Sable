@@ -1242,33 +1242,42 @@ struct TestRunner {
             return Captured(started: false, status: -1, output: "", errors: failure)
         }
 
-        let output = Task.spawn {
-            (try? await child.stdout!.readToEnd()) ?? []
-        }
-
+        // Until the program has ended, whatever it left running has its
+        // streams still (#6819).
+        let output = Task.spawn { await ProgramReader.all(child.stdout, of: child) }
         let errors = Task.spawn {
-            var all: U8[] = []
-            while true {
-                guard let read = try? await child.stderr!.read(upTo: 4096), !read.isEmpty else {
-                    break
+            await ProgramReader.whileRunning(child) {
+                var reader = ProgramReader(child.stderr!)
+                var all: U8[] = []
+                while true {
+                    let read = await reader.next()
+                    if read.isEmpty {
+                        return all
+                    }
+
+                    all.append(contentsOf: read)
+                    TestRunner.hear(heard, read)
                 }
-
-                all.append(contentsOf: read)
-                TestRunner.hear(heard, read)
             }
-
-            return all
         }
 
-        _ = try? await child.stdin!.write(input ?? "")
-        child.stdin!.close()
+        // Written as it runs: one that reads nothing has its time limit too.
+        let writing = Task.spawn {
+            _ = try? await child.stdin!.write(input ?? "")
+            child.stdin!.close()
+        }
+
         let ending = await wait(child)
-        let grace = ending == 2 ? 0 : TestRunner.stopGrace
-        let outputBytes = await Task.limited(nanoseconds: grace > 0 ? grace : 1) { await output.value }
-        let errorBytes = await Task.limited(nanoseconds: grace > 0 ? grace : 1) { await errors.value }
-        let gone = outputBytes != none && errorBytes != none
+        writing.cancel()
+        await writing.value
+        if ending == 2 {
+            output.cancel()
+            errors.cancel()
+        }
+
+        let (outputBytes, errorBytes) = (await output.value, await errors.value)
         let status = ending == 2 ? -1 : TestRunner.statusOf((try? await child.wait()))
-        return Captured(started: true, status: status, output: .fromUtf8Lossy(outputBytes ?? []), errors: .fromUtf8Lossy(errorBytes ?? []), stuck: !gone)
+        return Captured(started: true, status: status, output: .fromUtf8Lossy(outputBytes), errors: .fromUtf8Lossy(errorBytes), stuck: ending == 2)
     }
 
     /// What a test process says on standard error, as it says it: when each
@@ -1372,10 +1381,6 @@ struct TestRunner {
         if let limit = outcome.limit {
             let how = outcome.stuck ? "could not be stopped" : "was stopped"
             return "the test did not finish within \(TestRunner.oneDecimal(limit, 1_000_000_000)) s, and \(how)"
-        }
-
-        if outcome.stuck {
-            return "the test ended, but a process it started still holds its output open"
         }
 
         if outcome.saidFailed {

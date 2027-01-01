@@ -1597,3 +1597,94 @@ fn aMalformedGposLeavesTheGsub() {
     let shaped = OpenTypeShaper(features: [Feature("test"): 1]).shape("A", font: font)
     expect(shaped.map { $0.glyph } == [GlyphID(2)] && shaped[0].xAdvance == 500)
 }
+
+/// A mark attachment subtable (GPOS types 4 and 6) that puts the glyph, its
+/// anchor at (0, 0), on each of the others at a place.
+fn marksOn(_ mark: Int, _ others: (Int, Int, Int)[:]) -> U8[] {
+    let count = others.count
+    let marks = 22 + 2 * count
+    let bases = marks + 12
+    var t = [1, 12, 18, 1, marks, bases, 1, 1, mark, 1, count].toArray()
+    t.append(contentsOf: others.map { $0.0 })
+    t.append(contentsOf: [1, 0, 6, 1, 0, 0, count])
+    for k in 0..<count {
+        t.append(2 + 2 * count + 6 * k)
+    }
+
+    for (_, x, y) in others {
+        t.append(contentsOf: [1, x, y])
+    }
+
+    return words(t)
+}
+
+/// A GDEF of the classes of the glyphs from 1.
+fn classesOf(_ classes: Int[:]) -> U8[] {
+    var t = [1, 0, 12, 0, 0, 0, 1, 1, classes.count].toArray()
+    t.append(contentsOf: classes)
+    return words(t)
+}
+
+/// A font of glyphs 1, 2 and so on for the letters, of the GDEF classes, a
+/// GSUB or none, and a GPOS of the lookups in one feature `mark`.
+fn marking(_ letters: String, _ classes: Int[:], gsub: U8[]? = none, _ lookups: (Int, U8[])[:]) -> Font {
+    var gpos = gsubOf(lookups, feature: (0..<lookups.count).toArray())
+    gpos.writeU32(0x6D61_726B, at: 32, endian: .Big)
+    // Hebrew is positioned only by a GPOS of its own script.
+    if letters.hasPrefix("\u{5D0}") {
+        gpos.writeU32(0x6865_6272, at: 12, endian: .Big)
+    }
+
+    var tables = [(0x4744_4546 as U32, classesOf(classes)), (0x4750_4F53, gpos)].toArray()
+    if let g = gsub {
+        tables.append((0x4753_5542, g))
+    }
+
+    return try! Font(withTables(fontBytesOf(letters.scalars.map { $0.codePoint }.toArray()), tables))
+}
+
+@test(arguments: [("abc", false), ("\u{5D0}\u{5D1}\u{5D2}", true)])
+fn marksAreOnTheNearestBaseBeforeThem(_ letters: String, _ backward: Bool) {
+    // The second letter on the first at (200, 50), on the third at (300,
+    // 60); a lookup for each, so that the second goes through the text again
+    // from its start.
+    let font = marking(letters, [1, 3, 1], [(4, marksOn(2, [(1, 200, 50)])), (4, marksOn(2, [(3, 300, 60)]))])
+    let order = [2, 1, 2, 2, 3, 2, 1, 2, 3, 2]
+    let all = letters.scalars.toArray()
+    var text = ""
+    for glyph in order {
+        text += "\(all[glyph - 1])"
+    }
+
+    // Where each glyph is drawn, in the order of the text.
+    let drawn = OpenTypeShaper().shape(text, font: font)
+    var pen = 0
+    var places = Int[](repeating: 0, count: 10)
+    for (k, g) in drawn.enumerated() {
+        places[backward ? 9 - k : k] = pen + g.xOffset
+        pen += g.xAdvance
+    }
+
+    var base = -1
+    for (k, glyph) in order.enumerated() {
+        if glyph != 2 {
+            base = k
+        } else if base >= 0 {
+            expect(places[k] == places[base] + (order[base] == 1 ? 200 : 300), "\(k): \(places)")
+        }
+    }
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"), arguments: ["ab", "\u{5D0}\u{5D1}"])
+fn manyMarksOfOneBaseAreShapedInProportion(_ letters: String) {
+    let font = marking(letters, [1, 3], [(4, marksOn(2, [(1, 200, 50)]))])
+    let all = letters.scalars.toArray()
+    fn text(_ marks: Int) -> String => "\(all[0])" + "\(all[1])".repeated(marks)
+    let (small, large) = (text(5000), text(40000))
+    let short = effort { _ = OpenTypeShaper().shape(small, font: font) }
+    let long = effort { _ = OpenTypeShaper().shape(large, font: font) }
+    expect(long < 12 * short, "\(short) for 5,000 marks, \(long) for 40,000")
+    let shaped = OpenTypeShaper().shape(large, font: font)
+    let last = all[0] == 'a' ? shaped[40000] : shaped[0]
+    expect(last.yOffset == 50 && last.xOffset == (all[0] == 'a' ? 200 - 500 : 200))
+}

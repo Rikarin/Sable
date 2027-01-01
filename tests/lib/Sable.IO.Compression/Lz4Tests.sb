@@ -218,6 +218,8 @@ fn dictionariesAreUsed(_ level: Int) throws {
         encoder.compress(long, into: &packed)
         encoder.finish(into: &packed)
         expect((try Lz4.decompress(packed.bytes, dictionary: dictionary)) == long)
+        let plain = Lz4.compress(long, level: level, independentBlocks: independent)
+        expect(packed.count < plain.count, "\(packed.count) bytes with the dictionary, \(plain.count) without")
         expectThrows(CompressionError.DictionaryNeeded(id: 7)) { _ = try Lz4.decompress(packed.bytes) }
     }
 }
@@ -301,4 +303,53 @@ fn aFrameOfMoreBytesThanThereAreIsRefusedEitherWay(_ size: U64) {
     expectThrows(error) { _ = try Lz4.decompress(claiming(size)) }
     var bytes = ByteBuffer()
     expectThrows(error) { _ = try Lz4Decoder().decompress(claiming(size), into: &bytes) }
+}
+
+@test(arguments: [1, 2, 3, 9, 12])
+fn eachIndependentBlockMatchesTheDictionary(_ level: Int) throws {
+    for known in [1, 20, 30_000, 65_535, 65_536, 65_537, 100_000] {
+        let dictionary = sample(0, known, seed: 77)
+        // The dictionary's own bytes over and over, in blocks of every size,
+        // given in pieces and flushed between: all but a few of each block
+        // are a match, where it is in reach of them.
+        var bytes: U8[] = []
+        while bytes.count < 300_000 {
+            bytes.append(contentsOf: dictionary)
+        }
+
+        for size in [65_536, 262_144, 1 << 20, 4 << 20] {
+            var encoder = Lz4Encoder(level: level, blockSize: size, independentBlocks: true, blockChecksum: true, dictionary: dictionary, dictionaryId: 7)
+            let packed = compressInPieces(&encoder, bytes, seed: U64(known), flushing: size == 262_144)
+            expect((try Lz4.decompress(packed, dictionary: dictionary)) == bytes, "a dictionary of \(known), blocks of \(size)")
+        }
+
+        if known == 30_000 {
+            let encoder = Lz4Encoder(level: level, independentBlocks: true, dictionary: dictionary)
+            var packed = ByteBuffer()
+            encoder.compress(bytes, into: &packed)
+            encoder.finish(into: &packed)
+            expect(packed.count < 2000, "\(bytes.count) bytes to \(packed.count)")
+            // A block is not matched by those after it: each is read alone.
+            let other = Lz4Encoder(level: level, independentBlocks: true, dictionary: dictionary)
+            var last = ByteBuffer()
+            other.compress(noise(65_536), into: &last)
+            other.compress(noise(65_536), into: &last)
+            other.finish(into: &last)
+            expect(last.count > 131_072)
+        }
+    }
+}
+
+/// Bytes that nothing makes smaller, the same each time.
+fn noise(_ count: Int) -> U8[] {
+    var state: U64 = 88172645463325252
+    var bytes: U8[] = []
+    for _ in 0..<count {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        bytes.append(.truncating(state))
+    }
+
+    return bytes
 }

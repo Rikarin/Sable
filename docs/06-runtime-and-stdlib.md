@@ -2858,6 +2858,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
     `expectClose(a, b, within:)` how far apart they are.
   - `expect(within: duration, clock:) { … }` fails when the body takes longer,
     by the clock given (a `TestClock` makes it no matter of the machine).
+  - `expect("message", noLeaks: { … })` fails when an object the body made
+    outlives it, and names the cycle that keeps it; a body that waits may leak
+    a task or a stream.
   - `requireAll("name") { … }` is soft assertions: every expectation in the body
     is looked at, and then the test ends if any was not met.
 - `expectThrows(E.self) { … }` gives the error thrown, `expectThrows(error)`

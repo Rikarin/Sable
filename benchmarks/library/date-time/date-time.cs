@@ -3,12 +3,32 @@
 [Benchmark("library/date-time", "round trip")]
 [Benchmark("library/date-time", "pattern")]
 [Benchmark("library/date-time", "duration")]
+[Benchmark("library/date-time", "sort")]
 static class LibraryDateTime {
     public static Func<string> Setup(string what) => what switch {
         "round trip" => RoundTrip,
         "pattern" => Pattern,
-        _ => Duration,
+        "duration" => Duration,
+        _ => Sort,
     };
+
+    static string Sort() {
+        checked {
+            var epoch = new DateOnly(1970, 1, 1);
+            var dates = new List<DateOnly>();
+            for (var i = 0; i < 100000; i++) {
+                dates.Add(epoch.AddDays((int)((long)i * 7919 % 100003)));
+            }
+
+            dates.Sort();
+            long total = 0;
+            for (var i = 0; i < 100000; i++) {
+                total += dates[i].Year * (i % 7) + dates[i].Day;
+            }
+
+            return total.ToString();
+        }
+    }
 
     static string Duration() {
         checked {

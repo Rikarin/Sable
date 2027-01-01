@@ -1,0 +1,225 @@
+module ProtoValuesTests
+
+// Messages as values: dynamic ones compared, copied and shown.
+
+import Sable.Serialize.Protobuf
+import Sable.Testing
+
+@protobuf(source: """
+    syntax = "proto3";
+    package val;
+    import "google/protobuf/any.proto";
+    import "google/protobuf/duration.proto";
+    import "google/protobuf/empty.proto";
+    import "google/protobuf/field_mask.proto";
+    import "google/protobuf/struct.proto";
+    import "google/protobuf/timestamp.proto";
+    import "google/protobuf/wrappers.proto";
+    enum Color { RED = 0; BLUE = 1; }
+    message Inner { int32 a = 1; string b = 2; optional int32 c = 3; Inner deeper = 4; }
+    message All {
+      int64 id = 1;
+      double x = 2;
+      map<string, Inner> by = 3;
+      oneof which { string name = 4; Inner inner = 5; }
+      repeated int32 tags = 6;
+      repeated Inner many = 7;
+      Color color = 8;
+      repeated Color colors = 9;
+      map<int32, Color> painted = 10;
+      bytes data = 11;
+      uint32 size = 12;
+      bool on = 13;
+      optional int32 maybe = 14;
+      google.protobuf.Timestamp at = 15;
+      google.protobuf.Value value = 16;
+      Inner one = 17;
+      google.protobuf.NullValue nothing = 18;
+    }
+    """)
+enum V { }
+
+fn inner(_ a: I32, _ b: String = "") -> V.Inner {
+    var made = V.Inner()
+    made.a = a
+    made.b = b
+    return made
+}
+
+fn sample() -> V.All {
+    var all = V.All()
+    all.id = 7
+    all.x = 0.5
+    all.by = ["p": inner(1), "q": inner(2, "two")]
+    all.which = .Inner(inner(3))
+    all.tags = [1, -2]
+    all.many = [inner(4), inner(5)]
+    all.color = .blue
+    all.colors = [.red, .blue]
+    all.painted = [1: .blue]
+    all.data = [1, 2]
+    all.size = 9
+    all.on = true
+    all.maybe = 0
+    all.at = ProtoTimestamp(seconds: 1)
+    return all
+}
+
+fn dynamic(_ message: V.All) -> ProtoMessage {
+    return try! .parse(message.serializedBytes(), as: V.All.protoDescriptor, registry: V.protoRegistry())
+}
+
+// ---- Dynamic messages ------------------------------------------------------------
+
+@test
+fn dynamicMessagesAreEqualByTheirFields() {
+    let message = sample()
+    expect(dynamic(message) == dynamic(message))
+
+    var changes: V.All[] = []
+    for i in 0..<11 {
+        var other = sample()
+        match i {
+            case 0 => { other.id = 8 }
+            case 1 => { other.x = 0.25 }
+            case 2 => { other.by["p"] = inner(9) }
+            case 3 => { other.which = .Name("") }
+            case 4 => { other.tags = [-2, 1] }
+            case 5 => { other.many[1].b = "b" }
+            case 6 => { other.color = .red }
+            case 7 => { other.maybe = none }
+            case 8 => { other.at = none }
+            case 9 => { other.by["r"] = inner(0) }
+            case _ => { other.unknownFields = [0xF8, 0x07, 0x01] }
+        }
+
+        changes.append(other)
+    }
+
+    for change in changes {
+        expect(dynamic(change) != dynamic(message) && dynamic(message) != dynamic(change) && change != message)
+    }
+}
+
+@test
+fn aMapsOrderIsNoPartOfEquality() {
+    var forth = V.All()
+    var back = V.All()
+    for i in 0..<40 {
+        forth.by["k\(i)"] = inner(I32(i))
+        back.by["k\(39 - i)"] = inner(I32(39 - i))
+        forth.painted[I32(i)] = V.Color(rawValue: I32(i % 2))
+        back.painted[I32(39 - i)] = V.Color(rawValue: I32((39 - i) % 2))
+    }
+
+    expect(dynamic(forth) == dynamic(back))
+    back.by["k5"] = inner(6)
+    expect(dynamic(forth) != dynamic(back))
+    back.by["k5"] = none
+    back.by["other"] = inner(5)
+    expect(dynamic(forth) != dynamic(back))
+}
+
+@test
+fn aFieldAtItsDefaultIsNotSet() {
+    let plain = dynamic(V.All())
+    let given = dynamic(V.All())
+    given.set("id", .Signed(value: 0))
+    given.set("tags", .List(items: []))
+    given.set("by", .Map(entries: []))
+    expect(plain == given && given == plain)
+    // One with presence is, at its default too.
+    given.set("maybe", .Signed(value: 0))
+    expect(plain != given && given != plain)
+}
+
+@test
+fn aNanIsEqualToNothingAsInAGeneratedMessage() {
+    var message = V.All()
+    message.x = .nan
+    expect(message != message && dynamic(message) != dynamic(message))
+    message.x = -0.0
+    var zero = V.All()
+    zero.maybe = 1
+    message.maybe = 1
+    expect(message == zero)
+    expect(ProtoValue.Float(value: -0.0) == .Float(value: 0.0) && ProtoValue.Float(value: F64.nan) != .Float(value: F64.nan))
+}
+
+@test
+fn messagesOfTwoDescriptorsOfOneNameAreCompared() {
+    let one = ProtoMessageDescriptor("t.M", fields: [ProtoField(number: 1, name: "a", type: .Int32), ProtoField(number: 2, name: "b", type: .Int32)])
+    let two = ProtoMessageDescriptor("t.M", fields: [ProtoField(number: 2, name: "b", type: .Int32), ProtoField(number: 1, name: "a", type: .Int32)])
+    let less = ProtoMessageDescriptor("t.M", fields: [ProtoField(number: 1, name: "a", type: .Int32)])
+    let other = ProtoMessageDescriptor("t.N", fields: [ProtoField(number: 1, name: "a", type: .Int32)])
+    fn made(_ type: ProtoMessageDescriptor) -> ProtoMessage {
+        let message = ProtoMessage(type)
+        message.set("a", .Signed(value: 1))
+        return message
+    }
+
+    expect(made(one) == made(two) && made(one) == made(less) && made(less) == made(one) && made(less) != made(other))
+    let more = made(one)
+    more.set("b", .Signed(value: 2))
+    expect(more != made(less) && made(less) != more && more != made(two))
+}
+
+@test(arguments: [
+    (ProtoValue.Bool(value: true), ProtoValue.Bool(value: false)),
+    (ProtoValue.Signed(value: 1), ProtoValue.Unsigned(value: 1)),
+    (ProtoValue.Unsigned(value: 1), ProtoValue.Unsigned(value: 2)),
+    (ProtoValue.Text(value: "a"), ProtoValue.Text(value: "b")),
+    (ProtoValue.Bytes(value: [1]), ProtoValue.Bytes(value: [])),
+    (ProtoValue.List(items: [.Signed(value: 1)]), ProtoValue.List(items: [])),
+    (ProtoValue.Map(entries: []), ProtoValue.List(items: [])),
+])
+fn valuesAreEqualByCaseAndValue(_ one: ProtoValue, _ other: ProtoValue) {
+    expect(one == one && other == other && one != other && other != one)
+}
+
+@test
+fn aCopyIsAMessageOfItsOwn() {
+    let message = dynamic(sample())
+    message.unknownFields = [0xF8, 0x07, 0x01]
+    let copy = message.copy()
+    expect(copy == message && copy.serialize() == message.serialize() && !(copy === message))
+
+    copy.get("inner")!.message!.set("a", .Signed(value: 50))
+    copy.get("many")!.items[0].message!.set("a", .Signed(value: 51))
+    copy.get("by")!.entries[0].value.message!.set("a", .Signed(value: 52))
+    copy.set("id", .Signed(value: 53))
+    copy.unknownFields = []
+    let same = dynamic(sample())
+    same.unknownFields = [0xF8, 0x07, 0x01]
+    expect(message == same && copy != message)
+    expect(copy.value("inner").message!.value("a").int == 50 && message.value("inner").message!.value("a").int == 3)
+}
+
+@test
+fn aCopyOfALargeMapTakesMore() throws {
+    var all = V.All()
+    for i in 0..<30 {
+        all.by["k\(i)"] = inner(I32(i))
+    }
+
+    let message = dynamic(all)
+    let copy = message.copy()
+    var more = V.All()
+    more.by = ["k3": inner(33), "new": inner(1)]
+    var reader = ProtoReader(more.serializedBytes())
+    try copy.merge(from: &reader)
+    expect(copy.value("by").entries.count == 31 && message.value("by").entries.count == 30)
+    expect(message == dynamic(all))
+}
+
+@test
+fn aMessageShowsItsTypeAndWhatIsSet() {
+    expect("\(dynamic(V.All()))" == "val.All()")
+    expect("\(dynamic(sample()))" == "val.All(id: 7, x: 0.5, by: [\"p\": val.Inner(a: 1), \"q\": val.Inner(a: 2, b: \"two\")], inner: val.Inner(a: 3), "
+        + "tags: [1, -2], many: [val.Inner(a: 4), val.Inner(a: 5)], color: BLUE, colors: [RED, BLUE], painted: [1: BLUE], data: [1, 2], size: 9, on: true, maybe: 0, "
+        + "at: google.protobuf.Timestamp(seconds: 1))")
+    var odd = V.All()
+    odd.color = V.Color(rawValue: 9)
+    odd.unknownFields = [0xF8, 0x07, 0x01]
+    expect("\(dynamic(odd))" == "val.All(color: 9, unknownFields: [248, 7, 1])")
+}

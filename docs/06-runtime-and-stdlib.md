@@ -4102,7 +4102,10 @@ Quality 11 takes as long as the reference's, 10 two thirds.
   or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
   `Zip.update` keeps the fields of the entries it leaves alone, whichever
   program's they are, their internal attributes and the version they need,
-  but for Zip64's field, which it makes anew.
+  but for Zip64's field, which it makes anew. Its closure sees the entries
+  there are (`ZipChanges`) and puts in bytes, files, directories and links,
+  takes entries out, gives them other names with no bytes compressed again,
+  and has the archive's comment; where it throws, nothing is changed.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte, as it does all that its global headers say. Those give each entry
   after them the fields it has none of its own for (a time, a user); the rest

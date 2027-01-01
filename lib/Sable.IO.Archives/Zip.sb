@@ -21,22 +21,11 @@ public struct Zip {
         let made = try File.open(path, options: .writing)
         let writer = ZipWriter(BufferedWriter(made))
         try ArchiveFiles.each(directory.filePath, except: try made.metadata()) { name, file, metadata throws(IoError) in
-            var own = options
-            own.modified = options.modified ?? metadata.modified
-            own.mode = metadata.permissions.mode
-            own.isLarge = metadata.size >= 4_000_000_000
             match metadata.kind {
-                case .Directory    => { try writer.addDirectory(name, options: own) }
-                case .SymbolicLink => { try writer.addSymlink(name, to: try ArchiveFiles.target(file), options: own) }
-                case .File => {
-                    if metadata.size < 1 << 24 {
-                        try writer.add(name, try File.readBytes(file), options: own)
-                    } else {
-                        var reader = try File.open(file)
-                        try writer.add(name, reading: &reader, options: own)
-                    }
-                }
-                case _ => { }
+                case .Directory    => { try writer.addDirectory(name, options: options.of(metadata)) }
+                case .SymbolicLink => { try writer.addSymlink(name, to: try ArchiveFiles.target(file), options: options.of(metadata)) }
+                case .File         => { try writer.add(name, file: file, metadata, options) }
+                case _             => { }
             }
         }
 
@@ -69,7 +58,9 @@ public struct Zip {
     /// An archive with entries changed: written anew beside it, those that are
     /// not changed as they are, with whatever other programs say of them,
     /// and put in its place, with its permissions. With none at the path, one
-    /// is made, with those of any new file.
+    /// is made, with those of any new file. The closure sees what there is
+    /// (`ZipChanges.entries`). Where it throws, or where anything after it
+    /// fails, the archive is as it was.
     ///
     /// ```sable
     /// import Sable.Text
@@ -88,40 +79,42 @@ public struct Zip {
     /// assert(archive.entries.count == 1)
     /// assert(try! archive.read(archive.entries[0]) == "three".utf8Bytes())
     /// ```
-    public static fn update(_ path: some PathLike, _ change: (inout ZipChanges) -> ()) throws(IoError) {
-        var changes = ZipChanges()
-        change(&changes)
+    public static fn update(_ path: some PathLike, _ change: (inout ZipChanges) throws(IoError) -> ()) throws(IoError) {
         let target = path.filePath
-        try File.replaceWith(target, none, false) { (file) throws(IoError) in try Zip.write(changes, to: file, over: target) }
+        var own: IoError? = none
+        do {
+            try File.replaceWith(target, none, false) { (file) throws(IoError) in
+                do {
+                    try Zip.write(to: file, changing: target, change)
+                } catch {
+                    own = error
+                    throw error
+                }
+            }
+        } catch {
+            // What the closure threw, or a file it takes, has a path of its own.
+            throw own ?? error
+        }
     }
 
-    // The archive at the path, if one is there, written to the file with the
-    // changes.
-    static fn write(_ changes: ZipChanges, to file: FileHandle, over target: FilePath) throws(IoError) {
-        var comment = ""
+    // The archive as it is changed, written to another file. The one there is
+    // is closed after, so that it can be replaced.
+    static fn write(to file: FileHandle, changing target: FilePath, _ change: (inout ZipChanges) throws(IoError) -> ()) throws(IoError) {
         let writer = ZipWriter(BufferedWriter(file))
-        if File.exists(target) {
-            // The program's own, however large.
-            var limits = ArchiveLimits()
-            limits.maximumEntries = .max
-            limits.maximumHeader = .max
-            let archive = try ZipArchive.open(target, limits: limits)
-            comment = archive.comment
-            let central = try archive.keptCentral()
-            var i = 0
-            for entry in archive.entries {
-                if changes.removed[entry.name] == none {
-                    try writer.copy(entry, central: central[i], from: archive)
-                }
-
-                i += 1
-            }
+        if !File.exists(target) {
+            var changes = ZipChanges()
+            try change(&changes)
+            try changes.write(to: writer, from: none)
+            return
         }
 
-        for (name, bytes, options) in changes.added {
-            try writer.add(name, bytes, options: options)
-        }
-
-        try writer.finish(comment: comment)
+        // The program's own, however large.
+        var limits = ArchiveLimits()
+        limits.maximumEntries = .max
+        limits.maximumHeader = .max
+        let archive = try ZipArchive.open(target, limits: limits)
+        var changes = ZipChanges(archive.entries, comment: archive.comment)
+        try change(&changes)
+        try changes.write(to: writer, from: archive)
     }
 }

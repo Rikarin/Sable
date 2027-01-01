@@ -257,6 +257,10 @@ public final class Transaction: Sendable {
             }
         }
 
+        if let late = timer?.noTime {
+            throw late
+        }
+
         let transaction = Transaction(isolation ?? .ReadCommitted, committable: false)
         // Until the last resource has voted, not only while the work runs.
         let watch = timer?.watch(transaction)
@@ -290,6 +294,11 @@ public final class Transaction: Sendable {
         } catch {
             await transaction.settled()
             throw error
+        }
+
+        if let late = timer?.noTime {
+            await transaction.rollback(cause: late.cause)
+            throw late
         }
 
         let watch = timer?.watch(transaction)
@@ -571,7 +580,10 @@ extension Transaction {
     /// ended by then, at once, its resources told so, whatever the work
     /// does meanwhile; the scope that made it throws
     /// `TransactionError.Aborted` of a `TimeoutError`. The time is the
-    /// monotonic clock's.
+    /// monotonic clock's. Given none, zero or less as what is left of a
+    /// request's may be, the scope throws that without running the work, and
+    /// rolls back the transaction it would have joined. A `Suppress` scope
+    /// has no transaction, and so no timeout.
     ///
     /// The time runs until the last resource has voted to commit. One that
     /// is preparing then is canceled, no other is asked, and the scope tells
@@ -802,6 +814,9 @@ protocol ScopeTimer: Sendable {
 }
 
 extension ScopeTimer {
+    // What a scope given no time throws instead of running its work.
+    var noTime: TransactionError? => timeout > Duration.zero ? none : .Aborted(TimeoutError(timeout))
+
     fn watch(_ transaction: Transaction) -> Task<Void> {
         let timer = self
         return Task.detached {
@@ -823,7 +838,6 @@ final class ClockTimer<C: Clock>: ScopeTimer {
     let timeout: Duration
 
     init(_ clock: C, _ timeout: Duration) {
-        precondition(timeout > Duration.zero, "a transaction timeout of \(timeout)")
         self.clock = clock
         self.timeout = timeout
         deadline = clock.now().saturatingAdding(timeout)

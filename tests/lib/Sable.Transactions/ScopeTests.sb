@@ -572,3 +572,37 @@ fn theDefaultSinglePhaseWorksByItself() async {
     await expectThrows(Failure.self) { try await Recorder("c", journal, vote: .Throws).commitSinglePhase() }
     assertEqual(journal.text, "a:prepare a:commit b:prepare c:prepare c:rollback")
 }
+
+// #6003: what is left of a request's time may be none.
+@test(arguments: [Duration.zero, Duration.seconds(-1)], [false, true])
+fn aScopeGivenNoTimeDoesNotRunItsWork(_ timeout: Duration, _ onClock: Bool) async {
+    let ran = Atomic(false)
+    let error = await transactionError {
+        if onClock {
+            try await Transaction.scope(timeout: timeout, clock: TestClock()) { ran.store(true) }
+        } else {
+            try await Transaction.scope(timeout: timeout) { ran.store(true) }
+        }
+    }
+
+    assertEqual((error?.cause as? TimeoutError)?.duration, timeout)
+    expect(!ran.load())
+}
+
+@test
+fn aJoiningScopeGivenNoTimeRollsBackTheTransaction() async {
+    let journal = Journal()
+    let error = await transactionError {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(Recorder("a", journal))
+            let inner = await transactionError { try await Transaction.scope(timeout: .zero) { journal.add("work") } }
+            expect(inner?.cause is TimeoutError)
+            assertEqual(transaction.status, .Aborted)
+            assertEqual(journal.text, "a:rollback")
+        }
+    }
+
+    expect(error?.cause is TimeoutError)
+    assertEqual(journal.text, "a:rollback")
+}

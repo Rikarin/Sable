@@ -5464,7 +5464,9 @@ that commits across every resource enlisted in it, or across none.
   each prepares in a child task, and at the deadline the one asked is
   canceled, no other is asked, those there are are told to roll back, and
   the scope throws without waiting for that one, which is told so once it
-  answers (#4180). `rollback()` from another task does the same. The decision
+  answers (#4180). `rollback()` from another task does the same, and whoever
+  ends the transaction meanwhile waits until they have been told. A scope
+  given no time at all throws without running its work. The decision
   to commit, or asking the only resource for a single phase of its own, a
   database's COMMIT, is where the timeout stops: nothing can say after it
   that the work was undone. The cause is the library's `TimeoutError`.
@@ -5480,6 +5482,7 @@ that commits across every resource enlisted in it, or across none.
   `commit()`; where one throws, or the transaction rolls back after, those
   made are undone, the last first; one being made as the transaction rolls
   back (its timeout, say) is undone as it comes back, and no more are made.
+  A transaction does not commit while a unit in it still makes its changes.
   A change made through an enlisted
   resource needs no undo; one made where there is no transaction (a file,
   a service) does.

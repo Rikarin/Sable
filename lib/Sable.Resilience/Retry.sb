@@ -24,7 +24,8 @@ public enum BackoffType: Sendable {
 /// if `useJitter` says (for exponential backoff, Polly's decorrelated
 /// jitter), and at most `maxDelay`. `delayGenerator`, where it gives a
 /// delay, says instead: what a response's `Retry-After` asks for. `onRetry`
-/// is told of each retry before its delay, and why there is one.
+/// is told of each retry before its delay, and why there is one. Attempts or
+/// delays below zero trap, in `init` or, set after, in `addRetry`.
 ///
 /// ```sable
 /// let options = RetryOptions<Int>(maxRetryAttempts: 4, delay: .seconds(1), backoff: .Exponential)
@@ -60,7 +61,7 @@ public struct RetryOptions<T>: Sendable {
     /// but a cancellation. `shouldHandle` says which outcomes are tried
     /// again; `delayGenerator`, where it gives a delay after the attempt
     /// (counted from 0) with the outcome, says how long to wait instead of
-    /// `backoff`. `onRetry` is called before the wait with the attempt
+    /// `backoff`, not at all where that is below zero. `onRetry` is called before the wait with the attempt
     /// (counted from 0), its outcome and the delay: Polly's `OnRetry`. A value
     /// it is given is discarded once it returns.
     ///
@@ -75,7 +76,6 @@ public struct RetryOptions<T>: Sendable {
     /// assert(log.withLock { $0 } == ["0: 503, again in \(Duration.zero)"])
     /// ```
     public init(maxRetryAttempts: Int = 3, delay: Duration = Duration.seconds(2), backoff: BackoffType = BackoffType.Constant, useJitter: Bool = false, maxDelay: Duration? = none, shouldHandle: @escaping @Sendable (Outcome<T, any Error>) -> Bool = ResiliencePipeline<T>.handlesErrors, delayGenerator: @escaping @Sendable (Int, Outcome<T, any Error>) -> Duration? = RetryOptions<T>.noDelay, onRetry: @escaping @Sendable (Int, Outcome<T, any Error>, Duration) -> Void = RetryOptions<T>.unheard) {
-        precondition(maxRetryAttempts >= 0, "\(maxRetryAttempts) retries")
         self.maxRetryAttempts = maxRetryAttempts
         self.delay = delay
         self.backoff = backoff
@@ -84,6 +84,17 @@ public struct RetryOptions<T>: Sendable {
         handles = OutcomeTest(shouldHandle)
         delays = DelayRule(delayGenerator)
         listener = RetryListener(onRetry)
+        check()
+    }
+
+    // Traps for a number or a time below zero: one may have been set since it
+    // was made, so a builder asks as well.
+    fn check() {
+        precondition(maxRetryAttempts >= 0, "\(maxRetryAttempts) retries")
+        precondition(delay >= Duration.zero, "a retry delay of \(delay)")
+        if let most = maxDelay {
+            precondition(most >= Duration.zero, "a longest retry delay of \(most)")
+        }
     }
 
     static fn unheard(_ _attempt: Int, _ _outcome: Outcome<T, any Error>, _ _delay: Duration) { }
@@ -98,7 +109,8 @@ public struct RetryOptions<T>: Sendable {
     /// but for exponential backoff after the first attempt, whose delay is a
     /// step from the delay before it: that draws two, the attempt before's
     /// first, as the pipeline drew it then. However many attempts there
-    /// were, the delay is at most `maxDelay`, or `Duration.max`.
+    /// were, the delay is at most `maxDelay`, or `Duration.max`. An attempt
+    /// below 0 traps.
     ///
     /// ```sable
     /// let options = RetryOptions<Int>(delay: .seconds(1), backoff: .Exponential, useJitter: true, maxDelay: .seconds(30))
@@ -107,6 +119,8 @@ public struct RetryOptions<T>: Sendable {
     /// assert(options.retryDelay(attempt: 5000, after: failed, random: { 0.5 }) == .seconds(30))
     /// ```
     public fn retryDelay(attempt: Int, after outcome: Outcome<T, any Error>, random: () -> F64) -> Duration {
+        precondition(attempt >= 0, "attempt \(attempt) of a retry, counted from 0")
+        check()
         var jitter = DecorrelatedJitter()
         return delay(attempt, outcome, random, &jitter)
     }

@@ -1626,8 +1626,9 @@ fn classesOf(_ classes: Int[:]) -> U8[] {
 }
 
 /// A font of glyphs 1, 2 and so on for the letters, of the GDEF classes, a
-/// GSUB or none, and a GPOS of the lookups in one feature `mark`.
-fn marking(_ letters: String, _ classes: Int[:], gsub: U8[]? = none, _ lookups: (Int, U8[])[:]) -> Font {
+/// GSUB or none, and a GPOS of the lookups in one feature `mark`; `gdef` is
+/// given where it has more than classes.
+fn marking(_ letters: String, _ classes: Int[:], gsub: U8[]? = none, _ lookups: (Int, U8[])[:], gdef: U8[]? = none) -> Font {
     var gpos = gsubOf(lookups, feature: (0..<lookups.count).toArray())
     gpos.writeU32(0x6D61_726B, at: 32, endian: .Big)
     // Hebrew is positioned only by a GPOS of its own script.
@@ -1635,7 +1636,7 @@ fn marking(_ letters: String, _ classes: Int[:], gsub: U8[]? = none, _ lookups: 
         gpos.writeU32(0x6865_6272, at: 12, endian: .Big)
     }
 
-    var tables = [(0x4744_4546 as U32, classesOf(classes)), (0x4750_4F53, gpos)].toArray()
+    var tables = [(0x4744_4546 as U32, gdef ?? classesOf(classes)), (0x4750_4F53, gpos)].toArray()
     if let g = gsub {
         tables.append((0x4753_5542, g))
     }
@@ -1687,4 +1688,76 @@ fn manyMarksOfOneBaseAreShapedInProportion(_ letters: String) {
     let shaped = OpenTypeShaper().shape(large, font: font)
     let last = all[0] == 'a' ? shaped[40000] : shaped[0]
     expect(last.yOffset == 50 && last.xOffset == (all[0] == 'a' ? 200 - 500 : 200))
+}
+
+/// A ligature substitution of the glyphs to the one.
+fn ligatureOf(_ from: Int[:], _ to: Int) -> U8[] {
+    var t = [1, 8, 1, 14, 1, 1, from[0], 1, 4, to, from.count].toArray()
+    t.append(contentsOf: from[1..<from.count])
+    return words(t)
+}
+
+/// The lookups with the flags, in the table `gsubOf` makes of them.
+fn withFlags(_ table: U8[], _ flags: Int[:]) -> U8[] {
+    var t = table
+    let list = Int(t.readU16(at: 8, endian: .Big))
+    for (k, flag) in flags.enumerated() {
+        let lookup = list + Int(t.readU16(at: list + 2 + 2 * k, endian: .Big))
+        t.writeU16(U16(flag), at: lookup + 2, endian: .Big)
+    }
+
+    return t
+}
+
+/// A GSUB of the lookups in `ccmp`, with their flags.
+fn composing(_ lookups: (Int, U8[])[:], _ flags: Int[:]) -> U8[] {
+    var t = withFlags(gsubOf(lookups, feature: (0..<lookups.count).toArray()), flags)
+    t.writeU32(0x6363_6D70, at: 32, endian: .Big)
+    return t
+}
+
+@test(arguments: ["adbd", "addb", "add"])
+fn aBaseAndAMarkMadeOneGlyphAreABase(_ text: String) {
+    // a and b are made c, d between them passed over (b and d are marks, of
+    // attachment classes 1 and 2); d is on a and c, and 70 lower on d.
+    var gdef = classesOf([1, 3, 1, 3]).toArray()
+    gdef.writeU16(U16(gdef.count), at: 10, endian: .Big)
+    gdef.append(contentsOf: words([1, 1, 4, 0, 1, 0, 2]))
+    let font = marking("abcd", [1, 3, 1, 3], gsub: composing([(4, ligatureOf([1, 2], 3))], [0x100]), [(4, marksOn(4, [(1, 100, 0), (3, 100, 0)])), (6, marksOn(4, [(4, 0, -70)]))], gdef: gdef)
+    let shaped = OpenTypeShaper().shape(text, font: font)
+    expect(shaped.map { $0.yOffset } == [0, 0, -70], "\(shaped)")
+}
+
+@test
+fn marksOfALigaturesComponentMadeOneGlyphStayOnIt() {
+    // a and c are made the ligature e, each mark between on its component;
+    // then b and d, on the first, are made f, which is on it still.
+    let font = marking("abcdef", [1, 3, 1, 3, 2, 3], gsub: composing([(4, ligatureOf([1, 3], 5)), (4, ligatureOf([2, 4], 6))], [0x8, 0]), [(5, markOnLigature(6, 5, [(100, 10), (900, 20)]))])
+    expect(OpenTypeShaper().shape("abdc", font: font).map { $0.yOffset } == [0, 10])
+    expect(OpenTypeShaper().shape("acbd", font: font).map { $0.yOffset } == [0, 20])
+}
+
+/// A GPOS subtable of type 5 that puts the mark on the ligature's components
+/// at the places.
+fn markOnLigature(_ mark: Int, _ ligature: Int, _ places: (Int, Int)[:]) -> U8[] {
+    var t = [1, 12, 18, 1, 24, 36, 1, 1, mark, 1, 1, ligature, 1, 0, 6, 1, 0, 0, 1, 4, places.count].toArray()
+    for k in 0..<places.count {
+        t.append(2 + 2 * places.count + 6 * k)
+    }
+
+    for (x, y) in places {
+        t.append(contentsOf: [1, x, y])
+    }
+
+    return words(t)
+}
+
+@test
+fn aBaseAndAMarkMadeOneGlyphAreABaseWithoutClasses() {
+    // No GDEF: a and the acute are made glyph 3, and a lookup that passes
+    // over ligatures adds 100 to its advance.
+    let gpos = withFlags(gposOf(1, 0x6B65_726E, words([1, 8, 4, 100, 1, 1, 3])), [0x4])
+    let bytes = withTables(fontBytesOf([0x61, 0x301, 0x62]), [(0x4753_5542, composing([(4, ligatureOf([1, 2], 3))], [0])), (0x4750_4F53, gpos)])
+    let shaped = OpenTypeShaper().shape("a\u{301}", font: try! Font(bytes))
+    expect(shaped.map { $0.glyph } == [GlyphID(3)] && shaped[0].xAdvance == 600)
 }

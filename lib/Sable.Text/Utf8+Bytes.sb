@@ -1,0 +1,94 @@
+module Sable.Text
+
+// UTF-16 and UTF-32 as the bytes of a file or a stream have them, in either
+// order, converted to UTF-8 a chunk at a time (see Transcoding.sb).
+
+// How many units are made of the bytes at a time.
+const utf16UnitsAtOnce = 2048
+
+extension Utf8 {
+    /// The bytes of UTF-16 in that order, converted onto the end of the UTF-8
+    /// bytes: why it stopped, and how many bytes it read, as `fromUtf16` of
+    /// units says it. Unless `isFinalBlock`, half a unit at the end, and a
+    /// leading surrogate there, are left unread with `.NeedMoreData`; half a
+    /// unit is ill-formed otherwise.
+    ///
+    /// ```sable
+    /// var text: U8[] = []
+    /// let chunk: U8[] = [0x00, 0x68, 0x20, 0xAC, 0x00]
+    /// let (status, read) = Utf8.fromUtf16(bytes: chunk, order: .Big, into: &text, isFinalBlock: false)
+    /// assert(status == .NeedMoreData && read == 4)
+    /// assert(try! String.fromUtf8(text) == "h€")
+    /// ```
+    public static fn fromUtf16(bytes: U8[:], order: Endian, into text: inout U8[], replacingInvalid: Bool = true, isFinalBlock: Bool = true) -> (status: OperationStatus, read: Int) {
+        let whole = bytes.count / 2
+        let high = order == .Big ? 0 : 1
+        var units: U16[] = []
+        units.reserveCapacity(whole < utf16UnitsAtOnce ? whole : utf16UnitsAtOnce)
+        text.reserveCapacity(text.count + whole)
+        var at = 0
+        while at < whole {
+            let end = whole - at > utf16UnitsAtOnce ? at + utf16UnitsAtOnce : whole
+            units.removeAll(keepingCapacity: true)
+            for i in at..<end {
+                units.append(U16(bytes[2 * i + high]) << 8 | U16(bytes[2 * i + 1 - high]))
+            }
+
+            // A pair that the units of this turn end in is read in the next.
+            let (status, read) = fromUtf16(units, into: &text, replacingInvalid: replacingInvalid, isFinalBlock: end == whole && isFinalBlock)
+            at += read
+            if status == .InvalidData || status == .NeedMoreData && end == whole {
+                return (status: status, read: 2 * at)
+            }
+        }
+
+        return endOfUnits(bytes, 2 * whole, into: &text, replacingInvalid, isFinalBlock)
+    }
+
+    /// The bytes of UTF-32 in that order, as `fromUtf16(bytes:)` those of
+    /// UTF-16. A unit that is no scalar is ill-formed: a surrogate, or one
+    /// past U+10FFFF.
+    ///
+    /// ```sable
+    /// var text: U8[] = []
+    /// let (status, read) = Utf8.fromUtf32(bytes: [0xAC, 0x20, 0, 0, 0, 0xD8, 0, 0], order: .Little, into: &text, replacingInvalid: false)
+    /// assert(status == .InvalidData && read == 4)
+    /// assert(try! String.fromUtf8(text) == "€")
+    /// ```
+    public static fn fromUtf32(bytes: U8[:], order: Endian, into text: inout U8[], replacingInvalid: Bool = true, isFinalBlock: Bool = true) -> (status: OperationStatus, read: Int) {
+        let whole = bytes.count / 4 * 4
+        text.reserveCapacity(text.count + whole / 4)
+        var i = 0
+        while i < whole {
+            let code = order == .Big
+                ? Int(bytes[i]) << 24 | Int(bytes[i + 1]) << 16 | Int(bytes[i + 2]) << 8 | Int(bytes[i + 3])
+                : Int(bytes[i + 3]) << 24 | Int(bytes[i + 2]) << 16 | Int(bytes[i + 1]) << 8 | Int(bytes[i])
+            if let character = Char.fromCodePoint(code) {
+                character.encodeUtf8(into: &text)
+            } else if replacingInvalid {
+                text.append(utf8: "\u{FFFD}")
+            } else {
+                return (status: .InvalidData, read: i)
+            }
+
+            i += 4
+        }
+
+        return endOfUnits(bytes, whole, into: &text, replacingInvalid, isFinalBlock)
+    }
+
+    // What is said once the whole units are read: of the bytes after them,
+    // too few for one.
+    static fn endOfUnits(_ bytes: U8[:], _ whole: Int, into text: inout U8[], _ replacingInvalid: Bool, _ isFinalBlock: Bool) -> (status: OperationStatus, read: Int) {
+        if whole == bytes.count {
+            return (status: .Done, read: whole)
+        }
+
+        if !isFinalBlock || !replacingInvalid {
+            return (status: isFinalBlock ? .InvalidData : .NeedMoreData, read: whole)
+        }
+
+        text.append(utf8: "\u{FFFD}")
+        return (status: .Done, read: bytes.count)
+    }
+}

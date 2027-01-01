@@ -109,7 +109,6 @@ public struct TextReader<Inner: Reader> {
     /// said, once the first chunk is read.
     public private(set) var encoding: TextEncoding
     var utf8: Utf8Decoder
-    var utf16: Utf16Decoder
 
     // A code page's decoder, once the first chunk in one is read.
     var codePage: CodePageDecoder?
@@ -117,7 +116,7 @@ public struct TextReader<Inner: Reader> {
     // Whether the first bytes are still to be looked at for a byte order mark.
     var detecting: Bool
 
-    // The bytes of a UTF-16 or UTF-32 code unit the last chunk ended in; the
+    // The bytes of a UTF-16 or UTF-32 scalar the last chunk ended in; the
     // first bytes, while they may be a byte order mark.
     var leftover: U8[]
 
@@ -135,7 +134,6 @@ public struct TextReader<Inner: Reader> {
         self.inner = inner
         self.encoding = encoding
         self.utf8 = Utf8Decoder()
-        self.utf16 = Utf16Decoder()
         self.codePage = none
         self.detecting = detectingByteOrderMark
         self.leftover = []
@@ -221,25 +219,17 @@ public struct TextReader<Inner: Reader> {
         return match encoding {
             case .Utf8                 => utf8.decode(bytes)
             case .Latin1               => .fromLatin1(bytes)
-            case .Utf16LittleEndian    => utf16.decode(units(bytes, littleEndian: true))
-            case .Utf16BigEndian       => utf16.decode(units(bytes, littleEndian: false))
-            case .Utf32LittleEndian    => scalars(bytes, littleEndian: true)
-            case .Utf32BigEndian       => scalars(bytes, littleEndian: false)
             case .CodePage(let legacy) => inCodePage(bytes, legacy, end: false)
+            case _                     => inUnits(bytes, end: false)
         }
     }
 
     mutating fn finish() -> String {
-        // Bytes left over are part of a code unit: U+FFFD.
-        let part = leftover.isEmpty ? "" : "\u{FFFD}"
-        leftover = []
         return match encoding {
             case .Utf8                 => utf8.finish()
             case .Latin1               => ""
-            case .Utf16LittleEndian    => utf16.finish() + part
-            case .Utf16BigEndian       => utf16.finish() + part
             case .CodePage(let legacy) => inCodePage([], legacy, end: true)
-            case _                     => part
+            case _                     => inUnits([], end: true)
         }
     }
 
@@ -251,55 +241,26 @@ public struct TextReader<Inner: Reader> {
         return text
     }
 
-    /// The leftover bytes and these, but for the last that are not a whole
-    /// unit of the width, which are kept as the leftover.
-    mutating fn whole(_ bytes: U8[:], width: Int) -> U8[] {
-        var all: U8[] = []
-        all.reserveCapacity(leftover.count + bytes.count)
-        all.append(contentsOf: leftover[0...])
-        all.append(contentsOf: bytes)
-        let used = all.count - all.count % width
+    // The bytes left over and these in UTF-16 or UTF-32, and the end of them if
+    // `end`; those of a scalar that is not all there are kept as the leftover.
+    mutating fn inUnits(_ bytes: U8[:], end: Bool) -> String {
+        if leftover.isEmpty {
+            return converted(bytes, end: end)
+        }
+
+        var all = leftover
         leftover = []
-        leftover.append(contentsOf: all[used...])
-        all.removeLast(all.count - used)
-        return all
+        all.append(contentsOf: bytes)
+        return converted(all, end: end)
     }
 
-    // The bytes as UTF-16 code units, a byte left over kept for the next.
-    mutating fn units(_ bytes: U8[:], littleEndian: Bool) -> U16[] {
-        let all = whole(bytes, width: 2)
-        var units: U16[] = []
-        units.reserveCapacity(all.count / 2)
-        var i = 0
-        while i < all.count {
-            let first = U16(all[i])
-            let second = U16(all[i + 1])
-            units.append(littleEndian ? first | (second << 8) : (first << 8) | second)
-            i = i + 2
-        }
-
-        return units
-    }
-
-    // The bytes as UTF-32 scalars, U+FFFD for a unit that is none, the
-    // bytes of a unit left over kept for the next.
-    mutating fn scalars(_ bytes: U8[:], littleEndian: Bool) -> String {
-        let all = whole(bytes, width: 4)
+    mutating fn converted(_ bytes: U8[:], end: Bool) -> String {
+        let order: Endian = encoding == .Utf16BigEndian || encoding == .Utf32BigEndian ? .Big : .Little
         var text: U8[] = []
-        text.reserveCapacity(all.count)
-        var i = 0
-        while i < all.count {
-            var code = 0
-            var k = 0
-            while k < 4 {
-                code = code << 8 | Int(all[littleEndian ? i + 3 - k : i + k])
-                k += 1
-            }
-
-            (Char.fromCodePoint(code) ?? '\u{FFFD}').encodeUtf8(into: &text)
-            i += 4
-        }
-
+        let read = encoding == .Utf16BigEndian || encoding == .Utf16LittleEndian
+            ? Utf8.fromUtf16(bytes: bytes, order: order, into: &text, isFinalBlock: end).read
+            : Utf8.fromUtf32(bytes: bytes, order: order, into: &text, isFinalBlock: end).read
+        leftover.append(contentsOf: bytes[read...])
         unsafe {
             return .fromUtf8Unchecked(text)
         }

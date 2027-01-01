@@ -49,9 +49,24 @@ public fn atomicFence(_ ordering: MemoryOrdering = .SequentiallyConsistent) {
 }
 
 /// What an Atomic can hold: a value the machine changes in one instruction
-/// — every integer up to 64 bits, and Bool. Each operation is on the value
-/// at an address, with a memory ordering's code; the built-in types' are
-/// builtins.
+/// — every integer up to 64 bits, Bool, F32 and F64, and any enum of cases
+/// alone that says it is one. Each operation is on the value at an address,
+/// with a memory ordering's code; the integers' and Bool's are builtins, and
+/// the rest work on the bits of the value as an integer's. So a compare and
+/// exchange compares bits: an F64's finds 0.0 and -0.0 different, and a NaN
+/// equal to one of the same bits.
+///
+/// ```sable
+/// enum Mode: AtomicRepresentable { Off, Starting, On }
+///
+/// let mode = Atomic(Mode.Off)
+/// assert(mode.compareExchange(expected: .Off, desired: .Starting).exchanged)
+/// assert(mode.load() == .Starting)
+///
+/// let gauge = Atomic(1.5)
+/// gauge.update { $0 * 2.0 }
+/// assert(gauge.load() == 3.0)
+/// ```
 public protocol AtomicRepresentable {
     static fn atomicLoad(_ address: Int, _ ordering: Int) -> Self
     static fn atomicStore(_ address: Int, _ value: Self, _ ordering: Int)
@@ -60,21 +75,131 @@ public protocol AtomicRepresentable {
     static fn atomicCompareExchangeWeak(_ address: Int, _ expected: Self, _ desired: Self, _ ordering: Int) -> (Self, Bool)
 }
 
+// An enum of cases alone, by its bits as an integer's of its size: a byte, or
+// four where it has more than 256 cases, whatever its raw type.
 extension AtomicRepresentable {
-    @builtin("atomic_load_Self")
-    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> Self
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> Self {
+        return match atomicBytes() {
+            case 1 => fromBits(U8.atomicLoad(address, ordering))
+            case _ => fromBits(U32.atomicLoad(address, ordering))
+        }
+    }
 
-    @builtin("atomic_store_Self")
-    public static fn atomicStore(_ address: Int, _ value: Self, _ ordering: Int)
+    public static fn atomicStore(_ address: Int, _ value: Self, _ ordering: Int) {
+        match atomicBytes() {
+            case 1 => U8.atomicStore(address, bits(value), ordering)
+            case _ => U32.atomicStore(address, bits(value), ordering)
+        }
+    }
 
-    @builtin("atomic_exchange_Self")
-    public static fn atomicExchange(_ address: Int, _ value: Self, _ ordering: Int) -> Self
+    public static fn atomicExchange(_ address: Int, _ value: Self, _ ordering: Int) -> Self {
+        return match atomicBytes() {
+            case 1 => fromBits(U8.atomicExchange(address, bits(value), ordering))
+            case _ => fromBits(U32.atomicExchange(address, bits(value), ordering))
+        }
+    }
 
-    @builtin("atomic_compare_exchange_Self")
-    public static fn atomicCompareExchange(_ address: Int, _ expected: Self, _ desired: Self, _ ordering: Int) -> (Self, Bool)
+    public static fn atomicCompareExchange(_ address: Int, _ expected: Self, _ desired: Self, _ ordering: Int) -> (Self, Bool) {
+        match atomicBytes() {
+            case 1 => {
+                let (found, exchanged) = U8.atomicCompareExchange(address, bits(expected), bits(desired), ordering)
+                return (fromBits(found), exchanged)
+            }
+            case _ => {
+                let (found, exchanged) = U32.atomicCompareExchange(address, bits(expected), bits(desired), ordering)
+                return (fromBits(found), exchanged)
+            }
+        }
+    }
 
-    @builtin("atomic_compare_exchange_weak_Self")
-    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: Self, _ desired: Self, _ ordering: Int) -> (Self, Bool)
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: Self, _ desired: Self, _ ordering: Int) -> (Self, Bool) {
+        match atomicBytes() {
+            case 1 => {
+                let (found, exchanged) = U8.atomicCompareExchangeWeak(address, bits(expected), bits(desired), ordering)
+                return (fromBits(found), exchanged)
+            }
+            case _ => {
+                let (found, exchanged) = U32.atomicCompareExchangeWeak(address, bits(expected), bits(desired), ordering)
+                return (fromBits(found), exchanged)
+            }
+        }
+    }
+
+    // How many bytes the enum is. A type that is none has the requirements to
+    // meet itself, which the compiler does not tell: a trap as an atomic of it
+    // is made.
+    @inline(always)
+    static fn atomicBytes() -> Int {
+        let type: Type = Self.self
+        let size = type.size
+        precondition(type.kindCode == 3 && (size == 1 || size == 4),
+            "\(type.name) is no enum of cases alone: it has to meet AtomicRepresentable's requirements itself")
+        return size
+    }
+
+    @inline(always)
+    static fn bits<Bits>(_ value: Self) -> Bits {
+        var value = value
+        unsafe {
+            return Memory.withPointer(to: &value) { $0.cast(to: Bits.self).load() }
+        }
+    }
+
+    @inline(always)
+    static fn fromBits<Bits>(_ bits: Bits) -> Self {
+        var bits = bits
+        unsafe {
+            return Memory.withPointer(to: &bits) { $0.cast(to: Self.self).load() }
+        }
+    }
+}
+
+extension F32: AtomicRepresentable {
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> F32 {
+        return .fromBits(.atomicLoad(address, ordering))
+    }
+
+    public static fn atomicStore(_ address: Int, _ value: F32, _ ordering: Int) {
+        U32.atomicStore(address, value.bits, ordering)
+    }
+
+    public static fn atomicExchange(_ address: Int, _ value: F32, _ ordering: Int) -> F32 {
+        return .fromBits(.atomicExchange(address, value.bits, ordering))
+    }
+
+    public static fn atomicCompareExchange(_ address: Int, _ expected: F32, _ desired: F32, _ ordering: Int) -> (F32, Bool) {
+        let (found, exchanged) = U32.atomicCompareExchange(address, expected.bits, desired.bits, ordering)
+        return (.fromBits(found), exchanged)
+    }
+
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: F32, _ desired: F32, _ ordering: Int) -> (F32, Bool) {
+        let (found, exchanged) = U32.atomicCompareExchangeWeak(address, expected.bits, desired.bits, ordering)
+        return (.fromBits(found), exchanged)
+    }
+}
+
+extension F64: AtomicRepresentable {
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> F64 {
+        return .fromBits(.atomicLoad(address, ordering))
+    }
+
+    public static fn atomicStore(_ address: Int, _ value: F64, _ ordering: Int) {
+        U64.atomicStore(address, value.bits, ordering)
+    }
+
+    public static fn atomicExchange(_ address: Int, _ value: F64, _ ordering: Int) -> F64 {
+        return .fromBits(.atomicExchange(address, value.bits, ordering))
+    }
+
+    public static fn atomicCompareExchange(_ address: Int, _ expected: F64, _ desired: F64, _ ordering: Int) -> (F64, Bool) {
+        let (found, exchanged) = U64.atomicCompareExchange(address, expected.bits, desired.bits, ordering)
+        return (.fromBits(found), exchanged)
+    }
+
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: F64, _ desired: F64, _ ordering: Int) -> (F64, Bool) {
+        let (found, exchanged) = U64.atomicCompareExchangeWeak(address, expected.bits, desired.bits, ordering)
+        return (.fromBits(found), exchanged)
+    }
 }
 
 /// An integer an Atomic adds to, masks and compares in one instruction.
@@ -111,27 +236,195 @@ extension AtomicInteger {
     public static fn atomicMax(_ address: Int, _ value: Self, _ ordering: Int) -> Self
 }
 
-extension Int: AtomicInteger { }
+// Each integer has the instructions themselves, rather than by a default of
+// AtomicInteger's, which the compiler finds no builtin for where the value is
+// an AtomicRepresentable.
+extension Int: AtomicInteger {
+    @builtin("atomic_load_Int")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> Int
 
-extension I8: AtomicInteger { }
+    @builtin("atomic_store_Int")
+    public static fn atomicStore(_ address: Int, _ value: Int, _ ordering: Int)
 
-extension I16: AtomicInteger { }
+    @builtin("atomic_exchange_Int")
+    public static fn atomicExchange(_ address: Int, _ value: Int, _ ordering: Int) -> Int
 
-extension I32: AtomicInteger { }
+    @builtin("atomic_compare_exchange_Int")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: Int, _ desired: Int, _ ordering: Int) -> (Int, Bool)
 
-extension I64: AtomicInteger { }
+    @builtin("atomic_compare_exchange_weak_Int")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: Int, _ desired: Int, _ ordering: Int) -> (Int, Bool)
+}
 
-extension U8: AtomicInteger { }
+extension I8: AtomicInteger {
+    @builtin("atomic_load_I8")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> I8
 
-extension U16: AtomicInteger { }
+    @builtin("atomic_store_I8")
+    public static fn atomicStore(_ address: Int, _ value: I8, _ ordering: Int)
 
-extension U32: AtomicInteger { }
+    @builtin("atomic_exchange_I8")
+    public static fn atomicExchange(_ address: Int, _ value: I8, _ ordering: Int) -> I8
 
-extension U64: AtomicInteger { }
+    @builtin("atomic_compare_exchange_I8")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: I8, _ desired: I8, _ ordering: Int) -> (I8, Bool)
 
-extension UInt: AtomicInteger { }
+    @builtin("atomic_compare_exchange_weak_I8")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: I8, _ desired: I8, _ ordering: Int) -> (I8, Bool)
+}
+
+extension I16: AtomicInteger {
+    @builtin("atomic_load_I16")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> I16
+
+    @builtin("atomic_store_I16")
+    public static fn atomicStore(_ address: Int, _ value: I16, _ ordering: Int)
+
+    @builtin("atomic_exchange_I16")
+    public static fn atomicExchange(_ address: Int, _ value: I16, _ ordering: Int) -> I16
+
+    @builtin("atomic_compare_exchange_I16")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: I16, _ desired: I16, _ ordering: Int) -> (I16, Bool)
+
+    @builtin("atomic_compare_exchange_weak_I16")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: I16, _ desired: I16, _ ordering: Int) -> (I16, Bool)
+}
+
+extension I32: AtomicInteger {
+    @builtin("atomic_load_I32")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> I32
+
+    @builtin("atomic_store_I32")
+    public static fn atomicStore(_ address: Int, _ value: I32, _ ordering: Int)
+
+    @builtin("atomic_exchange_I32")
+    public static fn atomicExchange(_ address: Int, _ value: I32, _ ordering: Int) -> I32
+
+    @builtin("atomic_compare_exchange_I32")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: I32, _ desired: I32, _ ordering: Int) -> (I32, Bool)
+
+    @builtin("atomic_compare_exchange_weak_I32")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: I32, _ desired: I32, _ ordering: Int) -> (I32, Bool)
+}
+
+extension I64: AtomicInteger {
+    @builtin("atomic_load_I64")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> I64
+
+    @builtin("atomic_store_I64")
+    public static fn atomicStore(_ address: Int, _ value: I64, _ ordering: Int)
+
+    @builtin("atomic_exchange_I64")
+    public static fn atomicExchange(_ address: Int, _ value: I64, _ ordering: Int) -> I64
+
+    @builtin("atomic_compare_exchange_I64")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: I64, _ desired: I64, _ ordering: Int) -> (I64, Bool)
+
+    @builtin("atomic_compare_exchange_weak_I64")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: I64, _ desired: I64, _ ordering: Int) -> (I64, Bool)
+}
+
+extension U8: AtomicInteger {
+    @builtin("atomic_load_U8")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> U8
+
+    @builtin("atomic_store_U8")
+    public static fn atomicStore(_ address: Int, _ value: U8, _ ordering: Int)
+
+    @builtin("atomic_exchange_U8")
+    public static fn atomicExchange(_ address: Int, _ value: U8, _ ordering: Int) -> U8
+
+    @builtin("atomic_compare_exchange_U8")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: U8, _ desired: U8, _ ordering: Int) -> (U8, Bool)
+
+    @builtin("atomic_compare_exchange_weak_U8")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: U8, _ desired: U8, _ ordering: Int) -> (U8, Bool)
+}
+
+extension U16: AtomicInteger {
+    @builtin("atomic_load_U16")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> U16
+
+    @builtin("atomic_store_U16")
+    public static fn atomicStore(_ address: Int, _ value: U16, _ ordering: Int)
+
+    @builtin("atomic_exchange_U16")
+    public static fn atomicExchange(_ address: Int, _ value: U16, _ ordering: Int) -> U16
+
+    @builtin("atomic_compare_exchange_U16")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: U16, _ desired: U16, _ ordering: Int) -> (U16, Bool)
+
+    @builtin("atomic_compare_exchange_weak_U16")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: U16, _ desired: U16, _ ordering: Int) -> (U16, Bool)
+}
+
+extension U32: AtomicInteger {
+    @builtin("atomic_load_U32")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> U32
+
+    @builtin("atomic_store_U32")
+    public static fn atomicStore(_ address: Int, _ value: U32, _ ordering: Int)
+
+    @builtin("atomic_exchange_U32")
+    public static fn atomicExchange(_ address: Int, _ value: U32, _ ordering: Int) -> U32
+
+    @builtin("atomic_compare_exchange_U32")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: U32, _ desired: U32, _ ordering: Int) -> (U32, Bool)
+
+    @builtin("atomic_compare_exchange_weak_U32")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: U32, _ desired: U32, _ ordering: Int) -> (U32, Bool)
+}
+
+extension U64: AtomicInteger {
+    @builtin("atomic_load_U64")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> U64
+
+    @builtin("atomic_store_U64")
+    public static fn atomicStore(_ address: Int, _ value: U64, _ ordering: Int)
+
+    @builtin("atomic_exchange_U64")
+    public static fn atomicExchange(_ address: Int, _ value: U64, _ ordering: Int) -> U64
+
+    @builtin("atomic_compare_exchange_U64")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: U64, _ desired: U64, _ ordering: Int) -> (U64, Bool)
+
+    @builtin("atomic_compare_exchange_weak_U64")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: U64, _ desired: U64, _ ordering: Int) -> (U64, Bool)
+}
+
+extension UInt: AtomicInteger {
+    @builtin("atomic_load_UInt")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> UInt
+
+    @builtin("atomic_store_UInt")
+    public static fn atomicStore(_ address: Int, _ value: UInt, _ ordering: Int)
+
+    @builtin("atomic_exchange_UInt")
+    public static fn atomicExchange(_ address: Int, _ value: UInt, _ ordering: Int) -> UInt
+
+    @builtin("atomic_compare_exchange_UInt")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: UInt, _ desired: UInt, _ ordering: Int) -> (UInt, Bool)
+
+    @builtin("atomic_compare_exchange_weak_UInt")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: UInt, _ desired: UInt, _ ordering: Int) -> (UInt, Bool)
+}
 
 extension Bool: AtomicRepresentable {
+    @builtin("atomic_load_Bool")
+    public static fn atomicLoad(_ address: Int, _ ordering: Int) -> Bool
+
+    @builtin("atomic_store_Bool")
+    public static fn atomicStore(_ address: Int, _ value: Bool, _ ordering: Int)
+
+    @builtin("atomic_exchange_Bool")
+    public static fn atomicExchange(_ address: Int, _ value: Bool, _ ordering: Int) -> Bool
+
+    @builtin("atomic_compare_exchange_Bool")
+    public static fn atomicCompareExchange(_ address: Int, _ expected: Bool, _ desired: Bool, _ ordering: Int) -> (Bool, Bool)
+
+    @builtin("atomic_compare_exchange_weak_Bool")
+    public static fn atomicCompareExchangeWeak(_ address: Int, _ expected: Bool, _ desired: Bool, _ ordering: Int) -> (Bool, Bool)
+
     /// Ands the flag at the address: the value it was.
     @builtin("atomic_and_Bool")
     public static fn atomicAnd(_ address: Int, _ value: Bool, _ ordering: Int) -> Bool
@@ -305,6 +598,8 @@ extension Atomic where Value == Bool {
 /// one for every task after: Rust's OnceLock, Swift's AtomicLazyReference,
 /// .NET's LazyInitializer. Lock-free: one task makes it, and any other that
 /// asks meanwhile waits, a microsecond's sleep at a time, until it is there.
+/// What makes it may throw, which leaves the cell empty; 'set' puts there a
+/// value made already.
 /// The value is made shareable as it goes in, its objects counted atomically.
 /// A 'make' that asks the same cell would wait for itself: a trap. As every task
 /// that asks is given the same value, tasks may share a cell only of a
@@ -355,25 +650,71 @@ public final class OnceCell<Value> {
     }
 
     /// The value: made by 'make' if no task has made it yet, which this one
-    /// then does, and every other waits for. Traps where 'make' asks for it
-    /// too, which would wait for itself for ever.
-    public fn getOrInit(_ make: () -> Value) -> Value {
+    /// then does, and every other waits for. Where 'make' throws, the cell is
+    /// as if it had not been asked: this call throws the error, and one of
+    /// those that wait makes the value in its place. Traps where 'make' asks
+    /// for it too, which would wait for itself for ever.
+    ///
+    /// ```sable
+    /// let port = OnceCell<Int>()
+    /// do {
+    ///     _ = try port.getOrInit { try Int.parse("none") }
+    /// } catch { }
+    /// assert(port.get() == none)
+    /// assert(port.getOrInit { 80 } == 80)
+    /// ```
+    public fn getOrInit<E: Error>(_ make: () throws(E) -> Value) throws(E) -> Value {
         // Made: a load, which leaves the state's cache line shared among
         // the threads that read it, where an exchange would take it.
-        if state.load(ordering: .Acquire) == 2 {
-            unsafe {
-                return RawMemory.load(cell)
+        while state.load(ordering: .Acquire) != 2 {
+            let own = Runtime.threadIndex() + 3
+            let (isOurs, found) = state.compareExchange(expected: 0, desired: own, ordering: .Acquire)
+            if isOurs {
+                return try fill(make)
+            }
+
+            if found == own {
+                fatalError("what is made once, a Lazy or a singleton, was asked for by what makes it")
+            }
+
+            // Looked at, and not tried for, until whoever makes it is done.
+            var seen = found
+            while seen > 2 {
+                Runtime.sleep(nanoseconds: 1000)
+                seen = state.load(ordering: .Acquire)
             }
         }
 
-        let own = Runtime.threadIndex() + 3
-        let (isOurs, found) = state.compareExchange(expected: 0, desired: own, ordering: .Acquire)
-        if found == own {
-            fatalError("what is made once, a Lazy or a singleton, was asked for by what makes it")
+        unsafe {
+            return RawMemory.load(cell)
+        }
+    }
+
+    /// Puts the value there if there is none yet: whether it did. One that
+    /// another task is making is waited for, and is the one kept unless that
+    /// fails.
+    ///
+    /// ```sable
+    /// let first = OnceCell<String>()
+    /// assert(first.set("a"))
+    /// assert(!first.set("b"))
+    /// assert(first.get() == "a")
+    /// ```
+    @discardable
+    public fn set(_ value: Value) -> Bool {
+        var isOurs = false
+        _ = getOrInit {
+            isOurs = true
+            return value
         }
 
-        if isOurs {
-            let value = make()
+        return isOurs
+    }
+
+    // Makes the value, by the thread whose claim 'state' holds.
+    fn fill<E: Error>(_ make: () throws(E) -> Value) throws(E) -> Value {
+        do {
+            let value = try make()
             // Every thread that asks reaches it, through memory the compiler
             // does not see them share: its objects are counted atomically, as
             // a Mutex's value is.
@@ -384,14 +725,9 @@ public final class OnceCell<Value> {
 
             state.store(2, ordering: .Release)
             return value
-        }
-
-        while state.load(ordering: .Acquire) != 2 {
-            Runtime.sleep(nanoseconds: 1000)
-        }
-
-        unsafe {
-            return RawMemory.load(cell)
+        } catch {
+            state.store(0, ordering: .Release)
+            throw error
         }
     }
 }

@@ -2874,8 +2874,19 @@ void sable_task_local_pop(void) {
     task_locals_release(value);
 }
 
-// Where the value the key is bound to is, or 0.
+// Where the value the key is bound to is, or 0. Below 0, which no key is, it
+// counts the bindings from the innermost, -1: the key of that one, or 0 past
+// the last, by which 'TaskLocals.capture' goes through what is bound.
 int64_t sable_task_local_find(int64_t key) {
+    if (key < 0) {
+        TaskLocalValue *value = current_task->locals;
+        while (value != NULL && ++key < 0) {
+            value = value->outer;
+        }
+
+        return value != NULL ? value->key : 0;
+    }
+
     for (TaskLocalValue *value = current_task->locals; value != NULL; value = value->outer) {
         if (value->key == key) {
             return value->cell;

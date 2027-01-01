@@ -3937,6 +3937,16 @@ link's ThinLTO optimizes no more modules at once than `-j` says either, and
 as many as the machine has cores where nothing does. A link for Windows uses
 every core whatever `-j` says: lld-link writes the options it is given into
 the PDB, so the number would make two builds of one package differ.
+What the link of compiler/ takes, on Windows with 24 hardware threads
+(#6778, 110 modules, `--timings`): about 1,100 to 1,300 s of CPU time and a
+peak of 9.5 GB, of which the build holds 1.6 GB before the link starts; with
+four threads the peak is 4.0 GB, and the link three times as long (361 s for
+120 s). So each thread more adds about 0.3 GB. Of the modules' time 20 % is
+the import of functions, 46 % the optimizer and 34 % code generation. A
+second build after a one-line change takes 13 of the 110 modules anew, the
+others from the cache: 28 s, 216 s of CPU time and 6.2 GB. The first change
+after a build from nothing takes them all, as it is the one that splits the
+units.
 Whether the SIL passes inline across a unit's files: they do — the inliner
 copies in what the unit has the body of, its own functions from any file
 and the instances of generic ones it uses — and LLVM inlines what is left

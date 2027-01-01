@@ -48,7 +48,8 @@ final class DocEntry {
             var all: String[] = []
             for (supertype, condition) in supertypes {
                 if let asked = condition {
-                    all.append("extension \(SyntaxFacts.written(name)): \(supertype) where \(asked)")
+                    let extended = (symbol as? NamedTypeSymbol)?.extendedArray == none ? SyntaxFacts.written(name) : SignatureText.ofArray(name)
+                    all.append("extension\(extended.hasPrefix("<") ? "" : " ")\(extended): \(supertype) where \(asked)")
                 }
             }
 
@@ -162,6 +163,10 @@ final class DocSet {
     /// The entry of each documented type.
     var types: Dictionary<Symbol, DocEntry> = [:]
 
+    /// The entry of each kind of array, by how it is spelled, 'Element[:]': what
+    /// Sable.Core's extensions of it declare, on a page of its own.
+    var arrays: Dictionary<String, DocEntry> = [:]
+
     /// The file of each module's page, by its name, and of each type's, by
     /// its id, which has a '/' that no module's name has.
     var pages: Dictionary<String, String> = [:]
@@ -183,8 +188,19 @@ final class DocSet {
         }
     }
 
+    /// The entry of a type, or of the kind of array the type made for an
+    /// extension of arrays is of.
+    fn entry(of type: NamedTypeSymbol) -> DocEntry? {
+        if let array = type.extendedArray {
+            return arrays[DocBuilder.spelled(array.arrayKind)]
+        }
+
+        return types[type]
+    }
+
     /// Names each page's file: its module's name or its type's id with '.'
-    /// for '/', and a number after it where another page has the name
+    /// for '/', an array's by what it is called ('Sable.Core.Slice.html'),
+    /// and a number after it where another page has the name
     /// ('Shapes.Circle-2.html'). No two differ in case only, nor in how
     /// their accents are written, as a file system may take such names for
     /// one, and none is one Windows keeps for a device; so the names are the
@@ -193,6 +209,10 @@ final class DocSet {
         var taken = Set(["index.html"])
         fn name(_ id: String) {
             var base = id.replacing("/", with: ".")
+            if let array = (entries[id]?.symbol as? NamedTypeSymbol)?.extendedArray {
+                base = "\(CoreLibrary.moduleName).\(DocBuilder.called(array.arrayKind))"
+            }
+
             if Manifest.isWindowsDevice(base.split(separator: '.')[0]) {
                 base = "_" + base
             }
@@ -329,7 +349,76 @@ final class DocBuilder {
             }
         }
 
+        if moduleName.name == CoreLibrary.moduleName {
+            for kind in [ArrayKind.Grow, .Slice, .Inline, .Fixed] {
+                if let entry = array(kind, moduleName.name, set) {
+                    doc.types.append(entry)
+                }
+            }
+        }
+
         return doc
+    }
+
+    /// An array as the extension of every one of its kind is written.
+    static fn spelled(_ kind: ArrayKind) -> String => match kind {
+        case .Grow   => "Element[]"
+        case .Slice  => "Element[:]"
+        case .Inline => "Element[..]"
+        case .Fixed  => "Element[N]"
+    }
+
+    /// An array as an extension of it is written: an inline one's capacity
+    /// is not.
+    static fn written(_ array: ArrayTypeSymbol) -> String =>
+        array.arrayKind == .Inline ? "\(ArrayTypeSymbol(array.elementType, .Grow).toDisplayString().dropLast(2))[..]" : array.toDisplayString()
+
+    /// What a kind of array is called, which its page's file is named by.
+    static fn called(_ kind: ArrayKind) -> String => match kind {
+        case .Grow   => "Array"
+        case .Slice  => "Slice"
+        case .Inline => "InlineArray"
+        case .Fixed  => "FixedArray"
+    }
+
+    /// A kind of array, which has no declaration, with what the module's
+    /// extensions of it declare: those of some arrays ('extension U8[:]')
+    /// too, whose members say which.
+    fn array(_ kind: ArrayKind, _ moduleName: String, _ set: DocSet) -> DocEntry? {
+        let carriers = compilation.arrayCarriers.filter { $0.extendedArray?.arrayKind == kind }
+        guard let first = carriers.first(where: { self.declaringModule($0) == moduleName }) else {
+            return none
+        }
+
+        let name = DocBuilder.spelled(kind)
+        var supertypes: (name: String, condition: String?)[] = []
+        for carrier in carriers {
+            let asked = SignatureText.requirements(of: carrier, among: name)
+            for base in carrier.baseTypes {
+                let given = base.toDisplayString()
+                if !supertypes.contains(where: { $0.name == given }) {
+                    supertypes.append((name: given, condition: asked.isEmpty ? none : asked.joined(separator: ", ")))
+                }
+            }
+        }
+
+        let always = supertypes.filter({ $0.condition == none }).map { $0.name }
+        let signature = "extension" + SignatureText.ofArray(name) + (always.isEmpty ? "" : ": " + always.joined(separator: ", "))
+        let entry = DocEntry(id: DocBuilder.id(moduleName, name, set), kind: "type", name: name, moduleName: moduleName, signature: signature, doc: "", parent: none, symbol: first)
+        entry.supertypes = supertypes
+        entry.typeParameters = Set(["Element", "N", "Self"])
+        _ = DocBuilder.add(set, entry)
+        set.arrays[name] = entry
+        set.typesByName[name, default: []].append(entry)
+        for carrier in carriers {
+            for member in carrier.members where DocBuilder.isPublic(member) && !member.isSynthesized && declaringModule(member) == moduleName {
+                if let child = self.member(member, moduleName, entry, DocBuilder.id(entry.id, member.name, set)) {
+                    entry.members.append(DocBuilder.add(set, child))
+                }
+            }
+        }
+
+        return entry
     }
 
     fn extensions(_ doc: DocModule, _ set: DocSet) {
@@ -342,6 +431,14 @@ final class DocBuilder {
                 }
             }
         }
+
+        // Arrays have no module: what Sable.Core declares on them is on
+        // their own pages, as of a type of its own.
+        if doc.name != CoreLibrary.moduleName {
+            for carrier in compilation.arrayCarriers {
+                extensions(of: carrier, DocBuilder.written(carrier.extendedArray!), isOwn: false, doc, set)
+            }
+        }
     }
 
     /// What a module adds to a type, one of its own or another module's, and
@@ -349,7 +446,8 @@ final class DocBuilder {
     /// documented with them.
     fn extensions(of type: NamedTypeSymbol, _ name: String, isOwn: Bool, _ doc: DocModule, _ set: DocSet) {
         var members: DocEntry[] = []
-        let under = "\(doc.name)/\(name.replacing(".", with: "/"))"
+        let path = type.extendedArray == none ? name.replacing(".", with: "/") : name
+        let under = "\(doc.name)/\(path)"
         for member in type.members {
             if !DocBuilder.isPublic(member) || member.isSynthesized {
                 continue
@@ -366,7 +464,15 @@ final class DocBuilder {
             }
         }
 
-        if !members.isEmpty {
+        if members.isEmpty {
+            return
+        }
+
+        // Each extension of arrays has a type of its own, those of one
+        // array written alike.
+        if type.extendedArray != none, let at = doc.extensions.firstIndex(where: { $0.type.extendedArray != none && $0.name == name }) {
+            doc.extensions[at].members.append(contentsOf: members)
+        } else {
             doc.extensions.append((type: type, name: name, members: members))
         }
     }

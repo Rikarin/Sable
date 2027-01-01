@@ -242,6 +242,10 @@ fn namesProblem(_ permitted: GeneralName[], _ excluded: GeneralName[], _ names: 
 let permittedNames: (GeneralName[], GeneralName[], GeneralName[])[] = [
     ([.Dns("example.com")], [], [.Dns("example.com"), .Dns("A.b.Example.com"), .Dns("*.example.com")]),
     ([.Dns("")], [], [.Dns("anything.example")]),
+    // A domain with a dot before it is what is below it.
+    ([.Dns(".Example.com")], [], [.Dns("a.example.com"), .Dns("A.b.example.com"), .Dns("*.example.com"), .Dns("*.a.example.com")]),
+    ([], [.Dns(".example.com")], [.Dns("example.com"), .Dns("badexample.com"), .Dns("*.com")]),
+    ([], [.Dns(".a.example.com")], [.Dns("*.example.com")]),
     ([], [.Dns("bad.example.com")], [.Dns("good.example.com")]),
     ([], [.Dns("a.bad.example.com")], [.Dns("*.example.com")]),
     ([.Dns("example.com")], [], [.Email("a@other.example")]),
@@ -266,6 +270,17 @@ fn namesAreWithinWhatIsPermitted(_ permitted: GeneralName[], _ excluded: General
 let refusedNames: (GeneralName[], GeneralName[], GeneralName[])[] = [
     ([.Dns("example.com")], [], [.Dns("badexample.com")]),
     ([.Dns("a.example.com")], [], [.Dns("*.example.com")]),
+    ([.Dns(".example.com")], [], [.Dns("example.com")]),
+    ([.Dns(".example.com")], [], [.Dns("badexample.com")]),
+    ([.Dns(".example.com")], [], [.Dns("*.badexample.com")]),
+    ([.Dns(".example.com")], [], [.Dns("*.com")]),
+    ([.Dns(".a.example.com")], [], [.Dns("*.example.com")]),
+    ([], [.Dns(".example.com")], [.Dns("a.example.com")]),
+    ([], [.Dns(".example.com")], [.Dns("*.example.com")]),
+    ([.Dns(".")], [], [.Dns("a.example.com")]),
+    ([.Dns("..example.com")], [], [.Dns("a.example.com")]),
+    ([.Email("..example.com")], [], [.Email("a@b.example.com")]),
+    ([.Email("a@.example.com")], [], [.Email("a@b.example.com")]),
     ([], [.Dns("bad.example.com")], [.Dns("x.bad.example.com")]),
     ([], [.Dns("bad.example.com")], [.Dns("*.example.com")]),
     ([.Dns("example.com")], [], [.Dns("bad_name.example.com")]),
@@ -619,4 +634,62 @@ fn aSignatureWrittenAnotherWayIsTheSameCertificate() throws {
 @test
 fn theErrorNamesTheRangeThatIsExcluded() {
     expect(namesProblem([], [.Ip([10, 0, 0, 0, 255, 0, 0, 0])], [.Ip([10, 1, 2, 3])]) == .NameNotPermitted(reason: "IP:10.1.2.3 is in what an issuer excludes, IP:10.0.0.0/8"))
+}
+
+// Only `.Compatible` takes a domain's constraint with a dot before it, which
+// RFC 5280 has for mailboxes and URIs alone.
+@test(arguments: [CertificateProfile.Rfc5280, .WebPki])
+fn aDomainWithADotBeforeItIsNoConstraintOfTheStricterProfiles(_ profile: CertificateProfile) {
+    let root = authority("Root", by: none)
+    fn refused(_ domain: String) -> CertificateError? {
+        let inter = authority("Inter", by: root) { (b: inout CertificateBuilder) in b.nameConstraints = NameConstraints(permitted: [.Dns(domain)], excluded: []) }
+        var verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+        verifier.profile = profile
+        do {
+            _ = try verifier.verify(server("a.example.com", by: inter), intermediates: [inter.certificate])
+            return none
+        } catch {
+            return error
+        }
+    }
+
+    expect(refused("example.com") == none)
+    expect(refused(".example.com") == .Invalid(reason: "a name constraint that is no domain: '.example.com'"))
+}
+
+// What a name and a constraint are compared by is made once for each, and
+// not again for each comparison.
+@test
+fn comparingNamesMakesNothingForEachComparison() throws {
+    let root = authority("Root", by: none)
+    fn run(_ constraints: Int, _ names: Int) throws -> Int {
+        var excluded: GeneralName[] = []
+        for i in 0..<constraints {
+            excluded.append(.Dns("bad\(i).example"))
+            excluded.append(.Email("bad\(i).example"))
+            excluded.append(.Uri(".bad\(i).example"))
+            excluded.append(.Directory(DistinguishedName(commonName: "bad\(i)")))
+        }
+
+        let inter = authority("Inter", by: root) { (b: inout CertificateBuilder) in b.nameConstraints = NameConstraints(permitted: [], excluded: excluded) }
+        let leaf = server("a", by: inter) { (b: inout CertificateBuilder) in
+            b.alternativeNames = []
+            for i in 0..<names {
+                b.alternativeNames.append(.Dns("*.Good\(i).example"))
+                b.alternativeNames.append(.Email("a@Good\(i).example"))
+                b.alternativeNames.append(.Uri("https://Good\(i).example/"))
+                b.alternativeNames.append(.Directory(DistinguishedName(commonName: "Good\(i)")))
+            }
+        }
+
+        let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+        let before = Runtime.allocationCount()
+        _ = try verifier.verify(leaf, intermediates: [inter.certificate])
+        return Runtime.allocationCount() - before
+    }
+
+    let one = try run(1, 1)
+    let (constraints, names) = (try run(50, 1) - one, try run(1, 50) - one)
+    let both = try run(50, 50) - one
+    expect(both < constraints + names + 100, "\(one), \(constraints), \(names), \(both)")
 }

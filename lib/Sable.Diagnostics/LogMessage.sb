@@ -7,7 +7,8 @@ module Sable.Diagnostics
 /// formatted, and nothing allocated. Where it is, the message is the
 /// template with each value in its place, as an interpolation writes it
 /// under the spec after the ':', and each value is a field of the
-/// placeholder's name. .NET's `LoggerMessage.Define`, which its
+/// placeholder's name: a number or a Bool as the one it is, whatever the
+/// spec, and any other value as the message has it. .NET's `LoggerMessage.Define`, which its
 /// `[LoggerMessage]` methods are made of.
 ///
 /// A placeholder is a name in braces, with a format spec after a ':'
@@ -47,7 +48,7 @@ module Sable.Diagnostics
 /// let log = Logger("orders")
 /// log.keepLines()
 /// shipped.log(log, 42, 3.14)
-/// assert(log.lines() == ["INFO orders: Order 42 shipped in 3.1ms id=42 elapsed=3.1"])
+/// assert(log.lines() == ["INFO orders: Order 42 shipped in 3.1ms id=42 elapsed=3.14"])
 ///
 /// log.threshold = .Warning
 /// shipped.log(log, 43, 1.0)
@@ -190,7 +191,7 @@ public struct LogMessage {
     public fn log<A: Formattable>(_ logger: Logger, _ a: A) {
         if logger.isEnabled(level) {
             assert(names.count == 1, wrongCount(1))
-            emit(logger, [a.format(specs[0])])
+            emit(logger, [LoggedValue(a, specs[0])])
         }
     }
 
@@ -199,7 +200,7 @@ public struct LogMessage {
     public fn log<A: Formattable, B: Formattable>(_ logger: Logger, _ a: A, _ b: B) {
         if logger.isEnabled(level) {
             assert(names.count == 2, wrongCount(2))
-            emit(logger, [a.format(specs[0]), b.format(specs[1])])
+            emit(logger, [LoggedValue(a, specs[0]), LoggedValue(b, specs[1])])
         }
     }
 
@@ -208,7 +209,7 @@ public struct LogMessage {
     public fn log<A: Formattable, B: Formattable, C: Formattable>(_ logger: Logger, _ a: A, _ b: B, _ c: C) {
         if logger.isEnabled(level) {
             assert(names.count == 3, wrongCount(3))
-            emit(logger, [a.format(specs[0]), b.format(specs[1]), c.format(specs[2])])
+            emit(logger, [LoggedValue(a, specs[0]), LoggedValue(b, specs[1]), LoggedValue(c, specs[2])])
         }
     }
 
@@ -217,7 +218,7 @@ public struct LogMessage {
     public fn log<A: Formattable, B: Formattable, C: Formattable, D: Formattable>(_ logger: Logger, _ a: A, _ b: B, _ c: C, _ d: D) {
         if logger.isEnabled(level) {
             assert(names.count == 4, wrongCount(4))
-            emit(logger, [a.format(specs[0]), b.format(specs[1]), c.format(specs[2]), d.format(specs[3])])
+            emit(logger, [LoggedValue(a, specs[0]), LoggedValue(b, specs[1]), LoggedValue(c, specs[2]), LoggedValue(d, specs[3])])
         }
     }
 
@@ -231,12 +232,12 @@ public struct LogMessage {
     /// let log = Logger("web")
     /// log.keepLines()
     /// served.log(log, values: ["GET", "/", 200, 512, 3.14])
-    /// assert(log.lines() == ["INFO web: GET / 200 512 3.1 method=GET path=/ status=200 bytes=512 elapsed=3.1"])
+    /// assert(log.lines() == ["INFO web: GET / 200 512 3.1 method=GET path=/ status=200 bytes=512 elapsed=3.14"])
     /// ```
     public fn log(_ logger: Logger, values: (any Formattable)[]) {
         if logger.isEnabled(level) {
             assert(names.count == values.count, wrongCount(values.count))
-            emit(logger, values.prefix(specs.count).enumerated().map { (i, value) in value.format(specs[i]) }.toArray())
+            emit(logger, values.prefix(specs.count).enumerated().map { (i, value) in LoggedValue(value, specs[i]) }.toArray())
         }
     }
 
@@ -274,24 +275,37 @@ public struct LogMessage {
         return "the log template \"\(template)\" has \(names.count) placeholders, not \(given)"
     }
 
-    fn emit(_ logger: Logger, _ values: String[]) {
+    fn emit(_ logger: Logger, _ values: LoggedValue[]) {
         // A redacted value is written in the text as the redactor makes it,
         // and its field is sensitive, which the logger redacts.
         var fields: Field[] = []
-        var written = values
+        var text = pieces[0]
         var i = 0
         while i < values.count && i < names.count {
             if let (_, kinds) = redacted.first(where: { $0.placeholder == i }) {
-                let field = sensitive(names[i], values[i], as: kinds)
+                let field = sensitive(names[i], values[i].text, as: kinds)
                 fields.append(field)
-                written[i] = logger.redactor.redact(field)
+                text += logger.redactor.redact(field)
             } else {
-                fields.append(field(names[i], values[i]))
+                fields.append(field(names[i], value: values[i].value))
+                text += values[i].text
             }
 
+            text += pieces[i + 1]
             i += 1
         }
 
-        logger.log(level, format(written), fields, template: template)
+        logger.log(level, text, fields, template: template)
+    }
+}
+
+// A placeholder's value: as the message has it, and as its field does.
+struct LoggedValue {
+    let text: String
+    let value: AttributeValue
+
+    init(_ value: any Formattable, _ spec: FormatSpec) {
+        text = value.format(spec)
+        self.value = numberOrBool(value) ?? .Text(text)
     }
 }

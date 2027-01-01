@@ -6831,6 +6831,7 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   and `Logger.Of<T>` for every T, made with that one. The host disposes the
   container once its services have stopped, `build` if a service's closure
   throws, and `Host.disposeAsync` where the host is not run after all.
+  Between `build` and `run` a program resolves from `Host.container`.
 - **Seams.** `configuration` is a `ConfigurationBuilder` (below), loaded as
   the host is built, with .NET's sources: `appsettings.toml` and
   `appsettings.<environment>.toml` if they are there, the environment's

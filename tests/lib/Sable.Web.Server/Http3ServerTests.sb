@@ -191,6 +191,16 @@ fn aMalformedRequestIsResetAndAControlStreamWithoutSettingsEndsTheConnection() a
     await running.stop()
 }
 
+/// The bytes one after another.
+fn joined(_ parts: U8[][]) -> U8[] {
+    var bytes: U8[] = []
+    for part in parts {
+        bytes.append(contentsOf: part)
+    }
+
+    return bytes
+}
+
 /// A raw client's control stream, its type and the frames given written.
 /// Writing is not checked: a server that ends the connection over the
 /// frames may end it before they are acknowledged. The test keeps the
@@ -238,8 +248,33 @@ fn isEnded(_ quic: QuicConnection) async -> Bool {
     return false
 }
 
-@test(arguments: ["no settings", "a push stream", "data on control", "settings twice", "control ended", "max push id down", "cancel push never allowed", "max push id cut short", "settings too long"])
-fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
+@test(arguments: [
+    ("no settings", Http3ErrorCode.missingSettings),
+    ("a push stream", .streamCreationError),
+    ("data on control", .frameUnexpected),
+    ("settings twice", .frameUnexpected),
+    ("control ended", .closedCriticalStream),
+    ("max push id down", .idError),
+    ("cancel push never allowed", .idError),
+    ("max push id cut short", .frameError),
+    ("settings too long", .excessiveLoad),
+    ("settings cut short", .frameError),
+    ("max push id and more", .frameError),
+    ("cancel push and more", .frameError),
+    ("goaway of nothing", .frameError),
+    ("goaway and more", .frameError),
+    ("goaway that goes up", .idError),
+    ("HTTP/2's ping", .frameUnexpected),
+    ("HTTP/2's window update", .frameUnexpected),
+    ("a second control stream", .streamCreationError),
+    ("a second encoder stream", .streamCreationError),
+    ("a second decoder stream", .streamCreationError),
+    ("an insert past the capacity", .qpackEncoderStreamError),
+    ("a capacity past the limit", .qpackEncoderStreamError),
+    ("an acknowledgment of nothing", .qpackDecoderStreamError),
+    ("an increment past the inserts", .qpackDecoderStreamError),
+])
+fn aFaultOfAControlStreamEndsTheConnection(_ name: String, _ code: Http3ErrorCode) async throws {
     let pki = TestPki()
     let running = await start(http3Options(pki, .http3Only)) { _ in text("ok") }
     let quic = try await rawHttp3(running.port, pki)
@@ -268,11 +303,32 @@ fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
         case "cancel push never allowed" => try await openControl(quic, cancel)
         case "max push id cut short"     => try await openControl(quic, cut)
         case "settings too long"         => try await openControl(quic, long)
-        default                          => none
+        case "settings cut short"        => try await openControl(quic, Http3Frame(Http3Frame.settings, payload: [0x06]).encoded())
+        case "max push id and more"      => try await openControl(quic, joined([settings, Http3Frame(Http3Frame.maxPushId, payload: [5, 5]).encoded()]))
+        case "cancel push and more"      => try await openControl(quic, joined([settings, Http3Frame(Http3Frame.cancelPush, payload: [0, 0]).encoded()]))
+        case "goaway of nothing"         => try await openControl(quic, joined([settings, Http3Frame(Http3Frame.goaway).encoded()]))
+        case "goaway and more"           => try await openControl(quic, joined([settings, Http3Frame(Http3Frame.goaway, payload: [4, 4]).encoded()]))
+        case "goaway that goes up"       => try await openControl(quic, joined([settings, Http3Frame.goaway(id: 4).encoded(), Http3Frame.goaway(id: 8).encoded()]))
+        case "HTTP/2's ping"             => try await openControl(quic, joined([settings, Http3Frame(0x06, payload: counting(8)).encoded()]))
+        case "HTTP/2's window update"    => try await openControl(quic, joined([settings, Http3Frame(0x08, payload: [0, 0, 0, 1]).encoded()]))
+        default                          => try await openControl(quic, settings)
+    }
+
+    // What is beside a control stream that is right.
+    let others = match name {
+        case "a second control stream"       => [try await openControl(quic, settings)]
+        case "a second encoder stream"       => [try await openControl(quic, [], type: 0x02), try await openControl(quic, [], type: 0x02)]
+        case "a second decoder stream"       => [try await openControl(quic, [], type: 0x03), try await openControl(quic, [], type: 0x03)]
+        case "an insert past the capacity"   => [try await openControl(quic, [0xC0, 0x01, 0x61], type: 0x02)]
+        case "a capacity past the limit"     => [try await openControl(quic, [0x21], type: 0x02)]
+        case "an acknowledgment of nothing"  => [try await openControl(quic, [0x80], type: 0x03)]
+        case "an increment past the inserts" => [try await openControl(quic, [0x01], type: 0x03)]
+        default                              => []
     }
 
     expect(await isEnded(quic), name)
-    _ = control?.id
+    expect(quic.error?.code == code.code, "\(name): \(quic.error:?)")
+    _ = (control.id, others.count)
     await quic.close(errorCode: 0)
     await running.stop()
 }
@@ -329,18 +385,39 @@ fn qpackAndUnknownStreamsAreReadPastAndRequestsGoOn() async throws {
     await running.stop()
 }
 
-@test(arguments: ["data first", "a broken section", "a section of a base cut short", "a promise"])
-fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throws {
+@test(arguments: [
+    ("data first", Http3ErrorCode.frameUnexpected),
+    ("a broken section", .qpackDecompressionFailed),
+    ("a section of a base cut short", .qpackDecompressionFailed),
+    ("a promise", .frameUnexpected),
+    ("settings after the head", .frameUnexpected),
+    ("a goaway after the head", .frameUnexpected),
+    ("a promise after the head", .frameUnexpected),
+    ("HTTP/2's ping after the head", .frameUnexpected),
+    ("data after the trailers", .frameUnexpected),
+    ("a section after the trailers", .frameUnexpected),
+    ("a goaway after the trailers", .frameUnexpected),
+])
+fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String, _ code: Http3ErrorCode) async throws {
     let pki = TestPki()
     var options = http3Options(pki, .http3Only)
-    options.limits.maxRequestHeadSize = 100
-    let running = await start(options) { _ in text("ok") }
+    options.limits.maxRequestHeadSize = 200
+    let running = await start(options) { request in text("read \((try await request.body.bytes()).count)") }
     let quic = try await rawHttp3(running.port, pki)
     let control = try await openControl(quic, Http3Settings().frame().encoded())
     let stream = try await quic.openStream(bidirectional: true)
+    let head = http3Head("POST", "/")
+    let trailers = http3Fields(["x-sum", "1"])
     let bytes = match name {
-        case "data first"       => Http3Frame(Http3Frame.data, payload: [1]).encoded()
-        case "a broken section" => Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded()
+        case "settings after the head"      => joined([head, Http3Settings().frame().encoded()])
+        case "a goaway after the head"      => joined([head, Http3Frame.goaway(id: 0).encoded()])
+        case "a promise after the head"     => joined([head, Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()])
+        case "HTTP/2's ping after the head" => joined([head, Http3Frame(0x06, payload: counting(8)).encoded()])
+        case "data after the trailers"      => joined([head, trailers, Http3Frame(Http3Frame.data, payload: [1]).encoded()])
+        case "a section after the trailers" => joined([head, trailers, trailers])
+        case "a goaway after the trailers"  => joined([head, trailers, Http3Frame.goaway(id: 0).encoded()])
+        case "data first"                   => Http3Frame(Http3Frame.data, payload: [1]).encoded()
+        case "a broken section"             => Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded()
         // RFC 9204 §4.5.1: the base goes on past the section's end.
         case "a section of a base cut short" => Http3Frame(Http3Frame.headers, payload: [0x00, 0x7F]).encoded()
         default                              => Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()
@@ -350,6 +427,7 @@ fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throw
     _ = try? await stream.write(bytes)
     stream.finishWriting()
     expect(await isEnded(quic), name)
+    expect(quic.error?.code == code.code, "\(name): \(quic.error:?)")
     _ = control.id
     await quic.close(errorCode: 0)
     await running.stop()
@@ -2022,7 +2100,10 @@ fn aQpackStreamThatEndsEndsTheConnection(_ type: Int, isReset: Bool) async throw
     let running = await start(http3Options(pki, .http3Only)) { _ in text("ok") }
     let quic = try await rawHttp3(running.port, pki)
     let control = try await openControl(quic, Http3Settings().frame().encoded())
-    let stream = try await openControl(quic, U8[](repeating: 0x40, count: isReset ? (1 << 20) + 1 : 1), type: type)
+    // A capacity of 0, or the cancellation of stream 0: instructions that
+    // change nothing.
+    let instruction: U8 = type == Http3Frame.qpackEncoderStream ? 0x20 : 0x40
+    let stream = try await openControl(quic, U8[](repeating: instruction, count: isReset ? (1 << 20) + 1 : 1), type: type)
     if isReset {
         stream.abortWrite(errorCode: 7)
     } else {

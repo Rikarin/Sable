@@ -32,6 +32,10 @@ struct Http3State {
     /// GOAWAY.
     var goaway: Int? = none
 
+    /// The types of the critical streams the server has opened, each of which
+    /// may come once.
+    var criticalStreams: Int[] = []
+
     /// The streams of the requests not yet answered, which a GOAWAY of
     /// their ID or one before it ends.
     var unanswered: QuicStream[] = []
@@ -438,13 +442,25 @@ final class Http3ClientConnection {
             return
         }
 
-        if kind == Http3Frame.controlStream {
-            await readControl(stream, reader)
-            return
-        }
+        if kind == Http3Frame.controlStream || kind == Http3Frame.qpackEncoderStream || kind == Http3Frame.qpackDecoderStream {
+            let isSecond = state.withLock { (all: inout Http3State) in
+                if all.criticalStreams.contains(kind) {
+                    return true
+                }
 
-        if kind == Http3Frame.qpackEncoderStream || kind == Http3Frame.qpackDecoderStream {
-            await readQpack(stream, reader, encoder: kind == Http3Frame.qpackEncoderStream)
+                all.criticalStreams.append(kind)
+                return false
+            }
+
+            // RFC 9114 §6.2.1, RFC 9204 §4.2.
+            if isSecond {
+                await fail(.streamCreationError, "a second stream of type \(kind)")
+            } else if kind == Http3Frame.controlStream {
+                await readControl(stream, reader)
+            } else {
+                await readQpack(stream, reader, encoder: kind == Http3Frame.qpackEncoderStream)
+            }
+
             return
         }
 
@@ -739,15 +755,14 @@ final class Http3ClientConnection {
                 continue
             }
 
-            if got.type == Http3Frame.settings || got.type == Http3Frame.data || got.type == Http3Frame.headers || got.type == Http3Frame.pushPromise || got.type == Http3Frame.maxPushId {
+            if !Http3Frame.isAllowedOnControl(got.type) || got.type == Http3Frame.maxPushId {
                 await fail(.frameUnexpected, "frame \(got.type) on the control stream")
                 return
             }
 
             if got.type == Http3Frame.cancelPush {
-                var at = 0
-                guard let id = QuicVarint.read(got.payload, at: &at) else {
-                    await fail(.frameError, "a CANCEL_PUSH frame is cut short")
+                guard let id = try? got.id() else {
+                    await fail(.frameError, "a CANCEL_PUSH frame is not a push ID alone")
                     return
                 }
 
@@ -780,9 +795,15 @@ final class Http3ClientConnection {
             }
 
             if got.type == Http3Frame.goaway {
-                var at = 0
-                guard let id = QuicVarint.read(got.payload, at: &at) else {
-                    await fail(.frameError, "a GOAWAY frame is cut short")
+                guard let id = try? got.id() else {
+                    await fail(.frameError, "a GOAWAY frame is not a stream ID alone")
+                    return
+                }
+
+                // Of a stream the client opens for a request, and never
+                // higher than before (RFC 9114 §5.2).
+                if let why = Http3ClientConnection.goawayFault(id, after: state.withLock { $0.goaway }) {
+                    await fail(.idError, why)
                     return
                 }
 
@@ -790,10 +811,7 @@ final class Http3ClientConnection {
                 // again (RFC 9114 §5.2): their reads and writes end, and
                 // 'streamError' says why.
                 let refused = state.withLock { all in
-                    if all.goaway == none || id < all.goaway! {
-                        all.goaway = id
-                    }
-
+                    all.goaway = id
                     var gone: QuicStream[] = []
                     for stream in all.unanswered {
                         if stream.id >= id {
@@ -814,6 +832,19 @@ final class Http3ClientConnection {
                 quic.recheck()
             }
         }
+    }
+
+    /// What is wrong with the server's GOAWAY of the ID, after one of another.
+    static fn goawayFault(_ id: Int, after last: Int?) -> String? {
+        if id % 4 != 0 {
+            return "GOAWAY of stream \(id), which is not a request's"
+        }
+
+        if let last, id > last {
+            return "GOAWAY of stream \(id) after one of \(last)"
+        }
+
+        return none
     }
 
     // ---- Requests ---------------------------------------------------------------
@@ -1383,6 +1414,9 @@ final class Http3BodyStream: AsyncReader {
     /// Whether the current frame is DATA, whose payload is being read.
     var inData: Bool = false
 
+    /// Whether the trailers have come, and only the stream's end is to.
+    var isPastTrailers: Bool = false
+
     /// Whether it is a push's stream, on which no push may be promised.
     var pushed: Bool = false
 
@@ -1510,6 +1544,12 @@ final class Http3BodyStream: AsyncReader {
                     return false
                 }
 
+                // Only the frames of extensions come after the trailers (RFC
+                // 9114 §4.1).
+                if isPastTrailers && (type == Http3Frame.data || type == Http3Frame.headers) {
+                    throw await unexpected(type)
+                }
+
                 if type == Http3Frame.data {
                     received += length
                     try checkLength(false)
@@ -1545,12 +1585,12 @@ final class Http3BodyStream: AsyncReader {
 
                     try checkLength(true)
                     trailers.headers = fields
-                    end()
-                    return false
+                    isPastTrailers = true
+                    continue
                 }
 
                 if !Http3Frame.isAllowedOnRequest(type) || type == Http3Frame.pushPromise {
-                    throw HttpError.Http3(.frameUnexpected, "frame \(type) on a request's stream")
+                    throw await unexpected(type)
                 }
 
                 // One passed over: many may come without a wait between
@@ -1570,6 +1610,14 @@ final class Http3BodyStream: AsyncReader {
             broken = failure!.asIoError
             throw broken!
         }
+    }
+
+    /// The connection ended for a frame that may not be where it came (RFC
+    /// 9114 §4.1, §7.2): the error of the read that met it.
+    fn unexpected(_ type: Int) async -> HttpError {
+        let why = "frame \(type) on a request's stream"
+        await connection.fail(.frameUnexpected, why)
+        return .Http3(.frameUnexpected, why)
     }
 
     /// Throws where the body, at its end or not, is not as long as the

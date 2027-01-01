@@ -3550,3 +3550,56 @@ fn qpacksTableRunsRound() throws {
         }
     }
 }
+
+/// What ends a client's connection besides (RFC 9114 §4.1, §5.2, §6.2.1, §7.1,
+/// §7.2, RFC 9204 §4.2), each with its code.
+@test(timeout: .seconds(60), arguments: [
+    ("HTTP/2's PING", Http3ErrorCode.frameUnexpected),
+    ("a MAX_PUSH_ID", .frameUnexpected),
+    ("a GOAWAY that goes up", .idError),
+    ("a GOAWAY of a stream of no request", .idError),
+    ("a GOAWAY of more than an ID", .frameError),
+    ("a second control stream", .streamCreationError),
+    ("a second encoder stream", .streamCreationError),
+    ("a second decoder stream", .streamCreationError),
+])
+fn whatRfc9114EndsTheConnectionForDoes(_ what: String, _ expected: Http3ErrorCode) async {
+    var script = Http3Script()
+    script.hold = true
+    let settings = Http3Settings().frame()
+    script.control = frames([settings])
+    match what {
+        case "HTTP/2's PING"                      => script.control = frames([settings, Http3Frame(0x06, payload: [1])])
+        case "a MAX_PUSH_ID"                      => script.control = frames([settings, .pushIdFrame(Http3Frame.maxPushId, 1)])
+        case "a GOAWAY that goes up"              => script.control = frames([settings, .goaway(id: 400), .goaway(id: 800)])
+        case "a GOAWAY of a stream of no request" => script.control = frames([settings, .goaway(id: 401)])
+        case "a GOAWAY of more than an ID"        => script.control = frames([settings, Http3Frame(Http3Frame.goaway, payload: [4, 4])])
+        case "a second control stream"            => script.streams = [Http3Frame.controlStream]
+        case "a second encoder stream"            => script.streams = [Http3Frame.qpackEncoderStream, Http3Frame.qpackEncoderStream]
+        default                                   => script.streams = [Http3Frame.qpackDecoderStream, Http3Frame.qpackDecoderStream]
+    }
+
+    let error = await failure(script, method: .post)
+    expect(code(error) == expected, "\(what): \(error:?)")
+}
+
+/// Nothing but the frames of extensions may come after a response's trailers,
+/// and the control stream's frames not in its body (RFC 9114 §4.1, §7.2).
+@test(arguments: [(Http3Frame.data, false), (Http3Frame.headers, false), (Http3Frame.settings, false), (0x21, true)], [false, true], timeout: .seconds(60))
+fn aFrameAfterTheTrailersEndsTheConnection(_ after: (Int, Bool), hasTrailers: Bool) async {
+    let (type, isAllowed) = after
+    if !hasTrailers && type != Http3Frame.settings {
+        return
+    }
+
+    var script = Http3Script()
+    var all = [Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: [1])]
+    if hasTrailers {
+        all.append(Http3Frame(Http3Frame.headers, payload: statusSection("", ["x-sum", "1"])))
+    }
+
+    all.append(Http3Frame(type, payload: statusSection("", ["x-more", "1"])))
+    script.raw = frames(all)
+    let error = await failure(script)
+    expect(isAllowed ? error == none : (error?.description() ?? "").contains("H3_FRAME_UNEXPECTED"), "\(type): \(error:?)")
+}

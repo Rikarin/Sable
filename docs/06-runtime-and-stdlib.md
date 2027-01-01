@@ -7432,7 +7432,8 @@ the usage and a pointer to `--help` to the standard error with 2.
   so the library's interface is kept: what it writes is source in the
   program) writes its conformance to `ParsableCommand`: `parser()`, an
   option, a flag or an argument for each stored field, named in kebab
-  case, and `init(parsed:)`, which reads them back, so `Serve.parse(args)`
+  case (`outputURL` is `--output-url`), and `init(parsed:)`, which reads
+  them back, so `Serve.parse(args)`
   is a `Serve`. A field's type says what it is: a `Bool` a flag, an
   optional one that may be missing, an array one that repeats, one with a
   value where it is declared keeps it (a `Bool` with one is turned off by

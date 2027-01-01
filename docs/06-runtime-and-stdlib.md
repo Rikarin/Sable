@@ -3994,7 +3994,8 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   `compress`, `decompress`, `detect`, and `reader`, `writer`, `asyncReader`
   and `asyncWriter`, which give existentials (a writer is a
   `FinishableWriter`); `reader(detecting:)` takes the format the bytes begin
-  as. Its `CompressionLevel` is `Fastest`, `Default` or `Smallest`, as the
+  as, after zstd's and LZ4's skippable frames if it begins with those. Its
+  `CompressionLevel` is `Fastest`, `Default` or `Smallest`, as the
   formats' numbers differ.
 - A decoder says how much it consumed, exactly, so what follows a stream can
   be read; a gzip decoder reads every member. `DecompressionLimits` bound

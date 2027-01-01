@@ -17,16 +17,35 @@ public struct Compression {
     /// format does, and for brotli, which begins with nothing of its own.
     /// Others' magic is looked for before zlib's, which is two bytes whose
     /// number divides by 31 and says deflate: text may begin so too.
+    ///
+    /// Zstandard's and LZ4's files may begin with skippable frames, which are
+    /// the same in both: they are stepped over, and the answer is by what
+    /// comes after the last, or none where that does not begin within the
+    /// bytes given.
+    ///
+    /// ```sable
+    /// var file: U8[] = [0x50, 0x2A, 0x4D, 0x18, 2, 0, 0, 0, 7, 7]
+    /// assert(Compression.detect(file) == none)
+    /// file.append(contentsOf: Zstd.compress([1, 2, 3]))
+    /// assert(Compression.detect(file) == .Zstd)
+    /// ```
     public static fn detect(_ header: U8[:]) -> CompressionFormat? {
+        let skipped = Compression.skippedFrames(header)
+        if skipped > 0 {
+            // Only these two have them.
+            let next = header[(skipped < header.count ? skipped : header.count)...]
+            return Compression.begins(next, zstdMagic) ? .Zstd : (Compression.begins(next, lz4Magic) ? .Lz4 : none)
+        }
+
         if Compression.begins(header, [0x1F, 0x8B]) {
             return .Gzip
         }
 
-        if Compression.begins(header, [0x28, 0xB5, 0x2F, 0xFD]) {
+        if Compression.begins(header, zstdMagic) {
             return .Zstd
         }
 
-        if Compression.begins(header, [0x04, 0x22, 0x4D, 0x18]) {
+        if Compression.begins(header, lz4Magic) {
             return .Lz4
         }
 
@@ -55,6 +74,21 @@ public struct Compression {
         }
 
         return none
+    }
+
+    static let zstdMagic: U8[] = [0x28, 0xB5, 0x2F, 0xFD]
+    static let lz4Magic: U8[] = [0x04, 0x22, 0x4D, 0x18]
+
+    /// Where the skippable frames that bytes begin with end, by the lengths
+    /// they say, which may be after the last of the bytes: 0 where they begin
+    /// with none.
+    static fn skippedFrames(_ header: U8[:]) -> Int {
+        var at = 0
+        while at + 8 <= header.count && (header.readU32(at: at, endian: .Little) & 0xFFFF_FFF0) == 0x184D_2A50 {
+            at += 8 + Int(header.readU32(at: at + 4, endian: .Little))
+        }
+
+        return at
     }
 
     static fn begins(_ header: U8[:], _ magic: U8[:]) -> Bool {
@@ -103,7 +137,7 @@ public struct Compression {
     /// The bytes decompressed from the format they begin as: `.Corrupt`
     /// where that is none (see `detect`).
     public static fn decompress(_ source: U8[:], limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[] {
-        guard let format = Compression.detect(source[..<(source.count < 16 ? source.count : 16)]) else {
+        guard let format = Compression.detect(source) else {
             throw .Corrupt("bytes of no format known by how they begin")
         }
 
@@ -155,7 +189,8 @@ public struct Compression {
     /// What reads another reader's bytes decompressed from the format they
     /// begin as (`detect`): `.InvalidData` where that is none, as it is for
     /// brotli, which begins with nothing of its own. The first bytes are read
-    /// here.
+    /// here: 16, and more only after skippable frames, which may be of up to
+    /// 1 MiB together.
     ///
     /// ```sable
     /// import Sable.Text
@@ -171,6 +206,22 @@ public struct Compression {
         var head = U8[](repeating: 0, count: 16)
         let got = try source.readAtLeast(head.count, into: &head[0...], throwOnEnd: false)
         head.removeLast(head.count - got)
+        // What follows a skippable frame: another's header, or a magic.
+        while true {
+            let wanted = Compression.skippedFrames(head) + 8
+            let known = head.count
+            if wanted == 8 || wanted <= known || wanted > 1 << 20 {
+                break
+            }
+
+            head.append(repeating: 0, count: wanted - known)
+            let more = try source.readAtLeast(wanted - known, into: &head[known...], throwOnEnd: false)
+            head.removeLast(wanted - known - more)
+            if known + more < wanted {
+                break
+            }
+        }
+
         guard let format = Compression.detect(head) else {
             throw .InvalidData(what: "bytes of no format known by how they begin")
         }

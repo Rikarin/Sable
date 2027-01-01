@@ -312,3 +312,44 @@ fn aReaderOfNoFormatIsRefused() throws {
     var chosen = Compression.reader(MemoryStream(Gzip.compress(sample(4, 5000))), format: .Gzip, limits: limits)
     expectThrows(IoError.self) { _ = try chosen.readToEnd() }
 }
+
+/// A skippable frame of so many bytes, the last digit of its magic given.
+fn skippable(_ count: Int, _ digit: U8 = 0) -> U8[] {
+    var frame: U8[] = [0x50 + digit, 0x2A, 0x4D, 0x18, U8(count & 0xFF), U8(count >> 8 & 0xFF), U8(count >> 16), 0]
+    frame.append(repeating: 7, count: count)
+    return frame
+}
+
+@test
+fn skippableFramesAreSteppedOver() throws {
+    let bytes = sample(4, 500)
+    for format in [CompressionFormat.Zstd, .Lz4] {
+        let packed = Compression.compress(bytes, format: format)
+        for before in [skippable(2), skippable(0, 15), join(skippable(3, 5), skippable(70_000)), skippable(9)] {
+            let file = join(before, packed)
+            expect(Compression.detect(file) == format, "\(format) after \(before.count)")
+            expect((try Compression.decompress(file)) == bytes)
+            // No more than is needed: the magic after it.
+            expect(Compression.detect(file[..<before.count + 4]) == format)
+            expect(Compression.detect(file[..<before.count + 3]) == none)
+            expect(Compression.detect(file[..<before.count]) == none)
+            for most in [1, 7, 100_000] {
+                var reader = try Compression.reader(detecting: Dribble(bytes: file, most: most))
+                expect(try reader.readToEnd() == bytes)
+            }
+        }
+    }
+
+    // None of those of another format, nor what says it is longer than what
+    // may be read for it.
+    for after in [Gzip.compress(bytes), [], [1, 2]] as U8[][] {
+        expect(Compression.detect(join(skippable(2), after)) == none)
+        expectThrows(CompressionError.self) { _ = try Compression.decompress(join(skippable(2), after)) }
+        expectThrows(IoError.self) { _ = try Compression.reader(detecting: MemoryStream(join(skippable(2), after))) }
+    }
+
+    expect(Compression.detect([0x50, 0x2A, 0x4D, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2, 3, 4, 5]) == none)
+    let long = join(skippable(2_000_000), Zstd.compress(bytes))
+    expect(Compression.detect(long) == .Zstd)
+    expectThrows(IoError.self) { _ = try Compression.reader(detecting: MemoryStream(long)) }
+}

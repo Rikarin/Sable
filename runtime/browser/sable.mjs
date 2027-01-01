@@ -38,6 +38,10 @@ const EBADF = 8;
 const ENOSYS = 52;
 const ESPIPE = 70;
 
+// The most milliseconds setTimeout waits: what it is given is a signed 32-bit
+// number, and a longer delay would be none.
+const LONGEST_DELAY = 0x7fffffff;
+
 // Every right but fd_seek's (bit 2) and fd_tell's (bit 5).
 const TERMINAL_RIGHTS = 0xffffffffffffffffn & ~((1n << 2n) | (1n << 5n));
 
@@ -173,12 +177,14 @@ export class Program {
         }
     }
 
-    // A run when the earliest sleeper is due, if one is.
+    // A run when the earliest sleeper is due, if one is; or, of one due later
+    // than a timer can wait, as late as it can, which finds nothing due and
+    // comes here again.
     later() {
         const due = this.over || !this.exports.sable_next_wake ? -1 : this.exports.sable_next_wake();
         if (due >= 0) {
             clearTimeout(this.timer);
-            this.timer = setTimeout(() => this.run(), due);
+            this.timer = setTimeout(() => this.run(), Math.min(due, LONGEST_DELAY));
         }
     }
 

@@ -469,3 +469,77 @@ fn main() throws {
 }
 //--- input.txt
 a line
+//=== a-sleep-longer-than-a-timer-can-wait-is-waited-for-in-parts
+//@ steps
+//@ requires: node
+// #1817: a page's setTimeout takes a signed 32-bit number of milliseconds, and
+// a longer delay as none. The page's loader by itself, with a module that gives
+// back the page's functions and a setTimeout that only says what it was given.
+$ node page.mjs {root}/runtime/browser/sable.mjs
+//--- page.mjs
+import { pathToFileURL } from "node:url";
+const { load } = await import(pathToFileURL(process.argv[2]));
+
+const text = s => [s.length, ...Buffer.from(s)];
+const section = (id, items) => [id, items.flat().length + 1, items.length, ...items.flat()];
+const names = ["sable_run", "sable_next_wake", "sable_main_waiting", "main"];
+const module = new WebAssembly.Module(new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    // Functions that give nothing, an F64 and an I32, each from the page.
+    ...section(1, [[0x60, 0, 0], [0x60, 0, 1, 0x7c], [0x60, 0, 1, 0x7f]]),
+    ...section(2, names.map((name, i) => [...text("env"), ...text(name), 0, Math.min(i, 2)])),
+    ...section(5, [[0, 1]]),
+    ...section(7, [[...text("memory"), 2, 0], [...text("_initialize"), 0, 3], ...names.map((name, i) => [...text(name), 0, i])]),
+]));
+
+const day = 86400000;
+let left = 30 * day;
+let runs = 0;
+const timers = [];
+globalThis.setTimeout = (callback, delay) => timers.push({ callback, delay });
+globalThis.clearTimeout = () => {};
+const program = await load(module, {
+    imports: { env: { sable_run: () => { runs++; }, sable_next_wake: () => left, sable_main_waiting: () => 1, main: () => 0 } },
+});
+program.main();
+while (left > 0) {
+    const { callback, delay } = timers.shift();
+    console.log(`${left / day} days left, ${runs} runs, a timer of ${delay} ms`);
+    left -= delay;
+    callback();
+}
+
+console.log(`${runs} runs, then a timer of ${timers.shift().delay} ms`);
+//=== a-task-asleep-for-a-month-leaves-the-page-at-rest
+//@ run: run -q --target wasm32-browser --imports page.mjs {file}
+//@ requires: node env:SABLE_WASI_TESTS
+// #1817: while a task sleeps for 30 days, the page runs the program only as it
+// settles a call, and not again and again.
+module Main
+
+import Sable.Concurrency
+
+async fn main() {
+    let asleep = Task.spawn { try? await Task.sleep(for: .days(30)) }
+    print((try? await JavaScript.call("page.runs")) ?? "refused")
+    asleep.cancel()
+}
+//--- page.mjs
+// How often the program was run while twenty timers of the page's own passed.
+export default program => ({
+    page: {
+        runs: async () => {
+            let runs = 0;
+            const run = program.run.bind(program);
+            program.run = () => {
+                runs++;
+                run();
+            };
+            for (let i = 0; i < 20; i++) {
+                await new Promise(resolve => setTimeout(resolve, 2));
+            }
+
+            return `${runs} runs`;
+        },
+    },
+});

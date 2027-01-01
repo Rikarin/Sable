@@ -1137,8 +1137,9 @@ extension Binder {
     /// from or conforms to, or by the place a 'T&' parameter refers to.
     /// A closure that gives no value and never ends, '{ throw Bad.A }', says
     /// nothing of its result: it is Void where nothing else says what it is,
-    /// and open without 'voids' (#2495).
-    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none, literals: Bool = true, supertypes: Bool = true, voids: Bool = true) -> TypeSubstitution {
+    /// and open without 'voids' (#2495). Without 'requirements', literals are
+    /// not typed by what a 'where R.Bound == U8' asks of theirs (#6824).
+    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none, literals: Bool = true, supertypes: Bool = true, voids: Bool = true, requirements: Bool = true) -> TypeSubstitution {
         var inferrable: TypeParameterSymbol[] = []
         for parameter in function.typeParameters {
             inferrable.append(parameter)
@@ -1398,6 +1399,10 @@ extension Binder {
                 adapted.thrownType == none {
                 map[thrown] = core.never
             }
+        }
+
+        if requirements && !function.sameTypeRequirements.isEmpty {
+            typeByRequirements(function, arguments, slots, outer, inferrable, &map)
         }
 
         return TypeSubstitution(map)
@@ -2409,7 +2414,8 @@ extension Binder {
     /// Picks the overload that fits, preferring the one needing the fewest
     /// conversions. Only where none does are the arguments' supertypes, and
     /// the places 'T&' parameters refer to, asked what the type parameters
-    /// are ('supertypes').
+    /// are ('supertypes'); and only where none does then are literals typed
+    /// by what a 'where' asks of theirs ('requirements').
     fn resolveOverload(
         _ candidates: FunctionSymbol[],
         _ arguments: BoundExpression[],
@@ -2417,7 +2423,8 @@ extension Binder {
         _ syntax: SyntaxNode,
         _ outer: TypeSubstitution,
         use: SubscriptUse = .None,
-        supertypes: Bool = false
+        supertypes: Bool = false,
+        requirements: Bool = false
     ) -> FunctionSymbol? {
         // The candidates that fit and none seen so far is better than, and
         // those that one was better than for another reason than its cost.
@@ -2440,7 +2447,7 @@ extension Binder {
         })
 
         for candidate in candidates {
-            guard let scored = score(candidate, arguments, labels, outer, byHeaders: byHeaders, supertypes: supertypes) else {
+            guard let scored = score(candidate, arguments, labels, outer, byHeaders: byHeaders, supertypes: supertypes, requirements: requirements) else {
                 rejectedCandidates.append(candidate)
                 rejectedReasons.append(rejection ?? "it does not fit")
                 continue
@@ -2535,6 +2542,10 @@ extension Binder {
             let asks = !reported || arguments.contains(where: { ($0 as? BoundArray)?.inconsistent != none })
             if asks && !supertypes && (!ownerTypeParameters.isEmpty || candidates.contains(where: { !$0.typeParameters.isEmpty })) {
                 return resolveOverload(candidates, arguments, labels, syntax, outer, use: use, supertypes: true)
+            }
+
+            if asks && !requirements && candidates.contains(where: { self.mayTypeByRequirements($0, arguments) }) {
+                return resolveOverload(candidates, arguments, labels, syntax, outer, use: use, supertypes: true, requirements: true)
             }
 
             if reported {
@@ -2875,12 +2886,12 @@ extension Binder {
     /// What a candidate costs a call, or none where it does not fit, with
     /// 'rejection' saying why. With 'byHeaders', what the headers of the
     /// closures passed say counts too.
-    fn score(_ candidate: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution, byHeaders: Bool, supertypes: Bool) -> Int? {
+    fn score(_ candidate: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution, byHeaders: Bool, supertypes: Bool, requirements: Bool = false) -> Int? {
         rejection = none
         misfit = none
         headerConversions = 0
         var noneMisfit: String? = none
-        let substitution = Binder.combine(outer, infer(candidate, arguments, labels, outer, supertypes: supertypes))
+        let substitution = Binder.combine(outer, infer(candidate, arguments, labels, outer, supertypes: supertypes, requirements: requirements))
         let parameters = candidate.parameters
         let (what, first) = Binder.argumentsCounted(candidate)
 

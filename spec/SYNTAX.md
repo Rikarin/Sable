@@ -3250,6 +3250,11 @@ each of its own converted, as `let xs: (any Any)[] = [1, "a"]` does: `f([1, "a"]
 of an `(any Any)[:]`. Where another overload takes the literal as it is, that one
 is called.
 
+Where the numbers a range or a generic type's value is made of would not meet
+what the function's `where` asks of an associated type, they take the type it
+asks for: of `fn low<R: BoundedRange>(_ r: R) where R.Bound == U8`, `low(3..<9)`
+passes a `Range<U8>`. An overload that takes the value as it is comes first.
+
 A tuple literal passed for a tuple parameter has its numbers take the types of
 the parameter's elements, as `let p: (F32, F32) = (0, 1)` does: `remap(x, from:
 (0, 1), to: (4, 0))` of `(T, T)`s, where the other arguments decide T.

@@ -235,7 +235,8 @@ static bool fs_make_directory(const char *name, int permissions, FileError *erro
 // a directory that is no reparse point is gone into. A directory is held
 // open while what is in it is removed, and not shared to be deleted, so
 // that neither it nor any directory above it can be renamed or swapped for
-// a link meanwhile, and the paths made of its name lead into it.
+// a link meanwhile. What is in it is opened by its name in it, through its
+// handle, which is as quick however deep it is.
 
 // FileDispositionInfoEx and its flags, which older headers have not.
 enum { DISPOSITION_EX = 21, DISPOSITION_FLAGS = 0x1 /* delete */ | 0x2 /* as POSIX does */ | 0x10 /* read-only too */ };
@@ -309,102 +310,281 @@ static wchar_t *path_inside(const wchar_t *directory, const wchar_t *name, size_
     return path;
 }
 
-// What the path names removed, and, a directory, all in it. The path is a
-// verbatim one (\\?\), taken as it is written.
-static bool tree_remove(const wchar_t *path, bool first, int *retries, FileError *error) {
-    HANDLE handle = fs_open(path, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, false);
-    if (handle == INVALID_HANDLE_VALUE) {
-        if (!first && is_missing(GetLastError())) {
-            return true;
-        }
+// NtCreateFile, which opens by a name in a directory that is open, as no
+// function of kernel32.dll does, and what it takes (winternl.h's).
+typedef struct NtText {
+    USHORT bytes, room;
+    wchar_t *text;
+} NtText;
 
+typedef struct NtObject {
+    ULONG size;
+    HANDLE directory;
+    NtText *name;
+    ULONG flags;
+    void *security, *quality;
+} NtObject;
+
+typedef struct NtDone {
+    union {
+        LONG status;
+        void *pointer;
+    };
+    ULONG_PTR information;
+} NtDone;
+
+typedef LONG(NTAPI *NtCreateFileCall)(HANDLE *, ACCESS_MASK, NtObject *, NtDone *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+typedef ULONG(NTAPI *NtErrorCall)(LONG);
+
+// A directory gone into: its handle, and how much of 'names' there was as it
+// was: what comes after are those of the directories in it still to be.
+typedef struct TreeLevel {
+    HANDLE handle;
+    size_t names;
+} TreeLevel;
+
+// A tree as it is removed. What grows with its depth is here, and not on the
+// stack, which is as small as its thread was given: a handle for each level,
+// as a directory is held open while what is in it is removed, and the names.
+typedef struct TreeWalk {
+    NtCreateFileCall create;
+    NtErrorCall error_of;
+    TreeLevel *levels;
+    size_t level_count, level_room;
+    // Each name's units, and how many they are.
+    wchar_t *names;
+    size_t name_units, name_room;
+    char *entries; // one directory's at a time
+    int retries;
+} TreeWalk;
+
+enum { TREE_ENTRIES = 65536 };
+
+static void *tree_room(void *items, size_t count, size_t *room, size_t size) {
+    if (items != NULL && count <= *room) {
+        return items;
+    }
+
+    *room = count < 64 ? 64 : count * 2;
+    void *grown = realloc(items, *room * size);
+    if (grown == NULL) {
+        sable_trap("out of memory");
+    }
+
+    return grown;
+}
+
+static void tree_name_push(TreeWalk *walk, const wchar_t *name, size_t units) {
+    walk->names = tree_room(walk->names, walk->name_units + units + 1, &walk->name_room, sizeof(wchar_t));
+    memcpy(walk->names + walk->name_units, name, units * sizeof(wchar_t));
+    walk->name_units += units;
+    // A name has 255 units at most; one of a system that has longer fits too.
+    walk->names[walk->name_units++] = (wchar_t)units;
+}
+
+// What the name is of in the directory, or, without one, what is at the path,
+// itself where it is a link: as fs_open does.
+static HANDLE tree_open_as(const TreeWalk *walk, HANDLE parent, const wchar_t *name, size_t units, DWORD access, DWORD share) {
+    if (parent == NULL) {
+        return fs_open(name, access, share, false);
+    }
+
+    NtText text = { (USHORT)(units * sizeof(wchar_t)), (USHORT)(units * sizeof(wchar_t)), (wchar_t *)name };
+    NtObject object = { sizeof object, parent, &text, 0x40 /* whatever its case */, NULL, NULL };
+    NtDone done;
+    HANDLE handle;
+    LONG status = walk->create(&handle, access | SYNCHRONIZE, &object, &done, NULL, 0, share, 1 /* FILE_OPEN */,
+                               0x20 /* synchronous */ | 0x4000 /* for backup */ | 0x200000 /* the link itself */, NULL, 0);
+    if (status >= 0) {
+        return handle;
+    }
+
+    // STATUS_DELETE_PENDING, which is told as access denied.
+    SetLastError(status == (LONG)0xC0000056 ? ERROR_DELETE_PENDING : walk->error_of(status));
+    return INVALID_HANDLE_VALUE;
+}
+
+// The same, opened to be deleted, and whether it is a directory to go into:
+// any reparse point is deleted itself. INVALID_HANDLE_VALUE with an error
+// where it cannot be, and with the error's kind 0 where there is none.
+static HANDLE tree_open(const TreeWalk *walk, HANDLE parent, const wchar_t *name, size_t units, bool *directory, FileError *error) {
+    *error = (FileError){ 0 };
+    HANDLE handle = tree_open_as(walk, parent, name, units, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    DWORD code = handle == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    if (code != 0 && !is_missing(code)) {
         // A file others have open and share to be deleted, or that may be
         // deleted but not read.
-        DWORD code = GetLastError();
-        handle = fs_open(path, DELETE | FILE_READ_ATTRIBUTES, SHARE_ALL, false);
-        FILE_ATTRIBUTE_TAG_INFO found;
-        if (handle == INVALID_HANDLE_VALUE || !GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &found, sizeof found)
-            || ((found.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(found.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))) {
-            bool missing = !first && handle == INVALID_HANDLE_VALUE && is_missing(GetLastError());
-            if (handle != INVALID_HANDLE_VALUE) {
-                CloseHandle(handle);
-            }
+        handle = tree_open_as(walk, parent, name, units, DELETE | FILE_READ_ATTRIBUTES, SHARE_ALL);
+        code = handle == INVALID_HANDLE_VALUE && is_missing(GetLastError()) ? GetLastError() : code;
+    }
 
-            if (!missing) {
-                SetLastError(code);
-                file_failed(error);
-            }
-            return missing;
+    if (handle == INVALID_HANDLE_VALUE) {
+        if (parent == NULL || !is_missing(code)) {
+            SetLastError(code);
+            file_failed(error);
         }
+
+        return handle;
     }
 
     FILE_ATTRIBUTE_TAG_INFO info;
-    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof info)) {
+    bool known = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof info) != FALSE;
+    *directory = known && (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    // (A directory that could not be opened to be read is not gone into.)
+    if (!known || (*directory && code != 0)) {
+        SetLastError(known ? code : GetLastError());
         file_failed(error);
         CloseHandle(handle);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    return handle;
+}
+
+// What the name is of in the directory removed, or, a directory, its name kept
+// to be gone into.
+static bool tree_remove_entry(TreeWalk *walk, HANDLE parent, const wchar_t *name, size_t units, FileError *error) {
+    bool directory;
+    HANDLE handle = tree_open(walk, parent, name, units, &directory, error);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return error->kind == 0;
+    }
+
+    bool removed = true;
+    if (directory) {
+        tree_name_push(walk, name, units);
+    } else {
+        removed = delete_by_handle(handle);
+        if (!removed) {
+            file_failed(error);
+        }
+    }
+
+    CloseHandle(handle);
+    return removed;
+}
+
+// All in the directory removed but the directories, whose names are kept.
+static bool tree_list(TreeWalk *walk, HANDLE handle, FileError *error) {
+    for (bool restart = true;; restart = false) {
+        if (!GetFileInformationByHandleEx(handle, restart ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo, walk->entries, TREE_ENTRIES)) {
+            DWORD code = GetLastError();
+            if (code == ERROR_NO_MORE_FILES || code == ERROR_FILE_NOT_FOUND) {
+                return true;
+            }
+
+            file_failed(error);
+            return false;
+        }
+
+        for (char *at = walk->entries;;) {
+            FILE_FULL_DIR_INFO *entry = (FILE_FULL_DIR_INFO *)at;
+            size_t units = entry->FileNameLength / sizeof(wchar_t);
+            bool dots = (units == 1 && entry->FileName[0] == L'.') || (units == 2 && entry->FileName[0] == L'.' && entry->FileName[1] == L'.');
+            if (!dots) {
+                if ((entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    tree_name_push(walk, entry->FileName, units);
+                } else if (!tree_remove_entry(walk, handle, entry->FileName, units, error)) {
+                    return false;
+                }
+            }
+
+            if (entry->NextEntryOffset == 0) {
+                break;
+            }
+
+            at += entry->NextEntryOffset;
+        }
+    }
+}
+
+static bool tree_enter(TreeWalk *walk, HANDLE handle, FileError *error) {
+    walk->levels = tree_room(walk->levels, walk->level_count + 1, &walk->level_room, sizeof *walk->levels);
+    walk->levels[walk->level_count++] = (TreeLevel){ handle, walk->name_units };
+    return tree_list(walk, handle, error);
+}
+
+// One thing done in the directory gone into last: the next in it gone into,
+// or, with none left, itself removed.
+static bool tree_step(TreeWalk *walk, FileError *error) {
+    TreeLevel level = walk->levels[walk->level_count - 1];
+    if (walk->name_units > level.names) {
+        size_t units = walk->names[--walk->name_units];
+        walk->name_units -= units;
+        bool directory;
+        HANDLE handle = tree_open(walk, level.handle, walk->names + walk->name_units, units, &directory, error);
+        if (handle == INVALID_HANDLE_VALUE) {
+            return error->kind == 0;
+        }
+
+        if (directory) {
+            return tree_enter(walk, handle, error);
+        }
+
+        // Another thing by now.
+        bool removed = delete_by_handle(handle);
+        if (!removed) {
+            file_failed(error);
+        }
+
+        CloseHandle(handle);
+        return removed;
+    }
+
+    if (delete_by_handle(level.handle)) {
+        CloseHandle(level.handle);
+        walk->level_count--;
+        return true;
+    }
+
+    // Written to as it was emptied: emptied again, though not for ever.
+    if (GetLastError() == ERROR_DIR_NOT_EMPTY && walk->retries-- > 0) {
+        return tree_list(walk, level.handle, error);
+    }
+
+    file_failed(error);
+    return false;
+}
+
+// The directory the path names removed, and all in it. The path is a verbatim
+// one (\\?\), taken as it is written.
+static bool tree_remove(const wchar_t *path, FileError *error) {
+    HMODULE library = GetModuleHandleW(L"ntdll.dll");
+    TreeWalk walk = {
+        .create = (NtCreateFileCall)(void *)GetProcAddress(library, "NtCreateFile"),
+        .error_of = (NtErrorCall)(void *)GetProcAddress(library, "RtlNtStatusToDosError"),
+        .retries = 256,
+    };
+    bool directory;
+    HANDLE handle = tree_open(&walk, NULL, path, 0, &directory, error);
+    if (handle == INVALID_HANDLE_VALUE) {
         return false;
     }
 
-    // Any reparse point is deleted itself, and never gone into.
-    bool directory = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
-    if (first && !directory) {
+    if (!directory) {
         CloseHandle(handle);
         error->kind = FILE_ERROR_NOT_DIRECTORY;
         error->code = ERROR_DIRECTORY;
         return false;
     }
 
-    enum { ENTRIES = 65536 };
-    char *entries = directory ? malloc(ENTRIES) : NULL;
-    if (directory && entries == NULL) {
+    walk.entries = malloc(TREE_ENTRIES);
+    if (walk.entries == NULL) {
         sable_trap("out of memory");
     }
 
-    bool removed = true;
-    for (;;) {
-        bool restart = directory;
-        while (directory && removed) {
-            if (!GetFileInformationByHandleEx(handle, restart ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo, entries, ENTRIES)) {
-                DWORD code = GetLastError();
-                if (code != ERROR_NO_MORE_FILES && code != ERROR_FILE_NOT_FOUND) {
-                    file_failed(error);
-                    removed = false;
-                }
-                break;
-            }
-
-            restart = false;
-            for (char *at = entries; removed;) {
-                FILE_FULL_DIR_INFO *entry = (FILE_FULL_DIR_INFO *)at;
-                size_t units = entry->FileNameLength / sizeof(wchar_t);
-                bool dots = (units == 1 && entry->FileName[0] == L'.') || (units == 2 && entry->FileName[0] == L'.' && entry->FileName[1] == L'.');
-                if (!dots) {
-                    wchar_t *inside = path_inside(path, entry->FileName, units);
-                    removed = tree_remove(inside, false, retries, error);
-                    free(inside);
-                }
-
-                if (entry->NextEntryOffset == 0) {
-                    break;
-                }
-                at += entry->NextEntryOffset;
-            }
-        }
-
-        if (!removed || delete_by_handle(handle)) {
-            break;
-        }
-
-        // Written to as it was emptied: emptied again, though not for ever.
-        if (!directory || GetLastError() != ERROR_DIR_NOT_EMPTY || (*retries)-- <= 0) {
-            file_failed(error);
-            removed = false;
-            break;
-        }
+    bool removed = tree_enter(&walk, handle, error);
+    while (removed && walk.level_count > 0) {
+        removed = tree_step(&walk, error);
     }
 
-    free(entries);
-    CloseHandle(handle);
+    while (walk.level_count > 0) {
+        CloseHandle(walk.levels[--walk.level_count].handle);
+    }
+
+    free(walk.entries);
+    free(walk.levels);
+    free(walk.names);
     return removed;
 }
 
@@ -454,8 +634,7 @@ static bool fs_remove_tree(const char *name, FileError *error) {
         error->kind = FILE_ERROR_INVALID;
         error->code = ERROR_INVALID_PARAMETER;
     } else {
-        int retries = 256;
-        removed = tree_remove(path, true, &retries, error);
+        removed = tree_remove(path, error);
     }
 
     free(path);

@@ -2221,3 +2221,101 @@ fn anErrorsPositionIsThatOfItsCase() {
     expect(CsvError.Value(error: .MissingField(path: "$")).position == none)
     expect(CsvError.Io(error: .Disconnected).position == none)
 }
+
+// Where a byte is, every one before it looked at.
+fn countedPosition(_ bytes: U8[], _ end: Int) -> Position {
+    var at = Position(offset: end, line: 1, column: 1)
+    for i in 0..<end {
+        if bytes[i] == 0x0A || bytes[i] == 0x0D && (i + 1 == bytes.count || bytes[i + 1] != 0x0A) {
+            at.line += 1
+            at.column = 1
+        } else if (bytes[i] & 0xC0) != 0x80 {
+            at.column += 1
+        }
+    }
+
+    return at
+}
+
+/// The places are counted from one not far back, which a long text has many
+/// of: each is where it is from the start, with every line break there is.
+@test(arguments: ["\n", "\r", "\r\n"])
+fn placesInALongTextAreCountedFromItsStart(_ end: String) throws {
+    var text = "a,b" + end
+    var starts: Int[] = []
+    var bad: Int[] = []
+    for i in 0..<1_500 {
+        if i % 7 == 0 {
+            text += end + "# é, \(i)" + end
+        }
+
+        starts.append(text.utf8Count)
+        text += i % 5 == 0 ? "é\(i),\"x\r\n\ny" + "é".repeated(i % 90) + "\"" + end : i % 11 == 0 ? "é,1,2" + end : "\(i),x" + end
+        if i % 13 == 0 {
+            text += "é"
+            bad.append(text.utf8Count + 4)
+            text += ",\"y\"z" + end
+        }
+    }
+
+    let bytes = text.utf8.toArray()
+    for cut in [bytes.count, 1_000] {
+        var reader = CsvReader.streaming(dialect: CsvDialect(comment: 0x23))
+        var (given, good, wrong) = (0, 0, 0)
+        while true {
+            do {
+                if try !reader.next() {
+                    if given == bytes.count {
+                        break
+                    }
+
+                    let to = (given + cut).min(bytes.count)
+                    reader.append(bytes[given..<to])
+                    given = to
+                    if given == bytes.count {
+                        reader.finish()
+                    }
+
+                    continue
+                }
+
+                require(reader.position == countedPosition(bytes, starts[good]), "\(reader.position), record \(good)")
+                good += 1
+            } catch .FieldCount(let at, _, _) {
+                require(at == countedPosition(bytes, starts[good]) && reader.position == at, "\(at), record \(good)")
+                good += 1
+            } catch .Syntax(let at, _) {
+                require(at == countedPosition(bytes, bad[wrong]), "\(at), bad record \(wrong)")
+                wrong += 1
+            }
+        }
+
+        assertEqual(good, starts.count)
+        assertEqual(wrong, bad.count)
+    }
+}
+
+/// Names are found the same in a header of many columns as of few: the last
+/// of each that the record has.
+@test(arguments: [4, 16, 17, 300])
+fn aNameIsTheLastColumnOfItThatTheRecordHas(_ width: Int) throws {
+    // Each name twice, and one that is there once.
+    let names = (0..<width).map({ $0 == 1 ? "once" : "n\($0 % (width / 2))" }).toArray()
+    let dialect = CsvDialect(flexible: true)
+    for count in [1, width / 2, width / 2 + 1, width] {
+        let record = (0..<count).map({ "\($0)" }).toArray()
+        var reader = CsvReader(Csv.write([names, record]), dialect: dialect)
+        expect(try reader.next())
+        expect(reader.field(named: "none") == none && reader.index(of: "none") == none)
+        let row = try CsvDecoder.parse(Csv.write([names, record]), dialect: dialect).element(0)
+        for name in names {
+            let at = names[..<count].lastIndex(of: name)
+            assertEqual(reader.field(named: name), at.map { "\($0)" }, name)
+            assertEqual(reader.index(of: name), names.lastIndex(of: name), name)
+            assertEqual(row.field(name).isMissing, at == none, name)
+            if let at = at {
+                assertEqual(try row.field(name).decodeInt(), at, name)
+            }
+        }
+    }
+}

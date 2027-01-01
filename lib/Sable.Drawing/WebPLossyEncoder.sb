@@ -17,15 +17,43 @@ module Sable.Drawing
 // the counts of the frame save more than the update costs, and
 // macroblocks with no coefficients skipped.
 //
+// The first partition, of every macroblock's modes, is of 512 KiB at most.
+// What the modes take is counted as they are chosen, and a macroblock whose
+// 4×4 modes would leave too little for the 16×16 ones of all those after it
+// is of 16×16 luma: of an image of much detail, from some 20 megapixels on,
+// the lower part. One of more than about 200 megapixels may not fit even so.
+//
 // The quality maps to the quantizer's index as libwebp maps it without
 // segments (`QualityToCompression`); the loop filter's level follows the
 // quantizer as libwebp's default strength of 60 does.
+
+/// What the booleans of a partition are written to.
+protocol VP8BoolSink {
+    /// A bit that is 0 with the probability `prob` of 256.
+    mutating fn put(_ bit: Int, _ prob: Int)
+}
+
+/// How many bits a `VP8BoolWriter` makes of what it is given, and no bytes.
+struct VP8BoolMeter: VP8BoolSink {
+    var bits: Int = 0
+    var range: Int = 254
+
+    mutating fn put(_ bit: Int, _ prob: Int) {
+        let split = (range * prob) >> 8
+        range = bit != 0 ? range - split - 1 : split
+        if range < 127 {
+            let shift = (range + 1).leadingZeroCount - 56
+            range = ((range + 1) << shift) - 1
+            bits += shift
+        }
+    }
+}
 
 /// VP8's boolean entropy encoder (RFC 6386 §7.3), as libwebp's
 /// `VP8BitWriter`: `range` is one less than the range, `value` the bits
 /// not yet written, `count` how many of them are past the byte to write,
 /// and `run` how many bytes of 0xFF wait for a carry.
-struct VP8BoolWriter {
+struct VP8BoolWriter: VP8BoolSink {
     var bytes: U8[] = []
     var range: Int = 254
     var value: Int = 0
@@ -741,9 +769,33 @@ struct VP8Encoder {
     }
 
     /// Each macroblock's modes and levels, chosen against its samples as the
-    /// decoder reconstructs them; `only16` keeps to 16×16 luma, whose modes
-    /// take fewer bits of the first partition.
-    mutating fn analyze(only16: Bool) {
+    /// decoder reconstructs them, for a first partition of `limit` bytes: one
+    /// is of 4×4 blocks only where its modes leave room for those of all the
+    /// macroblocks after it, of 16×16 luma at the most they cost. False as
+    /// soon as the modes chosen take more than the limit, as they can only
+    /// where no macroblock is of 4×4 blocks.
+    mutating fn analyze(_ limit: Int) -> Bool {
+        // In 256ths of a bit, as `vp8BitCost` has them, but of the modes
+        // themselves, whose whole bits are counted as they are written. Of a
+        // macroblock whether it is skipped is a bit at most, and an eighth of
+        // one is for what the writer loses to its rounding.
+        let skipCost = 256 + 32
+        var most16 = 0
+        var mostUv = 0
+        for mode in 0..<4 {
+            most16 = most16.max(vp8Mode16Cost(mode))
+            mostUv = mostUv.max(vp8ModeUvCost(mode))
+        }
+
+        // The frame's settings are of less than 8 bytes, and then there are
+        // the probabilities, at the most they take.
+        var room = 256 * 8 * (limit - 8)
+        for i in 0..<1056 {
+            let p = Int(vp8CoeffUpdateProbs[i])
+            room -= vp8BitCost(0, p).max(vp8BitCost(1, p) + 8 * 256)
+        }
+
+        var written = VP8BoolMeter()
         let yStride = mbw * 16
         let uvStride = mbw * 8
         var work = U8[](repeating: 0, count: vp8Bps * 26)
@@ -782,6 +834,10 @@ struct VP8Encoder {
             leftNzDc = 0
             for i in 0..<4 {
                 intraLeft[i] = 0
+            }
+
+            if written.bits > 8 * limit {
+                return false
             }
 
             for mbX in 0..<mbw {
@@ -869,7 +925,10 @@ struct VP8Encoder {
                 // Luma as sixteen 4×4 blocks, each of the mode of the least
                 // cost, reconstructed before the next is predicted.
                 var use4 = false
-                if !only16 {
+                let left16 = mbw * mbh - 1 - mb
+                let room4 = room - 256 * written.bits - (mb + 1) * skipCost - mostUv - left16 * (skipCost + most16 + mostUv)
+                if room4 > 0 {
+                    var modesCost = vp8BitCost(0, 145)
                     var total = lambda * vp8BitCost(0, 145)
                     var tnz: Int[4] = [0, 0, 0, 0]
                     var lnz: Int[4] = [0, 0, 0, 0]
@@ -879,7 +938,7 @@ struct VP8Encoder {
                     }
 
                     var n = 0
-                    while n < 16 && total < bestScore {
+                    while n < 16 && total < bestScore && modesCost < room4 {
                         let at = vp8BlockAt(n)
                         let above = n < 4 ? intraTop[4 * mbX + n] : modes4[n - 4]
                         let left = (n & 3) == 0 ? intraLeft[n >> 2] : modes4[n - 1]
@@ -926,10 +985,11 @@ struct VP8Encoder {
                         tnz[n & 3] = nz != 0 ? 1 : 0
                         lnz[n >> 2] = nz != 0 ? 1 : 0
                         total += bestBlock
+                        modesCost += vp8ModeCost(modes4[n], above, left)
                         n += 1
                     }
 
-                    use4 = n == 16 && total < bestScore
+                    use4 = n == 16 && total < bestScore && modesCost < room4
                 }
 
                 let base = 400 * mb
@@ -950,11 +1010,6 @@ struct VP8Encoder {
 
                     for i in 384..<400 {
                         levels[base + i] = 0
-                    }
-
-                    for i in 0..<4 {
-                        intraTop[4 * mbX + i] = modes4[12 + i]
-                        intraLeft[i] = modes4[4 * i + 3]
                     }
                 } else {
                     for j in 0..<16 {
@@ -985,10 +1040,6 @@ struct VP8Encoder {
 
                     topNzDc[mbX] = nzDc != 0 ? 1 : 0
                     leftNzDc = nzDc != 0 ? 1 : 0
-                    for i in 0..<4 {
-                        intraTop[4 * mbX + i] = bestMode
-                        intraLeft[i] = bestMode
-                    }
                 }
 
                 // Chroma, each of its modes tried for U and V together.
@@ -1065,11 +1116,14 @@ struct VP8Encoder {
                     leftNz[4 + row] = nz != 0 ? 1 : 0
                 }
 
+                putModes(mb, mbX, &written, &intraTop, &intraLeft)
                 if mbY < mbh - 1 {
                     vp8SaveTops(work, &tops, mbX)
                 }
             }
         }
+
+        return true
     }
 
     /// Whether the macroblock has no level that is not 0.
@@ -1155,6 +1209,51 @@ struct VP8Encoder {
         }
     }
 
+    /// The modes of a macroblock (RFC 6386 §11), each 4×4 one of the context
+    /// of those above and left of it, which it leaves for the next.
+    fn putModes<S: VP8BoolSink>(_ mb: Int, _ mbX: Int, _ sink: inout S, _ intraTop: inout Int[], _ intraLeft: inout Int[]) {
+        if is4x4[mb] {
+            sink.put(0, 145)
+            for n in 0..<16 {
+                let mode = Int(modes[16 * mb + n])
+                let above = intraTop[4 * mbX + (n & 3)]
+                let left = intraLeft[n >> 2]
+                let prob = (above * 10 + left) * 9
+                let start = vp8ModePathStarts[mode]
+                let length = vp8ModePaths[start]
+                for i in 0..<length {
+                    sink.put(vp8ModePaths[start + 1 + length + i], Int(vp8ModeProbs[prob + vp8ModePaths[start + 1 + i]]))
+                }
+
+                intraTop[4 * mbX + (n & 3)] = mode
+                intraLeft[n >> 2] = mode
+            }
+        } else {
+            let mode = Int(modes[16 * mb])
+            sink.put(1, 145)
+            sink.put(mode == 1 || mode == 3 ? 1 : 0, 156)
+            if mode == 1 || mode == 3 {
+                sink.put(mode == 1 ? 1 : 0, 128)
+            } else {
+                sink.put(mode == 2 ? 1 : 0, 163)
+            }
+
+            for i in 0..<4 {
+                intraTop[4 * mbX + i] = mode
+                intraLeft[i] = mode
+            }
+        }
+
+        let uv = Int(uvModes[mb])
+        sink.put(uv == 0 ? 0 : 1, 142)
+        if uv != 0 {
+            sink.put(uv == 2 ? 0 : 1, 114)
+            if uv != 2 {
+                sink.put(uv == 1 ? 1 : 0, 183)
+            }
+        }
+    }
+
     /// The loop filter's level: of the AC step a quarter, × 300 / 256, as
     /// libwebp's default strength of 60 and sharpness of 0 make it, none
     /// below 2.
@@ -1167,9 +1266,8 @@ struct VP8Encoder {
 
     /// The frame: its header, the first partition (the frame's settings,
     /// the probabilities and every macroblock's modes) and the partition of
-    /// tokens; none where the first partition is larger than its 19 bits of
-    /// length allow.
-    fn frame() -> U8[]? {
+    /// tokens; none where the first partition is of more bytes than `limit`.
+    fn frame(_ limit: Int) -> U8[]? {
         var skipped = 0
         let count = mbw * mbh
         for mb in 0..<count {
@@ -1206,8 +1304,6 @@ struct VP8Encoder {
                 tokens.probs[i] = U8(p)
             }
         }
-
-        writeTokens(&tokens, skip)
 
         var first = VP8BoolWriter()
         // The color space and the clamping, both 0.
@@ -1246,8 +1342,7 @@ struct VP8Encoder {
             first.literal(skipProb, 8)
         }
 
-        // The modes (RFC 6386 §11), each 4×4 one of the context of those
-        // above and left of it.
+        // The modes, each macroblock's after whether it is skipped.
         var intraTop = Int[](repeating: 0, count: mbw * 4)
         var intraLeft = Int[](repeating: 0, count: 4)
         for mbY in 0..<mbh {
@@ -1261,54 +1356,17 @@ struct VP8Encoder {
                     first.put(isEmpty(mb) ? 1 : 0, skipProb)
                 }
 
-                if is4x4[mb] {
-                    first.put(0, 145)
-                    for n in 0..<16 {
-                        let mode = Int(modes[16 * mb + n])
-                        let above = intraTop[4 * mbX + (n & 3)]
-                        let left = intraLeft[n >> 2]
-                        let prob = (above * 10 + left) * 9
-                        let start = vp8ModePathStarts[mode]
-                        let length = vp8ModePaths[start]
-                        for i in 0..<length {
-                            first.put(vp8ModePaths[start + 1 + length + i], Int(vp8ModeProbs[prob + vp8ModePaths[start + 1 + i]]))
-                        }
-
-                        intraTop[4 * mbX + (n & 3)] = mode
-                        intraLeft[n >> 2] = mode
-                    }
-                } else {
-                    let mode = Int(modes[16 * mb])
-                    first.put(1, 145)
-                    first.put(mode == 1 || mode == 3 ? 1 : 0, 156)
-                    if mode == 1 || mode == 3 {
-                        first.put(mode == 1 ? 1 : 0, 128)
-                    } else {
-                        first.put(mode == 2 ? 1 : 0, 163)
-                    }
-
-                    for i in 0..<4 {
-                        intraTop[4 * mbX + i] = mode
-                        intraLeft[i] = mode
-                    }
-                }
-
-                let uv = Int(uvModes[mb])
-                first.put(uv == 0 ? 0 : 1, 142)
-                if uv != 0 {
-                    first.put(uv == 2 ? 0 : 1, 114)
-                    if uv != 2 {
-                        first.put(uv == 1 ? 1 : 0, 183)
-                    }
-                }
+                putModes(mb, mbX, &first, &intraTop, &intraLeft)
             }
         }
 
         let head = first.finish()
-        if head.count >= 1 << 19 {
+        if head.count > limit {
             return none
         }
 
+        // Only now the tokens, which are most of the work here.
+        writeTokens(&tokens, skip)
         let body = tokens.writer.finish()
         // A key frame, of version 0, shown; the first partition's length.
         let tag = 1 << 4 | head.count << 5
@@ -1323,19 +1381,14 @@ struct VP8Encoder {
 
 /// The VP8 bitstream of the pixels (their alpha passed over) of the
 /// quality, 0 to 100; none where the image is wider or higher than VP8's
-/// 14 bits of size allow (16383), or has too many macroblocks for its modes
-/// to fit the first partition, even of 16×16 luma alone.
-fn vp8Encode(_ argb: U32[:], _ width: Int, _ height: Int, _ quality: Int) -> U8[]? {
+/// 14 bits of size allow (16383), or has so many macroblocks that their modes
+/// do not fit the first partition, even of 16×16 luma alone: in `limit` bytes,
+/// at most what its 19 bits of length say.
+fn vp8Encode(_ argb: U32[:], _ width: Int, _ height: Int, _ quality: Int, limit: Int = (1 << 19) - 1) -> U8[]? {
     if width > 16383 || height > 16383 {
         return none
     }
 
     var encoder = VP8Encoder(argb: argb, width: width, height: height, quality: quality)
-    encoder.analyze(only16: false)
-    if let frame = encoder.frame() {
-        return frame
-    }
-
-    encoder.analyze(only16: true)
-    return encoder.frame()
+    return encoder.analyze(limit) ? encoder.frame(limit) : none
 }

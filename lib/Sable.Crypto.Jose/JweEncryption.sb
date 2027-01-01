@@ -69,7 +69,7 @@ public enum JweEncryption: Sendable {
 
             let (macKey, cipherKey) = halves(key)
             let ciphertext = try Hazmat.AesCbc(key: cipherKey).encrypt(plaintext, iv: iv)
-            return (ciphertext, cbcTag(macKey, iv, ciphertext, additionalData))
+            return (ciphertext, cbcTag(macKey, iv, ciphertext, additionalData).bytes[..<(keyByteCount / 2)].toArray())
         } catch {
             throw .Unsupported(reason: error.description())
         }
@@ -92,7 +92,7 @@ public enum JweEncryption: Sendable {
         }
 
         let (macKey, cipherKey) = halves(key)
-        if !constantTimeEquals(cbcTag(macKey, iv, ciphertext, additionalData), tag) {
+        if !constantTimeEquals(cbcTag(macKey, iv, ciphertext, additionalData).bytes[..<tagCount], tag) {
             throw .DecryptionFailed
         }
 
@@ -113,21 +113,25 @@ public enum JweEncryption: Sendable {
     }
 
     /// RFC 7518 §5.2.2.1: the HMAC of the additional data, the IV, the
-    /// ciphertext and the data's length in bits, its first half.
-    fn cbcTag(_ key: SymmetricKey, _ iv: U8[:], _ ciphertext: U8[:], _ additionalData: U8[:]) -> U8[] {
-        var input = additionalData.toArray()
-        input.append(contentsOf: iv)
-        input.append(contentsOf: ciphertext)
-        var length = U8[](repeating: 0, count: 8)
-        length.writeU64(U64(additionalData.count) * 8, at: 0, endian: .Big)
-        input.append(contentsOf: length)
-        let hash: HashAlgorithm = match self {
-            case .A128CbcHs256 => .Sha256
-            case .A192CbcHs384 => .Sha384
-            case .A256CbcHs512 => .Sha512
+    /// ciphertext and the data's length in bits, one after the other, of which
+    /// the tag is the first half.
+    fn cbcTag(_ key: SymmetricKey, _ iv: U8[:], _ ciphertext: U8[:], _ additionalData: U8[:]) -> Digest {
+        return match self {
+            case .A128CbcHs256 => cbcTag(by: Sha256.self, key, iv, ciphertext, additionalData)
+            case .A192CbcHs384 => cbcTag(by: Sha384.self, key, iv, ciphertext, additionalData)
+            case .A256CbcHs512 => cbcTag(by: Sha512.self, key, iv, ciphertext, additionalData)
             default            => preconditionFailure("\(name) is not of CBC and HMAC")
         }
+    }
 
-        return hash.authenticationCode(for: input, using: key).bytes[..<(keyByteCount / 2)].toArray()
+    fn cbcTag<H: HashFunction>(by hash: H.Type, _ key: SymmetricKey, _ iv: U8[:], _ ciphertext: U8[:], _ additionalData: U8[:]) -> Digest {
+        var mac = Hmac<H>(key: key)
+        mac.update(additionalData)
+        mac.update(iv)
+        mac.update(ciphertext)
+        var length: U8[..8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        length.writeU64(U64(additionalData.count) * 8, at: 0, endian: .Big)
+        mac.update(length)
+        return mac.finalize()
     }
 }

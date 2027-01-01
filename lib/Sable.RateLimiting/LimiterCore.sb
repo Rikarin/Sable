@@ -48,12 +48,17 @@ protocol PermitBank: Sendable {
     // asked only while some are short.
     fn nextRefill(at now: Duration) -> Duration?
 
-    // How long until so many might be had besides those queued for, where
-    // they are short now.
+    // How long until so many, one at least, might be had besides those queued
+    // for, where they are short now, or free and for the queue to have first.
     fn retryAfter(_ count: Int, queued: Int, at now: Duration) -> Duration?
 
     // Since when nothing has been out, or none while something is.
     fn idleSince(at now: Duration) -> Duration?
+}
+
+// How many of the steps it takes to reach the count: the division rounded up.
+fn stepsNeeded(_ count: Int, by step: Int) -> Int {
+    return count / step + (count % step > 0 ? 1 : 0)
 }
 
 extension PermitBank {
@@ -113,7 +118,8 @@ struct LimiterState<B: PermitBank> {
 
     mutating fn refuse(_ permits: Int, at now: Duration) -> Admission {
         failed += 1
-        return .Refused(bank.retryAfter(permits, queued: queued, at: now))
+        // Zero permits asks for any to be free: for when one is.
+        return .Refused(bank.retryAfter(permits > 0 ? permits : 1, queued: queued, at: now))
     }
 
     // Grants the queue, in its order, what the bank has free.
@@ -235,14 +241,14 @@ final class LimiterCore<B: PermitBank>: Sendable {
             }
 
             if order == .NewestFirst {
-                while s.queued + permits > queueLimit {
+                while s.queued > queueLimit - permits {
                     let oldest = s.queue.remove(at: 0)
                     s.queued -= oldest.permits
                     s.failed += 1
                     oldest.status.store(2)
                     oldest.woken.wakeAll()
                 }
-            } else if s.queued + permits > queueLimit {
+            } else if s.queued > queueLimit - permits {
                 return s.refuse(permits, at: now)
             }
 

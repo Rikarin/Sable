@@ -135,10 +135,10 @@ public enum JweAlgorithm: Sendable {
         try said.check(algorithm: keyAlgorithm(key, encryption), use: "enc", operations: [.Encrypt, .WrapKey, .DeriveKey, .DeriveBits])
         if let padding = rsaPadding {
             guard let theirs = JweAlgorithm.rsaPublicKey(key) else {
-                throw unsuitable(key)
+                throw key.unsuitable(for: name)
             }
 
-            try checkRsa(theirs)
+            try JsonWebKey.checkRsa(theirs, for: name)
             let content = given ?? .random(byteCount: encryption.keyByteCount)
             do {
                 let encrypted = try content.withBytes { (bytes) throws(CryptoError) in try theirs.encrypt(bytes, padding: padding) }
@@ -150,7 +150,7 @@ public enum JweAlgorithm: Sendable {
 
         if isEcdh {
             guard let theirs = key.publicKey else {
-                throw unsuitable(key)
+                throw key.unsuitable(for: name)
             }
 
             let mine = try JweAlgorithm.ephemeral(for: theirs)
@@ -164,8 +164,8 @@ public enum JweAlgorithm: Sendable {
             return (content, try JweAlgorithm.aesWrap(agreed, content), [epk])
         }
 
-        guard let secret = JweAlgorithm.secret(key) else {
-            throw unsuitable(key)
+        guard let secret = key.secretKey else {
+            throw key.unsuitable(for: name)
         }
 
         if self == .Direct {
@@ -204,10 +204,10 @@ public enum JweAlgorithm: Sendable {
         try checkUnwraps(key, keyAlgorithm(key, encryption))
         if let padding = rsaPadding {
             guard case .Private(.Rsa(let mine)) = key.material else {
-                throw unsuitable(key)
+                throw key.unsuitable(for: name)
             }
 
-            try checkRsa(mine.publicKey)
+            try JsonWebKey.checkRsa(mine.publicKey, for: name)
             // Of RSA1_5, a content key that is not one is a random one
             // (RFC 7516 §11.5): the content does not open by it, as by
             // another key's, and nothing says which it was.
@@ -234,7 +234,7 @@ public enum JweAlgorithm: Sendable {
 
         if isEcdh {
             guard case .Private(let mine) = key.material else {
-                throw unsuitable(key)
+                throw key.unsuitable(for: name)
             }
 
             guard let epk = header["epk"] else {
@@ -263,8 +263,8 @@ public enum JweAlgorithm: Sendable {
             return try JweAlgorithm.aesUnwrap(agreed, encrypted)
         }
 
-        guard let secret = JweAlgorithm.secret(key) else {
-            throw unsuitable(key)
+        guard let secret = key.secretKey else {
+            throw key.unsuitable(for: name)
         }
 
         if self == .Direct {
@@ -303,7 +303,7 @@ public enum JweAlgorithm: Sendable {
     /// Whether `unwrap` derives a key by PBES2 from the key given, which is
     /// a secret one that says nothing against it.
     fn derives(from key: JsonWebKey) -> Bool {
-        return isPbes2 && JweAlgorithm.secret(key) != none && (try? checkUnwraps(key, name)) != none
+        return isPbes2 && key.secretKey != none && (try? checkUnwraps(key, name)) != none
     }
 
     /// Throws unless the key may be used to decrypt by the algorithm named.
@@ -315,13 +315,6 @@ public enum JweAlgorithm: Sendable {
     /// encryption's will do (RFC 7520 §5.6 has one).
     fn keyAlgorithm(_ key: JsonWebKey, _ encryption: JweEncryption) -> String {
         return self == .Direct && key.algorithm == encryption.name ? encryption.name : name
-    }
-
-    /// RFC 7518 §4.2, §4.3: 2048 bits, at least.
-    fn checkRsa(_ key: RsaPublicKey) throws(JoseError) {
-        if key.bitCount < 2048 {
-            throw .UnsuitableKey(reason: "an RSA key of \(key.bitCount) bits for \(name), which takes 2048 at least")
-        }
     }
 
     static fn rsaPublicKey(_ key: JsonWebKey) -> RsaPublicKey? {
@@ -338,24 +331,6 @@ public enum JweAlgorithm: Sendable {
         if secret.byteCount != wrappingByteCount {
             throw .UnsuitableKey(reason: "a key of \(secret.byteCount) bytes for \(name), which takes \(wrappingByteCount)")
         }
-    }
-
-    fn unsuitable(_ key: JsonWebKey) -> JoseError {
-        let kind = match key.material {
-            case .Symmetric(_)     => "a secret key"
-            case .Private(let own) => "a private key \(own.debugDescription())"
-            case .Public(let own)  => "a public key \(own.debugDescription())"
-        }
-
-        return .UnsuitableKey(reason: "\(kind) is not one \(name) takes")
-    }
-
-    static fn secret(_ key: JsonWebKey) -> SymmetricKey? {
-        if case .Symmetric(let secret) = key.material {
-            return secret
-        }
-
-        return none
     }
 
     static fn aesWrap(_ wrapping: SymmetricKey, _ content: SymmetricKey) throws(JoseError) -> U8[] {

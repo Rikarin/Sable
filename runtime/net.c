@@ -149,7 +149,18 @@ int64_t sable_net_connect(int64_t family, int64_t high, int64_t low, int64_t sco
     }
 
     // Not writable until the connection is made: the reactor says when.
-    return net_open(socket_connect(&address), REACTOR_READABLE);
+    return net_open(socket_connect(&address, NULL), REACTOR_READABLE);
+}
+
+// The same to an IP address from a local one of its family: of integers alone,
+// as sable_net_write_descriptors is.
+int64_t sable_net_connect_from(int64_t family, int64_t high, int64_t low, int64_t scope, int64_t port, int64_t from_high, int64_t from_low, int64_t from_scope, int64_t from_port) {
+    PlatformAddress address, from;
+    if (!net_make_address(&address, family, high, low, scope, port, NULL) || !net_make_address(&from, family, from_high, from_low, from_scope, from_port, NULL)) {
+        return 0;
+    }
+
+    return net_open(socket_connect(&address, &from), REACTOR_READABLE);
 }
 
 // Whether the connection begun was made, once it is writable; net_status
@@ -292,6 +303,69 @@ int64_t sable_net_write(int64_t handle, const SableArray *buffer, int64_t start,
 
     const void *bytes = slice_bytes(buffer, start);
     int64_t sent = source->kind == SOURCE_PIPE ? pipe_write(at, bytes, count) : socket_write(at, bytes, count);
+    if (sent == IO_WOULD_BLOCK) {
+        io_would_block(source, 1, ticks);
+    }
+
+    io_end(source);
+    return net_result(sent) < 0 ? 0 : sent;
+}
+
+// Up to 'size' bytes that have come copied to the address 'into' and left to be
+// read, how many: 0 at the end of what the other end sends; or 0, with
+// net_status saying whether it would block or failed. Integers alone, as
+// below.
+int64_t sable_net_peek(int64_t handle, int64_t into, int64_t size) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    if (size <= 0) {
+        io_end(source);
+        net_last_status = NET_DONE;
+        return 0;
+    }
+
+    int64_t got = socket_peek(at, (void *)(intptr_t)into, size);
+    if (got == IO_WOULD_BLOCK) {
+        io_would_block(source, 0, ticks);
+    }
+
+    io_end(source);
+    return net_result(got) < 0 ? 0 : got;
+}
+
+// Some of the bytes of 'count' parts written, one part after the other, how
+// many: what sable_net_write does for one. 'parts' is the address of that many
+// NetParts, none of them empty, 1 to NET_PARTS_MOST.
+int64_t sable_net_write_parts(int64_t handle, int64_t parts, int64_t count) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 1, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    // No more at once than every system counts.
+    NetPart now[NET_PARTS_MOST];
+    int64_t left = INT32_MAX;
+    int given = 0;
+    while (given < count && given < NET_PARTS_MOST && left > 0) {
+        now[given] = ((const NetPart *)(intptr_t)parts)[given];
+        if (now[given].size > left) {
+            now[given].size = left;
+        }
+
+        left -= now[given].size;
+        given++;
+    }
+
+    int64_t sent = socket_write_parts(at, now, given);
     if (sent == IO_WOULD_BLOCK) {
         io_would_block(source, 1, ticks);
     }

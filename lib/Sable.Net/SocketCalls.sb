@@ -126,10 +126,110 @@ fn writeTo(_ handle: Int, _ bytes: U8[:], unsent: inout U8[]) async throws(IoErr
     }
 }
 
-// Whether the socket is open with nothing waiting to be read; where it is
-// not, a byte may have been taken.
+// The most parts one call writes: platform.h's NET_PARTS_MOST.
+let partsMost: Int = 64
+
+// Every byte of the buffers written in their order, those of up to 'partsMost'
+// of them in one call.
+fn writeTo(_ handle: Int, contentsOf buffers: U8[:][]) async throws(IoError) {
+    var (index, offset) = (0, 0)
+    while true {
+        while index < buffers.count && offset == buffers[index].count {
+            index += 1
+            offset = 0
+        }
+
+        if index == buffers.count {
+            return
+        }
+
+        var written = writeOnce(handle, buffers, index, offset)
+        if Runtime.socketStatus() != 0 {
+            try await waitForHandle(handle, writable: true, of: "the socket")
+            continue
+        }
+
+        // Past what went, which may end anywhere in any of them.
+        while written > 0 {
+            let left = buffers[index].count - offset
+            if written < left {
+                offset += written
+                break
+            }
+
+            written -= left
+            index += 1
+            offset = 0
+        }
+    }
+}
+
+// One call, of the buffers from that one on, and of that one from the offset
+// on, whose outcome is 'Runtime.socketStatus' to say.
+fn writeOnce(_ handle: Int, _ buffers: U8[:][], _ index: Int, _ offset: Int) -> Int {
+    // The address and the count of each: platform.h's NetPart.
+    var parts = Int[128](repeating: 0)
+    return withParts(buffers, index, offset, &parts, 0) { at, count in
+        unsafe {
+            return writeParts(handle, at, count)
+        }
+    }
+}
+
+// Calls the body with where the parts are, and how many: each buffer is held
+// where it lies until the body returns.
+fn withParts(_ buffers: U8[:][], _ index: Int, _ offset: Int, _ parts: inout Int[128], _ count: Int, _ body: (Int, Int) -> Int) -> Int {
+    var next = index
+    while next < buffers.count && buffers[next].isEmpty {
+        next += 1
+    }
+
+    if next == buffers.count || count == partsMost {
+        return Memory.withPointer(to: &parts) { at in body(at.address, count) }
+    }
+
+    let bytes = buffers[next]
+    return bytes.withPointer { from in
+        parts[2 * count] = from.address + offset
+        parts[2 * count + 1] = bytes.count - offset
+        return withParts(buffers, next + 1, 0, &parts, count + 1, body)
+    }
+}
+
+// Up to 'count' of the bytes that have come, left to be read.
+fn peekFrom(_ handle: Int, upTo count: Int) async throws(IoError) -> U8[] {
+    while true {
+        var room = U8[](repeating: 0, count: count < 65536 ? count : 65536)
+        let size = room.count
+        let got = room.withMutablePointer { into in
+            unsafe {
+                return peekAt(handle, into.address, size)
+            }
+        }
+
+        if Runtime.socketStatus() == 0 {
+            return got == size ? room : room[0..<got].toArray()
+        }
+
+        try await waitForHandle(handle, writable: false, of: "the socket")
+    }
+}
+
+// Whether the socket is open with nothing waiting to be read, which is left
+// where it is.
 fn isQuietSocket(_ handle: Int) -> Bool {
+    #if os(wasi)
+    // WASI has no look at it: a byte may be taken, and the connection is not
+    // kept.
     _ = Runtime.readSocket(handle, 1)
+    #else
+    var byte: U8 = 0
+    Memory.withPointer(to: &byte) { into in
+        unsafe {
+            _ = peekAt(handle, into.address, 1)
+        }
+    }
+    #endif
     return Runtime.socketStatus() == 1
 }
 

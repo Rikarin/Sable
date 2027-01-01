@@ -563,8 +563,10 @@ static PlatformSocket socket_listen(const PlatformAddress *address, int backlog,
 // A connection taken from the listener, nonblocking; or IO_WOULD_BLOCK, IO_FAILED.
 static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *peer);
 // A connection begun: writable once made, when socket_connected says how it
-// went. IO_FAILED when it cannot begin.
-static PlatformSocket socket_connect(const PlatformAddress *address);
+// went. IO_FAILED when it cannot begin. From the local address, of the same
+// family, or where that is NULL from one the system picks; a local port of 0
+// is the system's choice.
+static PlatformSocket socket_connect(const PlatformAddress *address, const PlatformAddress *from);
 // 0 once the connection is made, IO_WOULD_BLOCK before, IO_FAILED if it
 // could not be.
 static int socket_connected(PlatformSocket socket);
@@ -575,6 +577,16 @@ static int socket_connect_datagram(PlatformSocket socket, const PlatformAddress 
 // Bytes read (0 at the end), or written; or IO_WOULD_BLOCK, IO_FAILED.
 static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size);
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size);
+// As socket_read, but the bytes are left to be read.
+static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size);
+// As socket_write, of the bytes at 'count' places, 1 to NET_PARTS_MOST, one
+// after the other: no more than INT32_MAX in all.
+enum { NET_PARTS_MOST = 64 };
+typedef struct NetPart {
+    int64_t address;
+    int64_t size;
+} NetPart;
+static int64_t socket_write_parts(PlatformSocket socket, const NetPart *parts, int count);
 // A datagram sent, to the one it is connected to for a family of NET_NONE;
 // or received, no more of it than 'size'.
 // 'ecn' is what NET_OPTION_ECN set: 4 and the codepoint sent, 0 if it was

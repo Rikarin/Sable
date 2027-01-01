@@ -549,3 +549,94 @@ fn aNegativeSizeOrLingerIsRefused() async throws {
     expect((try client.linger()) == none)
     #endif
 }
+
+// ---- From a chosen address (#4955) -------------------------------------------
+
+@test
+fn aConnectionGoesOutFromTheAddressAndPortGiven() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    // A port that is free: one the system picks for a connection.
+    let first = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port), from: SocketAddress(.v4Loopback, port: 0))
+    let firstSeen = try await listener.accept()
+    let local = first.localAddress!
+    expect(local.ip == .v4Loopback && local.port != 0 && firstSeen.peerAddress == local)
+    // It is this connection's: no other goes out from it to there.
+    await expectThrows { _ = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port), from: local) }
+
+    let other = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let free = other.localAddress
+    other.close()
+    let second = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port), from: free)
+    expect(try await listener.accept().peerAddress == free && second.localAddress == free)
+
+    let named = try await TcpStream.connect(host: "localhost", port: listener.port, from: .v4Loopback)
+    expect(named.localAddress?.ip == .v4Loopback && named.peerAddress?.ip == .v4Loopback)
+    expect(try await listener.accept().peerAddress == named.localAddress)
+}
+
+@test
+fn aLocalAddressThatIsNotTheMachinesIsUnreachable() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let to = SocketAddress(.v4Loopback, port: listener.port)
+    let strange = SocketAddress(IpAddress(192, 0, 2, 1), port: 0)
+    await expectThrows(saying: IoError.Unreachable(address: "\(to) from 192.0.2.1:0").description()) { _ = try await TcpStream.connect(to, from: strange) }
+    await expectThrows(saying: IoError.InvalidInput(path: "\(to) from [::1]:0").description()) { _ = try await TcpStream.connect(to, from: SocketAddress(.v6Loopback, port: 0)) }
+    await expectThrows { _ = try await TcpStream.connect(host: "127.0.0.1", port: listener.port, from: .v6Loopback) }
+}
+
+// ---- Several buffers, and a look (#4964) --------------------------------------
+
+/// Buffers by their sizes, each byte what is after the one before it.
+fn buffersOf(_ sizes: Int[:]) -> (U8[:][], U8[]) {
+    var (buffers, all): (U8[:][], U8[]) = ([], [])
+    for size in sizes {
+        var one: U8[] = []
+        for _ in 0..<size {
+            one.append(U8(all.count % 251))
+            all.append(U8(all.count % 251))
+        }
+
+        buffers.append(one[0...])
+    }
+
+    return (buffers, all)
+}
+
+@test(arguments: [
+    Int[](), [0], [3], [0, 0, 5, 0, 1, 0], [1, 2, 3, 4], Int[](repeating: 7, count: 200), [3_000_000, 0, 1, 2_000_000], [1, 9_000_000],
+])
+fn buffersAreWrittenInTheirOrder(_ sizes: Int[]) async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let client = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port))
+    let server = try await listener.accept()
+    let (buffers, all) = buffersOf(sizes)
+    let writing = Task.spawn { await thrown {
+        try await client.write(contentsOf: buffers)
+        client.finishWriting()
+    } }
+
+    expect(try await server.readToEnd() == all)
+    assertEqual(await writing.value, "")
+    client.close()
+    await expectThrows(saying: "the connection failed or was closed") { try await client.write(contentsOf: [[1]]) }
+}
+
+@test
+fn whatHasComeIsLookedAtAndLeft() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let client = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port))
+    let server = try await listener.accept()
+    // It waits for the first byte.
+    let looking = Task.spawn { (try? await server.peek(upTo: 2)) ?? [] }
+    try await client.write([1, 2, 3])
+    let seen = await looking.value
+    expect(seen == [1] || seen == [1, 2])
+    expect(try await server.peek(upTo: 1) == [1])
+    expect(try await server.peek(upTo: 1) == [1])
+    expect(try await server.peek(upTo: 0) == [])
+    client.finishWriting()
+    expect(try await server.readToEnd() == [1, 2, 3])
+    expect(try await server.peek(upTo: 5) == [])
+    server.close()
+    await expectThrows(saying: "the connection failed or was closed") { _ = try await server.peek(upTo: 5) }
+}

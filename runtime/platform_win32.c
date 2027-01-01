@@ -1850,7 +1850,7 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
     }
 }
 
-static PlatformSocket socket_connect(const PlatformAddress *address) {
+static PlatformSocket socket_connect(const PlatformAddress *address, const PlatformAddress *from) {
     struct sockaddr_storage to;
     int length = socket_address(address, &to);
     if (length == 0) {
@@ -1871,6 +1871,10 @@ static PlatformSocket socket_connect(const PlatformAddress *address) {
     SOCKET handle = socket_open(address, SOCK_STREAM);
     if (handle == INVALID_SOCKET) {
         return socket_fail();
+    }
+
+    if (from != NULL && !socket_bind(handle, from, 0)) {
+        return socket_give_up(handle);
     }
 
     if (connect(handle, (struct sockaddr *)&to, length) != 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
@@ -1972,6 +1976,22 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size) {
     int sent = send((SOCKET)socket, bytes, size > INT32_MAX ? INT32_MAX : (int)size, 0);
     return sent >= 0 ? sent : socket_status();
+}
+
+static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size) {
+    int got = recv((SOCKET)socket, bytes, size > INT32_MAX ? INT32_MAX : (int)size, MSG_PEEK);
+    return got >= 0 ? got : socket_status();
+}
+
+static int64_t socket_write_parts(PlatformSocket socket, const NetPart *parts, int count) {
+    WSABUF at[NET_PARTS_MOST];
+    for (int i = 0; i < count; i++) {
+        at[i].buf = (char *)(intptr_t)parts[i].address;
+        at[i].len = (ULONG)parts[i].size;
+    }
+
+    DWORD sent = 0;
+    return WSASend((SOCKET)socket, at, (DWORD)count, &sent, 0, NULL, NULL) == 0 ? (int64_t)sent : socket_status();
 }
 
 static bool socket_is_six(SOCKET handle);

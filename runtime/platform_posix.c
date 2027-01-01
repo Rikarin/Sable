@@ -3014,7 +3014,12 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
     }
 }
 
-static PlatformSocket socket_connect(const PlatformAddress *address) {
+#if defined(__linux__)
+// IP_BIND_ADDRESS_NO_PORT (4.2 and later), named here for older headers.
+#define SOCKET_BIND_NO_PORT 24
+#endif
+
+static PlatformSocket socket_connect(const PlatformAddress *address, const PlatformAddress *from) {
     struct sockaddr_storage to;
     socklen_t length = socket_address(address, &to);
     if (length == 0) {
@@ -3024,6 +3029,19 @@ static PlatformSocket socket_connect(const PlatformAddress *address) {
     int fd = socket_open(address, SOCK_STREAM);
     if (fd < 0) {
         return socket_fail();
+    }
+
+    if (from != NULL) {
+#if defined(__linux__)
+        // The port is picked as the connection begins, where its other end is
+        // known too, and so may be one that others use to other ends.
+        if (from->port == 0) {
+            socket_set(fd, SOL_IP, SOCKET_BIND_NO_PORT, 1);
+        }
+#endif
+        if (!socket_bind(fd, from, 0)) {
+            return socket_give_up(fd);
+        }
     }
 
     if (connect(fd, (struct sockaddr *)&to, length) != 0 && errno != EINPROGRESS && errno != EINTR) {
@@ -3125,6 +3143,41 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size) {
     for (;;) {
         ssize_t sent = send((int)socket, bytes, (size_t)size, SOCKET_SEND_FLAGS);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+    }
+}
+
+static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size) {
+    for (;;) {
+        ssize_t got = recv((int)socket, bytes, (size_t)size, MSG_PEEK);
+        if (got >= 0) {
+            return got;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+    }
+}
+
+static int64_t socket_write_parts(PlatformSocket socket, const NetPart *parts, int count) {
+    struct iovec at[NET_PARTS_MOST];
+    for (int i = 0; i < count; i++) {
+        at[i].iov_base = (void *)(intptr_t)parts[i].address;
+        at[i].iov_len = (size_t)parts[i].size;
+    }
+
+    struct msghdr message = { 0 };
+    message.msg_iov = at;
+    message.msg_iovlen = count;
+    for (;;) {
+        ssize_t sent = sendmsg((int)socket, &message, SOCKET_SEND_FLAGS);
         if (sent >= 0) {
             return sent;
         }

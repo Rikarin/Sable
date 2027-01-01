@@ -2122,3 +2122,48 @@ fn theRegisteredCodesAreNamedAndSent(_ status: WebSocketCloseStatus, _ code: Int
     try await socket.finishSending(status)
     expect(try await output.reader.read(upTo: 100) == [0x88, 2, 0x03, U8(code - 768)])
 }
+
+/// A client's handshake, answered with the text given and the head that takes
+/// the WebSocket, with a field of so many bytes.
+fn answered(_ before: String, _ options: WebSocketOptions, field length: Int = 0) async throws -> WebSocket {
+    let up = Pipe()
+    let down = Pipe()
+    let answering = Task.spawn {
+        let head = (try! await Http1Reader(up.reader).readRequestHead())!
+        var headers = HttpHeaders()
+        headers.add("Upgrade", "websocket")
+        headers.add("Connection", "Upgrade")
+        headers.add("Sec-WebSocket-Accept", WebSocket.acceptKey(head.headers["Sec-WebSocket-Key"]!))
+        headers.add("X-Long", "x".repeated(length))
+        try? await down.writer.write((before + .fromUtf8Lossy(try! Http1.responseHead(Http1ResponseHead(.switchingProtocols, headers: headers)))).utf8Bytes())
+    }
+
+    defer {
+        answering.cancel()
+    }
+
+    return try await .connect(try Url.parse("ws://localhost/"), reader: Http1Reader(down.reader), writer: up.writer, options: options)
+}
+
+@test(timeout: .seconds(60))
+fn theHandshakesHeadIsLimitedByTheOptions() async throws {
+    var options = WebSocketOptions()
+    expect(try await answered("", options, field: 40000).responseHeaders["X-Long"]?.utf8Count == 40000)
+    options.connection.maxResponseHeadersLength = 256
+    expect(try await answered("", options, field: 16).responseHeaders["X-Long"]?.utf8Count == 16)
+    await expectThrows(HttpError.self) { _ = try await answered("", options, field: 40000) }
+}
+
+/// RFC 9110 §15.2: any number of interim responses may come first, within
+/// reason.
+@test(arguments: [(0, true), (1, true), (32, true), (33, false)])
+fn aHandshakePassesOverInterimResponses(_ count: Int, _ isMade: Bool) async throws {
+    let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n".repeated(count)
+    if isMade {
+        expect(try await answered(hints, WebSocketOptions()).responseHeaders["Link"] == none)
+    } else {
+        await expectThrows(saying: "the response is not valid HTTP: more than 32 interim responses came before the handshake's") {
+            _ = try await answered(hints, WebSocketOptions())
+        }
+    }
+}

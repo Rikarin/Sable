@@ -21,12 +21,7 @@ import Sable.IO
 public struct TarReader<Inner: Reader>: Reader {
     /// The reader the archive comes from.
     public var inner: Inner
-    var records: TarRecords
-
-    /// How much of the entry is left, and of what pads it.
-    var left: Int
-    var padding: Int
-    var ended: Bool
+    var parser: TarParser
 
     // Where each header is read, and little that is passed over; and where
     // more is, once there is.
@@ -40,10 +35,7 @@ public struct TarReader<Inner: Reader>: Reader {
     /// decompresses.
     public init(_ inner: Inner) {
         self.inner = inner
-        records = TarRecords()
-        left = 0
-        padding = 0
-        ended = false
+        parser = TarParser()
         header = U8[](repeating: 0, count: TarHeader.size)
         room = []
         isStream = false
@@ -53,47 +45,20 @@ public struct TarReader<Inner: Reader>: Reader {
     /// comes after them, by the keyword, where it says nothing else itself:
     /// git's "comment", the commit. What a field of an entry is for, as its
     /// time, is in the entries' own.
-    public var globalAttributes: [String: String] => records.all
+    public var globalAttributes: [String: String] => parser.records.all
 
     /// The next entry, whatever of the last one was not read passed over; none
     /// at the archive's end.
     public mutating fn next() throws(IoError) -> TarEntry? {
-        while !ended {
-            try self.skip()
-            if !(try self.block()) {
-                ended = true
-                return none
-            }
-
-            let block = header
-            if TarHeader.isZero(block) {
-                // Two are the end; what is after them is none of it.
-                _ = try self.block()
-                ended = true
-                return none
-            }
-
-            var entry = try TarHeader.read(block)
-            if case .Other(let flag) = entry.kind, flag == 0x78 || flag == 0x67 || flag == 0x4C || flag == 0x4B {
-                if entry.size > TarRecords.most {
-                    throw TarHeader.corrupt("a header of more than a megabyte")
+        while let wanted = parser.wanted() {
+            match wanted {
+                case .Skipped(let count) => { try self.skip(count) }
+                case .Taken(let count) => {
+                    if let entry = try self.take(count) {
+                        return entry
+                    }
                 }
-
-                let bytes = try self.exactly(entry.size)
-                padding = TarRecords.padding(entry.size)
-                try records.read(bytes, flag)
-                continue
             }
-
-            try records.apply(to: &entry)
-            if TarHeader.hasBytes(entry.kind) {
-                left = entry.size
-                padding = TarRecords.padding(entry.size)
-            } else {
-                entry.size = 0
-            }
-
-            return entry
         }
 
         return none
@@ -102,58 +67,69 @@ public struct TarReader<Inner: Reader>: Reader {
     /// Up to as many of the last entry's bytes as the slice has, read into
     /// it: how many, none at its end.
     public mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
-        if left == 0 || bytes.isEmpty {
+        if parser.left == 0 || bytes.isEmpty {
             return 0
         }
 
-        let most = bytes.count < left ? bytes.count : left
+        let most = bytes.count < parser.left ? bytes.count : parser.left
         let got = try inner.read(into: &bytes[0..<most])
         if got == 0 {
             throw .UnexpectedEof
         }
 
-        left -= got
+        parser.read(got)
         return got
     }
 
     /// The rest of the last entry's bytes, in room made for them at once.
     public mutating fn readToEnd() throws(IoError) -> U8[] {
-        return try self.readAll(expecting: left)
+        return try self.readAll(expecting: parser.left)
     }
 
     /// How many bytes are read at a time where more than a header's are passed
     /// over.
     static var roomCount: Int => 65536
 
-    /// What is left of the entry and its padding passed over: sought past,
-    /// where it is long and the reader can seek, or read.
-    mutating fn skip() throws(IoError) {
-        if left > TarReader.roomCount && (try self.seekPast(TarRecords.rest(left, padding))) {
-            left = 0
-            padding = 0
+    /// What the parser is given: so many bytes, or what there is.
+    mutating fn take(_ count: Int) throws(IoError) -> TarEntry? {
+        if count == TarHeader.size {
+            let got = try inner.readAtLeast(count, into: &header[0...], throwOnEnd: false)
+            return try parser.take(header, got)
+        }
+
+        // The records read into room made for them at once.
+        var bytes = U8[](repeating: 0, count: count)
+        let got = try inner.readAtLeast(count, into: &bytes[0...], throwOnEnd: false)
+        return try parser.take(bytes, got)
+    }
+
+    /// So many bytes passed over: sought past, where they are many and the
+    /// reader can seek, or read.
+    mutating fn skip(_ count: Int) throws(IoError) {
+        if count > TarReader.roomCount && (try self.seekPast(count)) {
+            parser.read(count)
             return
         }
 
-        while left > 0 || padding > 0 {
-            let most = TarRecords.rest(left, padding)
+        var rest = count
+        while rest > 0 {
             var got = 0
-            if most <= TarHeader.size {
-                got = try inner.read(into: &header[0..<most])
+            if rest <= TarHeader.size {
+                got = try inner.read(into: &header[0..<rest])
             } else {
                 if room.isEmpty {
                     room = U8[](repeating: 0, count: TarReader.roomCount)
                 }
 
-                got = try inner.read(into: &room[0..<(most < TarReader.roomCount ? most : TarReader.roomCount)])
+                got = try inner.read(into: &room[0..<(rest < TarReader.roomCount ? rest : TarReader.roomCount)])
             }
 
             if got == 0 {
                 throw .UnexpectedEof
             }
 
-            let ofEntry = got < left ? got : left
-            left -= ofEntry
-            padding -= got - ofEntry
+            rest -= got
+            parser.read(got)
         }
     }
 
@@ -188,24 +164,5 @@ public struct TarReader<Inner: Reader>: Reader {
         }
 
         return false
-    }
-
-    /// The next 512 bytes, read into the buffer of the headers: false where
-    /// there is nothing more.
-    mutating fn block() throws(IoError) -> Bool {
-        let got = try inner.readAtLeast(TarHeader.size, into: &header[0...], throwOnEnd: false)
-        if got == 0 {
-            return false
-        }
-
-        if got < TarHeader.size {
-            throw .UnexpectedEof
-        }
-
-        return true
-    }
-
-    mutating fn exactly(_ count: Int) throws(IoError) -> U8[] {
-        return try inner.readExactly(count)
     }
 }

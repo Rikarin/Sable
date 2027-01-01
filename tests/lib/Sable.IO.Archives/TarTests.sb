@@ -8,6 +8,7 @@ import ArchiveData
 import Sable.IO
 import Sable.IO.Archives
 import Sable.IO.Compression
+import Sable.IO.Hashing
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -1084,4 +1085,117 @@ fn anAttributeIsNoFieldAndHasAKeyword(_ key: String) throws {
         // Nothing of it is written.
         expect(writer.inner.bytes.isEmpty, "\(format)")
     }
+}
+
+/// What an entry is, and its bytes, as text to compare.
+fn said(_ entry: TarEntry, _ bytes: U8[]) -> String {
+    let attributes = entry.attributes.map({ "\($0.0)=\($0.1)" }).sorted().joined(separator: ",")
+    return "\(entry.name) \(entry.kind) \(entry.size) \(entry.mode) \(entry.userId) \(entry.groupName) \(entry.modified) \(entry.linkTarget) [\(attributes)] \(bytes.count) \(Crc32.hash(bytes))"
+}
+
+/// Everything the reader gives, every other entry's bytes passed over, and
+/// then what was wrong.
+fn saidBySync(_ bytes: U8[]) -> String[] {
+    var all: String[] = []
+    var reader = TarReader(MemoryStream(bytes))
+    do {
+        while let entry = try reader.next() {
+            all.append(said(entry, all.count % 2 == 0 ? try reader.readToEnd() : []))
+        }
+    } catch {
+        all.append("\(error)")
+    }
+
+    all.append("\(reader.globalAttributes.count)")
+    return all
+}
+
+fn saidByAsync(_ bytes: U8[], step: Int) async -> String[] {
+    var all: String[] = []
+    let reader = AsyncTarReader(Trickle(bytes, step: step))
+    do {
+        while let entry = try await reader.next() {
+            all.append(said(entry, all.count % 2 == 0 ? try await reader.readToEnd() : []))
+        }
+    } catch {
+        all.append("\(error)")
+    }
+
+    all.append("\(reader.globalAttributes.count)")
+    return all
+}
+
+@test
+fn bothReadersReadTheSame() async throws {
+    var good = withGlobals([("global", ["comment": "all", "uname": "us"])])
+    good.append(contentsOf: archive { writer throws(IoError) in
+        var entry = TarEntry("n".repeated(150))
+        entry.attributes = ["comment": "x", "atime": "12.5"]
+        try writer.add(entry, bytes(700))
+        try writer.add(TarEntry("skipped"), bytes(1000))
+        try writer.add(TarEntry("empty"))
+        var link = TarEntry("link", kind: .Symlink)
+        link.linkTarget = "t".repeated(120)
+        try writer.add(link)
+    })
+    for format in formats {
+        let plain = archive(format) { writer throws(IoError) in try writer.add(TarEntry("a"), bytes(70_000)) }
+        expect(await saidByAsync(plain, step: 4096) == saidBySync(plain), "\(format)")
+    }
+
+    let whole = saidBySync(good)
+    expect(whole.count == 5 && whole[4] == "1", "\(whole)")
+    for step in [1, 511, 1 << 20] {
+        expect(await saidByAsync(good, step: step) == whole, "\(step)")
+    }
+
+    // Cut short anywhere.
+    for count in 0...(good.count / 100) {
+        let cut = good[..<count * 100].toArray()
+        expect(await saidByAsync(cut, step: 300) == saidBySync(cut), "\(count)")
+    }
+
+    // And with a byte changed, the sum of each header put right.
+    var at = 0
+    for i in 0..<400 {
+        at = (at * 1_103_515_245 + 12345) & 0x7FFF_FFFF
+        var changed = good
+        changed[at % 7168] = U8(at >> 16 & 0xFF)
+        var header = 0
+        while header < 7168 {
+            if changed[(header + 257)..<(header + 262)] == "ustar".utf8Bytes() {
+                changed = summed(changed, at: header)
+            }
+
+            header += 512
+        }
+
+        expect(await saidByAsync(changed, step: 700) == saidBySync(changed), "\(i)")
+    }
+}
+
+@test
+fn theAsyncReaderReadsTheRestOfAnEntry() async throws {
+    let large = U8[](repeating: 7, count: 3_000_000)
+    let made = archive { writer throws(IoError) in
+        try writer.add(TarEntry("a"), bytes(1000))
+        try writer.add(TarEntry("large"), large)
+        try writer.add(TarEntry("none"))
+    }
+    let reader = AsyncTarReader(Trickle(made, step: 50_000))
+    _ = try await reader.next()
+    var first = U8[](repeating: 0, count: 10)
+    expect(try await reader.read(into: &first[0...]) == 10)
+    expect(try await reader.readToEnd() == bytes(1000)[10...].toArray())
+    expect((try await reader.readToEnd()).isEmpty)
+    _ = try await reader.next()
+    expect(try await reader.readToEnd() == large)
+    expect((try await reader.next())?.name == "none" && (try await reader.readToEnd()).isEmpty)
+
+    // One said to be of more than there is takes no more room than a part.
+    let writer = TarWriter(MemoryStream())
+    try writer.begin(TarEntry("a", size: .max))
+    let cut = AsyncTarReader(Trickle(writer.inner.bytes, step: 50_000))
+    _ = try await cut.next()
+    await expectThrows(saying: "the stream ended before what was needed") { _ = try await cut.readToEnd() }
 }

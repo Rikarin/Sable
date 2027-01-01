@@ -1973,7 +1973,8 @@ Sable.Net.Tls       TLS 1.3 (RFC 8446) and 1.2 (RFC 5246, ECDHE and AEAD
                     (TlsReplayCache); TlsKeyLog (SSLKEYLOGFILE, where a
                     program asks for it); TlsError with its TlsAlert
 Sable.Net.Http      HttpClient (a base address, default fields, a timeout
-                    on a Clock; getBytes/getText/getJson, postJson) over
+                    on a Clock; getBytes/getText/getJson, post/put/patchJson,
+                    each with headers of its own) over
                     an HttpHandler: HttpClientHandler, which keeps each
                     origin's connections (keep-alive, a kept one found
                     closed replaced), speaks HTTP/1.1, HTTP/2 (ALPN over

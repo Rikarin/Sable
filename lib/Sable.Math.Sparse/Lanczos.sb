@@ -28,17 +28,23 @@ public struct Lanczos {
     /// The `count` eigenvalues of the operator at one end of its spectrum
     /// (the largest, or the smallest), as found in `steps` Lanczos steps
     /// (at most its size), and their unit eigenvectors: the largest first,
-    /// or the smallest first. Fewer, where the process ended sooner on an
-    /// invariant space.
+    /// or the smallest first. Fewer, where there were fewer steps than that
+    /// or the process ended sooner on an invariant space.
+    ///
+    /// The report says how good they are, which costs no product more: each
+    /// pair's `‖Ax − λx‖`, and whether as many as asked for were found and
+    /// every residual is at most `tolerance` times the largest Ritz value's
+    /// magnitude, as `Lobpcg` measures it. Where not, take more steps.
     ///
     /// ```sable
     /// let a = SparseMatrix<F64>(diagonal: [1, 5, 3])
-    /// let (values, vectors) = Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 3)
-    /// assert((values[0] - 5).abs() < 1e-12 && (vectors[0][1].abs() - 1).abs() < 1e-12)
+    /// let report = Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 3)
+    /// assert((report.values[0] - 5).abs() < 1e-12 && (report.vectors[0][1].abs() - 1).abs() < 1e-12)
+    /// assert(report.converged && report.iterations == 3)
     /// ```
-    public static fn eigenpairs(of matrix: any LinearOperator, count: Int, largest: Bool, steps: Int, degree: Int = 0, grain: Int = 0) -> (values: F64[], vectors: F64[][]) {
+    public static fn eigenpairs(of matrix: any LinearOperator, count: Int, largest: Bool = false, steps: Int = 20, tolerance: F64 = 1e-8, degree: Int = 0, grain: Int = 0) -> EigenpairsReport {
         precondition(matrix.rowCount == matrix.columnCount, "eigenvalues of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
-        precondition(count >= 0 && steps >= 0, "\(count) eigenpairs in \(steps) steps")
+        precondition(count >= 0 && steps >= 0 && tolerance >= 0, "\(count) eigenpairs in \(steps) steps to a tolerance of \(tolerance)")
         let run = lanczosRun(matrix, none, steps, degree, grain)
         let k = run.alpha.count
         var diagonal = run.alpha
@@ -59,10 +65,18 @@ public struct Lanczos {
         let n = matrix.rowCount
         var values: F64[] = []
         var vectors: F64[][] = []
+        var residuals: F64[] = []
         let wanted = count < k ? count : k
+        let spectrumScale = k == 0 ? 0.0 : diagonal[order[0]].abs().max(other: diagonal[order[k - 1]].abs())
+        var converged = wanted == count
         for t in 0..<wanted {
             let j = largest ? order[k - 1 - t] : order[t]
             values.append(diagonal[j])
+            // AV = VT + βₖvₖ₊₁eₖᵀ: what is left of a Ritz vector's product is
+            // all along the vector the next step would have begun with.
+            let residual = (run.next * z[(k - 1) * k + j]).abs()
+            residuals.append(residual)
+            converged = converged && residual <= tolerance * spectrumScale
             var vector = zeros(n)
             for i in 0..<k {
                 let weight = z[i * k + j]
@@ -74,7 +88,7 @@ public struct Lanczos {
             vectors.append(vector)
         }
 
-        return (values: values, vectors: vectors)
+        return EigenpairsReport(values: values, vectors: vectors, residuals: residuals, iterations: k, converged: converged)
     }
 
     /// The condition number `λmax / λmin` of a symmetric positive-definite
@@ -139,6 +153,9 @@ struct LanczosRun {
     var alpha: F64[]
     var beta: F64[]
     var basis: F64[]
+
+    // The β after the last step: the length of what the space leaves out.
+    var next: F64
 }
 
 // A fixed start, which every eigenvector is likely to have a share of: the
@@ -160,7 +177,7 @@ fn lanczosStart(_ n: Int) -> F64[] {
 fn lanczosRun(_ matrix: any LinearOperator, _ preconditioner: (any Preconditioning)?, _ steps: Int, _ degree: Int, _ grain: Int) -> LanczosRun {
     let n = matrix.rowCount
     let k = steps < n ? steps : n
-    var run = LanczosRun(alpha: [], beta: [], basis: zeros(k * n))
+    var run = LanczosRun(alpha: [], beta: [], basis: zeros(k * n), next: 0)
     if k == 0 {
         return run
     }
@@ -229,6 +246,7 @@ fn lanczosRun(_ matrix: any LinearOperator, _ preconditioner: (any Preconditioni
         }
 
         let beta = squared.squareRoot()
+        run.next = beta
         if j == k - 1 || !(beta > 1e-12 * (alpha.abs() + (!run.beta.isEmpty ? run.beta[run.beta.count - 1] : 0))) {
             break
         }

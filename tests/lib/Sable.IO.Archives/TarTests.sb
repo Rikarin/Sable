@@ -204,16 +204,32 @@ fn oldHeadersAreRead() throws {
 
 let unsaid: [String: String] = [:]
 
+/// An archive of the entry with the records, whatever they are of: the writer
+/// refuses a field's, so those are written in capitals, and put right after.
+fn withRecords(_ entry: TarEntry, _ records: [String: String], _ bytes: U8[] = []) -> U8[] {
+    let fields = ["path", "linkpath", "size", "uid", "gid", "uname", "gname", "mtime"]
+    var said = entry
+    for (key, value) in records {
+        said.attributes[fields.contains(key) ? key.uppercased() : key] = value
+    }
+
+    var made = archive { writer throws(IoError) in try writer.add(said, bytes) }
+    for key in fields {
+        while let found = made.firstRange(of: " \(key.uppercased())=".utf8Bytes()) {
+            for i in 1...key.count {
+                made[found.lowerBound + i] |= 0x20
+            }
+        }
+    }
+
+    return made
+}
+
 /// An archive of what is given: a global header of the records, or an entry.
 fn withGlobals(_ parts: (String, [String: String])[]) -> U8[] {
     var all: U8[] = []
     for (name, records) in parts {
-        var made = archive { writer throws(IoError) in
-            var entry = TarEntry(name)
-            entry.attributes = records
-            try writer.add(entry)
-        }
-
+        var made = withRecords(TarEntry(name), records)
         // The header of the records and they, where there are any, come
         // before the entry's.
         var before = 0
@@ -348,13 +364,7 @@ fn aHeaderOfMoreThanAMegabyteIsRefused() {
 
 @test(arguments: [("11 mtime=1", "99 mtime=1"), ("11 mtime=1", "x1 mtime=1"), ("mtime=1", "mtime+1"), ("11 mtime=1", "11 =time=1"), ("mtime=1", "mtime=x"), ("9 size=0", "9 size=-")])
 fn whatIsNoRecordIsRefused(_ from: String, _ to: String) {
-    let record = archive { writer throws(IoError) in
-        var entry = TarEntry("x")
-        entry.attributes = ["mtime": "1", "size": "0"]
-        try writer.add(entry)
-    }
-
-    var changed = record
+    var changed = withRecords(TarEntry("x"), ["mtime": "1", "size": "0"])
     let wanted = from.utf8Bytes()
     let made = to.utf8Bytes()
     for i in 0..<1024 {
@@ -371,12 +381,7 @@ fn whatIsNoRecordIsRefused(_ from: String, _ to: String) {
 
 @test(arguments: [("1.5", 1, 500_000_000), ("-1.25", -2, 750_000_000), ("7", 7, 0), ("3.1234567891", 3, 123_456_789)])
 fn aTimeMayHaveAnyFraction(_ text: String, _ seconds: Int, _ nanoseconds: Int) throws {
-    let made = archive { writer throws(IoError) in
-        var entry = TarEntry("x")
-        entry.attributes = ["mtime": text]
-        try writer.add(entry)
-    }
-
+    let made = withRecords(TarEntry("x"), ["mtime": text])
     expect(try entries(made)[0].0.modified == UtcDateTime { secondsSinceEpoch: seconds, nanosecond: nanoseconds })
 }
 
@@ -715,11 +720,7 @@ fn firstAsync(_ bytes: U8[]) async throws(IoError) -> TarEntry? {
 
 /// An archive of an entry whose record says its time so.
 fn withTime(_ text: String) -> U8[] {
-    return archive { writer throws(IoError) in
-        var entry = TarEntry("x")
-        entry.attributes = ["mtime": text]
-        try writer.add(entry)
-    }
+    return withRecords(TarEntry("x"), ["mtime": text])
 }
 
 @test(arguments: [("-9223372036854775808", Int.min, 0), ("-9223372036854775808.0", Int.min, 0), ("-9223372036854775807.5", Int.min, 500_000_000), ("9223372036854775807", Int.max, 0), ("9223372036854775807.999999999", Int.max, 999_999_999)])
@@ -1064,17 +1065,23 @@ fn anEmptyRecordTakesBackWhatWasSaid() throws {
 
 @test
 fn anEmptyRecordTakesBackTheHeadersFieldToo() throws {
-    let made = archive { writer throws(IoError) in
-        var entry = TarEntry("a.txt")
-        entry.userId = 5
-        entry.userName = "someone"
-        entry.attributes = ["path": "", "uid": "", "uname": "", "size": ""]
-        try writer.add(entry, [1, 2, 3])
-        try writer.add(TarEntry("b"))
-    }
-
-    let read = try entries(made)
+    var entry = TarEntry("a.txt")
+    entry.userId = 5
+    entry.userName = "someone"
+    let read = try entries(withRecords(entry, ["path": "", "uid": "", "uname": "", "size": ""], [1, 2, 3]))
     // The entry is as long as its header says.
-    expect(read.count == 2 && read[0].0.name == "a.txt" && read[0].1 == [1, 2, 3])
+    expect(read.count == 1 && read[0].0.name == "a.txt" && read[0].1 == [1, 2, 3])
     expect(read[0].0.userId == 0 && read[0].0.userName.isEmpty)
+}
+
+@test(arguments: ["", "=", "a=b", "path", "linkpath", "size", "uid", "gid", "uname", "gname", "mtime"])
+fn anAttributeIsNoFieldAndHasAKeyword(_ key: String) throws {
+    for format in formats {
+        let writer = TarWriter(MemoryStream(), format: format)
+        var entry = TarEntry("a.txt")
+        entry.attributes[key] = "9"
+        expectThrows(IoError.InvalidInput(path: "a.txt")) { try writer.add(entry, [1, 2]) }
+        // Nothing of it is written.
+        expect(writer.inner.bytes.isEmpty, "\(format)")
+    }
 }

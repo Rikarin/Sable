@@ -5,6 +5,7 @@ module QuicEcnTests
 // CE is congestion with nothing lost.
 
 import QuicSupport
+import Sable.Concurrency
 import Sable.Net
 import Sable.Net.Quic
 import Sable.Testing
@@ -123,4 +124,128 @@ fn overLoopbackTheMarksArriveAndAreValidated() async throws {
     await unmarked.close(errorCode: 0)
     await connection.close(errorCode: 0)
     await listener.close()
+}
+
+// RFC 9000 §13.4.2: what ECN did on one path says nothing of another. Of the
+// two, the first is another port of the same host's.
+@test(arguments: [SocketAddress(.v4Loopback, port: 50001), SocketAddress(IpAddress(127, 0, 0, 2), port: 50000)])
+fn ecnIsTestedAgainOnANewPath(_ moved: SocketAddress) throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(identity)
+    require(try sent(10_000, &pair))
+    require(pair.client.isEcnValidated && pair.server.isEcnValidated)
+
+    // The new path drops what is marked: the connection goes on unmarked.
+    pair.dropsMarked = true
+    pair.clientFrom = moved
+    require(pair.client.migrate(now: pair.now))
+    expect(!pair.client.isEcnValidated)
+    expect(pair.run { pair in pair.client.isPathValidated == true })
+    expect(try sent(50_000, &pair))
+    pair.advance(.seconds(10))
+    expect(pair.client.error == none && pair.server.error == none)
+    expect(pair.server.remoteAddress == moved)
+    expect(pair.client.ecnCodepoint == .NotEct && pair.server.ecnCodepoint == .NotEct)
+
+    // And one that carries the marks is found to.
+    pair.dropsMarked = false
+    pair.clientFrom = SocketAddress(IpAddress(127, 0, 0, 3), port: 50000)
+    require(pair.client.migrate(now: pair.now))
+    expect(try sent(50_000, &pair))
+    expect(pair.client.isEcnValidated && pair.server.isEcnValidated)
+}
+
+/// A way between a client and a server that clears the ECN marks.
+@immutable
+final class Clearing {
+    let front: UdpSocket = try! .bind(SocketAddress(.v4Loopback, port: 0))
+    let back: UdpSocket = try! .bind(SocketAddress(.v4Loopback, port: 0))
+    let server: SocketAddress
+    let client: Mutex<SocketAddress?> = Mutex(none)
+
+    init(to server: SocketAddress) {
+        self.server = server
+    }
+
+    fn carryUp() async {
+        while let got = try? await front.receive() {
+            client.withLock { $0 = got.source }
+            _ = try? await back.send(got.bytes, to: server)
+        }
+    }
+
+    fn carryDown() async {
+        while let got = try? await back.receive() {
+            if let address = client.withLock({ $0 }) {
+                _ = try? await front.send(got.bytes, to: address)
+            }
+        }
+    }
+
+    fn close() {
+        front.close()
+        back.close()
+    }
+}
+
+@test(timeout: .seconds(120))
+fn aConnectionWithoutEcnTakesNoMarksOfAnotherOfItsListeners() async throws {
+    let probe = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try skip(if: (try? probe.setEcn(.Ect0)) == none, "the system cannot mark datagrams for ECN (WebAssembly, the interpreter)")
+    probe.close()
+
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let way = Clearing(to: listener.localAddress)
+    let carrying = [Task.spawn { await way.carryUp() }, Task.spawn { await way.carryDown() }]
+
+    // One straight to the listener, and one by the way that clears marks.
+    var clients: QuicConnection[] = []
+    var servers: QuicConnection[] = []
+    for address in [listener.localAddress, way.front.localAddress] {
+        let accepting = Task.spawn { try! await listener.accept() }
+        clients.append(try await QuicConnection.connect(to: address, host: "localhost", options: identity.clientOptions()))
+        servers.append(await accepting.value)
+    }
+
+    // Both servers' ends send side by side.
+    let count = 2_000_000
+    var sending: Task<()>[] = []
+    var reading: Task<Int>[] = []
+    for i in 0..<2 {
+        let (client, server) = (clients[i], servers[i])
+        sending.append(Task.spawn {
+            let stream = try! await server.openStream(bidirectional: false)
+            try! await stream.write(pattern(count))
+            stream.finishWriting()
+            try! await stream.flush()
+        })
+
+        reading.append(Task.spawn {
+            let stream = try! await client.acceptStream()
+            var got = 0
+            while let bytes = try? await stream.read(upTo: 65536), !bytes.isEmpty {
+                got += bytes.count
+            }
+
+            return got
+        })
+    }
+
+    for i in 0..<2 {
+        await sending[i].value
+        expect(await reading[i].value == count)
+    }
+
+    expect(servers[0].isEcnValidated, "the other's datagrams took its marks")
+    expect(!servers[1].isEcnValidated)
+    for client in clients {
+        await client.close(errorCode: 0)
+    }
+
+    await listener.close()
+    way.close()
+    for task in carrying {
+        await task.value
+    }
 }

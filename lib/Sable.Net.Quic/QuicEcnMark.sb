@@ -1,0 +1,89 @@
+module Sable.Net.Quic
+
+import Sable.Concurrency
+import Sable.Net
+
+/// The ECN codepoint a socket marks what it sends with, which is the
+/// socket's and not each datagram's: the connections that send through it,
+/// a listener's all, may differ in theirs, as one whose path clears marks
+/// sends none. Those of one codepoint send side by side; one of another
+/// waits for them to be done, and those that come after it wait for it.
+struct QuicEcnMark {
+    /// The codepoint's bits; -2 where the system cannot mark.
+    var current: Int
+
+    /// How many are sending under it.
+    var senders: Int = 0
+
+    /// Those that wait for a codepoint, in the order they came.
+    var waiting: (Int, Oneshot<Bool>)[] = []
+
+    init(_ current: Int) {
+        self.current = current
+    }
+
+    /// The socket set to mark with the codepoint, if it is not already:
+    /// false if the system cannot.
+    mutating fn set(_ bits: Int, _ socket: UdpSocket) -> Bool {
+        if current == -2 {
+            return bits == EcnCodepoint.NotEct.bits
+        }
+
+        if current == bits {
+            return true
+        }
+
+        do {
+            try socket.setEcn(EcnCodepoint(bits: bits))
+            current = bits
+            return true
+        } catch {
+            current = -2
+            return false
+        }
+    }
+
+    /// What is sent through the socket is marked with the codepoint from now
+    /// until `end`: false if the system cannot, and it goes as it is. Called
+    /// by a connection's task, which nothing cancels.
+    static fn begin(_ codepoint: EcnCodepoint, _ socket: UdpSocket, _ mark: Mutex<QuicEcnMark>) async -> Bool {
+        let bits = codepoint.bits
+        let (isMarked, waiter) = mark.withLock { (state: inout QuicEcnMark) -> (Bool, Oneshot<Bool>?) in
+            if state.current == -2 || (state.waiting.isEmpty && (state.senders == 0 || state.current == bits)) {
+                state.senders += 1
+                return (state.set(bits, socket), none)
+            }
+
+            let waiter = Oneshot<Bool>()
+            state.waiting.append((bits, waiter))
+            return (false, waiter)
+        }
+
+        return waiter != none ? await waiter!.receive() ?? true : isMarked
+    }
+
+    /// The sending is done: where it was the last, those of the codepoint
+    /// that was waited for first go on.
+    static fn end(_ socket: UdpSocket, _ mark: Mutex<QuicEcnMark>) {
+        mark.withLock { (state: inout QuicEcnMark) in
+            state.senders -= 1
+            if state.senders > 0 || state.waiting.isEmpty {
+                return
+            }
+
+            let bits = state.waiting[0].0
+            let isMarked = state.set(bits, socket)
+            var left: (Int, Oneshot<Bool>)[] = []
+            for (wanted, waiter) in state.waiting {
+                if wanted == bits {
+                    state.senders += 1
+                    waiter.send(isMarked)
+                } else {
+                    left.append((wanted, waiter))
+                }
+            }
+
+            state.waiting = left
+        }
+    }
+}

@@ -4139,7 +4139,8 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
 - **Trivia.** `GreenNode.trivia(_:structure:)` is trivia with a tree of its
   own (a doc comment, a directive), and `trivia(_:_:elastic:)` white space a
   formatter may replace: `normalizingWhitespace` lays a tree out as a
-  `SyntaxLayout` says, or only its elastic gaps; a node inside a tree is kept
+  `SyntaxLayout` says (a space, a line, an empty line between two tokens), or
+  only its elastic gaps; a node inside a tree is kept
   apart from the tokens around it, whose trivia stays.
 - **`@syntax`** on a union describes a language: a case with no payload is a
   kind of token (`@trivia`: of trivia), one with a payload a kind of node,

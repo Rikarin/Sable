@@ -7416,7 +7416,9 @@ into a `Configuration`.
 - **Keys.** Text by a path of parts parted by ':', compared without regard
   to case (`ConfigurationPath`), its empty parts left out wherever a key is
   taken ("Pin::Code" is "Pin:Code"), so that a section's path always leads
-  to it; .NET keeps them. A file's tables and arrays are flattened
+  to it; .NET keeps them. A key has as many parts at most as the formats
+  nest (`SerializeLimits.maximumDepth`): one of more, which a remote store
+  may give, is `ConfigurationError.Malformed`. A file's tables and arrays are flattened
   into paths, an array's elements keyed by position, so a later provider
   overrides an array element by element, as .NET's does. Every value is
   text; an empty table or array is "", which binds as an empty one, and a

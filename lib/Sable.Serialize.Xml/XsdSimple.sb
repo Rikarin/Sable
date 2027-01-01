@@ -2,6 +2,7 @@ module Sable.Serialize.Xml
 
 import Sable.Collections
 import Sable.Text
+import Sable.Time
 
 let xsdNamespace = "http://www.w3.org/2001/XMLSchema"
 
@@ -1056,7 +1057,11 @@ fn xsdCompareDurations(_ x: XsdDuration, _ y: XsdDuration) -> Int? {
 fn xsdDaysAfter(_ months: Int, _ year: Int, _ month: Int) -> Int {
     let total = year * 12 + month - 1 + months
     let inYear = (total % 12 + 12) % 12
-    return xsdDays((total - inYear) / 12, inYear + 1, 1)
+    // By the year of its four centuries, which all have as many days: of a
+    // duration's months there may be more than a Date has years.
+    let years = (total - inYear) / 12
+    let yearOfEra = (years % 400 + 400) % 400
+    return (years - yearOfEra) / 400 * 146097 + Date.of(year: yearOfEra, month: inYear + 1, day: 1)!.daysSinceEpoch
 }
 
 // The duration the text is; none if it is not one, or its years or months
@@ -1167,8 +1172,8 @@ fn xsdDuration(_ text: String) -> XsdDuration? {
     return negative ? XsdDuration(months: -months, seconds: -seconds, fraction: -fraction) : XsdDuration(months: months, seconds: seconds, fraction: fraction)
 }
 
-// The digits a year may have, at most: with more, its days would not be
-// an Int. XML Schema asks for no more than four.
+// The digits a year, or a part of a duration, may have, at most: with more,
+// its days would not be an Int. XML Schema asks for no more than four.
 let xsdYearDigits = 16
 
 // Reads 'count' digits, or up to 'most' where it is more, or none.
@@ -1193,26 +1198,6 @@ fn xsdExpect(_ bytes: U8[], _ at: inout Int, _ byte: U8) -> Bool {
     return false
 }
 
-fn xsdDaysIn(_ year: Int, _ month: Int) -> Int {
-    if month == 2 {
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-        return leap ? 29 : 28
-    }
-
-    return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31
-}
-
-// Days from 1970-01-01 to the date, in the proleptic Gregorian calendar.
-fn xsdDays(_ year: Int, _ month: Int, _ day: Int) -> Int {
-    let y = month <= 2 ? year - 1 : year
-    let era = (y >= 0 ? y : y - 399) / 400
-    let yearOfEra = y - era * 400
-    let shifted = month > 2 ? month - 3 : month + 9
-    let dayOfYear = (153 * shifted + 2) / 5 + day - 1
-    let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
-    return era * 146097 + dayOfEra - 719468
-}
-
 // A moment at UTC: the days from 1970-01-01, and the seconds of its day.
 // Apart, so that a year of any size keeps its seconds. One with no time
 // zone is as at UTC, and says so.
@@ -1224,7 +1209,7 @@ struct XsdMoment {
 
 // A date, time or part of one as the primitive has it (a time zone taken
 // off, where it has one); none if the text is not of the form, or its year
-// has more than 'xsdYearDigits' digits.
+// is none of a Date's (292277026596 is the last).
 fn xsdMoment(_ text: String, _ primitive: Int) -> XsdMoment? {
     var bytes: U8[] = []
     bytes.append(utf8: text)
@@ -1303,11 +1288,9 @@ fn xsdMoment(_ text: String, _ primitive: Int) -> XsdMoment? {
         day = d
     }
 
-    if month < 1 || month > 12 || day < 1 || day > (primitive == xsdGMonthDay || primitive == xsdGDay ? 31 : xsdDaysIn(year, month)) {
-        return none
-    }
-
-    if primitive == xsdGMonthDay && day > xsdDaysIn(2000, month) {
+    // Where the text has no year it is a leap year's, and where it has no
+    // month one of 31 days.
+    guard let date = Date.of(year: year, month: month, day: day) else {
         return none
     }
 
@@ -1389,7 +1372,7 @@ fn xsdMoment(_ text: String, _ primitive: Int) -> XsdMoment? {
 
     // The minutes at UTC, which may be of the day before or after.
     var minutes = hour * 60 + minute - offset
-    var days = xsdDays(year, month, day)
+    var days = date.daysSinceEpoch
     if minutes < 0 {
         minutes += 1440
         days -= 1

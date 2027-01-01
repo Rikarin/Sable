@@ -184,15 +184,25 @@ public final class RefreshingTokenSource: AccessTokenSource {
         flight.land(outcome)
     }
 
-    /// The seconds of an `expires_in`: some servers say of a token that does
-    /// not expire that it lasts for ever so many.
-    static fn lifetime(_ value: JsonDecoder) throws -> Duration {
+    /// The seconds of an `expires_in`: a number, or digits in a string, as
+    /// some servers write it. None for null, and for what is neither, which is
+    /// no reason to refuse the token, as the field is only recommended (RFC
+    /// 6749 §5.1). Some servers say of a token that does not expire that it
+    /// lasts for ever so many.
+    static fn lifetime(_ value: JsonDecoder) -> Duration? {
         if let seconds = try? value.decodeInt() {
             return DeltaSeconds.clamped(seconds)
         }
 
-        let seconds = try value.decodeFloat()
-        return DeltaSeconds.clamped(seconds >= F64(DeltaSeconds.most) ? DeltaSeconds.most : seconds > 0.0 ? Int(seconds) : 0)
+        if let seconds = try? value.decodeFloat() {
+            return DeltaSeconds.clamped(seconds >= F64(DeltaSeconds.most) ? DeltaSeconds.most : seconds > 0.0 ? Int(seconds) : 0)
+        }
+
+        guard let text = try? value.decodeString() else {
+            return none
+        }
+
+        return DeltaSeconds.parse(text.trimmed().toString())
     }
 
     static fn fetchClientCredentials(_ client: HttpClient, _ tokenUrl: String, _ clientId: String, _ clientSecret: String, _ scope: String?, encoded: Bool) async throws -> AccessToken {
@@ -214,14 +224,16 @@ public final class RefreshingTokenSource: AccessTokenSource {
 
         let root = try JsonDecoder.parse(try await response.body.text())
         let value = try root.field("access_token").decodeString()
-        let lasts = root.hasField("expires_in") ? try RefreshingTokenSource.lifetime(root.field("expires_in")) : none
+        let lasts = root.hasField("expires_in") ? RefreshingTokenSource.lifetime(root.field("expires_in")) : none
         return AccessToken(value, expiresIn: lasts)
     }
 
     /// The tokens of OAuth 2.0's client credentials grant (RFC 6749 §4.4):
     /// the client's identifier and secret posted to the token endpoint
-    /// (Basic authentication), its `access_token` and `expires_in` taken.
-    /// Each is form-encoded first, as §2.3.1 says: an id with a colon, and
+    /// (Basic authentication), its `access_token` and `expires_in` taken; one
+    /// whose `expires_in` is not there, or is not a count of seconds, is sent
+    /// until it is refused. The identifier and the secret are each
+    /// form-encoded first, as §2.3.1 says: an id with a colon, and
     /// a secret with '%' or '+', come through whole. For a server that does
     /// not decode them, `encodesCredentials` false sends them as they are; no
     /// token can then be asked for with an id that has a colon.

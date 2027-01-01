@@ -1,5 +1,6 @@
 module Sable.Net.Quic
 
+import Sable.Math
 import Sable.Time
 
 /// The round trip time as RFC 9002 §5 estimates it, in nanoseconds: the
@@ -57,7 +58,10 @@ struct QuicRtt: Sendable {
 /// round trip.
 struct QuicCongestion: Sendable {
     let algorithm: QuicCongestionControl
-    let datagramSize: Int
+
+    /// The largest datagram the path carries, as far as is known: the unit
+    /// the window grows by, and half the least it falls to.
+    var datagramSize: Int
     var window: Int
     var threshold: Int = .max
     var bytesInFlight: Int = 0
@@ -70,12 +74,16 @@ struct QuicCongestion: Sendable {
     /// worth of growth (NewReno).
     var acknowledgedBytes: Int = 0
 
-    /// CUBIC's: the window before the last cut, in bytes, when the epoch of
-    /// growth began, and the window then.
+    /// CUBIC's: the window its curve is flat at (W_max), in bytes, the
+    /// window before the last cut (cwnd_prior), when the epoch of growth
+    /// began, the window then, how many seconds into it the curve is at
+    /// W_max (K), and the window Reno would have (W_est).
     var windowMax: Int = 0
+    var windowPrior: Int = 0
     var epochStart: Instant? = none
     var windowAtEpoch: Int = 0
-    var renoWindow: Int = 0
+    var timeToMax: F64 = 0.0
+    var renoWindow: F64 = 0.0
 
     /// When the window last held back data there was to send: the packets
     /// sent by then are those of a window in full use, whose
@@ -97,6 +105,20 @@ struct QuicCongestion: Sendable {
         self.algorithm = algorithm
         self.datagramSize = datagramSize
         window = QuicCongestion.initialWindow(datagramSize)
+    }
+
+    /// The path is found to carry datagrams of another size (max_datagram_size,
+    /// RFC 9002 §B.2): the window stays as it is, or is the least of that
+    /// size (§7.2).
+    mutating fn useDatagrams(of size: Int) {
+        datagramSize = size
+        if window < minimumWindow {
+            window = minimumWindow
+        }
+
+        if epochStart != none {
+            timeToMax = cubicTimeToMax()
+        }
     }
 
     static fn initialWindow(_ datagramSize: Int) -> Int {
@@ -226,54 +248,53 @@ struct QuicCongestion: Sendable {
 
     /// CUBIC's growth in congestion avoidance (RFC 9438 §4): toward
     /// W_cubic(t) = C(t - K)^3 + W_max, in datagrams, t one round trip
-    /// ahead, and no slower than Reno's.
+    /// ahead (§4.4, §4.5), and no slower than Reno's (§4.3).
     mutating fn cubicGrowth(_ size: Int, now: Instant, rtt: QuicRtt) {
         if epochStart == none {
             epochStart = now
             windowAtEpoch = window
-            renoWindow = window
+            renoWindow = F64(window)
             if windowMax < window {
                 windowMax = window
             }
+
+            timeToMax = cubicTimeToMax()
         }
 
-        let mss = F64(datagramSize)
-        let wMax = F64(windowMax) / mss
-        let cwndEpoch = F64(windowAtEpoch) / mss
-        // K = cbrt((W_max - cwnd_epoch) / C), C = 0.4.
-        let k = QuicCongestion.cubeRoot((wMax - cwndEpoch) / 0.4)
-        let t = F64((now - epochStart!).totalNanoseconds + rtt.smoothed) / 1e9
-        let target = (0.4 * (t - k) * (t - k) * (t - k) + wMax) * mss
-        // Reno's estimate, alpha 3(1 - beta)/(1 + beta) with beta 0.7.
-        renoWindow += Int(0.529 * mss * F64(size) / F64(renoWindow))
-        // At most half the window again in a round trip (RFC 9438 §4.2):
-        // before the target is made an Int, which its cube may not fit.
+        let t = F64((now - epochStart!).totalNanoseconds) / 1e9
+        // alpha is 3(1 - beta)/(1 + beta), beta 0.7, which makes up for the
+        // smaller cut, until the window before the cut is reached again;
+        // then a datagram for each window, as Reno (§4.3).
+        let alpha = renoWindow >= F64(windowPrior) ? 1.0 : 9.0 / 17.0
+        renoWindow += alpha * F64(datagramSize) * F64(size) / F64(window)
+        if cubicWindow(t) < renoWindow {
+            if renoWindow > F64(window) {
+                window = Int(renoWindow)
+            }
+
+            return
+        }
+
+        // At most half the window again in a round trip (§4.2): before the
+        // target is made an Int, which its cube may not fit.
         let highest = window + window / 2
-        var goal = target < F64(highest) ? Int(target) : highest
-        if goal < renoWindow {
-            goal = renoWindow < highest ? renoWindow : highest
-        }
-
+        let target = cubicWindow(t + F64(rtt.smoothed) / 1e9)
+        let goal = target < F64(highest) ? Int(target) : highest
         if goal > window {
             let step = (goal - window) * size / window
             window += step > 0 ? step : 1
         }
     }
 
-    static fn cubeRoot(_ x: F64) -> F64 {
-        if x == 0.0 {
-            return 0.0
-        }
-
-        let negative = x < 0.0
-        let value = negative ? -x : x
-        var guess = value > 1.0 ? value / 3.0 : 1.0
-        for _ in 0..<60 {
-            guess = (2.0 * guess + value / (guess * guess)) / 3.0
-        }
-
-        return negative ? -guess : guess
+    /// W_cubic so many seconds into the epoch, in bytes (RFC 9438 §4.2).
+    fn cubicWindow(_ t: F64) -> F64 {
+        let after = t - timeToMax
+        return 0.4 * after * after * after * F64(datagramSize) + F64(windowMax)
     }
+
+    /// K = cbrt((W_max - cwnd_epoch) / C), in seconds, C = 0.4 and the
+    /// windows in datagrams (RFC 9438 §4.2).
+    fn cubicTimeToMax() -> F64 => .cbrt(F64(windowMax - windowAtEpoch) / F64(datagramSize) / 0.4)
 
     /// A packet sent at that time was lost, or marked congestion: the
     /// window is cut, once for each round trip.
@@ -284,7 +305,10 @@ struct QuicCongestion: Sendable {
 
         recoveryStart = now
         if algorithm == .Cubic {
-            windowMax = window
+            // Fast convergence (RFC 9438 §4.7): a window cut again before it
+            // was back where it was leaves room for the others on the path.
+            windowMax = window < windowMax ? window * 17 / 20 : window
+            windowPrior = window
             epochStart = none
             threshold = window * 7 / 10
         } else {
@@ -296,11 +320,13 @@ struct QuicCongestion: Sendable {
     }
 
     /// Packets were lost for so long that the path is taken to be
-    /// congested (RFC 9002 §7.6): the window falls to its least.
+    /// congested (RFC 9002 §7.6): the window falls to its least. CUBIC's
+    /// next epoch is of the window it begins with (RFC 9438 §4.8).
     mutating fn persistentCongestion() {
         window = minimumWindow
         recoveryStart = none
         epochStart = none
+        windowMax = 0
         acknowledgedBytes = 0
     }
 }

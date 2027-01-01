@@ -1413,6 +1413,39 @@ fn whyAnEventIsDroppedIsSaid() async {
     expect(log.deliveries[0].dropped == 4 && log.deliveries[0].emitted == 2)
 }
 
+// A record's trace is the one its fields say, not the one it is written in;
+// what is no id stays a property (#5907).
+@test
+fn aRecordsTraceIsItsFields() {
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let sink = kept({ $0 }) { log in
+        let logger = Logger("Orders", sinks: [log.sink])
+        logger.info("no id", [field("trace_id", "abc"), field("span_id", "0000000000000000"), field("other", "x")])
+        logger.info("given", [field("trace_id", trace), field("span_id", "00F067AA0BA902B7")])
+        // Kept as it was logged, and written later: in no span, and in another.
+        let held = InMemoryLogSink()
+        let later = Logger("Orders", sinks: [held])
+        let context = SpanContext.parse(traceparent: "00-\(trace)-00f067aa0ba902b7-01")!
+        Tracing.withContext(context) { later.info("in a span") }
+        later.info("in none")
+        log.sink.write(held.records[0])
+        Tracing.withContext(SpanContext.parse(traceparent: "00-\(trace.replacing("4", with: "5"))-00f067aa0ba902b8-01")!) {
+            log.sink.write(held.records[0])
+            log.sink.write(held.records[1])
+        }
+    }
+
+    let events = sink.events
+    expect(events[0].traceId == none && events[0].spanId == none)
+    expect(events[0].property("trace_id") == .Text("abc") && events[0].property("span_id") == .Text("0000000000000000") && events[0].property("other") == .Text("x"))
+    for event in events[1..<4] {
+        expect(event.traceId?.hex == trace && event.spanId?.hex == "00f067aa0ba902b7", event.message)
+        expect(event.property("trace_id") == none && event.property("span_id") == none, event.message)
+    }
+
+    expect(events[4].traceId == none && events[4].spanId == none)
+}
+
 // Each event logged while the pipeline is closed is given to the sink or
 // counted as dropped, however the two meet (#5837).
 @test

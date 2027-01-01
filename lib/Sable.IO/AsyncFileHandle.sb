@@ -1,12 +1,15 @@
 module Sable.IO
 
+import Sable.Time
+
 /// An open file read and written by a task that suspends while the system
 /// does it, so that no worker waits for the disk: .NET's `FileStream`
 /// opened for async, with its `ReadAsync` and `WriteAsync`, and
 /// `RandomAccess`'s. A read or write is done on the runtime's blocking
 /// pool (`Task.blocking`'s), and the task goes on once it is; on WASI,
 /// which has no thread to give it to, it is done at once, the worker
-/// waiting for it.
+/// waiting for it. What the system answers at once, as `seek`, `metadata`
+/// and `tryLock`, is not waited for, and is as `FileHandle` has it.
 ///
 /// It reads into the caller's buffer, as `read(into:)` does, with no array
 /// made for the bytes. A read or write once begun is seen through: a task
@@ -39,6 +42,26 @@ public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable
     let given: String
     var shownPath: String => Path.text(path)
 
+    // Whether it removes the file as it closes, as the system does not.
+    let removes: Bool
+
+    /// The file opened as `File.open` opens it, on the blocking pool while
+    /// the task waits.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let file = try! await AsyncFileHandle.open(temp.path.appending("a"), options: .writing)
+    /// try! await file.write([1, 2])
+    /// file.close()
+    /// assert(try! File.readBytes(file.path) == [1, 2])
+    /// ```
+    public static fn open(_ path: some PathLike, options: OpenOptions = .reading) async throws(IoError) -> AsyncFileHandle {
+        let file = path.filePath
+        return try await Task.blocking { () throws(IoError) in
+            try AsyncFileHandle(taking: try File.open(file, options: options))
+        }
+    }
+
     /// The file's handle taken over, the file closed as if by `close()`;
     /// `.InvalidInput` for a standard stream's, which is not its to give.
     ///
@@ -52,8 +75,10 @@ public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable
     /// ```
     public init(taking file: FileHandle) throws(IoError) {
         let given = file.given
+        let removes = file.removes
         held = Atomic(try file.releaseHandle())
         self.given = given
+        self.removes = removes
     }
 
     deinit {
@@ -99,15 +124,38 @@ public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable
     /// the end. No more than a mebibyte comes at once, so any count may be
     /// asked for.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        return try await reading(upTo: count, at: -1)
+    }
+
+    fn reading(upTo count: Int, at offset: Int) async throws(IoError) -> U8[] {
         if count <= 0 {
             try live()
             return []
         }
 
         var bytes = roomToRead(upTo: count)
-        let got = try await reading(&bytes[0...], at: -1)
+        let got = try await reading(&bytes[0...], at: offset)
         cutRoom(&bytes, to: got)
         return bytes
+    }
+
+    /// Up to 'count' bytes from the offset, the position left alone where
+    /// the system allows (POSIX; Windows moves it): none past the end. No
+    /// more than a mebibyte comes at once, so any count may be asked for.
+    /// `.InvalidInput` for a negative offset.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.file()
+    /// let file = try! AsyncFileHandle(taking: temp.file)
+    /// try! await file.write([1, 2, 3])
+    /// assert(try! await file.read(at: 1, upTo: 9) == [2, 3])
+    /// ```
+    public fn read(at offset: Int, upTo count: Int) async throws(IoError) -> U8[] {
+        if offset < 0 {
+            throw .InvalidInput(path: shownPath)
+        }
+
+        return try await reading(upTo: count, at: offset)
     }
 
     /// Up to as many bytes as the slice has, read into it from the offset,
@@ -166,6 +214,126 @@ public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable
         return at
     }
 
+    /// The position: how many bytes from the start.
+    public fn position() throws(IoError) -> Int {
+        return try seek(0, from: .Current)
+    }
+
+    /// The file cut or lengthened (with zeros) to the length, on the
+    /// blocking pool while the task waits.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.file()
+    /// let file = try! AsyncFileHandle(taking: temp.file)
+    /// try! await file.write([1, 2, 3])
+    /// try! await file.setLength(2)
+    /// assert(try! await file.read(at: 0, upTo: 9) == [1, 2])
+    /// ```
+    public fn setLength(_ length: Int) async throws(IoError) {
+        let handle = try live()
+        let shownPath = shownPath
+        try await Task.blocking { () throws(IoError) in
+            if !Runtime.fileSetLength(handle, length) {
+                throw .lastFileError(shownPath)
+            }
+        }
+    }
+
+    /// The file locked, or the bytes of the range, as `FileHandle.lock`
+    /// does, waiting while another handle holds a lock in the way: on a
+    /// thread of the blocking pool, which it has until then, and not on a
+    /// worker. A wait once begun is seen through: a task canceled meanwhile
+    /// has the lock at the end of it, as it had a read's bytes.
+    ///
+    /// ```sable !os(wasi)
+    /// let temp = try! Temp.file()
+    /// let path = temp.path
+    /// let file = try! await AsyncFileHandle.open(path)
+    /// try! await file.lock(.Shared)
+    /// var options = OpenOptions.appending
+    /// options.read = true
+    /// let other = try! await AsyncFileHandle.open(path, options: options)
+    /// assert(!(try! other.tryLock()))
+    /// try! file.unlock()
+    /// assert(try! other.tryLock())
+    /// other.close()
+    /// ```
+    public fn lock(_ kind: FileLockKind = .Exclusive, range: Range<Int>? = none) async throws(IoError) {
+        if try tryLock(kind, range: range) {
+            return
+        }
+
+        let handle = try live()
+        let shownPath = shownPath
+        try await Task.blocking { () throws(IoError) in
+            _ = try FileHandle.locking(handle, shownPath, kind == .Shared ? 1 : 2, range, wait: true)
+        }
+    }
+
+    /// The file locked, or the bytes of the range, as `lock` does, if no
+    /// other handle holds a lock in the way: whether it is now held.
+    public fn tryLock(_ kind: FileLockKind = .Exclusive, range: Range<Int>? = none) throws(IoError) -> Bool {
+        return try FileHandle.locking(try live(), shownPath, kind == .Shared ? 1 : 2, range, wait: false)
+    }
+
+    /// The lock on the file, or on the range, let go: the range as it was
+    /// locked. Letting go of what is not locked does nothing.
+    public fn unlock(range: Range<Int>? = none) throws(IoError) {
+        _ = try FileHandle.locking(try live(), shownPath, 0, range, wait: false)
+    }
+
+    /// Who may read, write and execute the file, set, as
+    /// `FileHandle.setPermissions` sets it.
+    public fn setPermissions(_ permissions: FilePermissions) throws(IoError) {
+        if !fileSetPermissions(try live(), permissions.mode) {
+            throw .lastFileError(shownPath)
+        }
+    }
+
+    /// When the file was last written, set, as `FileHandle.setModified`
+    /// sets it.
+    public fn setModified(_ time: UtcDateTime) throws(IoError) {
+        if !fileSetTime(try live(), 0, time.secondsSinceEpoch, time.nanosecond) {
+            throw .lastFileError(shownPath)
+        }
+    }
+
+    /// When the file was last read, set.
+    public fn setAccessed(_ time: UtcDateTime) throws(IoError) {
+        if !fileSetTime(try live(), 1, time.secondsSinceEpoch, time.nanosecond) {
+            throw .lastFileError(shownPath)
+        }
+    }
+
+    /// The system's handle, as a call to the system takes it: it stays this
+    /// file's, as `FileHandle.systemHandle()` says.
+    public unsafe fn systemHandle() throws(IoError) -> Int {
+        return try live()
+    }
+
+    /// The system's handle given away, and this closed as if by `close()`:
+    /// whoever takes it closes it, as `FileHandle.releaseHandle()` says.
+    /// `FileHandle.owning(handle:path:)` takes it back, and `init(taking:)`
+    /// that. Not while a read or write of it is still to be done.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.file()
+    /// let file = try! AsyncFileHandle(taking: temp.file)
+    /// let handle = try! file.releaseHandle()
+    /// assert(!file.isOpen)
+    /// unsafe {
+    ///     FileHandle.owning(handle: handle, path: file.path).close()
+    /// }
+    /// ```
+    public fn releaseHandle() throws(IoError) -> Int {
+        while true {
+            let handle = try live()
+            if held.compareExchange(expected: handle, desired: -1).exchanged {
+                return handle
+            }
+        }
+    }
+
     /// What it is, its length, its times, its permissions and attributes.
     public fn metadata() throws(IoError) -> FileMetadata {
         let parts = Runtime.fileMetadata(try live())
@@ -182,7 +350,13 @@ public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable
     /// nothing; closing it while a read or write of it is still to be done is
     /// not to be.
     public fn close() {
-        closeOnce(held) { handle in _ = Runtime.fileClose(handle) }
+        closeOnce(held) { handle in
+            if removes {
+                FileHandle.remove(handle, at: given)
+            }
+
+            _ = Runtime.fileClose(handle)
+        }
     }
 
     // A read from the position (-1) or the offset. A task canceled before

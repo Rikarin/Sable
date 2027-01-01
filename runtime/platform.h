@@ -808,6 +808,17 @@ enum {
     FILE_TRUNCATE = 32,
     // A directory, opened for its names to be synced and nothing else.
     FILE_DIRECTORY = 64,
+    // Not where a link leads: one at the path is FILE_ERROR_INVALID.
+    FILE_NO_LINK = 128,
+    // What is written on the disk as each write returns (O_SYNC).
+    FILE_THROUGH = 256,
+    // Gone as its last handle closes: Windows only, as other systems have no
+    // such thing and the library removes it.
+    FILE_DOOMED = 512,
+    // What no other handle of it may do meanwhile: Windows only.
+    FILE_DENY_READ = 1024,
+    FILE_DENY_WRITE = 2048,
+    FILE_DENY_REMOVE = 4096,
 };
 
 // Why a file call failed: IoError's cases, by number.
@@ -999,6 +1010,12 @@ static bool fs_metadata(const char *name, bool follow, FileMetadata *metadata, F
 // The mode bits; on Windows a file no one may write is made read-only.
 static bool fs_set_permissions(const char *name, int permissions, FileError *error);
 static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t nanoseconds, FileError *error);
+// The same of an open file, whatever its path leads to by now.
+static bool file_set_permissions(PlatformFile file, int permissions, FileError *error);
+static bool file_set_time(PlatformFile file, int which, int64_t seconds, int64_t nanoseconds, FileError *error);
+// The file's group, which its owner may make another he is in; unsupported
+// where a file has none.
+static bool file_set_group(PlatformFile file, int64_t group, FileError *error);
 // The attributes set, those of FILE_ATTRIBUTES_SETTABLE: on Windows any;
 // elsewhere read-only, which is the write bits, and on macOS hidden; the
 // others are not kept there (as .NET has it). Of what a link leads to.

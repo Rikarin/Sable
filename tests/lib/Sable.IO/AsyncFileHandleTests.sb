@@ -370,3 +370,88 @@ fn aFileIsClosedOnceEitherOfTwoThreadsHasClosedIt() throws {
     expect(!file.isOpen)
     try File.remove(path)
 }
+
+// What a FileHandle does, this does too (#4818).
+@test
+fn aFileIsOpenedCutAndLocked(temp: TemporaryFiles) async throws {
+    let path = temp.path.appending("a")
+    var options = OpenOptions.writing
+    options.read = true
+    let file = try await AsyncFileHandle.open(path, options: options)
+    try await file.write([1, 2, 3, 4, 5])
+    expect(try file.position() == 5)
+    try await file.setLength(3)
+    expect(try await file.read(at: 1, upTo: .max) == [2, 3] && file.metadata().size == 3)
+    expect(try await file.read(at: 3, upTo: 5).isEmpty && await file.read(at: 0, upTo: 0).isEmpty)
+    for call in [0, 1] {
+        do {
+            _ = call == 0 ? try await file.read(at: -1, upTo: 1) : try await AsyncFileHandle.open(temp.path.appending("none")).read(upTo: 1)
+            recordFailure("nothing was thrown")
+        } catch .InvalidInput(_) {
+            expect(call == 0)
+        } catch .NotFound(_) {
+            expect(call == 1)
+        }
+    }
+
+    try file.setModified(.fromUnix(1_000_000_000))
+    try file.setAccessed(.fromUnix(1_100_000_000))
+    expect(try file.metadata().modified == .fromUnix(1_000_000_000) && file.metadata().accessed == .fromUnix(1_100_000_000))
+    if Platform.operatingSystem != .Wasi {
+        try file.setPermissions(FilePermissions(mode: 0o444))
+        expect(try file.metadata().permissions.isReadOnly)
+        try file.setPermissions(FilePermissions(mode: 0o666))
+    }
+
+    unsafe {
+        expect(try file.systemHandle() >= 0)
+    }
+
+    let handle = try file.releaseHandle()
+    expect(!file.isOpen)
+    unsafe {
+        let taken = FileHandle.owning(handle: handle, path: path)
+        expect(try taken.seek(0, from: .Start) == 0 && taken.read(upTo: 9) == [1, 2, 3])
+    }
+
+    do {
+        _ = try file.releaseHandle()
+        recordFailure("it was given away twice")
+    } catch { }
+}
+
+@test(skip(if: Platform.operatingSystem == .Wasi, "WASI has no file locks"))
+fn aLockIsWaitedForByATask(temp: TemporaryFiles) async throws {
+    let path = temp.path.appending("a")
+    try File.write(path, "a record of sixteen bytes")
+    // An exclusive lock asks for a file that is written, a shared one for one
+    // that is read.
+    var options = OpenOptions.appending
+    options.read = true
+    let first = try await AsyncFileHandle.open(path, options: options)
+    let second = try await AsyncFileHandle.open(path, options: options)
+    try await first.lock()
+    expect(try !second.tryLock(.Exclusive, range: 0..<4))
+    let waiting = Task.spawn {
+        try! await second.lock()
+        return first.isOpen
+    }
+
+    await Task.yield()
+    try first.unlock()
+    expect(await waiting.value)
+    expect(try !first.tryLock())
+    try second.unlock()
+    expect(try first.tryLock(.Shared, range: 0..<4) && second.tryLock(.Shared, range: 0..<4))
+}
+
+@test
+fn aFileOpenedToGoIsGoneOnceClosed(temp: TemporaryFiles) async throws {
+    var options = OpenOptions.writing
+    options.deleteOnClose = true
+    let path = temp.path.appending("gone")
+    let file = try await AsyncFileHandle.open(path, options: options)
+    expect(File.exists(path))
+    file.close()
+    expect(!File.exists(path))
+}

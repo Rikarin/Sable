@@ -204,6 +204,49 @@ static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t na
     return true;
 }
 
+static bool file_set_permissions(PlatformFile file, int permissions, FileError *error) {
+#if defined(__wasi__)
+    (void)file;
+    (void)permissions;
+    errno = ENOTSUP;
+#else
+    if (fchmod((int)file, (mode_t)(permissions & 07777)) == 0) {
+        return true;
+    }
+#endif
+
+    file_failed(error);
+    return false;
+}
+
+static bool file_set_time(PlatformFile file, int which, int64_t seconds, int64_t nanoseconds, FileError *error) {
+    struct timespec times[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
+    struct timespec *set = &times[which == FILE_TIME_ACCESSED ? 0 : 1];
+    set->tv_sec = (time_t)seconds;
+    set->tv_nsec = (long)nanoseconds;
+    if (futimens((int)file, times) != 0) {
+        file_failed(error);
+        return false;
+    }
+
+    return true;
+}
+
+static bool file_set_group(PlatformFile file, int64_t group, FileError *error) {
+#if defined(__wasi__)
+    (void)file;
+    (void)group;
+    errno = ENOTSUP;
+#else
+    if (fchown((int)file, (uid_t)-1, (gid_t)group) == 0) {
+        return true;
+    }
+#endif
+
+    file_failed(error);
+    return false;
+}
+
 static bool fs_set_attributes(const char *name, int64_t attributes, FileError *error) {
 #if defined(__wasi__)
     (void)name, (void)attributes;

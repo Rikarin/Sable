@@ -879,6 +879,19 @@ bool sable_file_set_length(int64_t file, int64_t length) {
     return file_set_length(file, length, file_error_cleared());
 }
 
+// The file's permissions, a time of it (FILE_TIME_) and its group set.
+bool sable_file_set_permissions(int64_t file, int64_t permissions) {
+    return file_set_permissions(file, (int)permissions, file_error_cleared());
+}
+
+bool sable_file_set_time(int64_t file, int64_t which, int64_t seconds, int64_t nanoseconds) {
+    return file_set_time(file, (int)which, seconds, nanoseconds, file_error_cleared());
+}
+
+bool sable_file_set_group(int64_t file, int64_t group) {
+    return file_set_group(file, group, file_error_cleared());
+}
+
 // A lock on the file's bytes from 'start', 'length' of them or (0) to any
 // end, as platform.h's file_lock: 'how' none (0), shared (1) or exclusive
 // (2), and 4 to wait. 1 done, 0 another's in the way, -1 failing.

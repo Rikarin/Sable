@@ -75,6 +75,12 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
 #ifdef O_CLOEXEC
     mode |= O_CLOEXEC;
 #endif
+    if (flags & FILE_NO_LINK) {
+        mode |= O_NOFOLLOW;
+    }
+    if (flags & FILE_THROUGH) {
+        mode |= O_SYNC;
+    }
 
     int fd;
     do {
@@ -82,6 +88,11 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         file_failed(error);
+        struct stat link;
+        if (error->code == ELOOP && (flags & FILE_NO_LINK) && lstat(name, &link) == 0 && S_ISLNK(link.st_mode)) {
+            error->kind = FILE_ERROR_INVALID;
+        }
+
         return -1;
     }
 

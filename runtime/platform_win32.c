@@ -2749,6 +2749,55 @@ static bool handle_set_length(HANDLE file, int64_t length, bool opening) {
     return false;
 }
 
+// Whether there is a link at the path (platform_fs_win32.c).
+static bool link_at(const wchar_t *name);
+
+// The file that was opened to go as it closes stays after all, where it
+// was opened so.
+static void file_spare(HANDLE file, DWORD how) {
+    // FileDispositionInfoEx's FILE_DISPOSITION_FLAG_ON_CLOSE with no
+    // FILE_DISPOSITION_FLAG_DELETE, which older headers have not.
+    DWORD spared = 0x8;
+    if (how & FILE_FLAG_DELETE_ON_CLOSE) {
+        SetFileInformationByHandle(file, (FILE_INFO_BY_HANDLE_CLASS)21, &spared, sizeof spared);
+    }
+}
+
+// The file opened with FILE_FLAG_OPEN_REPARSE_POINT, or INVALID_HANDLE_VALUE
+// where it is a link. One that the system keeps another way (a cloud's, a
+// compressed one) is opened again to be read through that, and must be the
+// file it was.
+static HANDLE file_past_link(HANDLE file, const wchar_t *name, DWORD access, DWORD share, DWORD how, FileError *error) {
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof tag) || !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return file;
+    }
+
+    BY_HANDLE_FILE_INFORMATION first, second;
+    bool known = !IsReparseTagNameSurrogate(tag.ReparseTag) && GetFileInformationByHandle(file, &first) != FALSE;
+    file_spare(file, how);
+    CloseHandle(file);
+    if (known) {
+        file = CreateFileW(name, access, share, NULL, OPEN_EXISTING, how, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            file_failed(error);
+            return file;
+        }
+
+        if (GetFileInformationByHandle(file, &second) && first.dwVolumeSerialNumber == second.dwVolumeSerialNumber
+            && first.nFileIndexHigh == second.nFileIndexHigh && first.nFileIndexLow == second.nFileIndexLow) {
+            return file;
+        }
+
+        file_spare(file, how);
+        CloseHandle(file);
+    }
+
+    error->kind = FILE_ERROR_INVALID;
+    error->code = ERROR_STOPPED_ON_SYMLINK;
+    return INVALID_HANDLE_VALUE;
+}
+
 static PlatformFile file_open(const char *name, int flags, int permissions, FileError *error) {
     (void)permissions;
     if (flags & FILE_DIRECTORY) {
@@ -2781,16 +2830,26 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     // hidden or a system file, and TRUNCATE_EXISTING one opened to append.
     DWORD disposition = flags & FILE_CREATE_NEW ? CREATE_NEW : flags & FILE_CREATE ? OPEN_ALWAYS : OPEN_EXISTING;
 
+    DWORD share = (flags & FILE_DENY_READ ? 0 : FILE_SHARE_READ) | (flags & FILE_DENY_WRITE ? 0 : FILE_SHARE_WRITE)
+                  | (flags & FILE_DENY_REMOVE ? 0 : FILE_SHARE_DELETE);
+    DWORD how = FILE_ATTRIBUTE_NORMAL | (flags & FILE_THROUGH ? FILE_FLAG_WRITE_THROUGH : 0) | (flags & FILE_DOOMED ? FILE_FLAG_DELETE_ON_CLOSE : 0);
     wchar_t *wide = to_wide_path(name);
-    HANDLE file = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disposition,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE file = CreateFileW(wide, access, share, NULL, disposition, how | (flags & FILE_NO_LINK ? FILE_FLAG_OPEN_REPARSE_POINT : 0), NULL);
     bool there = disposition == OPEN_EXISTING || (disposition == OPEN_ALWAYS && GetLastError() == ERROR_ALREADY_EXISTS);
+    if (file != INVALID_HANDLE_VALUE && (flags & FILE_NO_LINK)) {
+        file = file_past_link(file, wide, access, share, how, error);
+        if (file == INVALID_HANDLE_VALUE) {
+            free(wide);
+            return -1;
+        }
+    }
+
     if (file == INVALID_HANDLE_VALUE) {
         file_failed(error);
         // A directory refuses access as a file: say what it is.
         DWORD attributes = GetFileAttributesW(wide);
         if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            error->kind = FILE_ERROR_IS_DIRECTORY;
+            error->kind = (flags & FILE_NO_LINK) && link_at(wide) ? FILE_ERROR_INVALID : FILE_ERROR_IS_DIRECTORY;
         }
         free(wide);
         return -1;
@@ -2800,6 +2859,7 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     // (A device or a pipe, NUL, has no length to cut.)
     if ((flags & FILE_TRUNCATE) && there && GetFileType(file) == FILE_TYPE_DISK && !handle_set_length(file, 0, true)) {
         file_failed(error);
+        file_spare(file, flags & FILE_DOOMED ? FILE_FLAG_DELETE_ON_CLOSE : 0);
         CloseHandle(file);
         return -1;
     }

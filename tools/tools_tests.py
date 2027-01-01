@@ -65,6 +65,7 @@ import threading
 import time
 import types
 import unittest
+import zlib
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2261,6 +2262,55 @@ class ABranchHeldToItsBase(unittest.TestCase):
                 self.assertEqual(compare.allowed_at(file, "HEAD"), {("library/map", "retains"): "Why «»"})
                 self.assertEqual(compare.allowed_at(file, "HEAD~1"), {})
                 self.assertEqual(compare.allowed_at(pathlib.Path(HERE, "tools_tests.py"), "HEAD"), {})
+
+
+class WhatTheDrawingScriptsRead(unittest.TestCase):
+    """The readers that tools/conformance/drawing/ holds Sable to."""
+
+    def test_a_first_pixel_may_be_white_space(self):
+        netpbm = load("conformance/drawing/run.py").netpbm
+        for first in (9, 10, 11, 12, 13, 31, 32):
+            pixels = bytes([first, first, 2, 3, 4, 5])
+            self.assertEqual(netpbm(b"P6\n2 1\n255\n" + pixels), (2, 1, pixels))
+        self.assertEqual(netpbm(b"P5 2 1 255 \x20\x0a"), (2, 1, b"\x20" * 3 + b"\x0a" * 3))
+
+    def test_a_tiffs_bits_are_turned_as_they_are_stored_and_the_predictor_is_lzws_and_deflates(self):
+        page = load("conformance/drawing/run.py").tiff_page
+        rows, sums = bytes(range(10, 90, 10)), bytes([10, 10, 10, 10, 50, 10, 10, 10])
+        turned = lambda data: bytes(int(f"{b:08b}"[::-1], 2) for b in data)  # noqa: E731
+        packed, deflated = b"\x07" + rows, zlib.compress(rows)
+        for compression, order, predictor, stored in ((1, 2, 1, turned(rows)), (8, 2, 1, turned(deflated)), (32773, 2, 1, turned(packed)), (32773, 1, 2, packed), (1, 1, 2, rows),
+                                                      (32773, 1, 3, packed), (8, 1, 2, zlib.compress(sums)), (8, 2, 2, turned(zlib.compress(sums)))):
+            tags = {256: [4], 257: [2], 258: [8], 259: [compression], 262: [1], 266: [order], 273: [0], 279: [len(stored)], 317: [predictor]}
+            self.assertEqual(page(stored, "<", tags)[-1][::8], rows, (compression, order, predictor))
+
+    def test_the_macs_font_names_are_in_mac_roman(self):
+        font = load("conformance/drawing/font.py")
+
+        class Font:
+            def __init__(self, table):
+                self.tables = {"name": (0, len(table))}
+                self.table = lambda *_: table
+
+        raw = "Café".encode("mac_roman")
+        made = Font(struct.pack(">HHH6H", 0, 1, 18, 1, 0, 0, 1, len(raw), 0) + raw)
+        self.assertEqual(font.Font.read_names(made)["family"], "Café")
+        made.names = {"family": "Café", "style": "Ünï Tëst"}
+        name = font.names_of(made, "Aé")
+        self.assertIn("Ünï Tëst".encode("mac_roman"), name)
+        self.assertIn("Ünï Tëst".encode("utf-16-be"), name)
+
+    def test_color_fonts_and_malayalam_are_asked_for(self):
+        asked = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name in ("text/color-font/colrv0", "text/font-family/noto-sans-malayalam-1", "structure/svg/no-size"):
+                case = root / "tests" / f"{name}.svg"
+                case.parent.mkdir(parents=True, exist_ok=True)
+                case.write_text("<svg/>", encoding="utf-8")
+                case.with_suffix(".png").write_bytes(b"")
+            code, said = DataThatIsNotThere.run_script(self, "drawing/svg.py", root, answer=lambda line: asked.append(line) or "400 1 9")
+        self.assertEqual([pathlib.Path(line.split("\t")[1]).stem for line in asked], ["colrv0", "noto-sans-malayalam-1"])
 
 
 class WhereOpenSslRuns(unittest.TestCase):

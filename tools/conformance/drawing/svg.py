@@ -18,9 +18,9 @@ channel, premultiplied; 64 on an edge). A case passes where no more than
 joins, a blur's boxes or a glyph's hinting land a pixel or two apart along
 an edge.
 
-What the renderer does not do is skipped, by its feature directory (`--all`
-runs it too): the parts below and why, the cases where resvg is not the
-reference, and those whose title marks them "(UB)", undefined. `--only <part>` runs one part (`shapes/rect`), `--show`
+Skipped are the cases where resvg is not the reference, each with why, and
+those whose title marks them "(UB)", undefined (`--all` runs them too).
+`--only <part>` runs one part (`shapes/rect`), `--show`
 names what passes too, `--save` writes each render beside the PNG it is
 compared with (`<part>--<name>.png`, and resvg's as `.resvg.png`), and
 `--pick` copies the
@@ -38,16 +38,10 @@ from common import Tally, ask, build, missed, parser  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 
-# Feature directories not in scope, and why.
-SKIPPED = {
-    "text/color-font": "color fonts (#561)",
-}
-
 # Cases where resvg's render is not what the renderer is held to, and why.
-# The first six are those resvg's own harness (gen-tests.py's IGNORE)
+# The first five are those resvg's own harness (gen-tests.py's IGNORE)
 # does not run.
 SKIPPED_CASES = {
-    "text/font-family/noto-sans-malayalam-1": "needs the Indic shaper (#559): OpenTypeShaper forms no Malayalam conjunct",
     "structure/svg/negative-size": "resvg's harness does not run it: an invalid size",
     "structure/svg/no-size": "resvg's harness does not run it: an invalid size",
     "structure/svg/zero-size": "resvg's harness does not run it: an invalid size",
@@ -98,9 +92,6 @@ def main(args):
     for part, svg, png in cases(tests, only):
         name = f"{part}/{svg.stem}"
         outcomes[name] = "skipped"
-        if part in SKIPPED and not every:
-            tally.skip(part, SKIPPED[part])
-            continue
         if name in SKIPPED_CASES and not every:
             tally.skip(part, f"{name}: {SKIPPED_CASES[name]}")
             continue

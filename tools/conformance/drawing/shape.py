@@ -12,7 +12,7 @@ is read as data: the options are split as a shell would, never run, and the
 fonts are only read.
 
 shapeanswer.sb (built here, or the `--program` given) is asked to shape each
-case the first two tiers cover, in the direction hb-shape is given or would
+case the three tiers cover, in the direction hb-shape is given or would
 guess (that of the first character of a script, Arabic's and Hebrew's right
 to left), and its glyphs written as hb-shape writes them: names from the
 font's `post` table (or gidN), clusters as code point indices, offsets and
@@ -20,8 +20,8 @@ advances at the font size (OpenTypeShaper's `size`, which scales each of the
 font's values as HarfBuzz does). Given --remove-default-ignorables, the
 default ignorables the shaper draws as the space without an advance are
 deleted as hb-shape deletes them. A case is skipped, with the reason, when
-it needs what the tiers have not: a script of tier 3 not shaped yet
-(Ethiopic...), variations, AAT tables, a
+it needs what the tiers have not: a script in none of them
+(Ethiopic, Cherokee...), variations, AAT tables, a
 cluster level other than 0, context before or after the text, a font
 collection, or a glyph name of CFF's standard strings; or when its file is
 in its suite's DISABLED list, which HarfBuzz does not run either. A CFF font's case

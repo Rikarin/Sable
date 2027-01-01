@@ -334,7 +334,7 @@ class Font:
                 text = raw.decode("utf-16-be", "replace")
                 rank = 0 if (platform == 3 and language == 0x409) else 1
             elif platform == 1 and encoding == 0:
-                text = raw.decode("latin-1")
+                text = raw.decode("mac_roman")
                 rank = 2
             else:
                 continue
@@ -715,7 +715,7 @@ def names_of(font, family=None):
     kept[2] = font.names["style"]
     kept[4] = kept[1] + " " + kept[2]
     records, data = [], b""
-    for platform, encoding, language, codec in ((1, 0, 0, "latin-1"), (3, 1, 0x409, "utf-16-be")):
+    for platform, encoding, language, codec in ((1, 0, 0, "mac_roman"), (3, 1, 0x409, "utf-16-be")):
         for nid in sorted(kept):
             raw = kept[nid].encode(codec, "replace")
             records.append(struct.pack(">HHHHHH", platform, encoding, language, nid, len(raw), len(data)))

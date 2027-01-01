@@ -72,6 +72,7 @@ import configparser
 import lzma
 import math
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
@@ -606,8 +607,10 @@ def encodings(program, data, tally, scratch):
 
 def netpbm(data):
     """A PPM's or a PGM's width, height and pixels as 8-bit RGB."""
-    magic, width, height, _, pixels = data.split(maxsplit=4)
-    width, height = int(width), int(height)
+    # Exactly one white space character ends the header: the next may be a pixel's.
+    header = re.match(rb"(P[56])\s+(\d+)\s+(\d+)\s+\d+\s", data)
+    magic, width, height = header[1], int(header[2]), int(header[3])
+    pixels = data[header.end():]
     if magic == b"P5":
         pixels = bytes(v for g in pixels[:width * height] for v in (g, g, g))
     return width, height, pixels[:width * height * 3]
@@ -1005,7 +1008,9 @@ def tiff_page(data, order, tags):
         return tags.get(tag, [default])[0]
     width, height = one(256), one(257)
     compression, photometric = one(259, 1), one(262)
-    samples, planar, predictor = one(277, 1), one(284, 1), one(317, 1)
+    samples, planar = one(277, 1), one(284, 1)
+    # LZW's and Deflate's alone: of other data the tag says nothing.
+    predictor = one(317, 1) if compression in (5, 8, 32946) else 1
     bits = tags.get(258, [1])
     depth = bits[0]
     if compression not in TIFF_COMPRESSIONS:
@@ -1037,6 +1042,9 @@ def tiff_page(data, order, tags):
         for c in range(across * down):
             i = plane * across * down + c
             chunk = data[offsets[i]:offsets[i] + counts[i]]
+            if one(266, 1) == 2:
+                # Of the bytes as they are stored, before they are unpacked.
+                chunk = bytes(int(f"{b:08b}"[::-1], 2) for b in chunk)
             cx, cy = c % across * cw, c // across * ch
             rows = ch if tiled else min(ch, height - cy)
             expected = rows * chunk_row
@@ -1051,8 +1059,6 @@ def tiff_page(data, order, tags):
             if len(made) < expected:
                 raise TiffRefused(False, "truncated")
             made = bytearray(made)
-            if one(266, 1) == 2:
-                made = bytearray(int(f"{b:08b}"[::-1], 2) for b in made)
             if predictor == 2:
                 step = per if depth == 8 else per * 2
                 for r in range(rows):

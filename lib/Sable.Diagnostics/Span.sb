@@ -45,7 +45,8 @@ public struct Span: Sendable {
 
     /// The attribute set, or the one of its key replaced; dropped, and counted,
     /// where the span has as many as its limits keep (`SpanLimits`), as an
-    /// event and a link are.
+    /// event and a link are. Of a key given twice in a list, as a span, an
+    /// event or a link begins, the last value is kept too.
     public fn setAttribute(_ attribute: KeyValue) {
         if let state = state {
             let limits = state.limits
@@ -70,7 +71,7 @@ public struct Span: Sendable {
     /// An event at this moment.
     public fn addEvent(_ name: String, _ attributes: KeyValue[] = []) {
         if let state = state {
-            state.add(SpanEvent(name: name, time: Runtime.wallClockNanoseconds(), attributes: attributes), none)
+            state.add(SpanEvent(name: name, time: Runtime.wallClockNanoseconds(), attributes: uniqueKeys(attributes)), none)
         }
     }
 
@@ -82,7 +83,7 @@ public struct Span: Sendable {
             let limits = state.limits
             state.change { data in
                 if data.links.count < limits.linkCount {
-                    data.links.append(limits.apply(link))
+                    data.links.append(limits.apply(link.withUniqueKeys))
                 } else {
                     data.droppedLinks += 1
                 }
@@ -246,14 +247,21 @@ final class SpanState {
         self.started = Runtime.monotonicNanoseconds()
         self.listeners = listeners
         let limits = SpanLimits.loosest(listeners)
-        let kept = limits.kept(attributes, limits.attributeCount)
+        var kept = limits.kept(attributes, limits.attributeCount)
+        var droppedAttributes = attributes.count - kept.count
+        if mayRepeat(attributes, { $0.key }) {
+            let unique = lastOfEach(attributes) { $0.key }
+            kept = limits.kept(unique, limits.attributeCount)
+            droppedAttributes = unique.count - kept.count
+        }
+
         var linked = links
         if !links.isEmpty {
-            linked = links.prefix(limits.linkCount.max(other: 0)).map { limits.apply($0) }.toArray()
+            linked = links.prefix(limits.linkCount.max(other: 0)).map { limits.apply($0.withUniqueKeys) }.toArray()
         }
 
         self.data = Mutex(SpanData {
-            name: name, attributes: kept, events: [], links: linked, status: .Unset, ended: false, droppedAttributes: attributes.count - kept.count,
+            name: name, attributes: kept, events: [], links: linked, status: .Unset, ended: false, droppedAttributes: droppedAttributes,
             droppedLinks: links.count - linked.count,
         })
     }

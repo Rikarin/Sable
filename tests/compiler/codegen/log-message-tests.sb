@@ -337,3 +337,108 @@ fn missing(_ log: Logger, id: Int)
 fn written(_ log: Logger, id: Int)
 @logMessage((.Critical), "order {id}")
 fn wrapped(_ log: Logger, id: Int)
+//=== a-sensitive-value-is-redacted-as-the-kind-of-data-it-is
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #4896: 'as:' says the kinds, and 'redacting(_:as:)' of a message made by
+// hand; one that says none is the fallback's.
+module Test
+import Sable.Diagnostics
+
+struct Kinds {
+    static let card = DataClassification("Payments", "Card")
+    static let name = DataClassification("People", "Name")
+}
+
+struct Customer {
+    let id: Int
+    @sensitive(as: [Kinds.name]) let name: String
+    @sensitive let email: String
+}
+
+@logMessage(.Info, "{customer.name} at {customer.email} paid with {card}, {pin}")
+fn paid(_ log: Logger, customer: Customer, @sensitive(as: [DataClassification("Payments", "Card")]) card: String, @sensitive pin: Int)
+
+// The property's kinds where it has any, or else the parameter's.
+@logMessage(.Info, "{customer.id} is {customer.name}")
+fn known(_ log: Logger, @sensitive(as: [Kinds.card]) customer: Customer)
+
+@main
+fn main() {
+    let log = Logger("shop")
+    log.redactor = ClassifiedRedactor(fallback: ReplacingRedactor("***"))
+        .redacting(Kinds.card, by: ReplacingRedactor("[card]"))
+        .redacting(Kinds.name, by: ReplacingRedactor("[name]"))
+    log.keepLines()
+    let customer = Customer(id: 7, name: "Ada", email: "a@b.example")
+    paid(log, customer: customer, card: "4111", pin: 1234)
+    known(log, customer: customer)
+    let message = LogMessage(.Info, "{a} {b} {c}").redacting("a", as: [Kinds.name]).redacting("b")
+    message.log(log, "x", "y", "z")
+    message.redacting("b", as: [Kinds.card]).log(log, "x", "y", "z")
+    for line in log.lines() {
+        print(line)
+    }
+}
+//=== what-a-sensitive-attribute-is-given-is-kinds-of-data
+//@ run: check
+//@ view: claims
+module Test
+import Sable.Diagnostics
+
+struct S {
+    @sensitive(as: [DataClassification("A", "B")]) let right: Int
+    @sensitive(as: []) let empty: Int
+    @sensitive([DataClassification("A", "B")]) let unlabeled: Int   //! S3094 '@sensitive' takes nothing, or the kinds of data
+    @sensitive(of: 1) let other: Int   //! S3094 '@sensitive' takes nothing, or the kinds of data
+    @sensitive() let nothing: Int   //! S3094 '@sensitive' takes nothing, or the kinds of data
+    @sensitive(as: ["Card"]) let text: Int   //! S3004
+    @sensitive(as: [missing]) let unknown: Int   //! S2002
+}
+
+@logMessage(.Info, "{a}")
+fn logged(_ log: Logger, @sensitive(as: [absent]) a: Int)   //! S2002
+//=== the-kinds-of-a-sensitive-attribute-are-sable-diagnostics
+//@ run: check
+//@ view: claims
+module Test
+struct S {
+    @sensitive(as: []) let x: Int   //! S3094 import Sable.Diagnostics
+}
+//=== the-kinds-of-a-sensitive-property-are-named-where-it-is-declared
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// A property's kinds are bound in its own file: 'secret' is private there,
+// and each file is compiled alone.
+sable run -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/order.sb
+module App
+
+import Sable.Diagnostics
+
+private let secret = DataClassification("Shop", "Secret")
+
+struct Order {
+    let id: Int
+    @sensitive(as: [secret]) let card: String
+}
+//--- src/main.sb
+module App
+
+import Sable.Diagnostics
+
+@logMessage(.Info, "{order.id} by {order.card}")
+fn placed(_ log: Logger, order: Order)
+
+@main
+fn main() {
+    let log = Logger("shop")
+    log.redactor = ClassifiedRedactor(fallback: ReplacingRedactor("***"))
+        .redacting(DataClassification("Shop", "Secret"), by: ReplacingRedactor("[secret]"))
+    placed(log, order: Order(id: 7, card: "4111"))
+}

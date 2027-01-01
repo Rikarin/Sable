@@ -2613,8 +2613,10 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     its level; a literal one checked as the program is
                     compiled, and `@logMessage` functions, whose level
                     is a constant and whose placeholders are their
-                    parameters, `@sensitive` ones redacted),
-                    Backtrace, Panic, Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
+                    parameters, `@sensitive` ones redacted, by the
+                    kind of data that `as:` says),
+                    Backtrace and its BacktraceFrame, Panic,
+                    Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
                     startSpan, a parent a SpanParent), Span (made current
                     by withCurrent),
                     SpanContext (W3C traceparent),

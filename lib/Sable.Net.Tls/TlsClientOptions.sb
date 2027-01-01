@@ -63,6 +63,29 @@ public struct TlsClientOptions: Sendable {
     /// The key of the first certificate, which signs the CertificateVerify.
     public var privateKey: PrivateKey? = none
 
+    /// Chooses the certificates and the key for what a server's request
+    /// says, in the place of `certificateChain` and `privateKey`, which are
+    /// then not looked at: for a client that has certificates of more than
+    /// one authority. Given none, and where the key makes no signature the
+    /// server takes, an empty Certificate is sent. It is asked again before
+    /// a session is resumed, which one is only where it still chooses the
+    /// certificates the session was made with. None, the default, sends
+    /// `certificateChain`.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let root = DistinguishedName(commonName: "Root")
+    /// let certificate = try! CertificateBuilder(subject: root).selfSigned(with: key)
+    /// var options = TlsClientOptions(trust: .Pinned([]))
+    /// options.chooseCertificate = { request in
+    ///     request.authorities.contains(certificate.issuer) ? ([certificate], key) : none
+    /// }
+    ///
+    /// let request = TlsCertificateRequest(host: "a.example", authorities: [root], signatureSchemes: [0x0403])
+    /// assert(options.chooseCertificate!(request)!.0 == [certificate])
+    /// ```
+    public var chooseCertificate: @Sendable ((TlsCertificateRequest) -> (Certificate[], PrivateKey)?)? = none
+
     /// Whether data is sent before the handshake is over — early data,
     /// 0-RTT (RFC 8446 §2.3) — when a session is resumed whose server said
     /// it takes some: only where QUIC carries the handshake. An attacker
@@ -136,9 +159,38 @@ public struct TlsClientOptions: Sendable {
             throw .Failed(.internalError, reason: "the host is \(length) bytes long, and a name has 253 at most")
         }
 
-        if let key = privateKey, !certificateChain.isEmpty {
+        if let key = privateKey, chooseCertificate == none && !certificateChain.isEmpty {
             try TlsServerConnection.checkSigns(key)
         }
+    }
+
+    /// The certificates and the key a server that asks for one is sent, if
+    /// the key makes a signature it takes; none for none.
+    fn identity(for request: TlsCertificateRequest) -> (Certificate[], PrivateKey)? {
+        if let choose = chooseCertificate {
+            return choose(request)
+        }
+
+        guard let key = privateKey else {
+            return none
+        }
+
+        return (certificateChain, key)
+    }
+
+    /// The certificates a session's server knows a client of these by: of
+    /// one that asked for some, those chosen for its request; of one that did
+    /// not, none of a client that chooses.
+    fn certificates(for request: TlsCertificateRequest?) -> Certificate[] {
+        guard let choose = chooseCertificate else {
+            return certificateChain
+        }
+
+        guard let asked = request, let (chain, _) = choose(asked) else {
+            return []
+        }
+
+        return chain
     }
 
     /// Whether the certificates a server of the host sent, or did when a

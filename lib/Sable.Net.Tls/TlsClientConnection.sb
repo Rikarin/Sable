@@ -75,10 +75,12 @@ public struct TlsClientConnection: Sendable {
     var exporterSecret: SymmetricKey? = none
     var exporterRandoms: U8[] = []
 
-    /// The context and the signature schemes of the server's
-    /// CertificateRequest, once one has come.
-    var requestContext: U8[]? = none
-    var requestedSchemes: Int[] = []
+    /// The server's CertificateRequest, once one has come, and its context.
+    var certificateRequest: TlsCertificateRequest? = none
+    var requestContext: U8[] = []
+
+    /// The certificates sent for it, where the options choose them.
+    var chosenChain: Certificate[] = []
 
     /// The suite of the HelloRetryRequest, once one has come, and the group
     /// and the cookie, where it has them.
@@ -430,7 +432,7 @@ public struct TlsClientConnection: Sendable {
                 state = isResumed ? .WaitFinished : .WaitCertificate
             }
             case .WaitCertificate => {
-                if type == 13 && requestContext == none {
+                if type == 13 && certificateRequest == none {
                     try readCertificateRequest(&body)
                     addToTranscript(message)
                     return
@@ -790,7 +792,12 @@ public struct TlsClientConnection: Sendable {
 
         let suite = cipherSuite!
         let key = TlsKeySchedule.expandLabel(suite, resumptionSecret!, "resumption", context: nonce, byteCount: suite.hashAlgorithm.digestByteCount)
-        let session = TlsSession(ticket: ticket, resumptionKey: key, cipherSuite: suite, received: options.time(), lifetime: .seconds(lifetime), ageAdd: ageAdd, maxEarlyData: maxEarlyData, applicationProtocol: applicationProtocol, quicTransportParameters: records.quic?.peerParameters, peerCertificates: peerCertificates, clientCertificates: options.certificateChain)
+        // The server knows a session resumed by the certificates it began
+        // with.
+        let before = isResumed ? offeredSession : none
+        let own = before?.clientCertificates ?? (options.chooseCertificate != none ? chosenChain : options.certificateChain)
+        var session = TlsSession(ticket: ticket, resumptionKey: key, cipherSuite: suite, received: options.time(), lifetime: .seconds(lifetime), ageAdd: ageAdd, maxEarlyData: maxEarlyData, applicationProtocol: applicationProtocol, quicTransportParameters: records.quic?.peerParameters, peerCertificates: peerCertificates, clientCertificates: own)
+        session.certificateRequest = before != none ? before!.certificateRequest : certificateRequest
         cache.add(session, host: host)
     }
 
@@ -909,14 +916,15 @@ public struct TlsClientConnection: Sendable {
         return text
     }
 
-    /// A CertificateRequest (RFC 8446 §4.3.2): its context, and the
-    /// signature schemes the server takes; the authorities it names are
-    /// not asked.
+    /// A CertificateRequest (RFC 8446 §4.3.2): its context, the signature
+    /// schemes the server takes, and the authorities it names
+    /// (certificate_authorities, §4.2.4) where the client chooses by them.
     mutating fn readCertificateRequest(_ body: inout TlsReader) throws(TlsError) {
         let context = try body.vector(1)
         var extensions = TlsExtensions(try body.reader(2, "CertificateRequest's extensions"), "a CertificateRequest extension")
         try body.finish()
         var schemes: Int[]? = none
+        var authorities: DistinguishedName[] = []
         while let type = try extensions.next() {
             if type == 13 {
                 var list = try extensions.data.reader(2, "signature_algorithms")
@@ -926,6 +934,9 @@ public struct TlsClientConnection: Sendable {
                 }
 
                 schemes = read
+            } else if type == 47 && options.chooseCertificate != none {
+                var list = try extensions.data.reader(2, "certificate_authorities")
+                authorities = try readAuthorities(&list)
             } else {
                 try extensions.data.skip(extensions.data.remaining)
             }
@@ -938,28 +949,33 @@ public struct TlsClientConnection: Sendable {
         }
 
         requestContext = context
-        requestedSchemes = taken
+        certificateRequest = TlsCertificateRequest(host: host, authorities: authorities, signatureSchemes: taken)
     }
 
     /// The client's Certificate and CertificateVerify for the server's
-    /// request: the options' chain if its key makes a signature the server
-    /// takes, and an empty Certificate if not.
-    mutating fn sendCertificate(_ context: U8[:]) throws(TlsError) {
+    /// request: the options' chain, or the one they choose, if its key makes
+    /// a signature the server takes, and an empty Certificate if not.
+    mutating fn sendCertificate(_ request: TlsCertificateRequest) throws(TlsError) {
         var scheme: Int? = none
-        if let key = options.privateKey, !options.certificateChain.isEmpty {
-            scheme = TlsServerConnection.signatureScheme(for: key, offered: requestedSchemes)
-        }
-
+        var signing: PrivateKey? = none
         var entries: U8[] = []
-        if scheme != none {
-            for certificate in options.certificateChain {
-                appendVector(&entries, certificate.der, 3)
-                entries.append(contentsOf: [0, 0])
+        if let (chain, key) = options.identity(for: request), !chain.isEmpty {
+            signing = key
+            scheme = TlsServerConnection.signatureScheme(for: key, offered: request.signatureSchemes)
+            if scheme != none {
+                for certificate in chain {
+                    appendVector(&entries, certificate.der, 3)
+                    entries.append(contentsOf: [0, 0])
+                }
+            }
+
+            if options.chooseCertificate != none {
+                chosenChain = chain
             }
         }
 
         var body: U8[] = []
-        appendVector(&body, context, 1)
+        appendVector(&body, requestContext, 1)
         appendVector(&body, entries, 3)
         let certificate = handshakeMessage(11, body)
         try records.send(certificate)
@@ -968,7 +984,7 @@ public struct TlsClientConnection: Sendable {
             let content = certificateVerifyContent(server: false, transcriptHash: transcriptHash())
             var verify: U8[] = []
             appendNumber(&verify, chosen, 2)
-            appendVector(&verify, TlsServerConnection.sign(content, scheme: chosen, key: options.privateKey!), 2)
+            appendVector(&verify, TlsServerConnection.sign(content, scheme: chosen, key: signing!), 2)
             let message = handshakeMessage(15, verify)
             try records.send(message)
             transcript.append(contentsOf: message)
@@ -1060,8 +1076,8 @@ public struct TlsClientConnection: Sendable {
         let hash = transcriptHash()
         var keys = schedule!
         keys.advance()
-        if let context = requestContext {
-            try sendCertificate(context)
+        if let request = certificateRequest {
+            try sendCertificate(request)
         }
 
         let finished = handshakeMessage(20, TlsKeySchedule.finishedData(cipherSuite!, trafficSecret: records.ownSecret!, transcriptHash: transcriptHash()))

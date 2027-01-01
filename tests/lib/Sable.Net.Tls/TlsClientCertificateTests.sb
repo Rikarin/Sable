@@ -337,3 +337,200 @@ fn aServerOfMoreRootsThanARequestNamesIsAnswered(_ version: TlsVersion, _ count:
         expect(server.peerCertificates == client.certificateChain)
     }
 }
+
+/// A certificate the key signed itself, good at the clients' clock.
+fn selfSigned(_ name: String, _ key: PrivateKey, _ pki: TestPki) -> Certificate {
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: name))
+    builder.notBefore = pki.root.notBefore
+    builder.notAfter = pki.root.notAfter
+    builder.purposes = [.clientAuth]
+    return try! builder.selfSigned(with: key)
+}
+
+/// A server of the PKI's that takes the certificate alone, whoever issued
+/// it, what its check is given kept.
+fn pinning(_ pki: TestPki, _ known: Certificate, _ seen: Mutex<TlsCertificateCheck?>, isRequired: Bool = true, version: TlsVersion = .Tls13) -> TlsServerOptions {
+    var options = pki.verifyingServerOptions()
+    options.maximumVersion = version
+    options.clientAuthentication = .Validated(verifier: CertificateVerifier(roots: TrustStore([pki.root])), isRequired: isRequired) { check in
+        seen.withLock { $0 = check }
+        if check.certificates[0] != known {
+            throw .Invalid(reason: "not one that is known")
+        }
+    }
+
+    return options
+}
+
+@test(arguments: [TlsVersion.Tls12, .Tls13])
+fn aServersOwnCheckTakesACertificateSignedByItselfAndRefusesAnother(_ version: TlsVersion) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    var options = pki.clientOptions()
+    options.certificateChain = [selfSigned("carol", key, pki)]
+    options.privateKey = key
+    let seen: Mutex<TlsCertificateCheck?> = Mutex(none)
+    let serving = pinning(pki, options.certificateChain[0], seen, version: version)
+    var client = TlsClientConnection(host: "localhost", options: options)
+    var server = TlsServerConnection(options: serving)
+    try exchange(&client, &server)
+    expect(client.isHandshakeComplete && server.isHandshakeComplete && server.version == version)
+    expect(server.peerCertificates == options.certificateChain)
+    let given = seen.withLock { $0 }!
+    expect(given.host == "localhost" && given.certificates == options.certificateChain)
+    guard case .UnknownIssuer(_)? = given.error else {
+        fail("\(given.error:?)")
+    }
+
+    // One the authority issued is verified, and is not the one known.
+    let other = EcdsaPrivateKey<P256>.generate().anyKey
+    options.certificateChain = [pki.clientCertificate("mallory", key: other)]
+    options.privateKey = other
+    client = TlsClientConnection(host: "localhost", options: options)
+    server = TlsServerConnection(options: serving)
+    let error = expectThrows(TlsError.self) { try exchange(&client, &server) }
+    expect(error == .UntrustedCertificate(.Invalid(reason: "not one that is known")), "\(error:?)")
+    expect(seen.withLock { $0 }!.error == none && !server.isHandshakeComplete)
+}
+
+@test(arguments: [TlsVersion.Tls12, .Tls13], [true, false])
+fn aServersOwnCheckSaysWhetherACertificateIsRequired(_ version: TlsVersion, _ isRequired: Bool) {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let seen: Mutex<TlsCertificateCheck?> = Mutex(none)
+    let serving = pinning(pki, pki.leaf, seen, isRequired: isRequired, version: version)
+    expect(serving.clientAuthentication.isRequired == isRequired && serving.clientAuthentication.verifier != none)
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    var server = TlsServerConnection(options: serving)
+    let error = isRequired ? expectThrows(TlsError.self) { try exchange(&client, &server) } : none
+    if !isRequired {
+        expect((try? exchange(&client, &server)) != none && server.isHandshakeComplete)
+    } else {
+        expect(error?.alert == (version == .Tls12 ? .handshakeFailure : .certificateRequired), "\(error:?)")
+    }
+
+    expect(seen.withLock { $0 } == none)
+}
+
+@test
+fn aSessionIsResumedOnlyWhereTheServersOwnCheckStillTakesItsClient() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let options = identified(pki, .Ed25519(.generate()))
+    let seen: Mutex<TlsCertificateCheck?> = Mutex(none)
+    let serving = pinning(pki, options.certificateChain[0], seen)
+    expect(try returning(options, first: serving, then: serving).isResumed)
+    var changed = pinning(pki, pki.leaf, seen)
+    changed.ticketKey = serving.ticketKey
+    let error = expectThrows(TlsError.self) { _ = try returning(options, first: serving, then: changed) }
+    expect(error?.description().contains("not one that is known") == true, "\(error:?)")
+}
+
+/// A client of the first PKI's servers with a certificate of each
+/// authority, that sends the one the server names, what it was asked kept.
+fn choosing(_ pki: TestPki, _ others: TestPki[], _ asked: Mutex<TlsCertificateRequest[]>) -> (TlsClientOptions, Certificate[]) {
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    var certificates: Certificate[] = []
+    for each in others {
+        certificates.append(each.clientCertificate("dave", key: key))
+    }
+
+    let own = certificates
+    var options = pki.clientOptions()
+    options.chooseCertificate = { request in
+        asked.withLock { $0.append(request) }
+        guard let found = own.first(where: { request.authorities.contains($0.issuer) }) else {
+            return none
+        }
+
+        return ([found], key)
+    }
+
+    return (options, own)
+}
+
+@test(arguments: [TlsVersion.Tls12, .Tls13])
+fn aClientSendsTheCertificateOfTheAuthorityTheServerNames(_ version: TlsVersion) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let other = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey, root: "Another Root")
+    let third = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey, root: "A Third Root")
+    let asked: Mutex<TlsCertificateRequest[]> = Mutex([])
+    let (options, own) = choosing(pki, [pki, other], asked)
+    for (authority, wanted) in [(pki, own[0..<1]), (other, own[1..<2]), (third, [])] as (TestPki, Certificate[:])[] {
+        var serving = pki.verifyingServerOptions()
+        serving.maximumVersion = version
+        serving.clientAuthentication = .Requested(CertificateVerifier(roots: TrustStore([authority.root])))
+        var client = TlsClientConnection(host: "localhost", options: options)
+        var server = TlsServerConnection(options: serving)
+        try exchange(&client, &server)
+        expect(client.isHandshakeComplete && server.isHandshakeComplete && server.version == version)
+        expect(server.peerCertificates == wanted.toArray(), "\(authority.root.subject)")
+        let request = asked.withLock { $0.last }!
+        expect(request.host == "localhost" && request.authorities == [authority.root.subject] && request.signatureSchemes.contains(0x0403))
+    }
+}
+
+@test
+fn aSessionOfACertificateThatIsNoLongerChosenIsNotOffered() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let asked: Mutex<TlsCertificateRequest[]> = Mutex([])
+    var (options, own) = choosing(pki, [pki], asked)
+    options.sessionCache = TlsSessionCache()
+    let serving = pki.verifyingServerOptions()
+    // The third is of the ticket the second, itself resumed, was sent.
+    for turn in 0..<3 {
+        var client = TlsClientConnection(host: "localhost", options: options)
+        var server = TlsServerConnection(options: serving)
+        try exchange(&client, &server)
+        expect(server.isResumed == (turn > 0) && server.peerCertificates == own, "connection \(turn)")
+    }
+
+    // A client of the same cache with another certificate, and one with none.
+    var (another, others) = choosing(pki, [pki], asked)
+    another.sessionCache = options.sessionCache
+    var client = TlsClientConnection(host: "localhost", options: another)
+    var server = TlsServerConnection(options: serving)
+    try exchange(&client, &server)
+    expect(!server.isResumed && server.peerCertificates == others)
+    var plain = pki.clientOptions()
+    plain.sessionCache = options.sessionCache
+    client = TlsClientConnection(host: "localhost", options: plain)
+    server = TlsServerConnection(options: pki.serverOptions())
+    try exchange(&client, &server)
+    expect(!client.isResumed && server.isHandshakeComplete)
+}
+
+@test
+fn twoRequestsAreAlikeWhereAllTheySayIs() {
+    let name = DistinguishedName(commonName: "Root")
+    let request = TlsCertificateRequest(host: "a", authorities: [name], signatureSchemes: [0x0403])
+    expect(request == TlsCertificateRequest(host: "a", authorities: [name], signatureSchemes: [0x0403]))
+    for other in [
+        TlsCertificateRequest(host: "b", authorities: [name], signatureSchemes: [0x0403]), TlsCertificateRequest(host: "a", authorities: [], signatureSchemes: [0x0403]),
+        TlsCertificateRequest(host: "a", authorities: [name], signatureSchemes: []),
+    ] {
+        expect(request != other)
+    }
+}
+
+// A name of the server's that is none in DER (RFC 5246 §7.4.4) is left out of
+// what a client chooses by, the others kept. The bytes are changed on their
+// way, which TLS 1.2 has in the clear, so that the handshake then fails.
+@test
+fn anAuthorityThatIsNoNameIsLeftOut() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let other = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey, root: "Another Root")
+    let asked: Mutex<TlsCertificateRequest[]> = Mutex([])
+    let (options, _) = choosing(pki, [pki], asked)
+    var serving = pki.verifyingServerOptions()
+    serving.maximumVersion = .Tls12
+    serving.clientAuthentication = .Requested(CertificateVerifier(roots: TrustStore([pki.root, other.root])))
+    var client = TlsClientConnection(host: "localhost", options: options)
+    var server = TlsServerConnection(options: serving)
+    try server.receive(client.takeOutgoing())
+    var flight = server.takeOutgoing()
+    let name = other.root.subject.der
+    // The last there is: a certificate before may have the name too.
+    let at = (0...(flight.count - name.count)).filter { flight[$0..<($0 + name.count)] == name[0...] }.last!
+    flight[at] = 0x04
+    try client.receive(flight)
+    expect(asked.withLock { $0.map { $0.authorities } } == [[pki.root.subject]])
+}

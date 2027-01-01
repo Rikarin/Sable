@@ -1967,8 +1967,10 @@ Sable.Net.Tls       TLS 1.3 (RFC 8446) and 1.2 (RFC 5246, ECDHE and AEAD
                     TlsCipherSuite, TlsGroup: X25519MLKEM768, X25519,
                     P-256, P-384, P-521, and where asked for
                     SecP256r1MLKEM768 and SecP384r1MLKEM1024; ALPN; certificates by name, SNI; a
-                    client's certificate asked for or sent;
-                    TlsServerTrust, whom a client believes); sessions
+                    client's certificate asked for
+                    (TlsClientAuthentication) or sent, chosen by a
+                    TlsCertificateRequest; TlsServerTrust, whom a client
+                    believes); sessions
                     resumed (TlsSessionCache) and early data, taken once
                     (TlsReplayCache); TlsKeyLog (SSLKEYLOGFILE, where a
                     program asks for it); TlsError with its TlsAlert

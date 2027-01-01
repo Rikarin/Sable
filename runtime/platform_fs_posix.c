@@ -957,13 +957,51 @@ static char *fs_copy(const char *text) {
     return copy;
 }
 
+#if defined(__linux__)
+// Whether the format is one the kernel says is on no device ("nodev" in
+// /proc/filesystems): one it makes of itself, where it is no network's and
+// none of those that say so and are on a disk all the same, by way of other
+// file systems or of devices they look for themselves. What a program makes
+// (FUSE) may be on one.
+static bool format_has_no_device(const char *format) {
+    static const char *const on_disk[] = { "overlay", "aufs", "btrfs", "zfs", "bcachefs", "ubifs", "jffs2", "ecryptfs", "fuse" };
+    for (size_t i = 0; i < sizeof on_disk / sizeof on_disk[0]; i++) {
+        if (strcmp(format, on_disk[i]) == 0) {
+            return false;
+        }
+    }
+
+    FILE *formats = fopen("/proc/filesystems", "rb");
+    if (formats == NULL) {
+        return false;
+    }
+
+    bool found = false;
+    char *line = NULL;
+    size_t room = 0;
+    while (!found && getline(&line, &room, formats) > 0) {
+        line[strcspn(line, "\n")] = '\0';
+        found = strncmp(line, "nodev\t", 6) == 0 && strcmp(line + 6, format) == 0;
+    }
+
+    free(line);
+    fclose(formats);
+    return found;
+}
+#endif
+
 // A drive's kind, by what its format says, as the system says it no other
 // way: a network's (or one not on this machine), a disc's, memory's (the
 // system's own, proc and the like, too); any other a fixed disk's.
 static int64_t drive_kind_of(const char *format, bool local) {
-    static const char *const network[] = { "nfs", "nfs4", "cifs", "smb3", "smbfs", "afpfs", "webdav", "ncpfs", "fuse.sshfs", "ceph", "glusterfs", "lustre" };
+    // (A virtual machine's share of its host's files is another machine's.)
+    static const char *const network[] = { "nfs", "nfs4", "cifs", "smb3", "smbfs", "afpfs", "webdav", "ncpfs", "ceph", "glusterfs", "lustre",
+                                           "9p", "virtiofs", "vboxsf", "afs", "davfs", "fuse.sshfs", "fuse.davfs2", "fuse.rclone", "fuse.s3fs", "fuse.glusterfs",
+                                           "fuse.vmhgfs-fuse" };
     static const char *const optical[] = { "iso9660", "udf", "cd9660" };
-    static const char *const memory[] = { "tmpfs", "ramfs", "devtmpfs", "devfs", "proc", "sysfs", "devpts", "cgroup", "cgroup2" };
+    static const char *const memory[] = { "tmpfs", "ramfs", "devtmpfs", "devfs", "proc", "sysfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs",
+                                          "tracefs", "configfs", "fusectl", "mqueue", "hugetlbfs", "bpf", "pstore", "efivarfs", "selinuxfs", "binfmt_misc",
+                                          "autofs", "nsfs", "fuse.lxcfs" };
     for (size_t i = 0; i < sizeof network / sizeof network[0]; i++) {
         if (strcmp(format, network[i]) == 0) {
             return DRIVE_KIND_NETWORK;
@@ -982,6 +1020,11 @@ static int64_t drive_kind_of(const char *format, bool local) {
     if (!local) {
         return DRIVE_KIND_NETWORK;
     }
+#if defined(__linux__)
+    if (format_has_no_device(format)) {
+        return DRIVE_KIND_RAM;
+    }
+#endif
     return *format == '\0' ? DRIVE_KIND_UNKNOWN : DRIVE_KIND_FIXED;
 }
 

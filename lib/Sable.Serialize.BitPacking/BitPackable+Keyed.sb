@@ -1,0 +1,256 @@
+module Sable.Serialize.BitPacking
+
+import Sable.Collections
+
+// A Set, a Dictionary and a Deque: each its count, a variable-length integer
+// held to the reader's `maximumCount`, and then what it holds, in its own
+// order, which is no part of its value. Against a baseline a set and a
+// dictionary write what of them is not the baseline's, by key and not by
+// place.
+
+// The place to start of a collection whose count a stream says: what the bits
+// left may hold, at a byte each, and not the count, which is not to be
+// believed.
+fn firstRoom(_ count: Int, _ reader: BitReader) -> Int {
+    return count.min(reader.remaining / 8)
+}
+
+fn checkTotal(_ count: Int, _ reader: BitReader, at start: Int) throws(BitReadError) {
+    if count > reader.maximumCount {
+        throw .Invalid(at: start, reason: "a length of \(count), past what is allowed")
+    }
+}
+
+/// Its count, and then its elements. One that is there twice is
+/// BitReadError.Invalid.
+extension Set: BitPackable where Element: BitPackable {
+    public fn pack(into writer: inout BitWriter) {
+        writer.writeVarUInt(U64(count))
+        for element in self {
+            element.pack(into: &writer)
+        }
+    }
+
+    public static fn unpack(from reader: inout BitReader) throws(BitReadError) -> Set<Element> {
+        let start = reader.position
+        do {
+            let count = try reader.readCount()
+            var all = Set<Element>()
+            all.reserveCapacity(firstRoom(count, reader))
+            for _ in 0..<count {
+                let at = reader.position
+                if !all.insert(try Element.unpack(from: &reader)) {
+                    throw .Invalid(at: at, reason: "an element a second time")
+                }
+            }
+
+            return all
+        } catch {
+            throw reader.refused(error, from: start)
+        }
+    }
+
+    /// A bit for whether it is another set than the baseline, and if it is
+    /// the elements that went, and those that came.
+    ///
+    /// ```sable
+    /// let before = Set<U8>([1, 2, 3])
+    /// var writer = BitWriter()
+    /// let after = Set<U8>([2, 3, 4])
+    /// after.pack(into: &writer, against: before)
+    /// assert(writer.bitCount == 1 + (8 + 8) + (8 + 8))
+    /// var reader = BitReader(writer.takeBytes())
+    /// assert(try! Set<U8>.unpack(from: &reader, against: before) == after)
+    /// ```
+    public fn pack(into writer: inout BitWriter, against baseline: Set<Element>) {
+        let isChanged = self != baseline
+        writer.write(isChanged)
+        if isChanged {
+            baseline.subtracting(self).pack(into: &writer)
+            self.subtracting(baseline).pack(into: &writer)
+        }
+    }
+
+    public static fn unpack(from reader: inout BitReader, against baseline: Set<Element>) throws(BitReadError) -> Set<Element> {
+        let start = reader.position
+        do {
+            if !(try reader.readBool()) {
+                return baseline
+            }
+
+            var all = baseline
+            var at = reader.position
+            for element in try Set<Element>.unpack(from: &reader) {
+                if !all.remove(element) {
+                    throw .Invalid(at: at, reason: "an element went that the baseline has not")
+                }
+            }
+
+            at = reader.position
+            for element in try Set<Element>.unpack(from: &reader) {
+                if baseline.contains(element) {
+                    throw .Invalid(at: at, reason: "an element came that the baseline has")
+                }
+
+                all.insert(element)
+            }
+
+            try checkTotal(all.count, reader, at: start)
+            return all
+        } catch {
+            throw reader.refused(error, from: start)
+        }
+    }
+}
+
+/// Its count, and then each key and its value. A key that is there twice is
+/// BitReadError.Invalid.
+extension Dictionary: BitPackable where Key: BitPackable, Value: BitPackable {
+    public fn pack(into writer: inout BitWriter) {
+        writer.writeVarUInt(U64(count))
+        for (key, value) in self {
+            key.pack(into: &writer)
+            value.pack(into: &writer)
+        }
+    }
+
+    public static fn unpack(from reader: inout BitReader) throws(BitReadError) -> [Key: Value] {
+        let start = reader.position
+        do {
+            let count = try reader.readCount()
+            var all: [Key: Value] = [:]
+            all.reserveCapacity(firstRoom(count, reader))
+            for _ in 0..<count {
+                let at = reader.position
+                let key = try Key.unpack(from: &reader)
+                if !all.insert(try Value.unpack(from: &reader), forKey: key) {
+                    throw .Invalid(at: at, reason: "a key a second time")
+                }
+            }
+
+            return all
+        } catch {
+            throw reader.refused(error, from: start)
+        }
+    }
+
+    /// A bit for whether it is another dictionary than the baseline, and if
+    /// it is the keys that went, and then the entries that are new, each its
+    /// key and its value, or changed, whose values are written against the
+    /// baseline's. A value is the baseline's where it packs as that does.
+    ///
+    /// ```sable
+    /// let before: [U8: Int] = [1: 100, 2: 200, 3: 300]
+    /// var writer = BitWriter()
+    /// let after: [U8: Int] = [1: 100, 2: 201, 3: 300]
+    /// after.pack(into: &writer, against: before)
+    /// assert(writer.bitCount == 1 + 8 + 8 + (8 + 1 + 8))
+    /// var reader = BitReader(writer.takeBytes())
+    /// assert(try! [U8: Int].unpack(from: &reader, against: before) == after)
+    /// ```
+    public fn pack(into writer: inout BitWriter, against baseline: [Key: Value]) {
+        var gone: Key[] = []
+        for (key, _) in baseline {
+            if self[key] == none {
+                gone.append(key)
+            }
+        }
+
+        var entries: (Key, Value, Value?)[] = []
+        var ours = BitWriter()
+        var theirs = BitWriter()
+        for (key, value) in self {
+            let before = baseline[key]
+            if let before {
+                ours.clear()
+                theirs.clear()
+                value.pack(into: &ours)
+                before.pack(into: &theirs)
+                if ours.holdsSameBits(as: theirs) {
+                    continue
+                }
+            }
+
+            entries.append((key, value, before))
+        }
+
+        let isChanged = !gone.isEmpty || !entries.isEmpty
+        writer.write(isChanged)
+        if !isChanged {
+            return
+        }
+
+        gone.pack(into: &writer)
+        writer.writeVarUInt(U64(entries.count))
+        for (key, value, before) in entries {
+            key.pack(into: &writer)
+            if let before {
+                value.pack(into: &writer, against: before)
+            } else {
+                value.pack(into: &writer)
+            }
+        }
+    }
+
+    public static fn unpack(from reader: inout BitReader, against baseline: [Key: Value]) throws(BitReadError) -> [Key: Value] {
+        let start = reader.position
+        do {
+            if !(try reader.readBool()) {
+                return baseline
+            }
+
+            var all = baseline
+            var at = reader.position
+            var named = try Set<Key>.unpack(from: &reader)
+            for key in named {
+                if all.remove(key) == none {
+                    throw .Invalid(at: at, reason: "a key went that the baseline has not")
+                }
+            }
+
+            let count = try reader.readCount()
+            for _ in 0..<count {
+                at = reader.position
+                let key = try Key.unpack(from: &reader)
+                if !named.insert(key) {
+                    throw .Invalid(at: at, reason: "a key a second time")
+                }
+
+                if let before = baseline[key] {
+                    all[key] = try Value.unpack(from: &reader, against: before)
+                } else {
+                    all[key] = try Value.unpack(from: &reader)
+                }
+            }
+
+            try checkTotal(all.count, reader, at: start)
+            return all
+        } catch {
+            throw reader.refused(error, from: start)
+        }
+    }
+}
+
+/// As an array of its elements, from its first.
+extension Deque: BitPackable where Element: BitPackable {
+    public fn pack(into writer: inout BitWriter) {
+        writer.writeVarUInt(U64(count))
+        for element in self {
+            element.pack(into: &writer)
+        }
+    }
+
+    public static fn unpack(from reader: inout BitReader) throws(BitReadError) -> Deque<Element> {
+        return Deque(try Element[].unpack(from: &reader))
+    }
+
+    /// As an array against an array: an element is compared with the one in
+    /// its place, so that where one goes from the front each is another.
+    public fn pack(into writer: inout BitWriter, against baseline: Deque<Element>) {
+        toArray().pack(into: &writer, against: baseline.toArray())
+    }
+
+    public static fn unpack(from reader: inout BitReader, against baseline: Deque<Element>) throws(BitReadError) -> Deque<Element> {
+        return Deque(try Element[].unpack(from: &reader, against: baseline.toArray()))
+    }
+}

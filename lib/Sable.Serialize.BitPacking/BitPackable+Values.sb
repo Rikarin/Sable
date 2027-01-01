@@ -1,0 +1,177 @@
+module Sable.Serialize.BitPacking
+
+import Sable.Time
+
+// Values of a few parts: a Duration, a UtcDateTime, a UUID and a Char.
+
+/// Its nanoseconds, an Int, and a precision is of those.
+///
+/// ```sable
+/// import Sable.Time
+///
+/// // A cooldown of ten seconds at most takes 34 bits.
+/// var writer = BitWriter()
+/// Duration.milliseconds(1500).pack(.Ranged(0...10_000_000_000), into: &writer)
+/// assert(writer.bitCount == 34)
+/// var reader = BitReader(writer.takeBytes())
+/// assert(try! Duration.unpack(.Ranged(0...10_000_000_000), from: &reader) == .milliseconds(1500))
+/// ```
+extension Duration: BitPackable {
+    /// All 64 bits.
+    public fn pack(into writer: inout BitWriter) {
+        totalNanoseconds.pack(into: &writer)
+    }
+
+    public static fn unpack(from reader: inout BitReader) throws(BitReadError) -> Duration {
+        return .nanoseconds(try Int.unpack(from: &reader))
+    }
+
+    /// A bit for whether it changed, and then the difference as a
+    /// variable-length integer.
+    public fn pack(into writer: inout BitWriter, against baseline: Duration) {
+        totalNanoseconds.pack(into: &writer, against: baseline.totalNanoseconds)
+    }
+
+    public static fn unpack(from reader: inout BitReader, against baseline: Duration) throws(BitReadError) -> Duration {
+        return .nanoseconds(try Int.unpack(from: &reader, against: baseline.totalNanoseconds))
+    }
+
+    /// In as many bits as the precision says.
+    public fn pack(_ precision: IntegerPrecision, into writer: inout BitWriter) {
+        totalNanoseconds.pack(precision, into: &writer)
+    }
+
+    public static fn unpack(_ precision: IntegerPrecision, from reader: inout BitReader) throws(BitReadError) -> Duration {
+        return .nanoseconds(try Int.unpack(precision, from: &reader))
+    }
+
+    /// A bit for whether it changed, and then a range's value, or the
+    /// difference as a variable-length integer.
+    public fn pack(_ precision: IntegerPrecision, into writer: inout BitWriter, against baseline: Duration) {
+        totalNanoseconds.pack(precision, into: &writer, against: baseline.totalNanoseconds)
+    }
+
+    public static fn unpack(_ precision: IntegerPrecision, from reader: inout BitReader, against baseline: Duration) throws(BitReadError) -> Duration {
+        return .nanoseconds(try Int.unpack(precision, from: &reader, against: baseline.totalNanoseconds))
+    }
+}
+
+// A second's nanoseconds, in 30 bits.
+let nanosecondsOfASecond: IntegerPrecision = .Ranged(0...999_999_999)
+
+/// Its seconds since 1970, 64 bits, and its nanoseconds, 30.
+extension UtcDateTime: BitPackable {
+    public fn pack(into writer: inout BitWriter) {
+        secondsSinceEpoch.pack(into: &writer)
+        nanosecond.pack(nanosecondsOfASecond, into: &writer)
+    }
+
+    public static fn unpack(from reader: inout BitReader) throws(BitReadError) -> UtcDateTime {
+        let start = reader.position
+        do {
+            let seconds = try Int.unpack(from: &reader)
+            return UtcDateTime { secondsSinceEpoch: seconds, nanosecond: try .unpack(nanosecondsOfASecond, from: &reader) }
+        } catch {
+            throw reader.refused(error, from: start)
+        }
+    }
+
+    /// A bit for whether it changed, and then the seconds and the nanoseconds,
+    /// each against the baseline's.
+    public fn pack(into writer: inout BitWriter, against baseline: UtcDateTime) {
+        writer.write(self != baseline)
+        if self != baseline {
+            secondsSinceEpoch.pack(into: &writer, against: baseline.secondsSinceEpoch)
+            nanosecond.pack(nanosecondsOfASecond, into: &writer, against: baseline.nanosecond)
+        }
+    }
+
+    public static fn unpack(from reader: inout BitReader, against baseline: UtcDateTime) throws(BitReadError) -> UtcDateTime {
+        let start = reader.position
+        do {
+            if !(try reader.readBool()) {
+                return baseline
+            }
+
+            let seconds = try Int.unpack(from: &reader, against: baseline.secondsSinceEpoch)
+            let nanosecond = try Int.unpack(nanosecondsOfASecond, from: &reader, against: baseline.nanosecond)
+            return UtcDateTime { secondsSinceEpoch: seconds, nanosecond: nanosecond }
+        } catch {
+            throw reader.refused(error, from: start)
+        }
+    }
+}
+
+/// Its 128 bits.
+extension UUID: BitPackable {
+    public fn pack(into writer: inout BitWriter) {
+        writer.write(bits: high, count: 64)
+        writer.write(bits: low, count: 64)
+    }
+
+    public static fn unpack(from reader: inout BitReader) throws(BitReadError) -> UUID {
+        let start = reader.position
+        do {
+            let high = try reader.read(bits: 64)
+            return UUID(high: high, low: try reader.read(bits: 64))
+        } catch {
+            throw reader.refused(error, from: start)
+        }
+    }
+
+    /// A bit for whether it is another, and then all 128 of them.
+    public fn pack(into writer: inout BitWriter, against baseline: UUID) {
+        writer.write(self != baseline)
+        if self != baseline {
+            pack(into: &writer)
+        }
+    }
+
+    public static fn unpack(from reader: inout BitReader, against baseline: UUID) throws(BitReadError) -> UUID {
+        return try unpackChanged(baseline, from: &reader)
+    }
+}
+
+/// Its code point as a variable-length integer: 8 bits of ASCII, 16 or 24 of
+/// any other. What is no Unicode scalar is BitReadError.Invalid.
+extension Char: BitPackable {
+    public fn pack(into writer: inout BitWriter) {
+        writer.writeVarUInt(U64(codePoint))
+    }
+
+    public static fn unpack(from reader: inout BitReader) throws(BitReadError) -> Char {
+        let start = reader.position
+        let value = try reader.readVarUInt()
+        guard let point = Int.exactly(value), let char = Char.fromCodePoint(value: point) else {
+            throw reader.refused(.Invalid(at: start, reason: "\(value) is no character"), from: start)
+        }
+
+        return char
+    }
+
+    /// A bit for whether it is another, and then the character.
+    public fn pack(into writer: inout BitWriter, against baseline: Char) {
+        writer.write(self != baseline)
+        if self != baseline {
+            pack(into: &writer)
+        }
+    }
+
+    public static fn unpack(from reader: inout BitReader, against baseline: Char) throws(BitReadError) -> Char {
+        return try unpackChanged(baseline, from: &reader)
+    }
+}
+
+/// The baseline, or, after a bit that says it is another, the value in full.
+fn unpackChanged<T: BitPackable>(_ baseline: T, from reader: inout BitReader) throws(BitReadError) -> T {
+    let start = reader.position
+    if !(try reader.readBool()) {
+        return baseline
+    }
+
+    do {
+        return try T.unpack(from: &reader)
+    } catch {
+        throw reader.refused(error, from: start)
+    }
+}

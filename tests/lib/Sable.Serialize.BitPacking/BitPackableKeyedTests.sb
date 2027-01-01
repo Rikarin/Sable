@@ -1,0 +1,324 @@
+module BitPackableKeyedTests
+
+// BitPackable of the library's collections by key, and of its values of a few
+// parts: a Duration, a UtcDateTime, a UUID and a Char.
+
+import Sable.Collections
+import Sable.Serialize.BitPacking
+import Sable.Testing
+import Sable.Time
+
+/// Read back, every bit of the stream read, and how many it took.
+fn roundTrip<T: BitPackable>(_ value: T, against baseline: T? = none) throws -> (T, Int) {
+    var writer = BitWriter()
+    writer.write(true)
+    if let baseline {
+        value.pack(into: &writer, against: baseline)
+    } else {
+        value.pack(into: &writer)
+    }
+
+    let bits = writer.bitCount - 1
+    let bytes = writer.takeBytes()
+    var reader = BitReader(bytes)
+    try reader.skip(bits: 1)
+    let back = try (baseline == none ? T.unpack(from: &reader) : T.unpack(from: &reader, against: baseline!))
+    try reader.expectEnd()
+
+    // Wherever the bits end too early, the reader is where the value began.
+    for kept in (0..<bits / 8).prefix(64) {
+        var short = BitReader(bytes[...kept])
+        try short.skip(bits: 1)
+        expect((try? baseline == none ? T.unpack(from: &short) : T.unpack(from: &short, against: baseline!)) == none)
+        expect(short.position == 1)
+    }
+
+    return (back, bits)
+}
+
+@derive(BitPackable, Equatable, Debug)
+struct World {
+    var scores: [String: I32]
+    var open: Set<U16>
+    var orders: Deque<U8>
+
+    @bits(.Ranged(0...10_000_000_000))
+    var cooldown: Duration
+
+    var lasted: Duration
+    var at: UtcDateTime
+    var id: UUID
+    var mark: Char
+}
+
+fn world() -> World {
+    return World(
+        scores: ["ada": 3, "bob": -4], open: Set([1, 2, 3]), orders: Deque([7, 8]), cooldown: .seconds(2), lasted: .milliseconds(-5),
+        at: UtcDateTime { secondsSinceEpoch: 1700000000, nanosecond: 999999999 }, id: UUID(high: 1, low: .max), mark: 'ř',
+    )
+}
+
+@test
+fn aStructOfThemDerives() throws {
+    let before = world()
+    expect(try roundTrip(before).0 == before)
+    let (same, bits) = try roundTrip(before, against: before)
+    // A bit a field, and the deque's blocks: one more.
+    expect(same == before && bits == 9)
+    var after = before
+    after.scores["eve"] = 1
+    after.scores["ada"] = 4
+    after.scores.remove("bob")
+    after.open.insert(9)
+    after.orders.append(1)
+    after.cooldown = .zero
+    after.lasted += .nanoseconds(1)
+    after.at = after.at.truncated(to: .seconds(1))
+    after.id = UUID(high: 1, low: 2)
+    after.mark = 'a'
+    expect(try roundTrip(after, against: before).0 == after)
+    expect(try roundTrip(before, against: after).0 == before)
+}
+
+@test
+fn aSetIsReadBackWhateverItsBaseline() throws {
+    forAll { (values: U8[], earlier: U8[]) in
+        let value = Set(values)
+        let baseline = Set(earlier)
+        let (back, bits) = try roundTrip(value)
+        expect(back == value && bits == (value.count < 128 ? 8 : 16) + value.count * 8)
+        expect(try roundTrip(value, against: baseline).0 == value)
+        expect(try roundTrip(value, against: value).1 == 1)
+    }
+}
+
+@test
+fn aDictionaryIsReadBackWhateverItsBaseline() throws {
+    forAll { (keys: U8[], earlier: U8[]) in
+        var value: [U8: Int?] = [:]
+        for (i, key) in keys.enumerated() {
+            value[key] = .Some(i % 3 == 0 ? none : i)
+        }
+
+        var baseline: [U8: Int?] = [:]
+        for (i, key) in earlier.enumerated() {
+            baseline[key] = .Some(i % 4 == 0 ? none : i)
+        }
+
+        expect(try roundTrip(value).0 == value)
+        expect(try roundTrip(value, against: baseline).0 == value)
+        expect(try roundTrip(value, against: value).1 == 1)
+    }
+}
+
+@test
+fn anEntryThatChangedTakesItsOwnBits() throws {
+    var before: [U16: Int] = [:]
+    for i in 0..<1000 {
+        before[U16(i)] = i
+    }
+
+    var after = before
+    after[500] = 501
+    // That it changed, none gone, one entry: its key and its difference.
+    let (back, bits) = try roundTrip(after, against: before)
+    expect(back == after && bits == 1 + 8 + 8 + 16 + (1 + 8))
+}
+
+@test
+fn aDequeIsReadBackInItsOrder() throws {
+    var values = Deque<I16>()
+    for i in 0..<20 {
+        values.append(I16(i))
+    }
+
+    // Gone round its room's end.
+    for i in 20..<30 {
+        values.removeFirst()
+        values.append(I16(i))
+    }
+
+    expect(try roundTrip(values).0 == values)
+    expect(try roundTrip(values, against: Deque([10, 11, 0])).0 == values)
+    expect(try roundTrip(Deque<I16>(), against: values).0.isEmpty)
+}
+
+// ---- What is no value -------------------------------------------------------------
+
+/// The error of reading what was written, and that the reader has not moved.
+fn refusal<T: BitPackable>(_ type: T.Type, against baseline: T? = none, maximumCount: Int = 1 << 20, _ write: (inout BitWriter) -> Void) -> String {
+    var writer = BitWriter()
+    write(&writer)
+    var reader = BitReader(writer.takeBytes(), maximumCount: maximumCount)
+    do {
+        _ = try (baseline == none ? T.unpack(from: &reader) : T.unpack(from: &reader, against: baseline!))
+        return "read"
+    } catch let error as BitReadError {
+        expect(reader.position == 0)
+        return error.description()
+    } catch {
+        return "another error"
+    }
+}
+
+@test
+fn aKeyOnceMoreIsRefused() {
+    let bytes: U8[] = [1, 2, 1]
+    assertEqual(refusal(Set<U8>.self) { bytes.pack(into: &$0) }, "bit 24: an element a second time")
+    assertEqual(refusal([U8: Bool].self) { writer in
+        writer.writeVarUInt(2)
+        for _ in 0..<2 {
+            (5 as U8).pack(into: &writer)
+            writer.write(true)
+        }
+    }, "bit 17: a key a second time")
+
+    let nothing: U8[] = []
+    let one: U8[] = [1]
+    let two: U8[] = [2]
+
+    // Gone, that were not there; come, that were.
+    assertEqual(refusal(Set<U8>.self, against: Set([1])) { writer in
+        writer.write(true)
+        two.pack(into: &writer)
+        nothing.pack(into: &writer)
+    }, "bit 1: an element went that the baseline has not")
+
+    for gone in [nothing, one] {
+        let error = refusal(Set<U8>.self, against: Set([1])) { writer in
+            writer.write(true)
+            gone.pack(into: &writer)
+            one.pack(into: &writer)
+        }
+
+        expect(error.hasSuffix(": an element came that the baseline has"))
+    }
+
+    assertEqual(refusal([U8: U8].self, against: [1: 1]) { writer in
+        writer.write(true)
+        two.pack(into: &writer)
+        writer.writeVarUInt(0)
+    }, "bit 1: a key went that the baseline has not")
+
+    // A key that went and is there again, and one that changed twice.
+    assertEqual(refusal([U8: U8].self, against: [1: 1]) { writer in
+        writer.write(true)
+        one.pack(into: &writer)
+        writer.writeVarUInt(1)
+        one[0].pack(into: &writer)
+    }, "bit 25: a key a second time")
+
+    assertEqual(refusal([U8: U8].self, against: [1: 1]) { writer in
+        writer.write(true)
+        nothing.pack(into: &writer)
+        writer.writeVarUInt(2)
+        for i in 2..<4 {
+            one[0].pack(into: &writer)
+            U8(i).pack(into: &writer, against: 1)
+        }
+    }, "bit 34: a key a second time")
+}
+
+// No memory is made for a count that the bits cannot bear out.
+@test
+fn aHostileCountIsNotBelieved() {
+    fn check<T: BitPackable>(_ type: T.Type, _ empty: T, isDeque: Bool = false) {
+        var errors: String[] = []
+        Runtime.countMemory(true)
+        let before = MemoryStatistics.current().bytesAllocated
+        errors = [
+            refusal(type) { $0.writeVarUInt(1 << 20) },
+            refusal(type, against: empty) { writer in
+                // That a set changed, and none went; that a deque has another count.
+                writer.write(!isDeque)
+                if !isDeque {
+                    writer.writeVarUInt(0)
+                }
+
+                writer.writeVarUInt(1 << 20)
+            },
+            refusal(type) { $0.writeVarUInt(1 << 40) },
+        ]
+
+        let made = MemoryStatistics.current().bytesAllocated - before
+        Runtime.countMemory(false)
+        expect(errors.allSatisfy({ $0 != "read" }) && errors[2] == "bit 0: a length of 1099511627776, past what is allowed or left")
+        expect(made < 20000)
+    }
+
+    check(Set<Int>.self, Set())
+    check([Int: Int].self, [:])
+    check(Deque<Int>.self, Deque(), isDeque: true)
+}
+
+@test
+fn aBaselineGrowsNoFurtherThanTheMaximum() {
+    let more: U8[] = [3, 4]
+    assertEqual(refusal(Set<U8>.self, against: Set([1, 2]), maximumCount: 3) { writer in
+        writer.write(true)
+        writer.writeVarUInt(0)
+        more.pack(into: &writer)
+    }, "bit 0: a length of 4, past what is allowed")
+
+    assertEqual(refusal([U8: U8].self, against: [1: 1, 2: 2], maximumCount: 3) { writer in
+        writer.write(true)
+        writer.writeVarUInt(0)
+        writer.writeVarUInt(2)
+        for key in more {
+            key.pack(into: &writer)
+            key.pack(into: &writer)
+        }
+    }, "bit 0: a length of 4, past what is allowed")
+}
+
+@test(arguments: [0xD800, 0xDFFF, 0x110000, U64.max])
+fn whatIsNoCharacterIsRefused(_ value: U64) {
+    assertEqual(refusal(Char.self) { $0.writeVarUInt(value) }, "bit 0: \(value) is no character")
+}
+
+@test
+fn nanosecondsOverASecondsAreRefused() {
+    assertEqual(refusal(UtcDateTime.self) { writer in
+        1.pack(into: &writer)
+        writer.write(bits: 1_000_000_000, count: 30)
+    }, "bit 64: 1000000000 past the range 0...999999999")
+}
+
+// ---- The values ------------------------------------------------------------------
+
+@test
+fn valuesTakeTheBitsTheySay() throws {
+    for (char, bits) in [('a', 8), ('\u{7FF}', 16), ('\u{10FFFF}', 24)] {
+        let (back, took) = try roundTrip(char)
+        expect(back == char && took == bits)
+        expect(try roundTrip(char, against: 'b').1 == 1 + bits && try roundTrip(char, against: char).1 == 1)
+    }
+
+    let id = UUID(high: 0x0123456789ABCDEF, low: 7)
+    expect(try roundTrip(id) == (id, 128) && try roundTrip(id, against: id).1 == 1)
+    expect(try roundTrip(id, against: UUID(high: 0, low: 7)) == (id, 129))
+
+    let moment = UtcDateTime { secondsSinceEpoch: -5, nanosecond: 7 }
+    expect(try roundTrip(moment) == (moment, 94) && try roundTrip(moment, against: moment).1 == 1)
+    let later = UtcDateTime { secondsSinceEpoch: -4, nanosecond: 7 }
+    expect(try roundTrip(later, against: moment) == (later, 1 + 9 + 1))
+
+    for duration in [Duration.zero, .min, .max, .nanoseconds(-1)] {
+        expect(try roundTrip(duration) == (duration, 64))
+        expect(try roundTrip(duration, against: .nanoseconds(5)).0 == duration)
+    }
+}
+
+@test
+fn aDurationHasAPrecision() throws {
+    let precision: IntegerPrecision = .Ranged(0...1_000_000)
+    var writer = BitWriter()
+    Duration.microseconds(3).pack(precision, into: &writer)
+    Duration.microseconds(4).pack(precision, into: &writer, against: .microseconds(3))
+    Duration.microseconds(4).pack(.VarInt, into: &writer, against: .microseconds(4))
+    expect(writer.bitCount == 20 + 21 + 1)
+    var reader = BitReader(writer.takeBytes())
+    expect(try Duration.unpack(precision, from: &reader) == .microseconds(3))
+    expect(try Duration.unpack(precision, from: &reader, against: .microseconds(3)) == .microseconds(4))
+    expect(try Duration.unpack(.VarInt, from: &reader, against: .microseconds(4)) == .microseconds(4))
+}

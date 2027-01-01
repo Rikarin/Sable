@@ -2184,7 +2184,8 @@ Sable.Serialize.BitPacking Bit streams, for a game's state: BitWriter and
                     F64, half a step at most off), vectors' directions
                     (Unit: the diamond, the octahedron, the smallest three)
                     and rotations' (SmallestThree), each also against a
-                    baseline, a bit for what did not change; with
+                    baseline, a bit for what did not change, as are arrays,
+                    sets, dictionaries, a UtcDateTime, a UUID; with
                     @derive(BitPackable) and a field's @bits (§6.5)
 Sable.Serialize.Yaml YAML 1.2: YamlParser (events, linear in the text,
                     errors by line and column) and YamlEmitter, YamlNode

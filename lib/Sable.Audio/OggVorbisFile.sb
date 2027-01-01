@@ -7,7 +7,8 @@ module Sable.Audio
 /// front of that page's last packet, and the last packet's position ends
 /// the stream. Streams chained one
 /// after another are decoded one after another, if all are of one rate and
-/// channel count. Every page's CRC is checked, and that its number is the one
+/// channel count. The channels are in `AudioBuffer`'s order, not Vorbis's.
+/// Every page's CRC is checked, and that its number is the one
 /// after its stream's last page's: a file with a page missing is
 /// AudioError.Corrupt, not audio with a stretch gone.
 ///
@@ -75,6 +76,40 @@ public struct OggVorbisFile {
         return try VorbisDecoder(identification: identification, comments: comments, setup: setup, maximumCodebookBytes: maximumCodebookBytes)
     }
 
+    // Which of Vorbis's channels is each of `AudioBuffer`'s, for 3 to 8 (the
+    // specification's §4.3.9); 1, 2 and 4 are the same in both.
+    static fn channelOrder(_ channels: Int) -> Int[8]? {
+        return match channels {
+            case 3 => [0, 2, 1, 0, 0, 0, 0, 0]
+            case 5 => [0, 2, 1, 3, 4, 0, 0, 0]
+            case 6 => [0, 2, 1, 5, 3, 4, 0, 0]
+            case 7 => [0, 2, 1, 6, 5, 3, 4, 0]
+            case 8 => [0, 2, 1, 7, 5, 6, 3, 4]
+            default => none
+        }
+    }
+
+    // The frames from `from` on brought into `AudioBuffer`'s order.
+    static fn reorder(_ samples: inout F32[], from: Int, channels: Int) {
+        guard let order = OggVorbisFile.channelOrder(channels) else {
+            return
+        }
+
+        var frame: F32[8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        var at = from
+        while at < samples.count {
+            for c in 0..<channels {
+                frame[c] = samples[at + c]
+            }
+
+            for c in 0..<channels {
+                samples[at + c] = frame[order[c]]
+            }
+
+            at += channels
+        }
+    }
+
     /// Every stream decoded, one after another. A packet of a few bytes may
     /// be 4,096 frames of silence in each of 255 channels, so a small file
     /// may be long audio: with more frames than the limit it throws
@@ -106,6 +141,7 @@ public struct OggVorbisFile {
 
                 let at = output.count
                 let frames = try decoder.decode(packet, into: &output)
+                OggVorbisFile.reorder(&output, from: at, channels: channels)
                 produced += frames
                 let granule = reader.endsPage ? reader.pageGranule : -1
                 let last = reader.endsPage && reader.endsStream

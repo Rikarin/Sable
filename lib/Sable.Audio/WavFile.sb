@@ -34,6 +34,11 @@ public struct WavFile {
     /// Whether the samples are IEEE floats rather than integers.
     public let isFloat: Bool
 
+    /// The speakers the channels are for, a bit for each, lowest first
+    /// (WAVE_FORMAT_EXTENSIBLE's dwChannelMask; 0x3F is 5.1): 0 where the file
+    /// names none, and none in a plain file, which has no mask.
+    public let channelMask: U32?
+
     /// The bytes of the samples, the `data` chunk's, in whole frames.
     public let data: U8[:]
 
@@ -54,7 +59,7 @@ public struct WavFile {
             throw .Corrupt("a RIFF file that is not WAVE")
         }
 
-        var format: (tag: Int, channels: Int, rate: Int, align: Int, bits: Int, valid: Int)? = none
+        var format: (tag: Int, channels: Int, rate: Int, align: Int, bits: Int, valid: Int, mask: U32?)? = none
         var at = 12
         while at + 8 <= bytes.count {
             let id = bytes.readU32(at: at, endian: .Big)
@@ -68,12 +73,14 @@ public struct WavFile {
 
                 var tag = Int(bytes.readU16(at: body, endian: .Little))
                 var valid = 0
+                var mask: U32? = none
                 if tag == 0xFFFE {
                     if size < 40 {
                         throw .Corrupt("an extensible fmt chunk of \(size) bytes")
                     }
 
                     valid = Int(bytes.readU16(at: body + 18, endian: .Little))
+                    mask = bytes.readU32(at: body + 20, endian: .Little)
                     // The subformat's GUID begins with the plain tag.
                     tag = Int(bytes.readU16(at: body + 24, endian: .Little))
                 }
@@ -85,6 +92,7 @@ public struct WavFile {
                     align: Int(bytes.readU16(at: body + 12, endian: .Little)),
                     bits: Int(bytes.readU16(at: body + 14, endian: .Little)),
                     valid: valid,
+                    mask: mask,
                 )
             } else if id == 0x6461_7461 {
                 // "data"
@@ -101,6 +109,7 @@ public struct WavFile {
                 // A count that cannot be, 0 among them, says nothing.
                 validBitsPerSample = !float && f.valid > 0 && f.valid < bits ? f.valid : bits
                 isFloat = float
+                channelMask = f.mask
                 data = bytes[body..<body + whole]
                 return
             }
@@ -206,8 +215,9 @@ public struct WavFile {
     /// the buffer's bits rounded up to one of them and the samples moved up to
     /// fill it, zeros below, so that they are as loud as they were. As
     /// WAVE_FORMAT_EXTENSIBLE where the bits are fewer, which it says, and
-    /// past two channels. A sample that does not fit in the buffer's bits is
-    /// held to their range.
+    /// past two channels, with the speakers of `SampleBuffer`'s order for up to
+    /// eight. A sample that does not fit in the buffer's bits is held to their
+    /// range.
     ///
     /// The format counts in 32 bits, and the channels in 16: a buffer with
     /// more than 65,535 bytes a frame (32,767 channels of 16 bits), one of
@@ -263,6 +273,10 @@ public struct WavFile {
         return target.takeBytes()
     }
 
+    // The usual mask of so many channels, 8 at most, its speakers those of
+    // `Speaker.of`.
+    static let speakers: U32[9] = [0, 0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x70F, 0x63F]
+
     // RIFF, fmt and the data chunk's header, for so many bytes of samples.
     static fn header(tag: Int, channels: Int, rate: Int, bits: Int, valid: Int, dataBytes: Int) -> ByteBuffer {
         let extensible = channels > 2 || valid < bits
@@ -287,8 +301,7 @@ public struct WavFile {
         if extensible {
             target.writeU16(22)
             target.writeU16(U16(valid))
-            // No speaker given for any channel.
-            target.writeU32(0)
+            target.writeU32(channels <= 8 ? WavFile.speakers[channels] : 0)
             // KSDATAFORMAT_SUBTYPE_PCM or _IEEE_FLOAT.
             target.writeU16(U16(tag))
             target.write(bytes: [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71])

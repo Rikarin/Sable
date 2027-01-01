@@ -3282,7 +3282,9 @@ bound.
   recorder leaves it) cut to what is there. `samples()` gives the integers
   exactly, `floats()` any of them as floats; `WavFile.encode` writes either,
   samples of other bits (12, 20) in the high bits of whole bytes, the count
-  that is valid written and read back.
+  that is valid written and read back. Past two channels, or with fewer bits
+  than bytes, the file is WAVE_FORMAT_EXTENSIBLE and names the usual speakers
+  of up to eight channels; `channelMask` is what a file names.
 - **FLAC.** `FlacFile(parsing:)` reads STREAMINFO and `decode()` every frame:
   constant, verbatim, fixed and LPC subframes, Rice and Rice2 partitions with
   escapes, the three stereo decorrelations, wasted bits, fixed and variable
@@ -3352,7 +3354,10 @@ bound.
 - **Buffers.** `SampleBuffer` is integer PCM as a lossless file holds it,
   `AudioBuffer` floats from -1 to 1, both interleaved; `toFloats()` and
   `toSamples(bitsPerSample:)` convert, rounding to even and holding to the
-  range. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
+  range. The channels are in a WAV's order, which is FLAC's too
+  (left, right, center, LFE, back left, back right for six; `AudioBuffer`'s
+  doc comment has all): `OggVorbisFile` brings Vorbis's into it, and
+  `VorbisDecoder` leaves them as the packet has them. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
   joins, and `converted(toChannels:)` goes from a file's channels to
   another number of them by the speaker each is for.
 - **Resampling.** `resampled(to:quality:)` filters by a Blackman-windowed

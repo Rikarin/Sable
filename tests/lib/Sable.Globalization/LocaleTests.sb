@@ -505,3 +505,126 @@ fn noLocaleOfTheLibraryIsByAReplacedCode() {
         assertEqual(Locale.of(tag)!.tag, tag)
     }
 }
+
+/// The text cased for Turkish or Lithuanian as SpecialCasing.txt defines it: a
+/// scalar at a time, each asked about those around it.
+fn casedByDefinition(_ text: String, _ language: String, upper: Bool) -> String {
+    let scalars = text.toArray()
+    var made = ""
+    for i in 0..<scalars.count {
+        let scalar = scalars[i]
+        // What is on the scalar: the first mark above, and the letter a mark is on.
+        var next = i + 1
+        while next < scalars.count && scalars[next].canonicalCombiningClass != 0 && scalars[next].canonicalCombiningClass != 230 {
+            next += 1
+        }
+
+        var before = i - 1
+        while before >= 0 && scalars[before].canonicalCombiningClass != 0 && scalars[before].canonicalCombiningClass != 230 {
+            before -= 1
+        }
+
+        let above = next < scalars.count && scalars[next].canonicalCombiningClass == 230
+        let dotted = next < scalars.count && scalars[next] == '\u{307}'
+        let letter = before >= 0 ? scalars[before] : ' '
+        if language == "tr" && upper {
+            made += scalar == 'i' ? "İ" : .fromChar(scalar)
+        } else if language == "tr" {
+            let taken = scalar == '\u{307}' && letter == 'I'
+            made += scalar == 'İ' ? "i" : scalar == 'I' ? (dotted ? "i" : "ı") : taken ? "" : .fromChar(scalar)
+        } else if upper {
+            made += scalar == '\u{307}' && "ijįі𝐢".contains(letter) ? "" : .fromChar(scalar)
+        } else {
+            made += match scalar {
+                case 'Ì'           => "i\u{307}\u{300}"
+                case 'Í'           => "i\u{307}\u{301}"
+                case 'Ĩ'           => "i\u{307}\u{303}"
+                case 'I', 'J', 'Į' => String.fromChar(scalar).lowercased() + (above ? "\u{307}" : "")
+                default            => .fromChar(scalar)
+            }
+        }
+    }
+
+    return upper ? made.uppercased() : made.lowercased()
+}
+
+let casedPieces: Gen<String> = .element(of: [
+    "i", "I", "İ", "ı", "j", "J", "į", "Į", "Ì", "Í", "Ĩ", "і", "𝐢", "\u{307}", "\u{301}", "\u{316}", "\u{323}", "a", "Ğ", "ğ", "ş", "Ä", "å", "ß", "ŉ", "Σ", "ς", "ΟΔΟΣ", "'", " ", " ", ".", "ǆ", "ﬁ", "日", "😀",
+    "plain text", "ISTANBUL IŞIKLAR", "İyi günler",
+] as String[])
+
+// #5769.
+@test(arguments: ["tr", "az", "lt"])
+fn aLanguagesCaseIsThatOfItsDefinition(_ language: String) {
+    let locale = Locale.of(language)!
+    let rules = language == "lt" ? "lt" : "tr"
+    forAll(casedPieces.array(count: 0...9).map { $0.joined() }, cases: 1500) { text in
+        let upper = text.uppercased(locale: locale)
+        let lower = text.lowercased(locale: locale)
+        let title = text.titlecased(locale: locale)
+        expect(upper == casedByDefinition(text, rules, upper: true) && upper.count == upper.toArray().count, "\(text:?)")
+        expect(lower == casedByDefinition(text, rules, upper: false), "\(text:?)")
+        // Each word: what is before its first cased letter, that letter in
+        // title case, and the rest in lower case as after one.
+        var titled = ""
+        for word in text.words {
+            var index = word.startIndex
+            while index < word.endIndex && !word[index].isCased {
+                index = word.index(after: index)
+            }
+
+            titled += word[..<index].toString()
+            if index < word.endIndex {
+                let first = word[index]
+                var rest = word[word.index(after: index)...].toString()
+                if rules == "lt" && "ijįі𝐢".contains(first) {
+                    // Its dot, which title case takes: with the letter alone before it.
+                    let marked = casedDotTaken(rest)
+                    rest = marked
+                }
+
+                titled += rules == "tr" && first == 'i' ? "İ" : first.titlecased()
+                titled += casedByDefinition("a" + rest, rules, upper: false).dropFirst(1)
+            }
+        }
+
+        expect(title == titled, "\(text:?) \(title:?) \(titled:?)")
+    }
+}
+
+/// The marks after a letter without the first above, if that is a dot.
+fn casedDotTaken(_ rest: String) -> String {
+    let scalars = rest.toArray()
+    var at = 0
+    while at < scalars.count && scalars[at].canonicalCombiningClass != 0 && scalars[at].canonicalCombiningClass != 230 {
+        at += 1
+    }
+
+    if at == scalars.count || scalars[at] != '\u{307}' {
+        return rest
+    }
+
+    return rest.slice(from: 0, to: at) + rest.slice(from: at + 1, to: scalars.count)
+}
+
+@test
+fn casingByALanguageMakesOneAllocationOrNone() {
+    for language in ["tr", "lt"] {
+        let locale = Locale.of(language)!
+        let text = "İyi günler, ISTANBUL'un ışıkları ve Ìki. ".repeated(50)
+        var made = ""
+        expect(allocations(during: { made = text.uppercased(locale: locale) }) <= 1)
+        expect(allocations(during: { made = text.lowercased(locale: locale) }) <= 1)
+        let plain = "no change"
+        assertNoAllocations {
+            made = plain.lowercased(locale: locale)
+        }
+
+        expect(made == plain)
+    }
+
+    let text = "the quick BROWN fox jumps over it, ".repeated(50)
+    var made = ""
+    expect(allocations(during: { made = text.titlecased(locale: Locale.of("tr")!) }) <= 3)
+    expect(made.hasPrefix("The Quick Brown Fox Jumps Over İt, The"))
+}

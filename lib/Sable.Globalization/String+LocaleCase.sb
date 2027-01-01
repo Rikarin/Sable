@@ -27,18 +27,16 @@ extension String {
     /// ```
     public fn uppercased(locale: Locale) -> String {
         let rules = caseRules(locale)
-        if rules == caseRulesTurkic {
-            return casedScalars(self, { (scalars: Int[], at: Int, into: inout Int[]) in
-                into.append(scalars[at] == 0x69 ? 0x130 : scalars[at])
-                return at + 1
-            }).uppercased()
+        let first = rules == caseRulesNone ? utf8Count : nextCaseSpecial(self, 0, utf8Count, rules, upper: true)
+        if first == utf8Count {
+            return self.uppercased()
         }
 
-        if rules == caseRulesLithuanian {
-            return withoutDotsAfterSoftDotted(self).uppercased()
+        unsafe {
+            var writer = StringWriter.allocate(capacity: utf8Count + utf8Count / 8)
+            appendUppercased(self.asSubstring, first, rules, into: &writer)
+            return writer.finish()
         }
-
-        return self.uppercased()
     }
 
     /// The string in lower case by the locale's language: Turkish's and
@@ -55,15 +53,15 @@ extension String {
     /// ```
     public fn lowercased(locale: Locale) -> String {
         let rules = caseRules(locale)
-        if rules == caseRulesTurkic {
-            return casedScalars(self, turkicLower).lowercased()
+        if rules == caseRulesNone || nextCaseSpecial(self, 0, utf8Count, rules, upper: false) == utf8Count {
+            return self.lowercased()
         }
 
-        if rules == caseRulesLithuanian {
-            return casedScalars(self, lithuanianLower).lowercased()
+        unsafe {
+            var writer = StringWriter.allocate(capacity: utf8Count + utf8Count / 8)
+            appendLowercased(self.asSubstring, from: 0, rules, into: &writer)
+            return writer.finish()
         }
-
-        return self.lowercased()
     }
 
     /// The string in title case by the locale's language, as
@@ -83,16 +81,36 @@ extension String {
             return self.titlecased()
         }
 
-        return self.titlecasing({ character in
-            if rules == caseRulesTurkic && character.codePoint == 0x69 {
-                return "İ"
+        return self.titlecasing({ (word, writer) in
+            let text = word.base
+            let end = word.endIndex.utf8Offset
+            let first = word[word.startIndex]
+            var rest = word.index(after: word.startIndex).utf8Offset
+            if rules == caseRulesTurkic {
+                if first == 'i' {
+                    writer.append(codePoint: 0x130)
+                } else if nextCaseSpecial(text, rest, end, rules, upper: false) == end {
+                    return false
+                } else {
+                    writer.append(titlecased: first)
+                }
+
+                appendLowercased(word, from: rest, rules, into: &writer)
+                return true
             }
 
-            return character.titlecased()
-        }, { (first, rest) in
+            writer.append(titlecased: first)
             // Only the letter in title case loses its dot.
-            let kept = rules == caseRulesLithuanian ? withoutDotsAfterSoftDotted(rest, onlyOf: first) : rest
-            return kept.lowercased(locale: locale)
+            if isSoftDotted(first.codePoint) {
+                let dot = markAbove(text, rest, end)
+                if dot < end && text[String.Index(utf8Offset: dot)] == '\u{307}' {
+                    word.appendCased(upper: false, from: rest, upTo: dot, into: &writer)
+                    rest = dot + 2
+                }
+            }
+
+            appendLowercased(word, from: rest, rules, into: &writer)
+            return true
         })
     }
 }
@@ -107,135 +125,169 @@ fn caseRules(_ locale: Locale) -> Int {
     return language == "lt" ? caseRulesLithuanian : caseRulesNone
 }
 
-/// The text's scalars, each run of them mapped by 'step', which is given
-/// them all, where it is and what to add to, and says where it goes on.
-fn casedScalars(_ text: String, _ step: (Int[], Int, inout Int[]) -> Int) -> String {
-    var scalars: Int[] = []
-    scalars.reserveCapacity(text.utf8Count)
-    for character in text {
-        scalars.append(character.codePoint)
-    }
-
-    var mapped: Int[] = []
-    mapped.reserveCapacity(scalars.count)
-    var at = 0
-    while at < scalars.count {
-        at = step(scalars, at, &mapped)
-    }
-
-    var bytes: U8[] = []
-    bytes.reserveCapacity(text.utf8Count + 8)
-    for code in mapped {
-        Char.fromCodePoint(code)!.encodeUtf8(into: &bytes)
-    }
-
-    unsafe {
-        return .fromUtf8Unchecked(bytes)
-    }
-}
-
-/// The combining class of the scalar.
-fn combiningClass(_ code: Int) -> Int {
-    return Char.fromCodePoint(code)!.canonicalCombiningClass
-}
-
-/// Turkish's and Azeri's lower case before the rest: 'İ' is 'i'; 'I' is
-/// 'i' when a combining dot comes after it with no other mark above or
-/// letter between (After_I), which it takes, and 'ı' when none does.
-fn turkicLower(_ scalars: Int[], _ at: Int, _ into: inout Int[]) -> Int {
-    let code = scalars[at]
-    if code == 0x130 {
-        into.append(0x69)
-        return at + 1
-    }
-
-    if code != 0x49 {
-        into.append(code)
-        return at + 1
-    }
-
-    var next = at + 1
-    while next < scalars.count && combiningClass(scalars[next]) != 0 && combiningClass(scalars[next]) != 230 {
-        next += 1
-    }
-
-    if next < scalars.count && scalars[next] == 0x307 {
-        into.append(0x69)
-        var k = at + 1
-        while k < next {
-            into.append(scalars[k])
-            k += 1
+/// Where the next of the scalars that the rules name is, from one byte of the
+/// text on, or the end: for upper case Turkic's 'i' and the combining dot
+/// above of Lithuanian; for lower case Turkic's 'I' and 'İ', and Lithuanian's
+/// 'I', 'J', 'Į', 'Ì', 'Í' and 'Ĩ'. Eight bytes at a time.
+fn nextCaseSpecial(_ text: String, _ start: Int, _ end: Int, _ rules: Int, upper: Bool) -> Int {
+    let turkic = rules == caseRulesTurkic
+    // The bytes one of them may begin with, a copy in each byte of a word.
+    let ones: U64 = 0x0101_0101_0101_0101
+    let tops: U64 = 0x8080_8080_8080_8080
+    let a = ones &* (upper ? (turkic ? 0x69 : 0xCC) : 0x49)
+    let b = upper ? a : ones &* (turkic ? 0xC4 : 0x4A)
+    // Lithuanian's others begin with 0xC3 or 0xC4; Turkic's other is one of those.
+    let accented = !upper && !turkic
+    var i = start
+    while i < end {
+        let word = text.utf8Window(i)
+        let first = word ^ a
+        let second = word ^ b
+        var marks = ((first &- ones) & ~first) | ((second &- ones) & ~second)
+        if accented {
+            let third = word ^ (ones &* 0xC3)
+            let fourth = word ^ (ones &* 0xC4)
+            marks = marks | ((third &- ones) & ~third) | ((fourth &- ones) & ~fourth)
         }
 
-        return next + 1
+        marks = marks & tops
+        if marks == 0 {
+            i += 8
+            continue
+        }
+
+        // The lowest mark is right; one above it may be a borrow's.
+        i += marks.trailingZeroCount >> 3
+        if i >= end {
+            return end
+        }
+
+        let lead = text.utf8[i]
+        if lead < 0x80 {
+            return i
+        }
+
+        let next = text.utf8[i + 1]
+        let named = upper ? next == 0x87 : lead == 0xC3 ? next == 0x8C || next == 0x8D : next == (turkic ? 0xB0 : 0xAE) || (!turkic && next == 0xA8)
+        if named {
+            return i
+        }
+
+        i += 2
     }
 
-    into.append(0x131)
-    return at + 1
+    return end
 }
 
-/// Lithuanian's lower case before the rest: 'I', 'J' and 'Į' keep a dot
-/// when a mark above follows them (More_Above), and 'Ì', 'Í' and 'Ĩ'
-/// become an 'i' with its dot and the accent.
-fn lithuanianLower(_ scalars: Int[], _ at: Int, _ into: inout Int[]) -> Int {
-    let code = scalars[at]
-    if code == 0xCC || code == 0xCD || code == 0x128 {
-        into.append(0x69)
-        into.append(0x307)
-        into.append(code == 0xCC ? 0x300 : code == 0xCD ? 0x301 : 0x303)
-        return at + 1
-    }
-
-    if code == 0x49 || code == 0x4A || code == 0x12E {
-        var next = at + 1
-        var above = false
-        while next < scalars.count && combiningClass(scalars[next]) != 0 {
-            if combiningClass(scalars[next]) == 230 {
-                above = true
-                break
+/// The text in upper case added at the writer's end, its first scalar that
+/// the rules name being at the byte offset given.
+fn appendUppercased(_ piece: Substring, _ first: Int, _ rules: Int, into writer: inout StringWriter) {
+    let text = piece.base
+    let start = piece.startIndex.utf8Offset
+    let end = piece.endIndex.utf8Offset
+    var copied = start
+    var at = first
+    while at < end {
+        if rules == caseRulesTurkic {
+            piece.appendCased(upper: true, from: copied, upTo: at, into: &writer)
+            writer.append(codePoint: 0x130)
+            at += 1
+            copied = at
+        } else {
+            // The dot of a soft-dotted letter with no other mark above or
+            // letter between (After_Soft_Dotted) goes.
+            if dotIsAfter(text, start, at) {
+                piece.appendCased(upper: true, from: copied, upTo: at, into: &writer)
+                copied = at + 2
             }
 
-            next += 1
+            at += 2
         }
 
-        into.append(code == 0x12E ? 0x12F : code + 0x20)
-        if above {
-            into.append(0x307)
-        }
-
-        return at + 1
+        at = nextCaseSpecial(text, at, end, rules, upper: true)
     }
 
-    into.append(code)
-    return at + 1
+    piece.appendCased(upper: true, from: copied, upTo: end, into: &writer)
 }
 
-/// The text without each combining dot above that follows a soft-dotted
-/// letter with no other mark above or letter between (After_Soft_Dotted):
-/// Lithuanian's upper and title case. Where the text's first scalar stands
-/// for another, only that one's dot is taken.
-fn withoutDotsAfterSoftDotted(_ text: String, onlyOf first: Char? = none) -> String {
-    if !text.contains("\u{307}") {
-        return text
+/// Whether the combining dot above at the byte offset is that of a
+/// soft-dotted letter.
+fn dotIsAfter(_ text: String, _ start: Int, _ dot: Int) -> Bool {
+    var before = String.Index(utf8Offset: dot)
+    while before.utf8Offset > start {
+        before = text.index(before: before)
+        let scalar = text[before]
+        let markClass = scalar.canonicalCombiningClass
+        if markClass == 0 || markClass == 230 {
+            return isSoftDotted(scalar.codePoint)
+        }
     }
 
-    return casedScalars(text, { (scalars: Int[], at: Int, into: inout Int[]) in
-        if scalars[at] == 0x307 {
-            var before = at - 1
-            while before >= 0 && combiningClass(scalars[before]) != 0 && combiningClass(scalars[before]) != 230 {
-                before -= 1
-            }
+    return false
+}
 
-            if before >= 0 && (first == none || before == 0) {
-                if isSoftDotted(first?.codePoint ?? scalars[before]) {
-                    return at + 1
-                }
+/// The text from a byte offset on in lower case, added at the writer's end:
+/// the scalars the rules name by them, and the runs between as any text.
+fn appendLowercased(_ piece: Substring, from start: Int, _ rules: Int, into writer: inout StringWriter) {
+    let text = piece.base
+    let end = piece.endIndex.utf8Offset
+    var copied = start
+    var at = nextCaseSpecial(text, start, end, rules, upper: false)
+    while at < end {
+        piece.appendCased(upper: false, from: copied, upTo: at, into: &writer)
+        let index = String.Index(utf8Offset: at)
+        let code = text[index].codePoint
+        copied = text.index(after: index).utf8Offset
+        if rules == caseRulesTurkic {
+            // 'İ' is 'i'; 'I' is 'i' when a combining dot comes after it with
+            // no other mark above or letter between (After_I), which it
+            // takes, and 'ı' when none does.
+            let mark = code == 0x49 ? markAbove(text, copied, end) : end
+            if mark < end && text[String.Index(utf8Offset: mark)] == '\u{307}' {
+                writer.append(byte: 0x69)
+                writer.append(utf8: text, from: copied, to: mark)
+                copied = mark + 2
+            } else {
+                writer.append(codePoint: code == 0x49 ? 0x131 : 0x69)
+            }
+        } else if code == 0xCC || code == 0xCD || code == 0x128 {
+            // 'Ì', 'Í' and 'Ĩ' are an 'i' with its dot and the accent.
+            writer.append(byte: 0x69)
+            writer.append(codePoint: 0x307)
+            writer.append(codePoint: code == 0xCC ? 0x300 : code == 0xCD ? 0x301 : 0x303)
+        } else {
+            // 'I', 'J' and 'Į' keep a dot when a mark above follows them
+            // (More_Above).
+            writer.append(codePoint: code == 0x12E ? 0x12F : code + 0x20)
+            if markAbove(text, copied, end) < end {
+                writer.append(codePoint: 0x307)
             }
         }
 
-        into.append(scalars[at])
-        return at + 1
-    })
+        at = nextCaseSpecial(text, copied, end, rules, upper: false)
+    }
+
+    piece.appendCased(upper: false, from: copied, upTo: end, into: &writer)
+}
+
+/// Where the first mark above is that is on the letter before the byte offset,
+/// or the end if there is none before the next letter.
+fn markAbove(_ text: String, _ start: Int, _ end: Int) -> Int {
+    var at = String.Index(utf8Offset: start)
+    while at.utf8Offset < end {
+        let markClass = text[at].canonicalCombiningClass
+        if markClass == 230 {
+            return at.utf8Offset
+        }
+
+        if markClass == 0 {
+            return end
+        }
+
+        at = text.index(after: at)
+    }
+
+    return end
 }
 
 /// Whether the scalar is Soft_Dotted (PropList.txt, Unicode 16): a small

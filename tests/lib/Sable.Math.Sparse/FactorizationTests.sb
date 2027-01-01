@@ -5,6 +5,7 @@ module FactorizationTests
 
 import Sable.Collections
 import Sable.Concurrency
+import Sable.Math
 import Sable.Math.Sparse
 import Sable.Testing
 import SparseSupport
@@ -479,7 +480,7 @@ fn aTransposedSolveAgreesWithElimination() {
     expect(signs.count == 4, "permutations of both signs")
     expectPanic("vectors of 2 and 3 for 3 rows") {
         var x = zeroVector(3)
-        SparseLU.factor(SparseMatrix<F64>(diagonal: [1, 2, 3]))!.solveTransposed([1, 2], into: &x)
+        SparseLU.factor(SparseMatrix(diagonal: [1, 2, 3]))!.solveTransposed([1, 2], into: &x)
     }
 }
 
@@ -516,4 +517,74 @@ fn manyRightHandSidesAreTheBitsOfEachAlone() {
     let a = SparseMatrix<F64>(diagonal: [1, 2, 3])
     expectPanic("a dense matrix of 4 values for 3 rows of 2") { _ = SparseCholesky.factor(a)!.solve(dense: [1, 2, 3, 4], columns: 2) }
     expectPanic("a dense matrix of 4 values for 3 rows of 2") { _ = SparseLU.factor(a)!.solve(dense: [1, 2, 3, 4], columns: 2) }
+}
+
+// The determinant by Gaussian elimination.
+fn denseDeterminant(_ matrix: F64[:], _ n: Int) -> F64 {
+    var a = matrix.toArray()
+    var determinant = 1.0
+    for k in 0..<n {
+        let pivot = (k..<n).max(by: { a[$0 * n + k].abs() < a[$1 * n + k].abs() })!
+        if pivot != k {
+            for j in 0..<n {
+                a.swapAt(k * n + j, pivot * n + j)
+            }
+
+            determinant = -determinant
+        }
+
+        determinant *= a[k * n + k]
+        for i in (k + 1)..<n {
+            let factor = a[i * n + k] / a[k * n + k]
+            for j in k..<n {
+                a[i * n + j] -= factor * a[k * n + j]
+            }
+        }
+    }
+
+    return determinant
+}
+
+// #5853.
+@test
+fn determinantsAgreeWithElimination() {
+    var signs = Set<F64>()
+    forAll(cases: 100) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(20)))
+        let general = randomSparse(&random, size, 3, symmetric: false).permuted(rows: shuffledOrder(&random, size), columns: shuffledOrder(&random, size))
+        let expected = denseDeterminant(general.toDense(), size)
+        let lu = SparseLU.factor(general)!
+        expect((lu.determinant / expected - 1).abs() < 1e-9)
+        expect(lu.logDeterminant.sign == (expected > 0 ? 1 : -1) && (F64.exp(lu.logDeterminant.logarithm) / expected.abs() - 1).abs() < 1e-9)
+        signs.insert(lu.logDeterminant.sign)
+        let symmetric = randomSparse(&random, size, 3, symmetric: true)
+        for form in [CholeskyForm.LLT, .LDLT] {
+            let cholesky = SparseCholesky.factor(symmetric, form: form)!
+            let whole = denseDeterminant(symmetric.toDense(), size)
+            expect((cholesky.determinant / whole - 1).abs() < 1e-9)
+            expect(cholesky.logDeterminant.sign == 1 && (F64.exp(cholesky.logDeterminant.logarithm) / whole - 1).abs() < 1e-9)
+        }
+    }
+
+    expect(signs.count == 2, "determinants of both signs")
+}
+
+@test
+fn aSparseDeterminantOutOfRangeHasItsLogarithm() {
+    let great = SparseMatrix(diagonal: F64[](repeating: 100, count: 200))
+    let saddle = SparseCholesky.factor(SparseMatrix(rows: 2, columns: 2, dense: [2, 1, 1, -3]))!
+    expect(saddle.determinant == -7 && saddle.logDeterminant.sign == -1)
+    for (determinant, (sign, logarithm)) in [
+        (SparseCholesky.factor(great)!.determinant, SparseCholesky.factor(great)!.logDeterminant),
+        (SparseCholesky.factor(great, form: .LLT)!.determinant, SparseCholesky.factor(great, form: .LLT)!.logDeterminant),
+        (SparseLU.factor(great)!.determinant, SparseLU.factor(great)!.logDeterminant),
+    ] {
+        expect(determinant == F64.infinity && sign == 1)
+        expect((logarithm - 921.0340371976183).abs() < 1e-11)
+    }
+
+    let empty = SparseMatrix<F64>(rows: 0, columns: 0, dense: [])
+    expect(SparseLU.factor(empty)!.determinant == 1 && SparseLU.factor(empty)!.logDeterminant == (1, 0))
+    expect(SparseCholesky.factor(empty)!.determinant == 1 && SparseCholesky.factor(empty)!.logDeterminant == (1, 0))
 }

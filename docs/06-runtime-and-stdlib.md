@@ -4395,6 +4395,8 @@ sequential, so both are the same bits on every run. Both are `Sendable`, so
 tasks may solve with one at a time, and both solve for the columns of a dense
 matrix (`solve(dense:columns:)`), a row of them at a time, to the bits each
 column has alone; the LU also solves the transposed system.
+They have a `determinant` and a `logDeterminant`, as the dense LU and Cholesky
+factorizations of Sable.Math.Tensors do.
 
 `tools/conformance/sparse` solves matrices of the SuiteSparse Matrix
 Collection with each solver and with dense Gaussian elimination, every night
@@ -4455,7 +4457,8 @@ A `Tensor` owns its elements and is a value, copied on write.
   LAPACK's; Q reduced; a least-squares `solve`), `SingularValueDecomposition`
   (one-sided Jacobi, reduced, with `rank`) and `SymmetricEigendecomposition`
   (cyclic Jacobi, values from the least up), each made by a static `factor`
-  as Sable.Math.Sparse's are; on the tensor, `determinant()`, `inverse()` and
+  as Sable.Math.Sparse's are; on the tensor, `determinant()`,
+  `logDeterminant()` (NumPy's `slogdet`, a sign and a logarithm), `inverse()` and
   `Tensor.solve` by LU, and `eigenvalues()` of any square matrix (balanced,
   reduced to Hessenberg form, then Francis' double-shift QR, EISPACK's as
   Numerical Recipes gives them) as `Complex`es ordered by their parts.

@@ -3999,7 +3999,8 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   formats' numbers differ.
 - A decoder says how much it consumed, exactly, so what follows a stream can
   be read; a gzip decoder reads every member. `DecompressionLimits` bound
-  the length and the ratio.
+  the length, the ratio, and the window that a stream of brotli, LZMA, xz or
+  zstd may ask for, 128 MiB unless told otherwise.
 - Every format is compressed and decompressed at once into an array or at a
   `ByteBuffer`'s end, and says how long the result may be
   (`maxCompressedLength`).

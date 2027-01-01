@@ -139,7 +139,9 @@ struct Mp3Granule {
 /// A frame may take its main data from those before it (the bit
 /// reservoir), so frames are given in order, each whole; Mp3File finds
 /// them in a file. Where a frame reaches back past what has been given
-/// (the first after a seek), it decodes as silence.
+/// (the first after a seek), it decodes as silence. A caller may go on
+/// after a frame that is refused: what those after it took from it is still
+/// theirs, if the frame was whole, and silence if not.
 ///
 /// ```sable
 /// var decoder = Mp3Decoder()
@@ -316,15 +318,73 @@ public struct Mp3Decoder {
     /// samples; returns how many frames of samples (1152 or 576).
     public mutating fn decode(_ frame: U8[:], into samples: inout F32[]) throws(AudioError) -> Int {
         guard let header = Mp3FrameHeader.read(frame) else {
+            forgetMainData()
             throw .Corrupt("no MPEG audio Layer III frame header")
         }
 
         let length = header.length == 0 ? frame.count : header.length
         let side = 4 + (header.protected ? 2 : 0)
         if frame.count < length || length < side + header.sideLength {
+            forgetMainData()
             throw .Truncated
         }
 
+        let own = frame[(side + header.sideLength)..<length]
+        let mainBegin: Int
+        do {
+            mainBegin = try checked(frame, header, side: side)
+        } catch {
+            // The frames after this one count back over its main data.
+            if channels == header.channels && sampleRate == header.sampleRate {
+                keep(own)
+            } else {
+                forgetMainData()
+            }
+
+            throw error
+        }
+
+        let channels = header.channels
+        let granuleCount = header.mpeg1 ? 2 : 1
+        let first = samples.count
+        samples.append(contentsOf: F32[](repeating: 0, count: header.samplesPerFrame * channels))
+        if self.channels != channels || sampleRate != header.sampleRate {
+            if self.channels != 0 {
+                reset()
+            }
+
+            self.channels = channels
+            sampleRate = header.sampleRate
+        }
+
+        // The main data: what the frame reaches back for, then its own.
+        if mainBegin > reservoir.count {
+            keep(own)
+            return header.samplesPerFrame
+        }
+
+        var main = U8[](reservoir[(reservoir.count - mainBegin)..<reservoir.count])
+        main.append(contentsOf: own)
+        keep(own)
+        let end = main.count * 8
+        // Padding for the Huffman decoder to read a little past the end.
+        main.append(contentsOf: U8[](repeating: 0, count: 8))
+        var data = FlacBits(main, at: 0)
+        do {
+            for gr in 0..<granuleCount {
+                try decodeGranule(&data, header, gr: gr, end: end, into: &samples, at: first + gr * 576 * channels)
+            }
+        } catch {
+            samples.removeLast(samples.count - first)
+            throw error
+        }
+
+        return header.samplesPerFrame
+    }
+
+    // The frame's CRC checked, where it has one, and its side information
+    // read: main_data_begin.
+    mutating fn checked(_ frame: U8[:], _ header: Mp3FrameHeader, side: Int) throws(AudioError) -> Int {
         if header.protected {
             // CRC-16 (polynomial 0x8005) of the header's last two bytes and
             // the side information.
@@ -346,46 +406,7 @@ public struct Mp3Decoder {
         }
 
         var bits = FlacBits(frame, at: side)
-        let mainBegin = try readSideInformation(&bits, header)
-        let channels = header.channels
-        let granuleCount = header.mpeg1 ? 2 : 1
-        let first = samples.count
-        samples.append(contentsOf: F32[](repeating: 0, count: header.samplesPerFrame * channels))
-        if self.channels != channels || sampleRate != header.sampleRate {
-            if self.channels != 0 {
-                reset()
-            }
-
-            self.channels = channels
-            sampleRate = header.sampleRate
-        }
-
-        // The main data: what the frame reaches back for, then its own.
-        let own = frame[(side + header.sideLength)..<length]
-        if mainBegin > reservoir.count {
-            reservoir.append(contentsOf: own)
-            trimReservoir()
-            return header.samplesPerFrame
-        }
-
-        var main = U8[](reservoir[(reservoir.count - mainBegin)..<reservoir.count])
-        main.append(contentsOf: own)
-        reservoir.append(contentsOf: own)
-        trimReservoir()
-        let end = main.count * 8
-        // Padding for the Huffman decoder to read a little past the end.
-        main.append(contentsOf: U8[](repeating: 0, count: 8))
-        var data = FlacBits(main, at: 0)
-        do {
-            for gr in 0..<granuleCount {
-                try decodeGranule(&data, header, gr: gr, end: end, into: &samples, at: first + gr * 576 * channels)
-            }
-        } catch {
-            samples.removeLast(samples.count - first)
-            throw error
-        }
-
-        return header.samplesPerFrame
+        return try readSideInformation(&bits, header)
     }
 
     // One granule of each channel, its samples written from `first`.
@@ -426,8 +447,16 @@ public struct Mp3Decoder {
         }
     }
 
-    // Keeps the reservoir to what a frame can reach back for.
-    mutating fn trimReservoir() {
+    // Forgets the main data of the frames given: one is missing, or may
+    // be, between them and the next.
+    mutating fn forgetMainData() {
+        reservoir.removeAll(keepingCapacity: true)
+    }
+
+    // A frame's main data for those after it, the reservoir kept to what one
+    // can reach back for.
+    mutating fn keep(_ main: U8[:]) {
+        reservoir.append(contentsOf: main)
         if reservoir.count > 1024 {
             let keep = 511
             for i in 0..<keep {

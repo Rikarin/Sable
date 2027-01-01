@@ -864,3 +864,56 @@ fn shortBlocksFirstRegionIsThreeBands(_ version: Int, _ rate: Int, _ lines: Int)
     expect(whole.contains { $0 != 0 } && whole == (try decoded(lines, later: 0)))
     expect(try decoded(lines + 2, later: 1) != (try decoded(lines + 2, later: 0)))
 }
+
+// A frame refused is passed over by its caller: the frame after it, whose
+// main data is in the one refused, decodes as it would have; and where what
+// was given was no whole frame, or of another stream, as silence, never as
+// the data of a frame before that.
+@test
+fn aFrameAfterARefusedOneDecodesItsOwnDataOrSilence() throws(AudioError) {
+    fn holding(_ index: Int, table: Int = 1, protected: Bool = false) -> U8[] {
+        var main = Bits()
+        for g in alike(Granule(lines: line(index), gain: 210)) {
+            main.append(mainData(g))
+        }
+
+        var silent = Granule()
+        silent.table = table
+        return frame(bitrate: 9, protected: protected, granules: alike(silent), trailing: main.bytes)
+    }
+
+    // The last frame decoded, after one holding other data and then these.
+    fn last(after given: U8[], refused: Bool, reachBack: Int = 417 - 21) throws(AudioError) -> F32[] {
+        var decoder = Mp3Decoder()
+        var samples: F32[] = []
+        _ = try decoder.decode(holding(300), into: &samples)
+        var nothing: F32[] = []
+        if refused {
+            expect(expectThrows(AudioError.self) { _ = try decoder.decode(given, into: &nothing) } != none)
+            expect(nothing.isEmpty)
+        } else {
+            _ = try decoder.decode(given, into: &nothing)
+        }
+
+        samples = []
+        let reaching = frame(bitrate: 9, granules: alike(Granule(lines: line(50), gain: 210)), reachBack: reachBack, own: false)
+        assertEqual(try decoder.decode(reaching, into: &samples), 1152)
+        return samples
+    }
+
+    let whole = try last(after: holding(50), refused: false)
+    expect(whole.contains { $0.abs() > 0.1 })
+    expect(try last(after: holding(50, table: 4), refused: true) == whole)
+    // One whose CRC is wrong, its two bytes before the side information.
+    var damaged = holding(50, protected: true)
+    damaged[4] ^= 1
+    expect(try last(after: damaged, refused: true, reachBack: 417 - 23) == whole)
+    for bad in [U8[](holding(50)[0..<300]), U8[](holding(50)[0..<10]), [1, 2, 3, 4, 5]] {
+        expect(try last(after: bad, refused: true).allSatisfy { $0 == 0 })
+    }
+
+    var silent = Granule()
+    silent.table = 4
+    let other = frame(rate: 1, granules: alike(silent))
+    expect(try last(after: other, refused: true).allSatisfy { $0 == 0 })
+}

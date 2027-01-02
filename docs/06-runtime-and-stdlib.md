@@ -4077,8 +4077,10 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   compresses blocks at once where it is given `threads`, and writes those
   before it takes more.
 - **Lzw** and **RunLength** are what PDF and TIFF have, all at once: each says
-  where the data ended (`CompressionProgress.consumed`), and `packBits: true`
-  is TIFF's kind of run-length, with no end of its own.
+  where the data ended (`CompressionProgress.consumed`) and whether its end marker
+  was there (`status`), keeps in the caller's buffer what it decoded before an
+  error, and `packBits: true` is TIFF's kind of run-length, with no end of its
+  own. `Ascii85.decode(bytes:into:maximumLength:)` does as much.
 - A program that chooses the format as it runs goes through `Compression`:
   `compress`, `decompress`, `detect`, and `reader`, `writer`, `asyncReader`
   and `asyncWriter`, which give existentials (a writer is a

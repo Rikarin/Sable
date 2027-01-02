@@ -74,9 +74,66 @@ public struct Ascii85 {
     /// }
     /// ```
     public static fn decode(bytes text: U8[:]) throws(DecodeError) -> U8[] {
+        var output = ByteBuffer()
+        try decode(bytes: text, into: &output)
+        return output.takeBytes()
+    }
+
+    /// The bytes that ASCII85 digits encode written at the buffer's end, no
+    /// more than `maximumLength` of them: `consumed` is how many bytes of the
+    /// text were read, `~>` included and what follows it not, and `ended`
+    /// whether that was there, where the text may have been cut short.
+    ///
+    /// What was decoded before an error stays in the buffer: every whole
+    /// group before the one that is wrong, or before the one that would go
+    /// past the limit, for which the error is `.LimitExceeded`.
+    ///
+    /// ```sable
+    /// var buffer = ByteBuffer()
+    /// let (consumed, ended) = try! Ascii85.decode(bytes: "9jqo^~>Q".utf8Bytes(), into: &buffer)
+    /// assert(buffer.bytes == "Man ".utf8Bytes() && consumed == 7 && ended)
+    /// do {
+    ///     try Ascii85.decode(bytes: "9jqo^zzz".utf8Bytes(), into: &buffer, maximumLength: 10)
+    /// } catch {
+    ///     assert(error == .LimitExceeded(at: 6))
+    /// }
+    ///
+    /// assert(buffer.bytes == "Man Man \0\0\0\0".utf8Bytes())
+    /// ```
+    @discardable
+    public static fn decode(bytes text: U8[:], into output: inout ByteBuffer, maximumLength: Int = Int.max) throws(DecodeError) -> (consumed: Int, ended: Bool) {
+        precondition(maximumLength >= 0, "Ascii85.decode: a limit of \(maximumLength) bytes")
+        // Four bytes for each `z`, and for five digits.
+        var zeros = 0
+        for c in text {
+            zeros += c == 0x7A ? 1 : 0
+        }
+
+        let most = (zeros * 4 + (text.count - zeros + 4) / 5 * 4).min(maximumLength)
+        var failure: DecodeError? = none
+        var result = (0, false)
+        output.write(reserving: most) { bytes, start in
+            var made = 0
+            do {
+                result = try Ascii85.writeDecoded(text, to: &bytes, at: start, most: maximumLength, &made)
+            } catch {
+                failure = error
+            }
+
+            return made
+        }
+
+        if let problem = failure {
+            throw problem
+        }
+
+        return result
+    }
+
+    // The bytes that the text encodes written in place from 'start', 'made'
+    // of them, no more than 'most': where it ends, and whether by "~>".
+    static fn writeDecoded(_ text: U8[:], to bytes: inout U8[], at start: Int, most: Int, _ made: inout Int) throws(DecodeError) -> (Int, Bool) {
         let count = text.count
-        var bytes: U8[] = []
-        bytes.reserveCapacity(count / 5 * 4 + 4)
         var at = 0
         // Adobe's start, after any white space.
         while at < count && isPdfWhiteSpace(text[at]) {
@@ -90,6 +147,7 @@ public struct Ascii85 {
         var value: U64 = 0
         var digits = 0
         var groupStart = 0
+        var ended = false
         while at < count {
             let c = text[at]
             if c >= 0x21 && c <= 0x75 {
@@ -104,16 +162,24 @@ public struct Ascii85 {
                         throw .GroupOverflow(at: groupStart)
                     }
 
-                    bytes.append(U8(value >> 24))
-                    bytes.append(U8(value >> 16 & 0xFF))
-                    bytes.append(U8(value >> 8 & 0xFF))
-                    bytes.append(U8(value & 0xFF))
+                    if most - made < 4 {
+                        throw .LimitExceeded(at: groupStart)
+                    }
+
+                    bytes.writeU32(U32(value), at: start + made, endian: .Big)
+                    made += 4
                     value = 0
                     digits = 0
                 }
             } else if c == 0x7A && digits == 0 {
-                bytes.append(repeating: 0, count: 4)
+                if most - made < 4 {
+                    throw .LimitExceeded(at: at)
+                }
+
+                bytes.writeU32(0, at: start + made, endian: .Big)
+                made += 4
             } else if c == 0x7E && at + 1 < count && text[at + 1] == 0x3E {
+                ended = true
                 break
             } else if !isPdfWhiteSpace(c) {
                 throw .InvalidCharacter(at: at, byte: c)
@@ -139,14 +205,19 @@ public struct Ascii85 {
                 throw .GroupOverflow(at: groupStart)
             }
 
+            if most - made < digits - 1 {
+                throw .LimitExceeded(at: groupStart)
+            }
+
             var shift: U64 = 24
             for _ in 0..<digits - 1 {
-                bytes.append(U8(value >> shift & 0xFF))
+                bytes[start + made] = U8(value >> shift & 0xFF)
+                made += 1
                 shift -= 8
             }
         }
 
-        return bytes
+        return (ended ? at + 2 : at, ended)
     }
 
     // The most characters so many bytes are encoded as: five a group, and

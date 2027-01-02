@@ -263,3 +263,63 @@ fn whereTheDataEndsIsSaidAndBuffersAreAddedTo() throws {
     expect((try Lzw.decode(run, into: &output, limits: DecompressionLimits(maximumLength: 50_000))).produced == 50_000)
     expectThrows(CompressionError.LimitExceeded) { _ = try Lzw.decode(run, into: &output, limits: DecompressionLimits(maximumLength: 49_999)) }
 }
+
+// A code wrong, and one that would go past a limit, after good ones.
+@test
+fn whatIsBeforeAnErrorIsKept() {
+    // Nine bits a code: clear, 1, 2, then one not yet in use, or none wrong.
+    fn codes(_ values: Int[]) -> U8[] {
+        var bits = 0
+        var held = 0
+        var bytes: U8[] = []
+        for value in values {
+            bits = bits << 9 | value
+            held += 9
+            while held >= 8 {
+                held -= 8
+                bytes.append(U8(bits >> held & 0xFF))
+            }
+        }
+
+        if held > 0 {
+            bytes.append(U8(bits << (8 - held) & 0xFF))
+        }
+
+        return bytes
+    }
+
+    var output = ByteBuffer()
+    output.writeU8(9)
+    expectThrows(CompressionError.Corrupt("LZW code 300 of 259 in use")) { try Lzw.decode(codes([256, 1, 2, 300]), into: &output) }
+    expect(output.bytes == [9, 1, 2])
+    output = ByteBuffer()
+    expectThrows(CompressionError.Corrupt("LZW code 258 before any entry")) { try Lzw.decode(codes([256, 1, 2, 256, 258]), into: &output) }
+    expect(output.bytes == [1, 2])
+    // "1", "11", "111": of five bytes allowed, three.
+    output = ByteBuffer()
+    expectThrows(CompressionError.LimitExceeded) { try Lzw.decode(codes([256, 1, 258, 259, 257]), into: &output, limits: DecompressionLimits(maximumLength: 5)) }
+    expect(output.bytes == [1, 1, 1])
+    // Cut, and with no end: no error, and said.
+    output = ByteBuffer()
+    expect((try? Lzw.decode(codes([256, 1, 258])[..<4], into: &output))?.status == .NeedsInput)
+    expect(output.bytes == [1, 1, 1])
+
+    // Damage far on, where room was made more than once.
+    var bytes: U8[] = []
+    for i in 0..<30_000 {
+        bytes.append(U8(i / 1000))
+    }
+
+    let packed = Lzw.encode(bytes)
+    for at in [packed.count / 2, packed.count - 3] {
+        var bad = packed
+        for k in at..<(at + 3).min(bad.count) {
+            bad[k] = 0xFF
+        }
+
+        output = ByteBuffer()
+        if (try? Lzw.decode(bad, into: &output)) == none {
+            expect(output.count > 100 && output.bytes[..<100] == bytes[..<100])
+        }
+    }
+}

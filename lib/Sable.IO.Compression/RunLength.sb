@@ -44,6 +44,10 @@ public struct RunLength {
     /// where that byte was read, and `.NeedsInput` where the bytes ended
     /// without one, which more may follow.
     ///
+    /// What is before an error stays in the buffer: of a run cut short the
+    /// bytes that are there, and of more than the limits allow as many as
+    /// they do.
+    ///
     /// ```sable
     /// var output = ByteBuffer()
     /// let step = try! RunLength.decode([0xFE, 7, 128, 0x51], into: &output)
@@ -56,19 +60,25 @@ public struct RunLength {
         var length = 0
         var at = 0
         var ended = false
+        var cut = false
         let count = bytes.count
         while at < count {
             let n = Int(bytes[at])
             if n < 128 {
                 if at + n + 2 > count {
-                    throw .Truncated
+                    length += count - at - 1
+                    at = count
+                    cut = true
+                    break
                 }
 
                 length += n + 1
                 at += n + 2
             } else if n > 128 {
                 if at + 2 > count {
-                    throw .Truncated
+                    at = count
+                    cut = true
+                    break
                 }
 
                 length += 257 - n
@@ -82,11 +92,17 @@ public struct RunLength {
             }
         }
 
-        if !limits.allows(written: length, read: at) {
+        let allowed = limits.allows(written: length, read: at)
+        let room = allowed ? length : limits.most(of: at)
+        output.write(uncleared: room) { RunLength.decode(bytes[..<at], into: &$0[$1..<$1 + room], packBits: packBits) }
+        if !allowed {
             throw .LimitExceeded
         }
 
-        output.write(uncleared: length) { RunLength.decode(bytes[..<at], into: &$0[$1...], packBits: packBits) }
+        if cut {
+            throw .Truncated
+        }
+
         return CompressionProgress(consumed: at, produced: length, status: ended ? .Finished : .NeedsInput)
     }
 

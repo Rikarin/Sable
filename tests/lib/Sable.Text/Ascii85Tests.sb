@@ -100,3 +100,52 @@ fn substringsAreDecoded() {
 fn wrongTextIsSaidWhere(_ text: String, _ expected: DecodeError) {
     expectThrows(expected) { _ = try Ascii85.decode(text) }
 }
+
+// ---- Into a buffer ------------------------------------------------------------------
+
+@test(arguments: [
+    // Damage in a group, after it, and a group of too much.
+    ("9jqo^9jq~x", "Man ", .InvalidCharacter(at: 8, byte: 0x7E)),
+    ("9jqo^z\u{7F}", "Man \0\0\0\0", .InvalidCharacter(at: 6, byte: 0x7F)),
+    ("9jqo^uuuuu", "Man ", .GroupOverflow(at: 5)),
+    ("9jqo^ uuu~>", "Man ", .GroupOverflow(at: 6)),
+    // Cut in a group.
+    ("9jqo^B", "Man ", .InvalidLength(at: 5)),
+    ("~", "", .InvalidCharacter(at: 0, byte: 0x7E)),
+])
+fn whatIsBeforeAnErrorIsKept(_ text: String, _ before: String, _ expected: DecodeError) {
+    var output = ByteBuffer()
+    output.writeU8(1)
+    expectThrows(expected) { try Ascii85.decode(bytes: text.utf8Bytes(), into: &output) }
+    assertBytes(output.bytes[1...].toArray(), before.utf8Bytes())
+    expect(output.bytes[0] == 1)
+}
+
+@test(arguments: [("9jqo^Bla~>zz", 10, true), ("9jqo^Bla", 8, false), ("", 0, false), ("~>", 2, true), (" <~ 9jqo^Bla ~> ", 15, true)])
+fn whetherTheEndMarkerWasThereIsSaid(_ text: String, _ consumed: Int, _ ended: Bool) throws(DecodeError) {
+    var output = ByteBuffer()
+    let result = try Ascii85.decode(bytes: text.utf8Bytes(), into: &output)
+    expect(result.consumed == consumed && result.ended == ended)
+    assertBytes(output.bytes.toArray(), consumed > 2 ? "Man is".utf8Bytes() : [])
+}
+
+@test
+fn aLimitIsKeptWhileItDecodes() throws(DecodeError) {
+    let text = "9jqo^zBla~>".utf8Bytes()
+    for (limit, kept, at) in [(0, 0, 0), (3, 0, 0), (4, 4, 5), (7, 4, 5), (8, 8, 6), (9, 8, 6)] {
+        var output = ByteBuffer()
+        output.writeU8(1)
+        expectThrows(DecodeError.LimitExceeded(at: at)) { try Ascii85.decode(bytes: text, into: &output, maximumLength: limit) }
+        assertEqual(output.count, 1 + kept)
+    }
+
+    var output = ByteBuffer()
+    try Ascii85.decode(bytes: text, into: &output, maximumLength: 10)
+    assertEqual(output.count, 10)
+    // A megabyte of zeros asked for in little makes room for the limit alone.
+    var little = ByteBuffer()
+    expectThrows(DecodeError.LimitExceeded(at: 25)) {
+        try Ascii85.decode(bytes: U8[](repeating: 0x7A, count: 1 << 18), into: &little, maximumLength: 100)
+    }
+    expect(little.count == 100 && little.capacity < 1000)
+}

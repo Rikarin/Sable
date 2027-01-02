@@ -185,6 +185,7 @@ import fractions
 import functools
 import os
 import pathlib
+import struct
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -294,6 +295,17 @@ def numeric_values(directory):
         for c in range(low, high + 1):
             values[c] = fractions.Fraction(fields[3])
     return values
+
+
+def numeric_digest(values):
+    """The FNV-1a hash, a word at a time, of each code point that has a number
+    and the bits of the number's F64, in order: what CharTests.sb holds
+    Char.numericValue to over every scalar."""
+    digest = 0xCBF29CE484222325
+    for c in sorted(values):
+        for word in (c, struct.unpack("<Q", struct.pack("<d", float(values[c])))[0]):
+            digest = (digest ^ word) * 0x100000001B3 & 0xFFFFFFFFFFFFFFFF
+    return digest
 
 
 def numeric_table(values, category):
@@ -1023,7 +1035,9 @@ def main(arguments=None):
             records.append(digits(code, 5) + "".join(digits(s, 5) for s in scalars))
         parts.append(table(name, records, 20, what))
 
-    parts.append(numeric_table(numeric_values(directory), category))
+    numbers = numeric_values(directory)
+    parts.append(numeric_table(numbers, category))
+    print(f"{len(numbers)} scalars have a number, of the digest {numeric_digest(numbers):#018x}")
 
     header = (
         "module Sable.Core\n\n"

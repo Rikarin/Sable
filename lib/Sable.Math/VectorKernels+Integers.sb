@@ -19,14 +19,14 @@ extension TensorPrimitives {
     /// ```
     @vectorized
     public static fn bitwiseAnd<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[:]) {
-        bitwiseOf(x, y, &destination, SIMD<T, 16>(), .And)
+        bitsOf(x, y, T.zero, &destination, .Arrays, .And)
     }
 
     /// Writes each 'x[i] | y[i]' to 'destination[i]'. Traps unless x and y
     /// are the same length and the destination at least as long.
     @vectorized
     public static fn bitwiseOr<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[:]) {
-        bitwiseOf(x, y, &destination, SIMD<T, 16>(), .Or)
+        bitsOf(x, y, T.zero, &destination, .Arrays, .Or)
     }
 
     /// Writes each 'x[i] ^ y[i]' to 'destination[i]'. Traps unless x and y
@@ -41,7 +41,7 @@ extension TensorPrimitives {
     /// ```
     @vectorized
     public static fn xor<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[:]) {
-        bitwiseOf(x, y, &destination, SIMD<T, 16>(), .Xor)
+        bitsOf(x, y, T.zero, &destination, .Arrays, .Xor)
     }
 
     /// Writes each '~x[i]' to 'destination[i]'. Traps unless the destination
@@ -55,7 +55,7 @@ extension TensorPrimitives {
     /// ```
     @vectorized
     public static fn onesComplement<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], into destination: inout T[:]) {
-        bitwiseOf(x, x, &destination, SIMD<T, 16>(), .Not)
+        bitsOf(x, x, T.zero, &destination, .Arrays, .Not)
     }
 
     /// Writes each 'x[i] & y' to 'destination[i]'. Traps unless the
@@ -433,37 +433,6 @@ fn checkSameLength(_ a: Int, _ b: Int) {
 }
 
 @inline(always)
-fn bitwiseOf<T: SIMDScalar & FixedWidthInteger, N: Int>(_ x: T[:], _ y: T[:], _ destination: inout T[:], _ _zero: SIMD<T, N>, _ op: Bitwise) {
-    let count = x.count
-    checkSameLength(count, y.count)
-    checkRoom(destination.count, count)
-    var i = 0
-    while i + N <= count {
-        let a = SIMD<T, N>.load(from: x, at: i)
-        let b = SIMD<T, N>.load(from: y, at: i)
-        switch op {
-            case .And: destination.store(a & b, at: i)
-            case .Or: destination.store(a | b, at: i)
-            case .Xor: destination.store(a ^ b, at: i)
-            case .Not: destination.store(~a, at: i)
-        }
-
-        i += N
-    }
-
-    while i < count {
-        switch op {
-            case .And: destination[i] = x[i] & y[i]
-            case .Or: destination[i] = x[i] | y[i]
-            case .Xor: destination[i] = x[i] ^ y[i]
-            case .Not: destination[i] = ~x[i]
-        }
-
-        i += 1
-    }
-}
-
-@inline(always)
 fn bitsOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], _ yNumber: T, _ destination: inout T[:], _ form: Operands, _ op: Bitwise) {
     let count = x.count
     if form == .Arrays {
@@ -472,18 +441,28 @@ fn bitsOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], _ yNumber: T,
 
     checkRoom(destination.count, count)
     var i = 0
+    while fitsRegisters(T.self, 64) && i + 64 <= count {
+        let a: SIMD<T, 64> = lanesFrom(x, i, count)
+        let b: SIMD<T, 64> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
+        destination.store(bitsOf(a, b, op), at: i)
+        i += 64
+    }
+
     while i < count {
         let a: SIMD<T, 16> = lanesFrom(x, i, count)
         let b: SIMD<T, 16> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
-        let result = match op {
-            case .And => a & b
-            case .Or  => a | b
-            case .Xor => a ^ b
-            case .Not => ~a
-        }
-
-        storeLanes(result, &destination, i, count)
+        storeLanes(bitsOf(a, b, op), &destination, i, count)
         i += 16
+    }
+}
+
+@inline(always)
+fn bitsOf<T: SIMDScalar & FixedWidthInteger, N: Int>(_ a: SIMD<T, N>, _ b: SIMD<T, N>, _ op: Bitwise) -> SIMD<T, N> {
+    return match op {
+        case .And => a & b
+        case .Or  => a | b
+        case .Xor => a ^ b
+        case .Not => ~a
     }
 }
 

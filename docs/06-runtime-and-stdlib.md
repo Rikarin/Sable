@@ -3597,7 +3597,8 @@ arithmetic above, and `sin`, `cos`, `tan`, `sinCos`, `sinPi`, `cosPi`,
 `sinCosPi`, `sinh`, `cosh`, `exp2`, `exp10`, `expm1`, `log2`, `log10`,
 `log1p`, `hypot`, `degreesToRadians` and `radiansToDegrees`, worked out in
 F64 lanes from Cephes' polynomials (`VectorElementary.sb`; F32's in F64 and
-rounded once, an argument past 10^8 reduced by libm's): F64's within 2 units
+rounded once, but for `exp2` and `log2`, which are in F32's own lanes, and an
+argument past 10^8 reduced by libm's): F64's within 2 units
 in the last place (3 for `sinh`, `cosh`, `tanh` and `sigmoid`, 4 for `tan`
 and `expm1`), and F32's within 1 of libm's (2 for `exp`, `log`, `tanh`
 and `sigmoid`). The logarithm, tangent and logistic function of `exp`, `log`,

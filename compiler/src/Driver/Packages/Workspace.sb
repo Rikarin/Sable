@@ -581,7 +581,7 @@ final class Workspace {
         }
 
         if manifest.workspace != none {
-            Workspace.markDependents(&listed)
+            Workspace.markDependents(&listed, overrides: manifest.overrides)
         }
 
         return Workspace(root, manifest, listed, current)
@@ -632,8 +632,9 @@ final class Workspace {
 
     /// Makes each member that depends, itself or through others on disk, on
     /// a package whose manifest cannot be read, or is not there, unusable
-    /// for the same reason.
-    static fn markDependents(_ listed: inout ListedMember[]) {
+    /// for the same reason. One that the workspace overrides is not read
+    /// where the member says.
+    static fn markDependents(_ listed: inout ListedMember[], overrides: DependencySpec[]) {
         var read: Dictionary<String, LocalPackage> = [:]
         var failed: Dictionary<String, PackageError> = [:]
         for entry in listed {
@@ -644,7 +645,7 @@ final class Workspace {
         }
 
         for i in 0..<listed.count {
-            if case .Usable(let member) = listed[i], let error = Workspace.dependencyError(member, &read, failed) {
+            if case .Usable(let member) = listed[i], let error = Workspace.dependencyError(member, &read, failed, overrides) {
                 listed[i] = .Unusable(UnusableMember(directory: member.directory, name: member.name, error: error, pkg: member))
             }
         }
@@ -653,11 +654,11 @@ final class Workspace {
     /// Why a package on disk that a member uses cannot be read; none when
     /// each can. 'read' has the packages read, by directory, and 'failed'
     /// the errors of the members that could not be.
-    static fn dependencyError(_ member: LocalPackage, _ read: inout Dictionary<String, LocalPackage>, _ failed: Dictionary<String, PackageError>) -> PackageError? {
+    static fn dependencyError(_ member: LocalPackage, _ read: inout Dictionary<String, LocalPackage>, _ failed: Dictionary<String, PackageError>, _ overrides: DependencySpec[]) -> PackageError? {
         var pending = [member]
         var seen = Set([member.directory])
         while let pkg = pending.popLast() {
-            for dependency in Workspace.dependencies(of: pkg, asMember: pkg === member) {
+            for dependency in Workspace.dependencies(of: pkg, asMember: pkg === member) where !overrides.contains(where: { $0.name == dependency.name }) {
                 if dependency.path == none || dependency.git != none {
                     continue
                 }
@@ -817,6 +818,11 @@ final class Workspace {
             locals[member.name] = member
         }
 
+        for local in try overriding(&locals, git) {
+            order.append(local.name)
+            pending.append((pkg: local, member: false))
+        }
+
         var next = 0
         while next < pending.count {
             let item = pending[next]
@@ -829,7 +835,8 @@ final class Workspace {
                 from = fetcher.checkouts[pkg.name]
             }
 
-            for dependency in dependencies {
+            for written in dependencies {
+                let dependency = overridden(written)
                 if let found = try installed(dependency, of: pkg, locals) {
                     if locals[found.name] == none {
                         locals[found.name] = found
@@ -840,22 +847,17 @@ final class Workspace {
                     continue
                 }
 
-                if dependency.path == none && (dependency.git == none || git == none) {
+                // One overridden is there already, if it is a path's or git's.
+                if isOverridden(dependency.name) || dependency.path == none && (dependency.git == none || git == none) {
                     continue
                 }
 
                 var directory = ""
                 var checkout: GitCheckout? = none
                 if let url = dependency.git, let fetcher = git {
-                    let made = try fetcher.checkout(dependency.name, url, dependency.reference)
-                    let (place, unread) = try Workspace.gitPackageDirectory(made.directory, dependency.name)
-                    guard let found = place else {
-                        let others = unread.isEmpty ? "" : ", or its manifest is one of these, which cannot be read:\n\(unread.map({ "  \($0)" }).joined(separator: "\n"))"
-                        throw PackageError("\(dependency.place(pkg.manifestPath)): dependency '\(dependency.name)': the git repository \(url) at \(made.shortCommit) has no package called '\(dependency.name)'\(others)")
-                    }
-
-                    directory = found
-                    checkout = made
+                    let made = try Workspace.fetched(pkg, dependency, url, fetcher)
+                    directory = made.directory
+                    checkout = made.checkout
                 } else {
                     directory = try Workspace.pathDirectory(pkg, dependency)
                     checkout = from
@@ -866,22 +868,13 @@ final class Workspace {
 
                 if let known = locals[dependency.name] {
                     if known.directory != directory {
-                        throw PackageError("\(dependency.place(pkg.manifestPath)): dependency '\(dependency.name)': two packages called '\(dependency.name)', at \(known.directory) and \(directory)")
+                        throw PackageError("\(dependency.place(pkg.manifestPath)): dependency '\(dependency.name)': two packages called '\(dependency.name)', at \(known.directory) and \(directory); the 'overrides:' of the package at the top, or of its workspace, say which one all use (docs/05 §5.2.19)")
                     }
 
                     continue
                 }
 
-                let local = try Workspace.dependencyPackage(pkg, dependency, directory)
-                if checkout != none, let link = local.linkOut {
-                    throw .manifest([ManifestError(file: local.manifestPath, line: 0, key: "targets", message: "'\(link)' is a link that leads out of the package: a package is built of its own files (docs/05 §5.2.2)")])
-                }
-
-                if var made = checkout, let fetcher = git {
-                    made.directory = directory
-                    fetcher.record(local.name, made)
-                }
-
+                let local = try Workspace.found(pkg, dependency, directory, checkout, git)
                 locals[local.name] = local
                 order.append(local.name)
                 pending.append((pkg: local, member: false))
@@ -889,6 +882,94 @@ final class Workspace {
         }
 
         return (names: order, packages: locals)
+    }
+
+    /// Whether the manifest at the top says where the package comes from.
+    fn isOverridden(_ name: String) -> Bool => rootManifest.overrides.contains(where: { $0.name == name })
+
+    /// The dependency from where the manifest at the top says the package
+    /// comes from, if it does: in every other way as it is written
+    /// (docs/05 §5.2.19).
+    fn overridden(_ dependency: DependencySpec) -> DependencySpec {
+        guard let source = rootManifest.overrides.first(where: { $0.name == dependency.name }) else {
+            return dependency
+        }
+
+        var made = dependency
+        made.version = source.version
+        made.path = source.path
+        made.git = source.git
+        made.reference = source.reference
+        return made
+    }
+
+    /// The packages that the overrides of the manifest at the top take from a
+    /// path or from git, added to 'locals', which has the members.
+    private fn overriding(_ locals: inout Dictionary<String, LocalPackage>, _ git: GitCheckouts?) throws(PackageError) -> LocalPackage[] {
+        let top = LocalPackage(root, rootManifest)
+        var found: LocalPackage[] = []
+        for dependency in rootManifest.overrides {
+            if let member = locals[dependency.name] {
+                if try dependency.path == none || Workspace.pathDirectory(top, dependency) != member.directory {
+                    throw Workspace.dependencyError(top, dependency, "is of this workspace, at \(member.directory), and is built from there: it cannot be overridden")
+                }
+
+                continue
+            }
+
+            // What the system has installed is taken from there all the same.
+            if let folder = installedLibraries, try InstalledLibrary.read(folder, dependency.name) != none {
+                continue
+            }
+
+            let local: LocalPackage
+            if let url = dependency.git {
+                guard let fetcher = git else {
+                    continue
+                }
+
+                let made = try Workspace.fetched(top, dependency, url, fetcher)
+                local = try Workspace.found(top, dependency, made.directory, made.checkout, git)
+            } else if dependency.path != none {
+                local = try Workspace.found(top, dependency, try Workspace.pathDirectory(top, dependency), none, git)
+            } else {
+                continue
+            }
+
+            locals[local.name] = local
+            found.append(local)
+        }
+
+        return found
+    }
+
+    /// The commit of a git dependency of 'pkg', and the package's directory
+    /// in it.
+    private static fn fetched(_ pkg: LocalPackage, _ dependency: DependencySpec, _ url: String, _ fetcher: GitCheckouts) throws(PackageError) -> (directory: String, checkout: GitCheckout) {
+        let made = try fetcher.checkout(dependency.name, url, dependency.reference)
+        let (place, unread) = try Workspace.gitPackageDirectory(made.directory, dependency.name)
+        guard let found = place else {
+            let others = unread.isEmpty ? "" : ", or its manifest is one of these, which cannot be read:\n\(unread.map({ "  \($0)" }).joined(separator: "\n"))"
+            throw PackageError("\(dependency.place(pkg.manifestPath)): dependency '\(dependency.name)': the git repository \(url) at \(made.shortCommit) has no package called '\(dependency.name)'\(others)")
+        }
+
+        return (directory: found, checkout: made)
+    }
+
+    /// The package a dependency of 'pkg' is, in 'directory', which is of the
+    /// commit, if one is given: recorded as from there.
+    private static fn found(_ pkg: LocalPackage, _ dependency: DependencySpec, _ directory: String, _ checkout: GitCheckout?, _ git: GitCheckouts?) throws(PackageError) -> LocalPackage {
+        let local = try Workspace.dependencyPackage(pkg, dependency, directory)
+        if checkout != none, let link = local.linkOut {
+            throw .manifest([ManifestError(file: local.manifestPath, line: 0, key: "targets", message: "'\(link)' is a link that leads out of the package: a package is built of its own files (docs/05 §5.2.2)")])
+        }
+
+        if var made = checkout, let fetcher = git {
+            made.directory = directory
+            fetcher.record(local.name, made)
+        }
+
+        return local
     }
 
     /// The dependency as the system's libraries have it (installedLibraries);

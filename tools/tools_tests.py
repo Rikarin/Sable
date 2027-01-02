@@ -2759,6 +2759,33 @@ class TheJsonSchemaSuite(unittest.TestCase):
                     self.assertEqual(re.findall(r"(?m)^FAIL (\S+): «é» → 日本 / a text: invalid: «→», not valid", said), parts)
                     self.assertEqual(json.loads(asked[0]), {"http://localhost:1234/draft2020-12/other.json": {"type": "«"}})
 
+    def test_it_reads_the_one_set_of_tests_for_every_draft(self):
+        script = load("conformance/jsonschema/run.py")
+        for compatibility, has in (("", True), ("3", True), ("2020", True), ("9999", False), ("=2020", True), ("=2019", False), ("<=2019", False), ("7,<=2019", False),
+                                   ("7,<=2020", True), ("=3,7", True), ("<=3,7", True), ("=3,7,<=2019", False)):
+            with self.subTest(compatibility=compatibility):
+                self.assertEqual(script.has_draft(compatibility), has)
+
+        def case(name, **more):
+            return {"description": name, "schema": {}, "tests": [{"description": "a text", "data": "a", "valid": True}], **more}
+
+        files = {"type": [case("every draft"), case("an older one", compatibility="<=7")],
+                 "ref": [case("another document", externalSchemas={"http://localhost:1234/tree": {"type": "string"}})],
+                 "format-date": [case("noted", tags=["format-annotation"]), case("asserted", tags=["format-assertion"])],
+                 "optional/bignum": [case("a big number")], "proposals/new/new": [case("proposed")]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name, tests in files.items():
+                path = root / "validation/tests" / f"{name}.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"description": name, "tests": tests}), encoding="utf-8")
+            (root / "annotations/tests").mkdir(parents=True)
+            (root / "annotations/tests/core.json").write_text("{}", encoding="utf-8")
+            required = [("format-date", "noted", {}, False), ("ref", "another document", {"http://localhost:1234/tree": {"type": "string"}}, False), ("type", "every draft", {}, False)]
+            for optional, wanted in ((False, required), (True, [required[0], ("format-date", "asserted", {}, True), ("optional/bignum", "a big number", {}, False), *required[1:]])):
+                groups = [(part, group["description"], documents, formats) for part, group, documents, formats in script.groups_of(root, optional)]
+                self.assertEqual(sorted(groups, key=str), sorted(wanted, key=str))
+
 
 # Windows' own bash is WSL's, which has other paths.
 BASH = shutil.which("bash")

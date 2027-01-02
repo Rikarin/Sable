@@ -890,7 +890,9 @@ have: they are skipped unless `--meta` names the directory that
 `--optional` the optional tests run too, those of `format/` with
 `checksFormats`, which has not been counted yet: without it 1,548 of 1,800
 passed, most of the rest asserting `format`s. The 36 of `dependencies` and the one that refers to a schema of draft 2019-09 are
-schemas it refuses, as another draft's.
+schemas it refuses, as another draft's. The layout of the suite's main branch,
+one set of tests for every draft in `validation/tests`, is read too; its tests
+have not been run.
 
 ## net: IANA's registries
 

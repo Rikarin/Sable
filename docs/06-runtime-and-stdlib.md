@@ -3436,7 +3436,9 @@ bound.
   range. The channels are in a WAV's order, which is FLAC's too
   (left, right, center, LFE, back left, back right for six; `AudioBuffer`'s
   doc comment has all): `OggVorbisFile` brings Vorbis's into it, and
-  `VorbisDecoder` leaves them as the packet has them. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
+  `VorbisDecoder` leaves them as the packet has them. Both have `seconds`, a
+  silent one, `sample(_:channel:)`, and `channel(_:)`, a channel on its own,
+  which `init(channels:)` joins again. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
   joins, and `converted(toChannels:)` goes from a file's channels to
   another number of them by the speaker each is for.
 - **Resampling.** `resampled(to:quality:)` filters by a Blackman-windowed

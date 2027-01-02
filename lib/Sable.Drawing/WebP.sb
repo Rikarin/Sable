@@ -221,11 +221,11 @@ public struct WebP {
             let sizeAt = output.count
             output.writeU32(0)
             var place: U8[] = []
-            appendU24(&place, spot.x / 2)
-            appendU24(&place, spot.y / 2)
-            appendU24(&place, spot.width - 1)
-            appendU24(&place, spot.height - 1)
-            appendU24(&place, duration)
+            place.append(spot.x / 2, byteCount: 3, endian: .Little)
+            place.append(spot.y / 2, byteCount: 3, endian: .Little)
+            place.append(spot.width - 1, byteCount: 3, endian: .Little)
+            place.append(spot.height - 1, byteCount: 3, endian: .Little)
+            place.append(duration, byteCount: 3, endian: .Little)
             // Not blended, and not disposed of: left as it is, and the next
             // put in the place of what is there.
             place.append(0x02)
@@ -255,14 +255,10 @@ fn webpHasAlpha(_ argb: U32[:]) -> Bool {
     return false
 }
 
-fn appendU24(_ bytes: inout U8[], _ v: Int) {
-    bytes.append(contentsOf: [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF)])
-}
-
 fn writeVp8x<W: BufferWriter>(_ output: inout W, _ width: Int, _ height: Int, _ flags: Int) {
     var body = [U8(flags), 0, 0, 0]
-    appendU24(&body, width - 1)
-    appendU24(&body, height - 1)
+    body.append(width - 1, byteCount: 3, endian: .Little)
+    body.append(height - 1, byteCount: 3, endian: .Little)
     writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x58], body)
 }
 
@@ -279,10 +275,7 @@ fn writeRiffChunk<W: BufferWriter>(_ output: inout W, _ kind: U8[:], _ data: U8[
 fn finishRiff(_ output: inout ByteBuffer) -> U8[] {
     var bytes = output.takeBytes()
     let size = bytes.count - 8
-    bytes[4] = U8(size & 0xFF)
-    bytes[5] = U8(size >> 8 & 0xFF)
-    bytes[6] = U8(size >> 16 & 0xFF)
-    bytes[7] = U8(size >> 24 & 0xFF)
+    bytes.writeU32(.truncating(size), at: 4, endian: .Little)
     return bytes
 }
 
@@ -357,7 +350,7 @@ struct WebPHeader {
             throw .UnknownFormat
         }
 
-        let riffSize = Int(readU32LittleEndian(bytes, 4))
+        let riffSize = Int(bytes.readU32(at: 4, endian: .Little))
         if riffSize < 12 || riffSize % 2 == 1 {
             throw .Corrupt("a RIFF of \(riffSize) bytes")
         }
@@ -399,8 +392,8 @@ struct WebPHeader {
         let flags = bytes[firstStart]
         header.hasAlpha = (flags & 0x10) != 0
         header.animated = (flags & 0x02) != 0
-        header.width = readU24(bytes, firstStart + 4) + 1
-        header.height = readU24(bytes, firstStart + 7) + 1
+        header.width = Int(bytes.readU64(at: firstStart + 4, byteCount: 3, endian: .Little)) + 1
+        header.height = Int(bytes.readU64(at: firstStart + 7, byteCount: 3, endian: .Little)) + 1
         var still = WebPFrame()
         var seenImage = false
         var seenAnimation = false
@@ -421,7 +414,7 @@ struct WebPHeader {
                     throw .Corrupt("an ANIM of \(stop - start) bytes")
                 }
 
-                header.loopCount = Int(readU16LittleEndian(bytes, start + 4))
+                header.loopCount = Int(bytes.readU16(at: start + 4, endian: .Little))
                 seenAnimation = true
             } else if kind == 0x414E_4D46 && header.animated {
                 if !seenAnimation {
@@ -470,11 +463,11 @@ struct WebPHeader {
         }
 
         var frame = WebPFrame()
-        frame.x = 2 * readU24(bytes, start)
-        frame.y = 2 * readU24(bytes, start + 3)
-        frame.width = readU24(bytes, start + 6) + 1
-        frame.height = readU24(bytes, start + 9) + 1
-        frame.duration = readU24(bytes, start + 12)
+        frame.x = 2 * Int(bytes.readU64(at: start, byteCount: 3, endian: .Little))
+        frame.y = 2 * Int(bytes.readU64(at: start + 3, byteCount: 3, endian: .Little))
+        frame.width = Int(bytes.readU64(at: start + 6, byteCount: 3, endian: .Little)) + 1
+        frame.height = Int(bytes.readU64(at: start + 9, byteCount: 3, endian: .Little)) + 1
+        frame.duration = Int(bytes.readU64(at: start + 12, byteCount: 3, endian: .Little))
         let flags = bytes[start + 15]
         frame.blend = (flags & 0x02) == 0
         frame.dispose = (flags & 0x01) != 0
@@ -625,8 +618,6 @@ fn blendChannel(_ src: U32, _ dst: U32, _ srcA: U32, _ dstFactor: U32, _ scale: 
     return ((unscaled &* scale) >> 24 & 0xFF) << shift
 }
 
-fn readU24(_ bytes: U8[:], _ at: Int) -> Int => Int(bytes[at]) | Int(bytes[at + 1]) << 8 | Int(bytes[at + 2]) << 16
-
 /// Where the chunk after one that ends there starts: its data is padded to
 /// an even count.
 fn next(_ stop: Int) -> Int => stop + (stop & 1)
@@ -637,8 +628,8 @@ fn riffChunk(_ bytes: U8[:], _ at: Int, _ end: Int) throws(ImageError) -> (U32, 
         throw .Truncated
     }
 
-    let kind = readU32BigEndian(bytes, at)
-    let size = Int(readU32LittleEndian(bytes, at + 4))
+    let kind = bytes.readU32(at: at, endian: .Big)
+    let size = Int(bytes.readU32(at: at + 4, endian: .Little))
     if size > end - at - 8 {
         throw .Truncated
     }
@@ -658,7 +649,7 @@ fn bitstreamSize(_ data: U8[:], _ lossless: Bool) throws(ImageError) -> (Int, In
             throw .Corrupt("a VP8L signature of \(data[0])")
         }
 
-        let word = Int(readU32LittleEndian(data, 1))
+        let word = Int(data.readU32(at: 1, endian: .Little))
         if word >> 29 != 0 {
             throw .Corrupt("VP8L version \(word >> 29)")
         }
@@ -689,8 +680,8 @@ fn bitstreamSize(_ data: U8[:], _ lossless: Bool) throws(ImageError) -> (Int, In
         throw .Truncated
     }
 
-    let width = Int(readU16LittleEndian(data, 6)) & 0x3FFF
-    let height = Int(readU16LittleEndian(data, 8)) & 0x3FFF
+    let width = Int(data.readU16(at: 6, endian: .Little)) & 0x3FFF
+    let height = Int(data.readU16(at: 8, endian: .Little)) & 0x3FFF
     if width == 0 || height == 0 {
         throw .Corrupt("a VP8 frame of \(width) by \(height)")
     }
@@ -699,4 +690,4 @@ fn bitstreamSize(_ data: U8[:], _ lossless: Bool) throws(ImageError) -> (Int, In
 }
 
 /// A FourCC as its letters.
-fn fourCCName(_ kind: U32) -> String => chunkName([U8(kind >> 24), U8(kind >> 16 & 0xFF), U8(kind >> 8 & 0xFF), U8(kind & 0xFF)])
+fn fourCCName(_ kind: U32) -> String => chunkName(kind.bigEndianBytes())

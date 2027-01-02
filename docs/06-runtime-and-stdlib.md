@@ -2796,6 +2796,19 @@ for code inside a module; anywhere else the result's type is a metatype
 argument. Where `parse()`'s result is not annotated, `text.parse<Int>()`
 names it.
 
+### Looking a value up by its name or number
+
+Where a type is a list of values that a standard names or numbers, a value is
+found by its name with `named(_:)` and by its number with `numbered(_:)`,
+each none for one that is not in the list: `CodePage.named("latin1")`,
+`CodePage.numbered(1251)`, `Calendar.named("gregory")`,
+`Script.named("Cyrl")`, `Month.numbered(12)`, `TlsGroup.numbered(0x0018)`,
+`JwsAlgorithm.named("ES256")`, `CoseAlgorithm.numbered(-7)`. A type with a
+case for every other value has that one in place of none
+(`Signal.numbered(61)`, `KeyOperation.named(_:)`). `of` makes a value from
+its parts (`Date.of(year:month:day:)`) or reads one of any content
+(`Locale.of(_:)`).
+
 ### Flushing, closing, stopping and shutting down
 
 What ends a thing, or sends on what it holds, has the same name everywhere,

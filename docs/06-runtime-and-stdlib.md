@@ -7215,7 +7215,8 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   dispatcher on a thread of its own, which it keeps for the service's life,
   and wait until the manager has called the service's main or said that the
   program is not a service; the host then reports running, stop-pending and
-  stopped, and a stop or shutdown control is raised as SIGTERM, which the
+  stopped, with an error (`ERROR_SERVICE_SPECIFIC_ERROR`, 1) where it
+  failed, and a stop or shutdown control is raised as SIGTERM, which the
   host hears as it hears a console's. There are no services but on Windows:
   elsewhere, WASI with it, the call says so and the host does nothing. Only
   the path of a program the manager did not start is tested; a service's

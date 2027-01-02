@@ -1659,7 +1659,9 @@ static HANDLE service_connected;
 static volatile LONG service_result = 2;
 static wchar_t service_name[] = L"";
 
-static bool service_report(DWORD state) {
+// 'failed', for a service stopped: the manager is told that it failed, with
+// the status 1 a program that fails ends with, and not that it was done.
+static bool service_report(DWORD state, bool failed) {
     if (service_handle == NULL) {
         return false;
     }
@@ -1670,7 +1672,8 @@ static bool service_report(DWORD state) {
     status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     status.dwCurrentState = state;
     status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
-    status.dwWin32ExitCode = NO_ERROR;
+    status.dwWin32ExitCode = failed ? ERROR_SERVICE_SPECIFIC_ERROR : NO_ERROR;
+    status.dwServiceSpecificExitCode = failed ? 1 : 0;
     status.dwCheckPoint = pending ? ++service_checkpoint : 0;
     status.dwWaitHint = pending ? 30000 : 0;
     return SetServiceStatus(service_handle, &status) != FALSE;
@@ -1681,7 +1684,7 @@ static DWORD WINAPI on_service_control(DWORD control, DWORD type, LPVOID data, L
     switch (control) {
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
-        service_report(SERVICE_STOP_PENDING);
+        service_report(SERVICE_STOP_PENDING, false);
         // The host's SIGTERM; a program that does not catch it ends.
         signal_raise(WIN_SIGTERM);
         return NO_ERROR;
@@ -1695,7 +1698,7 @@ static DWORD WINAPI on_service_control(DWORD control, DWORD type, LPVOID data, L
 static VOID WINAPI service_main(DWORD count, LPWSTR *names) {
     service_handle = RegisterServiceCtrlHandlerExW(count > 0 && names != NULL ? names[0] : service_name, on_service_control, NULL);
     if (service_handle != NULL) {
-        service_report(SERVICE_START_PENDING);
+        service_report(SERVICE_START_PENDING, false);
     }
 
     InterlockedExchange(&service_result, service_handle != NULL ? 0 : 2);
@@ -1739,5 +1742,5 @@ static int service_control(int call) {
     }
 
     DWORD state = call == 1 ? SERVICE_RUNNING : call == 2 ? SERVICE_STOP_PENDING : SERVICE_STOPPED;
-    return service_report(state) ? 0 : 2;
+    return service_report(state, call == 4) ? 0 : 2;
 }

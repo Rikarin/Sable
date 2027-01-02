@@ -48,20 +48,20 @@ public final class Host: AsyncDisposable {
     let runs: ServiceRun[]
     let systemd: Bool
 
-    // Whether it is a Windows service, whose manager is to be told.
-    let isService: Bool
+    // Who is to be told, where it is a Windows service.
+    let manager: ServiceManager?
 
     // What the service managers were told last, one thing at a time.
     let telling: AsyncMutex
     let stage: Atomic<Int>
     let begun: Atomic<Bool>
 
-    init(context: HostContext, options: HostOptions, runs: ServiceRun[], systemd: Bool, isService: Bool) {
+    init(context: HostContext, options: HostOptions, runs: ServiceRun[], systemd: Bool, manager: ServiceManager?) {
         self.context = context
         self.options = options
         self.runs = runs
         self.systemd = systemd
-        self.isService = isService
+        self.manager = manager
         telling = AsyncMutex()
         stage = Atomic(Host.starting)
         begun = Atomic(false)
@@ -123,7 +123,7 @@ public final class Host: AsyncDisposable {
         if !begun.exchange(true) {
             await context.container.disposeAsync()
             await lifetime.abandon()
-            await tellWindows(WindowsService.stopped)
+            await tellWindows(.Stopped)
         }
     }
 
@@ -168,7 +168,7 @@ public final class Host: AsyncDisposable {
 
         watching?.cancel()
         _ = await watching?.value
-        await tellWindows(WindowsService.stopped)
+        await tellWindows(failure == none ? .Stopped : .Failed)
         return failure
     }
 
@@ -498,9 +498,9 @@ public final class Host: AsyncDisposable {
     // What systemd is told, and a Windows service's manager as it can be.
     fn notify(_ state: String) async {
         if state == Systemd.ready {
-            await tellWindows(WindowsService.running)
+            await tellWindows(.Running)
         } else if state == Systemd.stopping {
-            await tellWindows(WindowsService.stopping)
+            await tellWindows(.Stopping)
         }
 
         if !systemd {
@@ -513,14 +513,11 @@ public final class Host: AsyncDisposable {
         }
     }
 
-    fn tellWindows(_ call: Int) async {
-        if !isService {
-            return
-        }
-
-        let told = await Task.blocking { Runtime.windowsService(call) }
-        if told != 0 {
-            log(.Warning, "the service's manager was not told", [field("state", "\(call)")])
+    fn tellWindows(_ state: WindowsService.State) async {
+        guard let manager = manager else { return }
+        let told = await Task.blocking { manager.tell(state) }
+        if !told {
+            log(.Warning, "the service's manager was not told", [field("state", "\(state)")])
         }
     }
 

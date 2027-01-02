@@ -6,40 +6,68 @@ import Sable.Time
 // Swift's task groups put to the uses .NET's Task.WhenAny/WhenAll/WhenEach
 // and Rust's select!/join!/timeout are put to.
 
-/// What a race's children give: the body's value, or that the other child
-/// — a timer, a token's waiter — stopped it.
-union Raced<T> {
-    Finished(T)
-    Stopped
+/// How a body raced against something that stops it ended, with what it gave
+/// or threw in the end: it is canceled and waited for, not left behind.
+package union Raced<T, E: Error> {
+    /// It ended by itself first.
+    Finished(Outcome<T, E>)
+
+    /// What was to stop it came first: this is how it ended after that.
+    Stopped(Outcome<T, E>)
+
+    /// The task that waits was canceled before the body ended or the other
+    /// came: this is how the body ended after that.
+    Canceled(Outcome<T, E>)
 }
 
-// The body, canceled once 'stop' has returned, or this task is canceled, and
-// waited for in either case: what it gives is given though it come after that.
-// What it throws before, this throws; after, it says so.
-fn raced<T: Sendable>(_ body: @Sendable async () throws -> T, until stop: @Sendable async () -> Void) async throws -> Ended<T> {
-    return try await withThrowingTaskGroup(of: Raced<T>.self) { group in
-        group.spawn { Raced.Finished(try await body()) }
-        group.spawn {
-            await stop()
-            return .Stopped
-        }
+/// The body, canceled once `stop` has returned or this task is canceled, and
+/// waited for in either case. Whichever of the two ends first has won, the body
+/// where both have. `onStop` is called where the body is not the first, before
+/// it is canceled. Every limit that is raced against a clock is this one, and
+/// says itself what it throws: `withTimeout(_:clock:_:)`, HttpClient's, the
+/// resilience pipeline's and the web server's.
+package fn raced<T, E: Error>(
+    _ body: async () throws(E) -> T, until stop: @Sendable async () -> (), onStop: () -> () = { }
+) async -> Raced<T, E> {
+    // The body's value need not be Sendable: its task has ended before this
+    // one, the only other, takes it.
+    let slot = RaceSlot<T, E>()
+    return unsafe {
+        await withTaskGroup(of: Bool.self) { group in
+            group.spawn {
+                do {
+                    slot.outcome = .Ok(try await body())
+                } catch {
+                    slot.outcome = .Err(error)
+                }
 
-        let first = try await group.next()!
-        group.cancelAll()
-        if case .Finished(let value) = first {
-            return .Gave(value)
-        }
-
-        do {
-            if case .Finished(let value) = try await group.next()! {
-                return .Gave(value)
+                return true
             }
 
-            return .ThrewCanceled(CancellationError())
-        } catch {
-            return .ThrewCanceled(error)
+            group.spawn {
+                await stop()
+                return false
+            }
+
+            let isFinished = await group.next()!
+            if !isFinished {
+                onStop()
+            }
+
+            group.cancelAll()
+            if isFinished {
+                return .Finished(slot.outcome!)
+            }
+
+            _ = await group.next()
+            return Task.isCanceled ? .Canceled(slot.outcome!) : .Stopped(slot.outcome!)
         }
     }
+}
+
+// Where a race's body leaves its outcome for the task that waits for it.
+final class RaceSlot<T, E: Error> {
+    var outcome: Outcome<T, E>? = none
 }
 
 /// The body's value if it finishes within the duration; else it is
@@ -73,13 +101,10 @@ public fn withTimeout<T: Sendable>(_ duration: Duration, _ body: @Sendable async
         throw TimeoutError(duration)
     }
 
-    return try value(of: ended, within: duration)
-}
-
-// What 'withTimeout' gives, or throws, for how its body ended.
-fn value<T>(of ended: Ended<T>, within duration: Duration) throws -> T {
-    return match ended {
-        case .Gave(let value) => value
+    match ended {
+        case .Gave(let value) => {
+            return value
+        }
         case .Threw(let error) => {
             throw error
         }
@@ -127,7 +152,21 @@ fn outcome<T>(of body: async () throws -> T) async -> Outcome<T, any Error> {
 /// assert(await timed.value)
 /// ```
 public fn withTimeout<T: Sendable, C: Clock>(_ duration: Duration, clock: C, _ body: @Sendable async () throws -> T) async throws -> T {
-    return try value(of: await raced(body, until: { try? await clock.sleep(for: duration) }), within: duration)
+    match await raced(body, until: { try? await clock.sleep(for: duration) }) {
+        case .Finished(let outcome) => {
+            return try outcome.get()
+        }
+        case .Canceled(let late) => {
+            return try late.get()
+        }
+        case .Stopped(let late) => {
+            if case .Ok(let value) = late {
+                return value
+            }
+
+            throw TimeoutError(duration)
+        }
+    }
 }
 
 /// The first of the two bodies to finish: its value, or what it threw.

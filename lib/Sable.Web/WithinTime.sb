@@ -6,50 +6,11 @@ import Sable.Time
 
 /// The response of the body, or none if the clock's time runs out
 /// first, when `expired` is called and the body's task then canceled:
-/// both before the body is waited for, which has to end by itself. The
-/// response comes out of its child through a lock, as the resilience
-/// timeout's does: the child is waited for, so it is never seen by two
-/// tasks at once.
+/// both before the body is waited for, which has to end by itself.
 fn withinTime(_ limit: Duration, _ clock: ElapsedClock, expired: () -> (), _ body: @escaping @Sendable async () throws -> HttpResponse) async throws -> HttpResponse? {
-    let slot = Mutex<Outcome<HttpResponse, any Error>?>(none)
-    var finished = false
-    unsafe {
-        finished = await withTaskGroup(of: Bool.self) { group in
-            group.spawn {
-                var got: Outcome<HttpResponse, any Error> = .Err(CancellationError())
-                do {
-                    got = .Ok(try await body())
-                } catch {
-                    got = .Err(error)
-                }
-
-                slot.withLock { $0 = got }
-                return true
-            }
-
-            group.spawn {
-                try? await clock.sleep(for: limit)
-                return false
-            }
-
-            let first = await group.next()!
-            if !first {
-                expired()
-            }
-
-            group.cancelAll()
-            return first
-        }
-    }
-
-    if !finished {
+    guard case .Finished(let outcome) = await raced(body, until: { try? await clock.sleep(for: limit) }, onStop: expired) else {
         return none
     }
 
-    // The tasks have ended: only this one has the lock.
-    let outcome = unsafe {
-        slot.withLock { $0 }
-    }
-
-    return try outcome!.get()
+    return try outcome.get()
 }

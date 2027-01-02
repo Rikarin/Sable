@@ -31,9 +31,8 @@ OpenType 1.9's chapters on COLR, CPAL, CBDT/CBLC and sbix:
     color line of no length);
   - CBDT/CBLC and sbix: the strike for the size (the smallest of at least
     that many pixels to the em, else the largest), the glyph's PNG decoded
-    here (any color type of 8 bits, palettes of 1 to 8) and drawn scaled
-    to the size, sampled bilinear between its pixels' centers, premultiplied,
-    its edges padded; placed by CBDT's bearings, or sbix's origin (its lower
+    by png.py and drawn scaled to the size, sampled bilinear between its
+    pixels' centers, premultiplied, its edges padded; placed by CBDT's bearings, or sbix's origin (its lower
     left corner from the glyph's origin).
 
 Each glyph of a line is drawn at its pen position, the pen moved by its
@@ -44,7 +43,11 @@ advances.
 import math
 import pathlib
 import struct
-import zlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import png  # noqa: E402
+from plane import apply, bilinear, invert, multiply  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 GOLDEN = ROOT / "tests/lib/Sable.Drawing/golden"
@@ -243,63 +246,6 @@ class ColorFont:
         return (png, u16(sbix, strike), x, y + height)
 
 
-# PNG: any color type of 8 bits, or a palette of 1, 2, 4 or 8, not
-# interlaced; its pixels straight RGBA 8-bit.
-
-def decode_png(data):
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise Bad("not a PNG")
-    at, idat, palette, alphas = 8, b"", [], b""
-    while at < len(data):
-        n, kind = struct.unpack_from(">I4s", data, at)
-        body = data[at + 8:at + 8 + n]
-        if kind == b"IHDR":
-            width, height, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", body)
-        elif kind == b"PLTE":
-            palette = [tuple(body[i:i + 3]) for i in range(0, len(body), 3)]
-        elif kind == b"tRNS":
-            alphas = body
-        elif kind == b"IDAT":
-            idat += body
-        at += 12 + n
-    if interlace or (ctype != 3 and depth != 8):
-        raise Bad("an interlaced PNG, or of 16 bits")
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
-    bits = depth * channels
-    stride = (width * bits + 7) // 8
-    step = max(1, bits // 8)
-    raw = zlib.decompress(idat)
-    prev = bytearray(stride)
-    pixels = []
-    for y in range(height):
-        f = raw[y * (stride + 1)]
-        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
-        for i in range(stride):
-            a = line[i - step] if i >= step else 0
-            b = prev[i]
-            c = prev[i - step] if i >= step else 0
-            p = a + b - c
-            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-            paeth = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
-            line[i] = (line[i] + {0: 0, 1: a, 2: b, 3: (a + b) // 2, 4: paeth}[f]) & 255
-        prev = line
-        for x in range(width):
-            if ctype == 3:
-                bit = x * depth
-                v = (line[bit // 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
-                r, g, b = palette[v]
-                pixels.append((r, g, b, alphas[v] if v < len(alphas) else 255))
-            elif ctype == 6:
-                pixels.append(tuple(line[4 * x:4 * x + 4]))
-            elif ctype == 2:
-                pixels.append(tuple(line[3 * x:3 * x + 3]) + (255,))
-            elif ctype == 4:
-                pixels.append((line[2 * x],) * 3 + (line[2 * x + 1],))
-            else:
-                pixels.append((line[x],) * 3 + (255,))
-    return width, height, pixels
-
-
 # Paints, as canvas.py's render takes them: a function of the transform the
 # fill is drawn with, which gives a function of a device point to a
 # premultiplied color, 0 to 1.
@@ -406,34 +352,9 @@ def bitmap_paint(width, height, pixels, local):
         back = invert(multiply(local, device))
 
         def at(x, y):
-            u, v = apply(back, x, y)
-            u, v = u - 0.5, v - 0.5
-            i, j = math.floor(u), math.floor(v)
-            fx, fy = u - i, v - j
-            q = [texel(i, j), texel(i + 1, j), texel(i, j + 1), texel(i + 1, j + 1)]
-            w = [(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy]
-            return tuple(sum(q[k][c] * w[k] for k in range(4)) for c in range(4))
+            return bilinear(texel, *apply(back, x, y))
         return at
     return make
-
-
-# Matrices: row vectors, [a, b, c, d, e, f], as canvas.py's.
-
-def multiply(a, b):
-    return [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3],
-            a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3],
-            a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
-
-
-def invert(m):
-    d = m[0] * m[3] - m[1] * m[2]
-    if d == 0:
-        return None
-    return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[4] * m[3]) / d, (m[4] * m[1] - m[0] * m[5]) / d]
-
-
-def apply(m, x, y):
-    return (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
 
 
 def around(m, c):
@@ -494,8 +415,10 @@ class Drawer:
         found = self.font.bitmap(g, size)
         if found is None:
             return False
-        png, ppem, left, top = found
-        w, h, pixels = decode_png(png)
+        data, ppem, left, top = found
+        if data[:8] != png.SIGNATURE:
+            raise Bad("not a PNG")
+        w, h, pixels = png.decoded(data)
         k = size / ppem
         x0, y0 = x + left * k, y - top * k
         self.ops.append(("transform", None, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))

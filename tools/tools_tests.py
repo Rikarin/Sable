@@ -3150,6 +3150,40 @@ class AFontOrACanvasThatIsNotAsItShouldBe(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn(why, said)
 
+    def test_a_png_is_read_as_every_type_says(self):
+        png = load("conformance/drawing/png.py")
+
+        def image(color, depth, rows, *more):
+            def chunk(kind, data):
+                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+            head = struct.pack(">IIBBBBB", 2, 1, depth, color, 0, 0, 0)
+            return png.SIGNATURE + b"".join(chunk(*one) for one in [(b"IHDR", head), *more, (b"IDAT", zlib.compress(rows)), (b"IEND", b"")])
+
+        two = [(1, 2, 3, 255), (4, 5, 6, 255)]
+        # The one color a tRNS of an image without a palette makes clear.
+        self.assertEqual(png.decoded(image(2, 8, bytes([0, 1, 2, 3, 4, 5, 6]), (b"tRNS", bytes([0, 1, 0, 2, 0, 3])))), (2, 1, [(1, 2, 3, 0), two[1]]))
+        self.assertEqual(png.decoded(image(0, 8, bytes([1, 7, 1]), (b"tRNS", bytes([0, 7])))), (2, 1, [(7, 7, 7, 0), (8, 8, 8, 255)]))
+        self.assertEqual(png.decoded(image(3, 1, bytes([0, 0x40]), (b"PLTE", bytes([1, 2, 3, 4, 5, 6])), (b"tRNS", bytes([9])))), (2, 1, [(1, 2, 3, 9), two[1]]))
+        self.assertEqual(png.decoded(image(2, 16, bytes([0, 1, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6, 9]))), (2, 1, two))
+        self.assertEqual(png.decoded(png.encoded(1, 2, two)), (1, 2, two))
+
+    def test_a_bitmap_glyph_has_the_key_of_its_png(self):
+        color = load("conformance/drawing/color.py")
+        png = sys.modules["png"]
+        rows = bytes([0, 1, 2, 3, 4, 5, 6])
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        data = (png.SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)) + chunk(b"tRNS", bytes([0, 1, 0, 2, 0, 3]))
+                + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        with mock.patch.object(color, "bitmap_paint", lambda width, height, pixels, local: pixels):
+            drawer = object.__new__(color.Drawer)
+            drawer.ops = []
+            drawer.font = mock.Mock(units=1, base_paint=lambda glyph: None, layers_v0=lambda glyph: None, bitmap=lambda glyph, size: (data, 1, 0, 0))
+            self.assertTrue(drawer.glyph(0, 0, 0, 1))
+        painted = [op for op in drawer.ops if [(1, 2, 3, 0), (4, 5, 6, 255)] in op]
+        self.assertEqual(len(painted), 1, drawer.ops)
+
     def test_an_image_of_another_size_fails(self):
         canvas = load("conformance/drawing/canvas.py")
         white = (255, 255, 255, 255)

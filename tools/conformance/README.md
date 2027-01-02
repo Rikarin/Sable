@@ -313,7 +313,7 @@ library is from the reference, on the machine it runs on.
 unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
 color type, bit depth, interlacing, filter, chunk order and size, and 14
 corrupt ones; free to use. Each good image is decoded and compared with what a
-small PNG reader in `run.py`, on Python's zlib, makes of it, and encoded again
+small PNG reader in `png.py`, on Python's zlib, makes of it, and encoded again
 as PNG, QOI and BMP; each corrupt one must be refused. Each good one's
 `ImageInfo` must give its color type, interlacing and color chunks (gAMA,
 cHRM, sRGB and iCCP, each the first well formed before PLTE and IDAT, as
@@ -536,8 +536,8 @@ their `.expected`.
 ## drawing: color fonts
 
 `color.py` reads COLR (versions 0 and 1), CPAL, CBDT/CBLC and sbix, written
-apart from Sable's reader from OpenType 1.9's chapters on them, with a PNG
-decoder of its own, and makes `golden/color.txt`'s lines scenes of
+apart from Sable's reader from OpenType 1.9's chapters on them, with the PNG
+decoder of `png.py`, and makes `golden/color.txt`'s lines scenes of
 `canvas.py`'s reference renderer: `canvas.py` writes them as
 `golden/color-<name>.png` (`--check` compares, as for the other scenes;
 `--resvg` leaves them out, as SVG cannot say a sweep or a paint graph's

@@ -12,7 +12,7 @@ import Sable.IO.Compression
 /// 2, 4, 8 and 16 bits each, and YCbCr at 8, subsampled or not.
 ///
 /// Gray and RGB may be floating-point too, of 16, 32 or 64 bits, with the
-/// floating-point predictor or without: heights and light are read as they
+/// floating-point predictor, the horizontal one or none: heights and light are read as they
 /// are into `LF32` and `RgbaF32`, and held to 0 to 1 by the other pixels.
 ///
 /// Each page is a frame of `decodeAnimation`; `decode` reads the first, and
@@ -506,7 +506,7 @@ struct TiffPage {
                 throw .Corrupt("predictor \(predictor)\(predictor == 3 ? " of whole numbers" : "")")
             }
 
-            if predictor == 2 && (depth < 8 || depth > 16) {
+            if predictor == 2 && depth < 8 {
                 throw .Unsupported("the horizontal predictor at \(depth) bits")
             }
         }
@@ -1029,7 +1029,8 @@ fn tiffLzw(_ data: U8[:], _ output: inout U8[:], _ table: inout LzwTable) throws
 }
 
 /// The horizontal predictor undone: each sample the sum of it and the one
-/// before it in the row, of 8 or 16 bits.
+/// before it in the row, as whole numbers, which those of floating-point
+/// samples' bits are too.
 fn tiffUndoPredictor(_ chunk: inout U8[:], _ rowBytes: Int, _ perPixel: Int, _ depth: Int, _ endian: Endian) {
     let rows = chunk.count / rowBytes
     if depth == 8 {
@@ -1050,8 +1051,30 @@ fn tiffUndoPredictor(_ chunk: inout U8[:], _ rowBytes: Int, _ perPixel: Int, _ d
         return
     }
 
-    let step = perPixel * 2
+    let step = perPixel * depth / 8
     let big = endian == .Big
+    if depth != 16 {
+        let size = depth / 8
+        for r in 0..<rows {
+            let start = r * rowBytes
+            var i = start + step
+            while i + size <= start + rowBytes {
+                // From the lowest byte to the highest, with what each carries.
+                var carry = 0
+                for b in 0..<size {
+                    let at = i + (big ? size - 1 - b : b)
+                    let sum = Int(chunk[at]) + Int(chunk[at - step]) + carry
+                    chunk[at] = U8(sum & 0xFF)
+                    carry = sum >> 8
+                }
+
+                i += size
+            }
+        }
+
+        return
+    }
+
     for r in 0..<rows {
         let start = r * rowBytes
         var i = start + step

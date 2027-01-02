@@ -64,9 +64,9 @@ in strips and in tiles; chunky and planar; little- and big-endian), must
 decode, page by page, to what the small TIFF reader below makes of it, and
 come back the same from the TIFF encoder; what the reader refuses as
 unsupported must be refused as unsupported, and what it finds broken
-refused. What it leaves to libtiff (BigTIFF, fax, JPEG, YCbCr,
-floating-point samples) is held to what Pillow, where it is installed, makes
-of it. Where tiff2rgba is on PATH, each of one page without extra samples
+refused. What it leaves to libtiff (BigTIFF, fax, JPEG, YCbCr, the
+floating-point predictor, and what has more than 2^20 pixels) is held to what
+Pillow, where it is installed, makes of it. Where tiff2rgba is on PATH, each of one page without extra samples
 must also be within 1/255 of what libtiff's TIFFRGBAImage makes of it."""
 
 import configparser
@@ -924,11 +924,12 @@ def tiff_page(data, order, tags):
         raise TiffElsewhere("YCbCr")
     if compression not in TIFF_COMPRESSIONS:
         raise TiffRefused(True, f"compression {compression}")
-    if one(339, 1) == 3 and photometric in (0, 1, 2) and depth in (16, 32, 64):
-        raise TiffElsewhere("floating-point samples")
-    if one(339, 1) != 1:
+    floats = one(339, 1) == 3 and photometric in (0, 1, 2) and depth in (16, 32, 64)
+    if floats and predictor == 3:
+        raise TiffElsewhere("the floating-point predictor")
+    if one(339, 1) != 1 and not floats:
         raise TiffRefused(True, f"sample format {one(339)}")
-    if any(b != depth for b in bits) or depth not in (1, 2, 4, 8, 16):
+    if any(b != depth for b in bits) or depth not in (1, 2, 4, 8, 16) and not floats:
         raise TiffRefused(True, f"{bits} bits")
     color = {0: 1, 1: 1, 2: 3, 3: 1, 5: 4}.get(photometric)
     if color is None:
@@ -971,17 +972,19 @@ def tiff_page(data, order, tags):
                 raise TiffRefused(False, "truncated")
             made = bytearray(made)
             if predictor == 2:
-                step = per if depth == 8 else per * 2
+                # Of floating-point samples too, whose bits are whole numbers.
+                size = depth // 8
+                step = per * size
                 for r in range(rows):
                     base = r * chunk_row
                     if depth == 8:
                         for k in range(base + per, base + chunk_row):
                             made[k] = (made[k] + made[k - per]) & 0xFF
                     else:
-                        fmt = order + "H"
-                        for k in range(base + step, base + chunk_row - 1, 2):
+                        fmt = order + {2: "H", 4: "I", 8: "Q"}[size]
+                        for k in range(base + step, base + chunk_row - size + 1, size):
                             v = struct.unpack_from(fmt, made, k)[0] + struct.unpack_from(fmt, made, k - step)[0]
-                            struct.pack_into(fmt, made, k, v & 0xFFFF)
+                            struct.pack_into(fmt, made, k, v & (1 << depth) - 1)
             x_byte = cx * per * depth // 8
             copied = min(chunk_row, row_bytes - x_byte)
             for r in range(rows):
@@ -989,13 +992,13 @@ def tiff_page(data, order, tags):
                 if y >= height:
                     break
                 raw[plane][y * row_bytes + x_byte:y * row_bytes + x_byte + copied] = made[r * chunk_row:r * chunk_row + copied]
-    maximum = (1 << depth) - 1
+    maximum = 65535 if floats else (1 << depth) - 1
     color_map = tags.get(320, [])
     out = bytearray()
     wanted = color + (1 if alpha is not None else 0)
 
     def widen(v):
-        if depth == 16:
+        if depth >= 16:
             return v
         return (v if depth == 8 else v * 255 // maximum) * 257
 
@@ -1012,7 +1015,11 @@ def tiff_page(data, order, tags):
                 plane = 0 if planar == 1 else i
                 bit = (x * per + (i if planar == 1 else 0)) * depth
                 at = y * row_bytes + bit // 8
-                if depth == 8:
+                if floats:
+                    # Held to 0 to 1.
+                    v = struct.unpack_from(order + {16: "e", 32: "f", 64: "d"}[depth], raw[plane], at)[0]
+                    s.append(int(min(max(v, 0), 1) * 65535 + 0.5) if v == v else 0)
+                elif depth == 8:
                     s.append(raw[plane][at])
                 elif depth == 16:
                     s.append(struct.unpack_from(order + "H", raw[plane], at)[0])
@@ -1035,7 +1042,7 @@ def tiff_page(data, order, tags):
                 k = maximum - s[3]
                 rgb = [(maximum - c) * k // maximum for c in s[:3]]
             a = s[color] if alpha is not None else maximum
-            if associated and depth == 16:
+            if associated and depth >= 16:
                 rgb = [unpre16(c, a) for c in rgb]
             elif associated:
                 eight = [c if depth == 8 else c * 255 // maximum for c in rgb + [a]]
@@ -1126,48 +1133,65 @@ def tiff(program, data, tally, scratch):
         tiff_libtiff(path, reply, scratch, tally)
 
 
+def pillow_pages(path):
+    """What libtiff makes of each page, through Pillow, as RGBA images of 8
+    bits; or why there is none."""
+    try:
+        from PIL import Image, ImageSequence, UnidentifiedImageError
+    except ImportError:
+        return None, "and no Pillow"
+
+    def rgba(page):
+        if page.mode == "F":
+            # Pillow's own conversion holds them to 0 to 255, not to 1.
+            page = Image.frombytes("L", page.size, bytes(round(min(max(v, 0), 1) * 255) for v in page.getdata()))
+        return page.convert("RGBA")
+
+    try:
+        with Image.open(path) as opened:
+            return [rgba(page) for page in ImageSequence.Iterator(opened)], ""
+    except UnidentifiedImageError:
+        return None, "which Pillow does not read"
+
+
 def tiff_pillow(part, path, reply, scratch, tally, why):
     """Sable's pixels of each page against those of libtiff through Pillow,
     where it is installed: within 1 of 255."""
     if reply.startswith("error") or reply.startswith("other"):
         tally.check(part, False, f"{path.name} ({why}): {reply}")
         return
-    try:
-        from PIL import Image, ImageSequence, UnidentifiedImageError
-    except ImportError:
-        tally.skip(part, f"{why}, and no Pillow")
-        return
-    def rgba(page):
-        if page.mode == "F":
-            # Pillow's own conversion holds them to 0 to 255, not to 1.
-            page = Image.frombytes("L", page.size, bytes(round(min(max(v, 0), 1) * 255) for v in page.getdata()))
-        return page.convert("RGBA")
-    try:
-        with Image.open(path) as opened:
-            pages = [rgba(page) for page in ImageSequence.Iterator(opened)]
-    except UnidentifiedImageError:
-        tally.skip(part, f"{why}, which Pillow does not read")
+    pages, lacking = pillow_pages(path)
+    if pages is None:
+        tally.skip(part, f"{why}, {lacking}")
         return
     theirs = b"".join(page.tobytes() for page in pages)
     shape = "".join(f" {page.width}x{page.height}" for page in pages)
     made = (scratch / (path.stem + ".rgba16")).read_bytes()
-    ours = struct.unpack(f">{len(made) // 2}H", made)
-    worst = max((abs((a * 255 + 32767) // 65535 - b) for a, b in zip(ours, theirs)), default=0)
-    tally.check(part, reply == f"{len(pages)}{shape}" and len(ours) == len(theirs) and worst <= 1, f"{path.name} ({why}): {reply} for {len(pages)}{shape}, {worst} apart")
+    worst = 0
+    if made[::2] != theirs or made[1::2] != theirs:
+        ours = struct.unpack(f">{len(made) // 2}H", made)
+        worst = max((abs((a * 255 + 32767) // 65535 - b) for a, b in zip(ours, theirs)), default=0)
+    tally.check(part, reply == f"{len(pages)}{shape}" and len(made) == 2 * len(theirs) and worst <= 1, f"{path.name} ({why}): {reply} for {len(pages)}{shape}, {worst} apart")
 
 
 def tiff_large(part, path, reply, scratch, tally):
     """Sable's answer for a TIFF the reader does not read, for its size, by
     what there is to hold it to: itself, for one that does not come back the
-    same, and tiff2rgba. Skipped only where that says nothing of it."""
+    same, and tiff2rgba, or else Pillow. Skipped only where that says nothing
+    of it."""
+    why = "more pixels than the reader reads"
     if reply.startswith("other"):
         tally.check(part, False, f"{path.name}: {reply}")
     elif reply.startswith("error") and shutil.which("tiff2rgba") is not None:
         tally.check(part, not tiff2rgba(path, scratch / "libtiff.tif"), f"{path.name}: {reply}, and tiff2rgba reads it")
     elif reply.startswith("error"):
-        tally.skip(part, "more pixels than the reader reads, refused, and no tiff2rgba on PATH")
+        pages, lacking = pillow_pages(path)
+        if pages is None:
+            tally.skip(part, f"{why}, refused, no tiff2rgba on PATH, {lacking}")
+        else:
+            tally.check(part, False, f"{path.name}: {reply}, and Pillow reads it")
     elif not tiff_libtiff(path, reply, scratch, tally):
-        tally.skip(part, "more pixels than the reader reads")
+        tiff_pillow(part, path, reply, scratch, tally, why)
 
 
 def tiff2rgba(path, rgba):

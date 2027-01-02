@@ -404,15 +404,14 @@ frames are put together there from `webpmux -info` and dwebp's decoding of
 each, as `WebPAnimDecoder` does.
 
 `data/libtiff/` (after `--tiff`, its `test/images/`), libtiff's test images,
-https://gitlab.com/libtiff/libtiff/-/archive/v4.7.0/libtiff-v4.7.0.tar.gz?path=test/images
+out of its release 4.7.2, https://download.osgeo.org/libtiff/tiff-4.7.2.tar.gz
 unpacked with `tar -xzf <file> --strip-components=1` (SHA-256
-`4a6c2f0d48338599fe761de70eef7cb2ed0d354d216a964f851bcb6e42f68cec` when it
-was fetched; GitLab makes its archives as they are asked for, so the tag is
-what counts): libtiff's license; not copied here, and nothing in it run.
-Each of its 30 TIFFs is decoded, page by page, and compared with what a
+`672bd7d10aee4606171afb864f3570b83340f6a33e2c186dc0512f7145ffdf6a`):
+libtiff's license; not copied here, and nothing in it run.
+Each of its 31 TIFFs is decoded, page by page, and compared with what a
 small TIFF reader in `run.py`, written from TIFF 6.0 on Python's zlib, makes
 of it, and encoded again by `Tiff.encodeAnimation`, in each compression it
-writes; BigTIFF, CCITT fax, JPEG, YCbCr and floating-point samples are compared
+writes; BigTIFF, CCITT fax, JPEG, YCbCr and the floating-point predictor are compared
 with what libtiff makes of them through Pillow, where it is installed, and what
 the reader refuses as unsupported (old-style JPEG, SGILog, WebP, old-style LZW)
 must be refused as unsupported, and an IFD chain that loops refused. Where libtiff's `tiffcp` is on PATH
@@ -423,8 +422,9 @@ and tiles of 16; chunky and planar; little- and big-endian), and each copy
 compared the same way (tiffcp refuses some, the predictor at fewer than 8
 bits); where `tiff2rgba` is, each of one page without extra samples is
 compared with what libtiff's TIFFRGBAImage makes of it, within 1/255. The
-two of more than 2^20 pixels are compared with tiff2rgba alone, and fail
-where Sable refuses one it reads. The TIFFs
+three of more than 2^20 pixels are compared with tiff2rgba alone, or else with
+Pillow, and fail where Sable refuses one it reads. All 31 pass, with Pillow
+12.3.0 (libtiff 4.7.1) and neither of libtiff's programs. The TIFFs
 of `tests/lib/Sable.Drawing/images/` are made by `drawing/tiff-fixtures.py`
 with tiffcp, or by Pillow (`--pillow`), and its icons by `drawing/ico-fixtures.py` with macOS's sips.
 

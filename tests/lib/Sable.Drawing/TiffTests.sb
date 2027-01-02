@@ -638,6 +638,10 @@ fn eachFaxCodeIsRead() throws(ImageError) {
     expect(try rows(4, 0, 6, text) == ["..###...", "...####.", "######..", "........", "........", ".....###"])
     // Group 3 of two dimensions: a row by its runs (1), and one by the last.
     expect(try rows(3, 1, 2, eol + "1 0111 10 1000" + eol + "0 1 1 1") == ["..###...", "..###..."])
+    // A row that starts with two runs of no pixels, white and black, as
+    // libtiff's testfax4.tiff has it: the next one's first passes over both.
+    let empty = "001 00110101 0000110111 001 1000 11 1" + "0001 001 000111 11 1" + "1 1 1"
+    expect(try rows(4, 0, 3, empty) == ["...##...", ".##.....", ".##....."])
 
     for (compression, options, text, error) in [
         (4, 0, "0000001111", ImageError.Unsupported("fax data that is not compressed")),
@@ -1060,10 +1064,6 @@ fn floatsOfEachSizeAndLayoutAreRead(_ bits: Int) throws(ImageError) {
     ] as ((Int, Int, Int, Int)[], ImageError)[] {
         expectThrows(error) { _ = try Tiff.decode(floating(false, bits, [1, 2], tags)) as Image<LF32> }
     }
-
-    if bits > 16 {
-        expectThrows(ImageError.Unsupported("the horizontal predictor at \(bits) bits")) { _ = try Tiff.decode(floating(false, bits, [1, 2], [(262, 3, 1, 1), (259, 3, 1, 5), (317, 3, 1, 2)])) as Image<LF32> }
-    }
 }
 
 @test
@@ -1082,4 +1082,44 @@ fn planesOfFloatsArePutTogether() throws(ImageError) {
     body.write(bytes: data.takeBytes())
     let entries = [(256, 3, 1, 2), (257, 3, 1, 1), (258, 3, 1, 32), (262, 3, 1, 2), (273, 4, 3, after), (277, 3, 1, 3), (279, 4, 3, after + 12), (284, 3, 1, 2), (339, 3, 1, 3)]
     expect((try Tiff.decode(tiff(false, entries, body.takeBytes())) as Image<RgbaF32>).pixels == [RgbaF32(r: 1, g: 3, b: 5, a: 1), RgbaF32(r: 2, g: 4, b: 6, a: 1)])
+}
+
+// libtiff's test_float64_predictor2 files are of this kind.
+@test(arguments: [16, 32, 64])
+fn theHorizontalPredictorIsOfTheBitsOfFloatsToo(_ bits: Int) throws(ImageError) {
+    for isBig in [false, true] {
+        let size = bits / 8
+        // The bits of each sample less those of the pixel before, which borrow
+        // from byte to byte.
+        fn differences(_ samples: F32[], _ perPixel: Int) -> U8[] {
+            var data = ByteBuffer(endian: isBig ? .Big : .Little)
+            var before = U64[](repeating: 0, count: perPixel)
+            for (i, v) in samples.enumerated() {
+                let pattern = bits == 16 ? U64(F16(v).bits) : bits == 32 ? U64(v.bits) : F64(v).bits
+                let less = pattern &- before[i % perPixel]
+                before[i % perPixel] = pattern
+                match size {
+                    case 2  => data.writeU16(.truncating(less))
+                    case 4  => data.writeU32(.truncating(less))
+                    default => data.writeU64(less)
+                }
+            }
+
+            return Zlib.compress(data.takeBytes())
+        }
+
+        fn page(_ samples: F32[], _ tags: (Int, Int, Int, Int)[]) -> U8[] {
+            let perPixel = samples.count / 2
+            let stored = differences(samples, perPixel)
+            var entries = [(256, 3, 1, 2), (257, 3, 1, 1), (258, 3, 1, bits), (259, 3, 1, 8), (317, 3, 1, 2), (339, 3, 1, 3), (279, 4, 1, stored.count)]
+            entries.append(contentsOf: tags)
+            entries.append((273, 4, 1, 8 + 2 + 12 * (entries.count + 1) + 4))
+            return tiff(isBig, entries, stored)
+        }
+
+        let gray = page([2048, -1.5], [(262, 3, 1, 1)])
+        expect((try Tiff.decode(gray) as Image<LF32>).pixels.map { $0.value } == [2048, -1.5])
+        let color = page([1, 2, 3, 0.5, 4, 0.25], [(262, 3, 1, 2), (277, 3, 1, 3)])
+        expect((try Tiff.decode(color) as Image<RgbaF32>).pixels == [RgbaF32(r: 1, g: 2, b: 3, a: 1), RgbaF32(r: 0.5, g: 4, b: 0.25, a: 1)])
+    }
 }

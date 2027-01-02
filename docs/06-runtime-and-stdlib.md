@@ -3354,7 +3354,8 @@ bound.
   block sizes, up to 8 channels and 32 bits a sample. Every frame's CRC-8
   and CRC-16 are checked, and the samples' MD5 against STREAMINFO's, so a
   stream that decodes is bit-exact. The IETF CELLAR testbench's subset (54
-  files, tools/conformance/audio) all decode with their MD5s matching.
+  files, tools/conformance/audio) all decode with their MD5s matching. ID3
+  tags, which are not FLAC's but some taggers write, are passed over.
   Ogg FLAC is not read; nothing is encoded but WAV.
 - **How long a file is.** Silence is next to nothing in a file, so a few KB
   of FLAC, Opus, Vorbis or MP3 may be gigabytes decoded. `decode(limit:)` of

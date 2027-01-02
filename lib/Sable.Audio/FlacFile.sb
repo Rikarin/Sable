@@ -43,7 +43,8 @@ public struct FlacStreamInfo {
 /// wrote. Every subframe (constant, verbatim, fixed and LPC), every
 /// channel decorrelation, wasted bits, fixed and variable block sizes and
 /// up to 32 bits a sample; the metadata blocks other than STREAMINFO are
-/// passed over. Ogg FLAC is not read.
+/// passed over, and so are ID3v2 tags before the stream, which some taggers
+/// put there. Ogg FLAC is not read.
 ///
 /// ```sable
 /// // A stream of one block of sixteen 16-bit samples, all 1000: STREAMINFO
@@ -68,20 +69,30 @@ public struct FlacFile {
 
     /// The stream in the bytes: its marker and metadata read.
     public init(parsing bytes: U8[:]) throws(AudioError) {
-        if bytes.count < 8 {
+        var start = 0
+        while true {
+            let tag = Id3.length(bytes, at: start)
+            if tag == 0 {
+                break
+            }
+
+            start += tag
+        }
+
+        if start + 8 > bytes.count {
             throw .Truncated
         }
 
-        if !(bytes[0] == 0x66 && bytes[1] == 0x4C && bytes[2] == 0x61 && bytes[3] == 0x43) {
+        if !(bytes[start] == 0x66 && bytes[start + 1] == 0x4C && bytes[start + 2] == 0x61 && bytes[start + 3] == 0x43) {
             throw .Corrupt("no fLaC marker")
         }
 
         // STREAMINFO first, then any other blocks, the last marked so.
-        if (bytes[4] & 0x7F) != 0 {
+        if (bytes[start + 4] & 0x7F) != 0 {
             throw .Corrupt("the first metadata block is not STREAMINFO")
         }
 
-        var at = 4
+        var at = start + 4
         var last = false
         var found: FlacStreamInfo? = none
         while !last {
@@ -97,7 +108,7 @@ public struct FlacFile {
                 throw .Truncated
             }
 
-            if at == 4 {
+            if at == start + 4 {
                 found = try FlacFile.streamInfo(bytes[body..<body + length])
             } else if kind == 0 {
                 throw .Corrupt("a second STREAMINFO block")
@@ -109,7 +120,10 @@ public struct FlacFile {
         }
 
         streamInfo = found!
-        self.bytes = bytes
+        // Where the stream does not say how long it is, its frames go on to
+        // the end, and an ID3v1 tag there is no frame.
+        let tagged = streamInfo.totalFrames == 0 && Id3.endsIn1(bytes, from: at, to: bytes.count)
+        self.bytes = tagged ? bytes[..<bytes.count - 128] : bytes
         firstFrame = at
     }
 

@@ -1,0 +1,189 @@
+module Main
+
+// What 'sable check <folder>' and 'sable lint <folder>' keep from one run to
+// the next (#4300, #6586): what was said, while nothing that was read changes,
+// and what was found of each body (BodiesRecord, DeclaredNames), so that a check after an edit binds and
+// lowers the files edited and those the edit reaches, as a package's does. A
+// folder has no 'target/' of its own: the records are in '$SABLE_HOME/cache',
+// beside what this compiler knows of the library.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Time
+
+/// What is kept of a folder's files, or of those of several: where, and what
+/// it is known by besides them.
+struct FolderRecords {
+    let place: String
+    let settings: String
+
+    init(_ command: String, _ paths: String[], _ options: ParseOptions) {
+        let target = LibraryCheck.targetOf(options)
+        settings = "\(command)|\(target)"
+        place = Path.join(FolderCheck.records, CacheKey.checksum("\(settings)\n\(paths.map { SourcePath.full($0) }.sorted().joined(separator: "\n"))").slice(from: 0, to: 32))
+    }
+
+    fn file(_ name: String) -> String => Path.join(place, name)
+
+    /// The records of a program's declarations and bodies.
+    fn bodies(_ program: SourceFile[], toolchain: String) -> (names: DeclaredNames, record: BodiesRecord?) {
+        let names = DeclaredNames(file("names"), program, LintsRecord.front(program), settings, toolchain: toolchain)
+        return (names: names, record: BodiesRecord.of(file("bodies"), program, names, settings, toolchain: toolchain))
+    }
+}
+
+struct FolderCheck {
+    /// The most folders there are records of: those checked last.
+    static var most: Int => 12
+
+    /// Where the records are, those of a folder each in one of its own.
+    static var records: String => Path.join(Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), LibraryCheck.checkedDirectory), CompilerIdentity.executable), "folders")
+
+    /// Whether anything is kept of a program: not of one too small to gain by
+    /// it, nor where the library is to be checked with each
+    /// (SABLE_CHECK_LIBRARY), nor of one that is refused the name of a module
+    /// of the library, which where the files and the command are says (S2012).
+    private static fn keeps(_ files: SourceFile[]) -> Bool {
+        if LibraryCheck.isAsked || !BodiesRecord.isWanted(files) {
+            return false
+        }
+
+        let named = files.filter { CoreLibrary.isStandardLibrary($0.header.moduleName) || $0.header.moduleName == "Sable" }
+        return Set(named.compactMap { $0.directory }).allSatisfy { LibrarySource.holds($0) }
+    }
+
+    /// What is wrong in a folder's files, checked together as one program, as
+    /// 'Pipeline.diagnose' says it.
+    static fn check(_ directory: String, _ files: SourceFile[], _ timings: BuildTimings?) -> (errors: String[], warnings: String[]) {
+        if !FolderCheck.keeps(files) {
+            return Pipeline.diagnose(files, timings: timings)
+        }
+
+        // What is said is kept, and may be said again as JSON.
+        LibraryGenerators.keepsPlaces.store(true)
+        let options = files[0].options
+        let records = FolderRecords("check", [directory], options)
+        var started = BuildTimings.start(timings)
+        let answer = records.file("said.json")
+        let key = ResultCache.key(files, records.settings)
+        let hit = ResultCache.read(answer, key)
+        BuildTimings.end(timings, "result cache", started)
+        if let known = hit {
+            FolderCheck.use(records.place)
+            return (errors: known.errors, warnings: known.warnings)
+        }
+
+        started = BuildTimings.start(timings)
+        SourceFile.parseAll(files)
+        BuildTimings.end(timings, "parse", started)
+        started = BuildTimings.start(timings)
+        let (program, reported, warned) = LibraryGenerators.expand(files)
+        BuildTimings.end(timings, "library generators", started)
+        if !reported.isEmpty {
+            return (errors: reported, warnings: warned)
+        }
+
+        started = BuildTimings.start(timings)
+        let toolchain = IncrementalBuild.toolchain(of: program)
+        let record = records.bodies(program, toolchain: toolchain).record
+        let edit = record?.read()
+        BuildTimings.end(timings, "earlier bodies", started)
+        let checked = Pipeline.checkAndLint(LintProgram(files: program, linted: []), .`default`, edit: edit, keepsBodies: true, isExpanded: true, timings: timings)
+        let warnings = [warned, checked.warnings].flatMap { $0 }
+        started = BuildTimings.start(timings)
+        if let kept = record, let found = checked.bodies {
+            kept.write(found, edit)
+        }
+
+        ResultCache.write(answer, key, checked.errors, warnings)
+        FolderCheck.use(records.place)
+        BuildTimings.end(timings, "bodies kept", started)
+        return (errors: checked.errors, warnings: warnings)
+    }
+
+    /// What the lints say of files and of those in folders, 'paths' as they were
+    /// named, compiled as one program, as 'LintCommand.lint' says it: the
+    /// lints of a file that an edit does not reach are those it had.
+    static fn lint(_ paths: String[], _ files: SourceFile[], _ configuration: LintConfiguration, _ target: NativeTarget?) -> (Int, Int)? {
+        if !FolderCheck.keeps(files) {
+            return LintCommand.lint(LintProgram(files: files, linted: files), configuration, target)
+        }
+
+        LibraryGenerators.keepsPlaces.store(true)
+        let options = files[0].options
+        let records = FolderRecords("lint", paths, options)
+        let answer = records.file("said.json")
+        let key = ResultCache.key(files, "\(records.settings)|\(configuration.fingerprint)")
+        if let known = ResultCache.read(answer, key) {
+            FolderCheck.use(records.place)
+            for lint in known.lints {
+                LintCommand.say(lint)
+            }
+
+            return (known.lints.count, known.errors.count)
+        }
+
+        SourceFile.parseAll(files)
+        let (program, reported, _) = LibraryGenerators.expand(files)
+        let standard = Library.forProgram(program, options)
+        let toolchain = IncrementalBuild.toolchain(of: program)
+        let (names, record) = records.bodies(program, toolchain: toolchain)
+        let edit = reported.isEmpty ? record?.read() : none
+        var whole = LintProgram(files: program, linted: files)
+        let reports = LintsRecord(records.file("lints"), whole, "\(records.settings)|\(configuration.fingerprint)", names, toolchain: toolchain)
+        let kept = reports.read()
+        whole.kept = kept
+        // A file the edit does not reach binds as it did: without an error.
+        let known = edit.map { before in
+            Set(program.filter { !before.changed.contains($0.path) })
+        } ?? Set()
+
+        let (compilation, errors, said) = LintCommand.compile(program, program, reported, libraryOfExpanded: true, target, known: { known.contains($0) })
+        if !errors.isEmpty || !said.isEmpty {
+            LintCommand.say(compilation, errors, said)
+            return none
+        }
+
+        var lints: String[] = []
+        var failed: String[] = []
+        for (diagnostic, tree) in whole.lints(compilation, configuration) {
+            let text = LibraryGenerators.format(diagnostic, tree, among: compilation.syntaxTrees)
+            LintCommand.say(text)
+            lints.append(text)
+            if diagnostic.severity == .Error {
+                failed.append(text)
+            }
+        }
+
+        // Nothing is lowered for a lint, so there is nothing to say of functions.
+        record?.write(FoundBodies(functions: CheckedBodies(), warnings: [], held: Set(), alone: Set(), uses: UsedNames(compilation, program.filter { !known.contains($0) }), protocols: LibraryProtocols(compilation, standard)), edit)
+        reports.write(kept)
+        ResultCache.write(answer, key, failed, [], lints: lints)
+        FolderCheck.use(records.place)
+        return (lints.count, failed.count)
+    }
+
+    /// Notes that a folder's records were used, and removes those of the
+    /// folders not checked for longest.
+    private static fn use(_ place: String) {
+        BuildCache.mark(Path.join(place, FolderCheck.usedFile))
+        guard let names = try? Directory.list(FolderCheck.records), names.count > FolderCheck.most else {
+            return
+        }
+
+        let places = names.map { name in
+            let path = Path.join(FolderCheck.records, name)
+            return (path: path, used: (try? File.metadata(Path.join(path, FolderCheck.usedFile)))?.modified ?? UtcDateTime.unixEpoch)
+        }
+
+        for (path, _) in places.sorted(by: { $0.used > $1.used })[FolderCheck.most...] {
+            _ = try? Directory.remove(path, recursive: true)
+        }
+    }
+
+    static var usedFile: String => ".used"
+}

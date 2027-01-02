@@ -5880,6 +5880,18 @@ around it is in the record's key, the file's own declarations too. The reports
 are made anew from that, so their places and levels are those of the file as it
 is.
 
+**A folder checked or linted again** (#6586). `sable check <folder>` and `sable
+lint <folder>` have no `target/`, and keep the same in
+`$SABLE_HOME/cache/library-checked/<identity>/folders/` (`FolderCheck`), for each
+folder, command and target in a directory of its own, those of the twelve used
+last: what was said, which is said again where nothing changed, and the records
+of bodies, names and lints above, so that `sable check lib` after an edit checks
+what the edit reaches. A lint lowers nothing, and binds the files it lints again
+alone. The library's own files are bound with what the language calls of them
+unnamed, an operator's function or what a literal makes: an edit of what one of
+those modules declares (`DeclaredNames.usedUnnamed`) has the folder checked
+whole. Of a folder of less than 200 KB nothing is kept, as of a package.
+
 ---
 
 ### When the SIL is verified

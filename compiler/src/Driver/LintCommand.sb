@@ -150,7 +150,7 @@ struct LintCommand {
             }
         }
 
-        guard let outcome = LintCommand.lint(LintProgram(files: trees, linted: trees), LintConfiguration.`default`.with(levels), target) else {
+        guard let outcome = FolderCheck.lint(paths, trees, LintConfiguration.`default`.with(levels), target) else {
             Lines.fail("the files do not compile; fix the errors first")
             return 1
         }
@@ -341,11 +341,12 @@ struct LintCommand {
         return (lints: found, failed: failed, compiles: compiled)
     }
 
-    /// A file parsed as SyntaxTree.Parse parses it: ParseOptions.Default,
+    /// A file to be parsed, once its nodes are asked for, as SyntaxTree.Parse
+    /// parses it: ParseOptions.Default,
     /// for 'target' (the host when none) with no symbol defined, named as
     /// given, in its directory, which what it '#embed's is found from (#805).
     static fn parse(_ path: String, _ name: String, _ target: NativeTarget? = none) throws(PackageError) -> SourceFile {
-        return SourceFile(name, .parse(try Library.source(path, named: name), LintCommand.options(target)), directory: Path.directory(NativeBuild.fullPath(path)))
+        return SourceFile(deferred: name, try Library.source(path, named: name), LintCommand.options(target), directory: Path.directory(NativeBuild.fullPath(path)))
     }
 
     /// The program compiled with what the library's generators write for
@@ -360,6 +361,13 @@ struct LintCommand {
     /// getAllDiagnosticsByFile.
     static fn compile(_ program: SourceFile[], libraryOfExpanded: Bool, _ target: NativeTarget? = none) -> (compilation: Compilation, errors: (diagnostic: SableDiagnostic, tree: SourceFile)[], reported: String[]) {
         let (expanded, reported, _) = LibraryGenerators.expand(program)
+        return LintCommand.compile(program, expanded, reported, libraryOfExpanded: libraryOfExpanded, target)
+    }
+
+    /// 'compile' of a program with what the library's generators wrote for it
+    /// and 'reported'. 'known': the files whose bodies are known to have no
+    /// error, which are left alone.
+    static fn compile(_ program: SourceFile[], _ expanded: SourceFile[], _ reported: String[], libraryOfExpanded: Bool, _ target: NativeTarget? = none, known: ((SourceFile) -> Bool)? = none) -> (compilation: Compilation, errors: (diagnostic: SableDiagnostic, tree: SourceFile)[], reported: String[]) {
         // Parsed as the program is: a package's in its profile.
         let options = expanded.first?.options ?? LintCommand.options(target)
         let standard = Library.forProgram(libraryOfExpanded ? expanded : program, options)
@@ -373,7 +381,7 @@ struct LintCommand {
         let library = LibraryCheck.checkFor(compilation, expanded)
         let left = LibraryCheck.isAsked ? none : library?.files
         var errors: (diagnostic: SableDiagnostic, tree: SourceFile)[] = []
-        for (diagnostic, placed) in compilation.getAllDiagnosticsByFile(bodiesOf: Pipeline.bodiesOf(left)) {
+        for (diagnostic, placed) in compilation.getAllDiagnosticsByFile(bodiesOf: { left?($0) != true && known?($0) != true }) {
             if diagnostic.severity == .Error, let tree = placed {
                 errors.append((diagnostic: diagnostic, tree: tree))
             }
@@ -388,13 +396,7 @@ struct LintCommand {
     static fn lint(_ program: LintProgram, _ configuration: LintConfiguration, _ target: NativeTarget? = none, quiet: Bool = false) -> (Int, Int)? {
         let (compilation, errors, reported) = LintCommand.compile(program.files, libraryOfExpanded: true, target)
         if !quiet {
-            for error in reported {
-                Lines.error(error)
-            }
-
-            for (error, tree) in errors {
-                Lines.error(LibraryGenerators.format(error, tree, among: compilation.syntaxTrees))
-            }
+            LintCommand.say(compilation, errors, reported)
         }
 
         if !errors.isEmpty || !reported.isEmpty {
@@ -411,6 +413,17 @@ struct LintCommand {
         }
 
         return (found.count, failed)
+    }
+
+    /// The errors of a program that does not compile.
+    static fn say(_ compilation: Compilation, _ errors: (diagnostic: SableDiagnostic, tree: SourceFile)[], _ reported: String[]) {
+        for error in reported {
+            Lines.error(error)
+        }
+
+        for (error, tree) in errors {
+            Lines.error(LibraryGenerators.format(error, tree, among: compilation.syntaxTrees))
+        }
     }
 
     static fn summarize(_ found: Int, _ failed: Int) -> Int {

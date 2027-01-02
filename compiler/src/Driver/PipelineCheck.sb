@@ -117,14 +117,17 @@ extension Pipeline {
     /// 'edit': what is known of the program's bodies since an edit of some,
     /// and 'keepsBodies' whether to say in 'bodies' what is found of them.
     ///
+    /// 'isExpanded': the program has what the library's generators write for it
+    /// already, and they have nothing more to say of it.
+    ///
     /// The lints may be worked out beside the check, on a thread of their
     /// own (LintsAside.start says where), and say the same.
-    static fn checkAndLint(_ whole: LintProgram, _ configuration: LintConfiguration, before: CheckedProgram? = none, packages: KnownPackages? = none, asking parts: SourceFile[][] = [], edit: BodiesEdit? = none, keepsBodies: Bool = false, timings: BuildTimings? = none)
+    static fn checkAndLint(_ whole: LintProgram, _ configuration: LintConfiguration, before: CheckedProgram? = none, packages: KnownPackages? = none, asking parts: SourceFile[][] = [], edit: BodiesEdit? = none, keepsBodies: Bool = false, isExpanded: Bool = false, timings: BuildTimings? = none)
         -> ProgramCheck {
         let given = whole.files
         let unanswered: CheckedProgram?[] = parts.map { _ in none }
         var started = BuildTimings.start(timings)
-        let (program, reported, warned) = LibraryGenerators.expand(given)
+        let (program, reported, warned): (SourceFile[], String[], String[]) = isExpanded ? (given, [], []) : LibraryGenerators.expand(given)
         BuildTimings.end(timings, "library generators", started)
         if !reported.isEmpty {
             return ProgramCheck { errors: reported, warnings: warned, parts: unanswered }
@@ -150,7 +153,7 @@ extension Pipeline {
         if let why = edit?.refused {
             timings?.count("bodies known, and checked again: \(why)")
             let again = whole.unread()
-            return Pipeline.checkAndLint(again, configuration, before: before, packages: packages, asking: parts.map { PackageBuilder.part(of: again.files, $0) }, keepsBodies: keepsBodies, timings: timings)
+            return Pipeline.checkAndLint(again, configuration, before: before, packages: packages, asking: parts.map { PackageBuilder.part(of: again.files, $0) }, keepsBodies: keepsBodies, isExpanded: isExpanded, timings: timings)
         }
 
         var errors = found.errors
@@ -316,8 +319,11 @@ extension Pipeline {
             others.contains(tree) || clean.map({ $0(tree) }) == true
         }
 
+        // A program that brings all there is of the library, 'sable check lib',
+        // has nothing beside it to be known.
+        let isAll = library == none && compilation.syntaxTrees.count == program.count
         if let known = edit {
-            if standard == none || library?.functions == none {
+            if !isAll && (standard == none || library?.functions == none) {
                 known.refused = "the standard library is not known to check cleanly"
                 return (errors: [], kept: kept, warnings: warnings, held: held.names, functions: none, heldFiles: Set(), bodies: none)
             }
@@ -407,7 +413,7 @@ extension Pipeline {
         compilation.meter = lowering.meter
         let packaged = held.names.isEmpty ? none : held.functions
         let noted = kept.isEmpty || functions == none ? noting : none
-        var (checked, lowered) = edit?.check(compilation, program, skipped: skipped!, held: held, jobs: jobs, library: known)
+        var (checked, lowered) = edit?.check(compilation, program, skipped: skipped ?? { _ in false }, held: held, jobs: jobs, library: known)
             ?? SilGen.checkByModule(compilation, onDemand: skipped, before: functions, jobs: jobs, library: known, packages: packaged, noting: noted)
             ?? SilGen.check(compilation, onDemand: skipped, before: functions, jobs: jobs, library: known, packages: packaged, dispatchesOpen: true, noting: noted)
         if edit?.refused != none {
@@ -461,7 +467,7 @@ extension Pipeline {
         }
 
         var bodies: CheckedBodies? = none
-        if checked.isEmpty, lowered != none, standard != none, known != none {
+        if checked.isEmpty, lowered != none, isAll || standard != none && known != none {
             if let after = edit {
                 bodies = after.found
                 lowered = after.found?.checked(library: known)

@@ -8,7 +8,8 @@ module Sable.Math
 // VectorFunctions.sb) each is worked out in the lanes' own arithmetic, the
 // same number on every processor, natively and interpreted, within a few
 // units in the last place: not always what libm gives. An F32 kernel works
-// its lanes out as F64s and rounds them, as .NET's does for the sine.
+// its lanes out as F64s and rounds them, as .NET's does for the sine, but for
+// 2 to a power and the base-2 logarithm, which F32s do as well.
 //
 // The sine and cosine are S. Moshier's polynomials (Cephes) of x less the
 // nearest multiple of π/2, π/2 in three parts, of which the first two are
@@ -167,6 +168,43 @@ fn exponential2<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
     let shifted = x + 6755399441055744.0
     let r = x - (shifted - 6755399441055744.0)
     return scaledByPowers(exponential(r * 0.6931471805599453), shifted)
+}
+
+/// 2 to each lane: +inf past 128, 0 past -150. The lane less the whole number
+/// nearest to it is exact, so F32's own arithmetic is within a unit and a
+/// quarter in the last place, by Cephes' polynomial, and half the work of F64's.
+@inline(always)
+fn exponential2<N: Int>(_ lanes: SIMD<F32, N>) -> SIMD<F32, N> {
+    let magic = SIMD<F32, N>(repeating: 12582912.0)
+    let place = SIMD<I32, N>(repeating: 23)
+    let usual = lanes.abs().lanesLessOrEqual(to: SIMD(repeating: 125.0)).allTrue
+    var x = lanes
+    if !usual {
+        // A NaN is less than nothing and stays one.
+        x = .select(x.lanesLess(than: SIMD(repeating: -160.0)), SIMD(repeating: -160.0), x)
+        x = .select(x.lanesGreater(than: SIMD(repeating: 160.0)), SIMD(repeating: 160.0), x)
+    }
+
+    let shifted = x + magic
+    let r = x - (shifted - magic)
+    var sum = r * 1.535336188319500e-4 + 1.339887440266574e-3
+    sum = sum * r + 9.618437357674640e-3
+    sum = sum * r + 5.550332471162809e-2
+    sum = sum * r + 2.402264791363012e-1
+    sum = sum * r + 6.931472028550421e-1
+    sum = sum * r + 1.0
+    if usual {
+        // The whole number is in the low bits of the sum it was rounded by,
+        // and the magic number's own nine lowest are zeros: added to the
+        // exponent, which stays a normal number's.
+        return .reinterpreting(SIMD<I32, N>.reinterpreting(sum) &+ (SIMD.reinterpreting(shifted) << place))
+    }
+
+    // 2^n in two halves, as it may be past an exponent's range.
+    let n = SIMD<I32, N>.reinterpreting(shifted) &- SIMD(repeating: 0x4B400000)
+    let half = n >> 1
+    let bias = SIMD<I32, N>(repeating: 127)
+    return sum * SIMD.reinterpreting((half &+ bias) << place) * SIMD.reinterpreting((n &- half &+ bias) << place)
 }
 
 /// 10 to each lane: +inf past 308.25, 0 past -323.3.

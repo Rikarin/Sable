@@ -239,7 +239,8 @@ and with `agree: interpret` in the interpreter too. What keeps it quicker:
   (`LibraryCheck`, `compiler/src/Driver/LibraryCheck.sb`): a small program
   binds a few of the library's files, not all of them. It is remembered for
   the process and in
-  `$SABLE_HOME/cache/library-checked`, under a hash of the compiler. A
+  `$SABLE_HOME/cache/library-checked`, under a hash of the compiler, and of a
+  checkout's library by the contents of each module and those it imports. A
   program that extends a library type, subclasses a library class or brings
   its own file of a library module has the whole library checked with it,
   as before; `SABLE_CHECK_LIBRARY=1` does that for every program, to compare

@@ -1961,3 +1961,33 @@ async fn aProxysPrefixIsThePathBaseWhereItIsAsked(_ prefix: String, _ url: Strin
     let untrusted = await (try shop(ForwardedHeadersMiddleware(options))).handle(HttpServerRequest(.get, "/items/7", headers: headers))
     expect(try await untrusted.body.text() == "/items/7 /items/8")
 }
+
+/// A handler that answers after its limit all the same has answered too late,
+/// and its request's token is canceled only where the limit was reached.
+@test(arguments: [true, false], timeout: .seconds(60))
+fn aHandlersAnswerPastItsLimitIsLetGoOf(_ isLate: Bool) async throws {
+    let clock = TestClock()
+    var options = RequestTimeoutOptions()
+    options.defaultTimeout = .seconds(1)
+    let app = WebApplication()
+    app.use(RequestTimeoutMiddleware(options, clock: clock))
+    let token = Mutex<CancellationToken?>(none)
+    app.get("/") { (context: RequestContext) in
+        token.withLock { $0 = context.cancellation }
+        if isLate {
+            try? await clock.sleep(for: .seconds(5))
+        }
+
+        return "answered"
+    }
+
+    let answer = Task.spawn { (await app.handle(HttpServerRequest(.get, "/"))).status }
+    if isLate {
+        try await clock.waitForSleepers(2)
+        await clock.advance(by: .seconds(1))
+    }
+
+    expect(await answer.value == (isLate ? HttpStatus.gatewayTimeout : HttpStatus.ok))
+    expect(token.withLock { $0 }!.isCancellationRequested == isLate)
+    expect(clock.sleeperCount == 0)
+}

@@ -64,9 +64,10 @@ in strips and in tiles; chunky and planar; little- and big-endian), must
 decode, page by page, to what the small TIFF reader below makes of it, and
 come back the same from the TIFF encoder; what the reader refuses as
 unsupported must be refused as unsupported, and what it finds broken
-refused. Where tiff2rgba is on PATH, each of one page without extra
-samples must also be within 1/255 of what libtiff's TIFFRGBAImage makes of
-it."""
+refused. What it leaves to libtiff (BigTIFF, fax, JPEG, YCbCr, the
+floating-point predictor, and what has more than 2^20 pixels) is held to what
+Pillow, where it is installed, makes of it. Where tiff2rgba is on PATH, each of one page without extra samples
+must also be within 1/255 of what libtiff's TIFFRGBAImage makes of it."""
 
 import configparser
 import lzma
@@ -466,10 +467,10 @@ BITS_GRAY = """0: 0 0 0 1;
 
 
 # What Jpeg.encode is asked of testorig.ppm, and of a PGM of its luma: each
-# quality, 4:4:4 and 4:2:0 (the PGM gray), T.81's Huffman tables or ones
-# made for the image, and no restart markers or one each 7 MCUs.
+# quality, 4:4:4, 4:2:2 and 4:2:0 (the PGM gray), T.81's Huffman tables, ones
+# made for the image (1) or progressive (2), and no restart markers or one each 7 MCUs.
 ENCODINGS = [(q, sampling, optimized, restart) for q in (1, 5, 25, 50, 75, 90, 95, 100)
-             for sampling in ("444", "420") for optimized in (0, 1) for restart in (0, 7)]
+             for sampling in ("444", "422", "420") for optimized in (0, 1, 2) for restart in (0, 7)]
 
 
 def luma(width, height, pixels):
@@ -486,10 +487,10 @@ def encodings(program, data, tally, scratch):
     cases = []
     for source in (data / "testorig.ppm", gray):
         for q, sampling, optimized, restart in ENCODINGS:
-            if source == gray and sampling == "444":
+            if source == gray and sampling != "420":
                 continue
-            options = ["-quality", str(q)] + (["-grayscale"] if source == gray else ["-sample", "1x1" if sampling == "444" else "2x2"])
-            options += (["-optimize"] if optimized else []) + (["-restart", f"{restart}B"] if restart else [])
+            options = ["-quality", str(q)] + (["-grayscale"] if source == gray else ["-sample", {"444": "1x1", "422": "2x1", "420": "2x2"}[sampling]])
+            options += [[], ["-optimize"], ["-progressive"]][optimized] + (["-restart", f"{restart}B"] if restart else [])
             name = f"encoded-{source.stem}-q{q}-{sampling}-{optimized}-{restart}"
             cases.append((source, name, options, f"encode\t{source}\t{scratch / (name + '.jpg')}\t{q}\t{sampling}\t{optimized}\t{restart}"))
     replies = ask(program, [request for _, _, _, request in cases])
@@ -806,6 +807,12 @@ def webp(program, data, tally, scratch):
 
 TIFF_TYPES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
 TIFF_COMPRESSIONS = {1, 5, 8, 32773, 32946}
+TIFF_ELSEWHERE = {2, 3, 4, 7}
+
+
+class TiffElsewhere(Exception):
+    """What the reader below does not read and Sable does: held to what
+    libtiff makes of it through Pillow."""
 
 
 class TiffRefused(Exception):
@@ -824,7 +831,7 @@ def tiff_ifds(data):
         raise TiffRefused(False, "no TIFF")
     magic = struct.unpack(order + "H", data[2:4])[0]
     if magic == 43:
-        raise TiffRefused(True, "BigTIFF")
+        raise TiffElsewhere("BigTIFF")
     offset = struct.unpack(order + "I", data[4:8])[0]
     pages, seen = [], set()
     while offset:
@@ -911,11 +918,18 @@ def tiff_page(data, order, tags):
     predictor = one(317, 1) if compression in (5, 8, 32946) else 1
     bits = tags.get(258, [1])
     depth = bits[0]
+    if compression in TIFF_ELSEWHERE:
+        raise TiffElsewhere(f"compression {compression}")
+    if photometric == 6 and compression != 6:
+        raise TiffElsewhere("YCbCr")
     if compression not in TIFF_COMPRESSIONS:
         raise TiffRefused(True, f"compression {compression}")
-    if one(339, 1) != 1:
+    floats = one(339, 1) == 3 and photometric in (0, 1, 2) and depth in (16, 32, 64)
+    if floats and predictor == 3:
+        raise TiffElsewhere("the floating-point predictor")
+    if one(339, 1) != 1 and not floats:
         raise TiffRefused(True, f"sample format {one(339)}")
-    if any(b != depth for b in bits) or depth not in (1, 2, 4, 8, 16):
+    if any(b != depth for b in bits) or depth not in (1, 2, 4, 8, 16) and not floats:
         raise TiffRefused(True, f"{bits} bits")
     color = {0: 1, 1: 1, 2: 3, 3: 1, 5: 4}.get(photometric)
     if color is None:
@@ -958,17 +972,19 @@ def tiff_page(data, order, tags):
                 raise TiffRefused(False, "truncated")
             made = bytearray(made)
             if predictor == 2:
-                step = per if depth == 8 else per * 2
+                # Of floating-point samples too, whose bits are whole numbers.
+                size = depth // 8
+                step = per * size
                 for r in range(rows):
                     base = r * chunk_row
                     if depth == 8:
                         for k in range(base + per, base + chunk_row):
                             made[k] = (made[k] + made[k - per]) & 0xFF
                     else:
-                        fmt = order + "H"
-                        for k in range(base + step, base + chunk_row - 1, 2):
+                        fmt = order + {2: "H", 4: "I", 8: "Q"}[size]
+                        for k in range(base + step, base + chunk_row - size + 1, size):
                             v = struct.unpack_from(fmt, made, k)[0] + struct.unpack_from(fmt, made, k - step)[0]
-                            struct.pack_into(fmt, made, k, v & 0xFFFF)
+                            struct.pack_into(fmt, made, k, v & (1 << depth) - 1)
             x_byte = cx * per * depth // 8
             copied = min(chunk_row, row_bytes - x_byte)
             for r in range(rows):
@@ -976,13 +992,13 @@ def tiff_page(data, order, tags):
                 if y >= height:
                     break
                 raw[plane][y * row_bytes + x_byte:y * row_bytes + x_byte + copied] = made[r * chunk_row:r * chunk_row + copied]
-    maximum = (1 << depth) - 1
+    maximum = 65535 if floats else (1 << depth) - 1
     color_map = tags.get(320, [])
     out = bytearray()
     wanted = color + (1 if alpha is not None else 0)
 
     def widen(v):
-        if depth == 16:
+        if depth >= 16:
             return v
         return (v if depth == 8 else v * 255 // maximum) * 257
 
@@ -999,7 +1015,11 @@ def tiff_page(data, order, tags):
                 plane = 0 if planar == 1 else i
                 bit = (x * per + (i if planar == 1 else 0)) * depth
                 at = y * row_bytes + bit // 8
-                if depth == 8:
+                if floats:
+                    # Held to 0 to 1.
+                    v = struct.unpack_from(order + {16: "e", 32: "f", 64: "d"}[depth], raw[plane], at)[0]
+                    s.append(int(min(max(v, 0), 1) * 65535 + 0.5) if v == v else 0)
+                elif depth == 8:
                     s.append(raw[plane][at])
                 elif depth == 16:
                     s.append(struct.unpack_from(order + "H", raw[plane], at)[0])
@@ -1022,7 +1042,7 @@ def tiff_page(data, order, tags):
                 k = maximum - s[3]
                 rgb = [(maximum - c) * k // maximum for c in s[:3]]
             a = s[color] if alpha is not None else maximum
-            if associated and depth == 16:
+            if associated and depth >= 16:
                 rgb = [unpre16(c, a) for c in rgb]
             elif associated:
                 eight = [c if depth == 8 else c * 255 // maximum for c in rgb + [a]]
@@ -1077,7 +1097,7 @@ def tiff(program, data, tally, scratch):
         for path in list(paths):
             try:
                 pages = tiff_reference(path.read_bytes())
-            except (TiffTooLarge, *TIFF_REFUSED):
+            except (TiffTooLarge, TiffElsewhere, *TIFF_REFUSED):
                 continue
             if sum(p[0] * p[1] for p in pages) > TIFF_COPIED:
                 continue
@@ -1096,6 +1116,9 @@ def tiff(program, data, tally, scratch):
         except TiffTooLarge:
             tiff_large(part, path, reply, scratch, tally)
             continue
+        except TiffElsewhere as why:
+            tiff_pillow(part, path, reply, scratch, tally, why)
+            continue
         except TIFF_REFUSED as refused:
             kind = "Unsupported" if getattr(refused, "unsupported", False) else "error"
             tally.check(part, reply.startswith("error ImageError.") and kind in reply, f"{path.name}: refused by the reader ({refused}), by Sable: {reply}")
@@ -1110,18 +1133,65 @@ def tiff(program, data, tally, scratch):
         tiff_libtiff(path, reply, scratch, tally)
 
 
+def pillow_pages(path):
+    """What libtiff makes of each page, through Pillow, as RGBA images of 8
+    bits; or why there is none."""
+    try:
+        from PIL import Image, ImageSequence, UnidentifiedImageError
+    except ImportError:
+        return None, "and no Pillow"
+
+    def rgba(page):
+        if page.mode == "F":
+            # Pillow's own conversion holds them to 0 to 255, not to 1.
+            page = Image.frombytes("L", page.size, bytes(round(min(max(v, 0), 1) * 255) for v in page.getdata()))
+        return page.convert("RGBA")
+
+    try:
+        with Image.open(path) as opened:
+            return [rgba(page) for page in ImageSequence.Iterator(opened)], ""
+    except UnidentifiedImageError:
+        return None, "which Pillow does not read"
+
+
+def tiff_pillow(part, path, reply, scratch, tally, why):
+    """Sable's pixels of each page against those of libtiff through Pillow,
+    where it is installed: within 1 of 255."""
+    if reply.startswith("error") or reply.startswith("other"):
+        tally.check(part, False, f"{path.name} ({why}): {reply}")
+        return
+    pages, lacking = pillow_pages(path)
+    if pages is None:
+        tally.skip(part, f"{why}, {lacking}")
+        return
+    theirs = b"".join(page.tobytes() for page in pages)
+    shape = "".join(f" {page.width}x{page.height}" for page in pages)
+    made = (scratch / (path.stem + ".rgba16")).read_bytes()
+    worst = 0
+    if made[::2] != theirs or made[1::2] != theirs:
+        ours = struct.unpack(f">{len(made) // 2}H", made)
+        worst = max((abs((a * 255 + 32767) // 65535 - b) for a, b in zip(ours, theirs)), default=0)
+    tally.check(part, reply == f"{len(pages)}{shape}" and len(made) == 2 * len(theirs) and worst <= 1, f"{path.name} ({why}): {reply} for {len(pages)}{shape}, {worst} apart")
+
+
 def tiff_large(part, path, reply, scratch, tally):
     """Sable's answer for a TIFF the reader does not read, for its size, by
     what there is to hold it to: itself, for one that does not come back the
-    same, and tiff2rgba. Skipped only where that says nothing of it."""
+    same, and tiff2rgba, or else Pillow. Skipped only where that says nothing
+    of it."""
+    why = "more pixels than the reader reads"
     if reply.startswith("other"):
         tally.check(part, False, f"{path.name}: {reply}")
     elif reply.startswith("error") and shutil.which("tiff2rgba") is not None:
         tally.check(part, not tiff2rgba(path, scratch / "libtiff.tif"), f"{path.name}: {reply}, and tiff2rgba reads it")
     elif reply.startswith("error"):
-        tally.skip(part, "more pixels than the reader reads, refused, and no tiff2rgba on PATH")
+        pages, lacking = pillow_pages(path)
+        if pages is None:
+            tally.skip(part, f"{why}, refused, no tiff2rgba on PATH, {lacking}")
+        else:
+            tally.check(part, False, f"{path.name}: {reply}, and Pillow reads it")
     elif not tiff_libtiff(path, reply, scratch, tally):
-        tally.skip(part, "more pixels than the reader reads")
+        tiff_pillow(part, path, reply, scratch, tally, why)
 
 
 def tiff2rgba(path, rgba):

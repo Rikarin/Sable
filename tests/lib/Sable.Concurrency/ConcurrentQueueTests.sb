@@ -9,6 +9,34 @@ import ConcurrencySupport
 import Sable.Concurrency
 import Sable.Testing
 
+// What the collections read their shared memory under, which is the library's
+// own (Runtime.epochPin and the rest).
+@extern("c", "sable_epoch_pin")
+unsafe fn epochPin()
+
+@extern("c", "sable_epoch_unpin")
+unsafe fn epochUnpin()
+
+@extern("c", "sable_epoch_retire")
+unsafe fn epochRetire(_ block: RawPtr<Int>)
+
+/// Pinned and unpinned so many times, as a collection's operations do.
+fn pinAndUnpin(times: Int = 1) {
+    unsafe {
+        for _ in 0..<times {
+            epochPin()
+            epochUnpin()
+        }
+    }
+}
+
+/// A block retired by this thread, which is pinned.
+unsafe fn retireBlock() {
+    unsafe {
+        epochRetire(RawPtr<Int>.allocate(count: 4))
+    }
+}
+
 @test
 fn aQueueGivesBackInTheOrderItWasGiven() {
     let queue = ConcurrentQueue<String>()
@@ -259,8 +287,7 @@ fn reclaimAll() -> Bool {
             return true
         }
 
-        Runtime.epochPin()
-        Runtime.epochUnpin()
+        pinAndUnpin()
     }
 
     return false
@@ -291,39 +318,34 @@ fn aSegmentLeftBehindIsRetiredAndFreed() {
 fn aBlockRetiredIsNotFreedWhileAThreadPinnedBeforeIsPinnedStill() {
     require(reclaimAll())
     let before = MemoryStatistics.current()
-    Runtime.epochPin()
     unsafe {
-        Runtime.epochRetire(RawPtr<Int>.allocate(count: 4).address)
+        epochPin()
+        retireBlock()
     }
 
     // Others pin, unpin and retire as much as they like: nothing retired
     // since this thread pinned is freed.
     let thread = Thread.spawn {
-        for _ in 0..<10000 {
-            Runtime.epochPin()
-            Runtime.epochUnpin()
-        }
-
+        pinAndUnpin(times: 10000)
         for _ in 0..<10 {
-            Runtime.epochPin()
             unsafe {
-                Runtime.epochRetire(RawPtr<Int>.allocate(count: 4).address)
+                epochPin()
+                retireBlock()
+                epochUnpin()
             }
-
-            Runtime.epochUnpin()
         }
     }
 
     thread.join()
-    for _ in 0..<1000 {
-        Runtime.epochPin()
-        Runtime.epochUnpin()
-    }
+    pinAndUnpin(times: 1000)
 
     let pinned = MemoryStatistics.current()
     assertEqual(pinned.blocksRetired - before.blocksRetired, 11)
     assertEqual(pinned.blocksReclaimed, before.blocksReclaimed)
-    Runtime.epochUnpin()
+    unsafe {
+        epochUnpin()
+    }
+
     expect(reclaimAll())
     assertEqual(MemoryStatistics.current().blocksReclaimed - before.blocksReclaimed, 11)
 }
@@ -337,8 +359,9 @@ fn noDequeueWaitsForAPeeker() {
     let queue = ConcurrentQueue<Int>()
     queue.enqueue(0)
     unsafe {
+        // The room before the lock (Runtime.lockRoom) has where the segment is.
         let lock = RawPtr<Int>(address: Unmanaged.passUnretained(queue).toOpaque().address + 16).load()
-        let segment = RawPtr<Int>(address: lock - Runtime.lockRoom).load()
+        let segment = RawPtr<Int>(address: lock - 24).load()
         let firstSlot = RawPtr<Int>(address: segment + 48 * 8)
         assertEqual(firstSlot.load(), 1)
         firstSlot.store(1 + (1 << 56))

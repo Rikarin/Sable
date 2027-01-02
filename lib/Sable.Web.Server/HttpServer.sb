@@ -348,13 +348,11 @@ public final class HttpServer: HostedService {
         await shutdown()
     }
 
-    /// Closes whatever there is at once, its listeners too: what a shutdown
-    /// left, which is nothing when `run` ended, and all of a server that was
-    /// started and did not run.
+    /// `shutdown()`, cut short once the token is canceled: what is left then
+    /// is closed as where its time is up. Nothing is left to do where `run`
+    /// ended, nor where it never listened: it may be started yet.
     public async fn stop(cancellation: CancellationToken) throws {
-        let listeners = stopListening()
-        await abort()
-        await end(listeners)
+        await shutdown(until: cancellation)
     }
 
     /// No connection is taken from now on, unless it never listened: the
@@ -403,6 +401,10 @@ public final class HttpServer: HostedService {
     /// waited for no longer. Each of several calls waits so.
     public fn shutdown() async {
         state.withLock { $0.stopping = true }
+        await shutdown(until: .never)
+    }
+
+    fn shutdown(until cancellation: CancellationToken) async {
         let listeners = stopListening()
         let waiter = Oneshot<Bool>()
         let live = state.withLock { all in
@@ -430,7 +432,13 @@ public final class HttpServer: HostedService {
             unsafe {
                 timer = Task.detached {
                     do {
-                        try await server.clock.sleep(for: timeout)
+                        do {
+                            try await withCancellation(cancellation) { try await server.clock.sleep(for: timeout) }
+                        } catch {
+                            // By the token, or as all has ended and this task was canceled.
+                            try Task.checkCancellation()
+                        }
+
                         await server.abort()
                         try await server.clock.sleep(for: HttpServer.canceledTime)
                     } catch {

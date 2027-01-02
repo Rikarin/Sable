@@ -1,0 +1,518 @@
+module Sable.Drawing
+
+import Sable.IO.Compression
+
+// WOFF2 (W3C's WOFF File Format 2.0): a font or a collection whose tables are
+// one Brotli stream, `glyf` taken apart into streams of like numbers, `loca`
+// left out, and the side bearings of `hmtx` left out where they are the
+// glyphs' least x. The face asked for is put together again as an sfnt: its
+// tables as they were, but for how `glyf` packs its flags and coordinates.
+//
+// Each stream is read to its end at most, and what is made is in proportion
+// to what is read.
+
+/// The tags a table directory names by their index.
+let woff2Tags: U8[] = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill".utf8.toArray()
+
+/// A table of a WOFF2 font: its tag, whether it is transformed, and where it
+/// is in the stream unpacked.
+struct Woff2Table {
+    let tag: U32
+    let transformed: Bool
+    let start: Int
+    let length: Int
+}
+
+/// Numbers read in order from the bytes, up to an end.
+struct Woff2Cursor {
+    var at: Int
+    let end: Int
+
+    @inline(always)
+    mutating fn byte(_ bytes: U8[:]) throws(FontError) -> Int {
+        if at >= end {
+            throw .Truncated
+        }
+
+        let v = Int(bytes[at])
+        at += 1
+        return v
+    }
+
+    mutating fn u16(_ bytes: U8[:]) throws(FontError) -> Int {
+        let at = try skip(2)
+        return fontU16(bytes, at)
+    }
+
+    mutating fn u32(_ bytes: U8[:]) throws(FontError) -> Int {
+        let at = try skip(4)
+        return fontU32(bytes, at)
+    }
+
+    /// Where the next so many bytes start.
+    mutating fn skip(_ count: Int) throws(FontError) -> Int {
+        if count > end - at {
+            throw .Truncated
+        }
+
+        at += count
+        return at - count
+    }
+
+    /// A number of one to three bytes (255UInt16).
+    mutating fn packed(_ bytes: U8[:]) throws(FontError) -> Int {
+        let code = try byte(bytes)
+        return match code {
+            case 253 => try u16(bytes)
+            case 254 => 506 + (try byte(bytes))
+            case 255 => 253 + (try byte(bytes))
+            case _   => code
+        }
+    }
+
+    /// A number of seven bits a byte (UIntBase128), the first not zero.
+    mutating fn base128(_ bytes: U8[:]) throws(FontError) -> Int {
+        var v = 0
+        for k in 0..<5 {
+            let b = try byte(bytes)
+            if k == 0 && b == 0x80 {
+                break
+            }
+
+            v = v << 7 | (b & 0x7F)
+            if b < 0x80 {
+                if v > 0xFFFF_FFFF {
+                    break
+                }
+
+                return v
+            }
+        }
+
+        throw .Corrupt("a WOFF2 table's length")
+    }
+}
+
+/// What a WOFF2 font says of its tables, before they are unpacked.
+struct Woff2Directory {
+    /// The sfnt's version, or 'ttcf' of a collection.
+    let flavor: Int
+    var tables: Woff2Table[] = []
+    var unpacked: Int = 0
+
+    /// After the tables' entries: a collection's faces, or the stream.
+    var rest: Woff2Cursor
+
+    init(_ bytes: U8[:]) throws(FontError) {
+        if bytes.count < 48 {
+            throw .Truncated
+        }
+
+        flavor = fontU32(bytes, 4)
+        rest = Woff2Cursor(at: 48, end: bytes.count)
+        for _ in 0..<fontU16(bytes, 12) {
+            let flags = try rest.byte(bytes)
+            let known = flags & 63
+            let tag = known == 63 ? try rest.u32(bytes) : fontU32(woff2Tags, 4 * known)
+            let version = flags >> 6
+            let isOutlines = tag == 0x676C7966 || tag == 0x6C6F6361
+            let transformed = isOutlines ? version != 3 : version != 0
+            if transformed && (isOutlines ? version != 0 : version != 1 || tag != 0x686D7478) {
+                throw .Unsupported("version \(version) of a WOFF2 table's transform")
+            }
+
+            var length = try rest.base128(bytes)
+            if transformed {
+                length = try rest.base128(bytes)
+            }
+
+            tables.append(Woff2Table(tag: U32(tag), transformed: transformed, start: unpacked, length: length))
+            unpacked += length
+        }
+    }
+
+    /// How many faces a collection (its flavor checked by the caller) has,
+    /// `rest` then at the first.
+    mutating fn faceCount(_ bytes: U8[:]) throws(FontError) -> Int {
+        let major = (try rest.u32(bytes)) >> 16
+        if major != 1 && major != 2 {
+            throw .Unsupported("collection version \(major)")
+        }
+
+        let faces = try rest.packed(bytes)
+        if faces == 0 {
+            throw .Corrupt("a collection of no face")
+        }
+
+        return faces
+    }
+}
+
+/// How many faces a WOFF2 font has.
+fn woff2FaceCount(_ bytes: U8[:]) throws(FontError) -> Int {
+    var directory = try Woff2Directory(bytes)
+    return directory.flavor == 0x74746366 ? try directory.faceCount(bytes) : 1
+}
+
+/// The sfnt of the face of the index in a WOFF2 font.
+fn unpackedWoff2(_ bytes: U8[:], _ index: Int) throws(FontError) -> U8[] {
+    var directory = try Woff2Directory(bytes)
+    var version = directory.flavor
+    var face = directory.tables
+    if version == 0x74746366 {
+        let faces = try directory.faceCount(bytes)
+        if index < 0 || index >= faces {
+            throw .Corrupt("face \(index) of a collection of \(faces)")
+        }
+
+        for k in 0..<faces {
+            var used = Bool[](repeating: false, count: directory.tables.count)
+            let count = try directory.rest.packed(bytes)
+            if count > used.count {
+                throw .Corrupt("a WOFF2 face of \(count) tables, of \(used.count)")
+            }
+
+            let flavor = try directory.rest.u32(bytes)
+            if k == index {
+                version = flavor
+                face = []
+            }
+
+            for _ in 0..<count {
+                let table = try directory.rest.packed(bytes)
+                if table >= used.count || used[table] {
+                    throw .Corrupt("a WOFF2 face's table \(table)")
+                }
+
+                used[table] = true
+                if k == index {
+                    face.append(directory.tables[table])
+                }
+            }
+        }
+    } else if index != 0 {
+        throw .Corrupt("face \(index) of a font that is no collection")
+    }
+
+    if !unpacksWithin(directory.unpacked, bytes.count) {
+        throw .Unsupported("a WOFF2 font of \(directory.unpacked) bytes")
+    }
+
+    let start = try directory.rest.skip(fontU32(bytes, 20))
+    let data: U8[]
+    do {
+        data = try Brotli.decompress(bytes[start..<directory.rest.at], limits: DecompressionLimits(maximumLength: directory.unpacked))
+    } catch {
+        throw .Corrupt("a WOFF2 font's tables: \(error)")
+    }
+
+    if data.count != directory.unpacked {
+        throw .Corrupt("a WOFF2 font's tables of \(data.count) bytes, not \(directory.unpacked)")
+    }
+
+    return try woff2Sfnt(data, face, U32(version))
+}
+
+/// The sfnt of the version with the face's tables.
+fn woff2Sfnt(_ data: U8[:], _ face: Woff2Table[:], _ version: U32) throws(FontError) -> U8[] {
+    var writer = SfntWriter()
+    var outlines: Woff2Outlines? = none
+    var metrics: Woff2Table? = none
+    var header: Woff2Table? = none
+    var leftOut = false
+    for t in face {
+        if t.transformed {
+            match t.tag {
+                case 0x676C7966 => {
+                    if outlines == none {
+                        outlines = try Woff2Outlines(data, t)
+                    }
+                }
+                case 0x686D7478 => metrics = t
+                case _          => leftOut = true
+            }
+
+            continue
+        }
+
+        if t.tag == 0x68686561 {
+            header = t
+        }
+
+        writer.add(t.tag, data[t.start..<t.start + t.length].toArray())
+    }
+
+    guard let made = outlines else {
+        if leftOut || metrics != none {
+            throw .Corrupt("a WOFF2 font's loca or hmtx transformed, and no glyf")
+        }
+
+        return writer.finish(version)
+    }
+
+    if !leftOut {
+        throw .Corrupt("a WOFF2 font's glyf transformed, and no loca")
+    }
+
+    if let m = metrics {
+        guard let h = header, h.length >= 36 else { throw .Corrupt("a WOFF2 font's hmtx without hhea") }
+        writer.add(m.tag, try woff2Metrics(data, m, fontU16(data, h.start + 34), made.leastXs))
+    }
+
+    let long = made.long || made.glyf.count > 131070
+    var loca: U8[] = []
+    loca.reserveCapacity(made.offsets.count * (long ? 4 : 2))
+    for offset in made.offsets {
+        if long {
+            fontPut32(&loca, offset)
+        } else {
+            fontPut16(&loca, offset / 2)
+        }
+    }
+
+    writer.add("glyf", made.glyf)
+    writer.add("loca", loca)
+    writer.setLocaFormat(long)
+    return writer.finish(version)
+}
+
+/// The `hmtx` table of a transformed one, whose side bearings left out are
+/// the glyphs' least x.
+fn woff2Metrics(_ data: U8[:], _ t: Woff2Table, _ advances: Int, _ leastXs: Int[:]) throws(FontError) -> U8[] {
+    var widths = Woff2Cursor(at: t.start, end: t.start + t.length)
+    let flags = try widths.byte(data)
+    if flags == 0 || flags > 3 || advances == 0 || advances > leastXs.count {
+        throw .Corrupt("a WOFF2 font's hmtx of \(advances) advances, its flags \(flags)")
+    }
+
+    var bearings = widths
+    _ = try bearings.skip(2 * advances)
+    var table: U8[] = []
+    table.reserveCapacity(2 * advances + 2 * leastXs.count)
+    for g in 0..<leastXs.count {
+        if g < advances {
+            fontPut16(&table, try widths.u16(data))
+        }
+
+        let omitted = (flags & (g < advances ? 1 : 2)) != 0
+        fontPut16(&table, omitted ? leastXs[g] & 0xFFFF : try bearings.u16(data))
+    }
+
+    return table
+}
+
+/// The glyphs of a transformed `glyf` table, put together again.
+struct Woff2Outlines {
+    var glyf: U8[] = []
+
+    /// Where each glyph starts in it, and the last ends.
+    var offsets: Int[] = [0]
+    var leastXs: Int[] = []
+
+    /// Whether the font's loca had long offsets.
+    let long: Bool
+
+    // The glyph being read: its points.
+    var flags: U8[] = []
+    var xs: U8[] = []
+    var ys: U8[] = []
+
+    init(_ data: U8[:], _ t: Woff2Table) throws(FontError) {
+        var header = Woff2Cursor(at: t.start, end: t.start + t.length)
+        _ = try header.u16(data)
+        let options = try header.u16(data)
+        let count = try header.u16(data)
+        long = (try header.u16(data)) != 0
+        // Each stream's length, in the order they are in after the header.
+        var streams: Woff2Cursor[] = []
+        var at = t.start + 36
+        for _ in 0..<7 {
+            let length = try header.u32(data)
+            if length > header.end - at {
+                throw .Truncated
+            }
+
+            streams.append(Woff2Cursor(at: at, end: at + length))
+            at += length
+        }
+
+        var contours = streams[0]
+        var points = streams[1]
+        var flagged = streams[2]
+        var glyphs = streams[3]
+        var composites = streams[4]
+        var boxes = streams[5]
+        var instructions = streams[6]
+        let boxed = try boxes.skip((count + 31) / 32 * 4)
+        var overlaps = Woff2Cursor(at: at, end: header.end)
+        let overlapping = (options & 1) != 0 ? try overlaps.skip((count + 7) / 8) : -1
+        offsets.reserveCapacity(count + 1)
+        leastXs.reserveCapacity(count)
+        glyf.reserveCapacity(t.length)
+        for g in 0..<count {
+            let bit = 0x80 >> (g & 7)
+            let hasBox = (Int(data[boxed + g / 8]) & bit) != 0
+            let start = glyf.count
+            let n = try contours.u16(data)
+            if n == 0 {
+                if hasBox {
+                    throw .Corrupt("a box of the WOFF2 font's empty glyph \(g)")
+                }
+
+                offsets.append(start)
+                leastXs.append(0)
+                continue
+            }
+
+            if n >= 0x8000 && n != 0xFFFF || n == 0xFFFF && !hasBox {
+                throw .Corrupt("glyph \(g) of a WOFF2 font: \(n) contours")
+            }
+
+            fontPut16(&glyf, n)
+            let box = glyf.count
+            glyf.append(repeating: 0, count: 8)
+            if n == 0xFFFF {
+                try appendComposite(data, &composites, &glyphs, &instructions)
+            } else {
+                let overlap = overlapping >= 0 && (Int(data[overlapping + g / 8]) & bit) != 0
+                try appendSimple(data, g, n, overlap, box, &points, &flagged, &glyphs, &instructions)
+            }
+
+            if hasBox {
+                let from = try boxes.skip(8)
+                for k in 0..<8 {
+                    glyf[box + k] = data[from + k]
+                }
+            }
+
+            leastXs.append(fontI16(glyf, box))
+            while glyf.count % 4 != 0 {
+                glyf.append(0)
+            }
+
+            if glyf.count > maximumUnpackedFont {
+                throw .Unsupported("a WOFF2 font's glyphs of \(glyf.count) bytes")
+            }
+
+            offsets.append(glyf.count)
+        }
+    }
+
+    /// Appends a composite glyph's components, as they are, and its
+    /// instructions.
+    mutating fn appendComposite(_ data: U8[:], _ composites: inout Woff2Cursor, _ glyphs: inout Woff2Cursor, _ instructions: inout Woff2Cursor) throws(FontError) {
+        let start = composites.at
+        var instructed = false
+        while true {
+            let (flags, next) = try componentEnd(data, composites.at, composites.end)
+            composites.at = next
+            instructed |= (flags & 0x100) != 0
+            if (flags & 0x20) == 0 {
+                break
+            }
+        }
+
+        glyf.append(contentsOf: data[start..<composites.at])
+        if instructed {
+            try appendInstructions(data, &glyphs, &instructions)
+        }
+    }
+
+    /// Appends how long the glyph's instructions are, and them.
+    mutating fn appendInstructions(_ data: U8[:], _ glyphs: inout Woff2Cursor, _ instructions: inout Woff2Cursor) throws(FontError) {
+        let length = try glyphs.packed(data)
+        let from = try instructions.skip(length)
+        fontPut16(&glyf, length)
+        glyf.append(contentsOf: data[from..<from + length])
+    }
+
+    /// Appends a glyph of so many contours, and sets its box to its points'.
+    mutating fn appendSimple(
+        _ data: U8[:],
+        _ g: Int,
+        _ contours: Int,
+        _ overlap: Bool,
+        _ box: Int,
+        _ points: inout Woff2Cursor,
+        _ flagged: inout Woff2Cursor,
+        _ glyphs: inout Woff2Cursor,
+        _ instructions: inout Woff2Cursor,
+    ) throws(FontError) {
+        var count = 0
+        for _ in 0..<contours {
+            count += try points.packed(data)
+            if count == 0 || count > 65536 {
+                throw .Corrupt("glyph \(g) of a WOFF2 font: a contour's end at \(count)")
+            }
+
+            fontPut16(&glyf, count - 1)
+        }
+
+        flags.removeAll(keepingCapacity: true)
+        xs.removeAll(keepingCapacity: true)
+        ys.removeAll(keepingCapacity: true)
+        var x = 0
+        var y = 0
+        var least = (Int.max, Int.max)
+        var most = (Int.min, Int.min)
+        for i in 0..<count {
+            let flag = try flagged.byte(data)
+            let (dx, dy) = try triplet(data, flag & 0x7F, &glyphs)
+            x += dx
+            y += dy
+            least = (least.0.min(x), least.1.min(y))
+            most = (most.0.max(x), most.1.max(y))
+            var made = (flag >> 7) ^ 1 | (i == 0 && overlap ? 0x40 : 0)
+            made |= try appendCoordinate(&xs, dx, short: 2, same: 16, g)
+            made |= try appendCoordinate(&ys, dy, short: 4, same: 32, g)
+            flags.append(U8(made))
+        }
+
+        if least.0 < -32768 || least.1 < -32768 || most.0 > 32767 || most.1 > 32767 {
+            throw .Corrupt("a point of glyph \(g) out of range")
+        }
+
+        for (k, v) in [least.0, least.1, most.0, most.1].enumerated() {
+            glyf.writeU16(U16(v & 0xFFFF), at: box + 2 * k, endian: .Big)
+        }
+
+        try appendInstructions(data, &glyphs, &instructions)
+        appendGlyphFlags(&glyf, flags)
+        glyf.append(contentsOf: xs)
+        glyf.append(contentsOf: ys)
+    }
+
+    /// The step to the next point that the flag and one to four bytes say.
+    fn triplet(_ data: U8[:], _ flag: Int, _ glyphs: inout Woff2Cursor) throws(FontError) -> (Int, Int) {
+        let a = try glyphs.byte(data)
+        if flag < 10 {
+            return (0, signed(flag, (flag & 14) << 7 | a))
+        }
+
+        if flag < 20 {
+            return (signed(flag, ((flag - 10) & 14) << 7 | a), 0)
+        }
+
+        if flag < 84 {
+            let k = flag - 20
+            return (signed(flag, 1 + (k & 0x30) + (a >> 4)), signed(flag >> 1, 1 + ((k & 12) << 2) + (a & 15)))
+        }
+
+        let b = try glyphs.byte(data)
+        if flag < 120 {
+            let k = flag - 84
+            return (signed(flag, 1 + ((k / 12) << 8) + a), signed(flag >> 1, 1 + (((k % 12) >> 2) << 8) + b))
+        }
+
+        let c = try glyphs.byte(data)
+        if flag < 124 {
+            return (signed(flag, a << 4 | b >> 4), signed(flag >> 1, (b & 15) << 8 | c))
+        }
+
+        return (signed(flag, a << 8 | b), signed(flag >> 1, c << 8 | (try glyphs.byte(data))))
+    }
+
+    /// The size, negative where the flag's last bit is 0.
+    @inline(always)
+    fn signed(_ flag: Int, _ size: Int) -> Int => (flag & 1) != 0 ? size : -size
+}

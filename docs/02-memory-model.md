@@ -907,8 +907,10 @@ a parameter that is not `@escaping`, or is named by a `let` or is a local
 function that is only called or passed on so, and is in no closure that may
 outlive the call. So it is for an `inout` parameter and for `self`. One
 closure that may be kept puts the box on the heap for all of them (#1785). An
-`async` function's box is on the heap too where it is needed after a
-suspension.
+`async` function's box that is needed after a suspension, and the context of a
+closure it gives an `async` callee, are in the function's coroutine frame,
+which is there until it has returned: 192 bytes of them, and what there is no
+room for on the heap.
 
 A closure that captures an array may change it with nothing at the call to say so, so a
 reference into an element of such an array holds it from every call that may

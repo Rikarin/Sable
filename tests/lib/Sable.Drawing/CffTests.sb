@@ -4,8 +4,8 @@ module CffTests
 // tools/conformance/drawing/font.py's CFF reader, written apart from it,
 // reads of the committed fonts: a subset of Source Sans 3, one of Source Han
 // Sans JP (CID-keyed, of five Font DICTs), and a font of every charstring
-// operator, a dozen of its glyphs malformed. Then the CFF table cut short
-// and damaged.
+// operator, a dozen of its glyphs malformed; and a variable font of CFF2
+// outlines at eight designs. Then the tables cut short and damaged.
 
 import DrawingSupport
 import Sable.Drawing
@@ -19,7 +19,7 @@ fn load(_ name: String) -> Font => try! .load(directory + name + ".otf")
 
 fn bytesOf(_ name: String) -> U8[] => try! File.readBytes(directory + name + ".otf")
 
-fn int(_ text: String) -> Int => try! Int.parse(text)
+fn int(_ text: String) -> Int => try! .parse(text)
 
 /// The reader's lines of the font, each split at its spaces.
 fn expected(_ name: String) -> String[][] {
@@ -255,10 +255,10 @@ fn useAll(_ font: Font) -> Int {
     return refused
 }
 
-@test(arguments: ["SableTestOps", "SableTestCff", "SableTestCid"])
+@test(arguments: ["SableTestOps", "SableTestCff", "SableTestCid", "SableTestVarCff"])
 fn everyCutOfTheTableThrowsOrReads(_ name: String) {
     let bytes = bytesOf(name)
-    let (record, _, length) = tableRecord(bytes, "CFF ")
+    let (record, _, length) = tableRecord(bytes, name == "SableTestVarCff" ? "CFF2" : "CFF ")
     require(record >= 0)
     var thrown = 0
     var cut = 0
@@ -269,7 +269,7 @@ fn everyCutOfTheTableThrowsOrReads(_ name: String) {
         var damaged = bytes
         setU32(&damaged, record + 12, l)
         do {
-            _ = useAll(try Font(damaged))
+            _ = useAll((try Font(damaged)).varied([("wght", 650), ("wdth", 150)]))
         } catch {
             thrown += 1
         }
@@ -281,10 +281,10 @@ fn everyCutOfTheTableThrowsOrReads(_ name: String) {
     expect(thrown > cut / 2, "\(thrown) of \(cut) cuts thrown")
 }
 
-@test(arguments: ["SableTestOps", "SableTestCff", "SableTestCid"])
+@test(arguments: ["SableTestOps", "SableTestCff", "SableTestCid", "SableTestVarCff"])
 fn byteFlipsOfTheTableNeverTrap(_ name: String) {
     let bytes = bytesOf(name)
-    let (_, offset, length) = tableRecord(bytes, "CFF ")
+    let (_, offset, length) = tableRecord(bytes, name == "SableTestVarCff" ? "CFF2" : "CFF ")
     var read = 0
     var refused = 0
     // Every byte of the header, the INDEXes before the charstrings and the
@@ -295,7 +295,7 @@ fn byteFlipsOfTheTableNeverTrap(_ name: String) {
             var damaged = bytes
             damaged[at] ^= U8(flip)
             do {
-                refused += useAll(try Font(damaged)) > 0 ? 1 : 0
+                refused += useAll((try Font(damaged)).varied([("wght", 650), ("wdth", 150)])) > 0 ? 1 : 0
                 read += 1
             } catch {
                 refused += 1
@@ -309,12 +309,12 @@ fn byteFlipsOfTheTableNeverTrap(_ name: String) {
 }
 
 @test
-fn cff2AndOtherVersionsAreUnsupported() {
+fn otherVersionsAreUnsupported() {
     var bytes = bytesOf("SableTestOps")
     let (record, offset, _) = tableRecord(bytes, "CFF ")
     var cff2 = bytes
     cff2[record + 3] = 0x32
-    expectThrows(FontError.Unsupported("CFF2 outlines")) { _ = try Font(cff2) }
+    expectThrows(FontError.Unsupported("CFF2 version 1")) { _ = try Font(cff2) }
     var missing = bytes
     missing[record] = 0x58
     expectThrows(FontError.Corrupt("no CFF table")) { _ = try Font(missing) }
@@ -432,4 +432,107 @@ fn subroutinesThatCallEachOtherManyTimesEnd(_ draws: Bool) {
     options.cffFormat = .OpenTypeCff
     let subset = try! Font((try! small.subset([g], options: options)).data)
     expect(try! subset.outline(of: g) == outline)
+}
+
+// ---- CFF2: fonts/SableTestVarCff.otf, made by font.py ----------------------------
+
+@test
+fn aCff2FontIsAsItsMastersSayAtEveryDesign() {
+    let whole = load("SableTestVarCff")
+    expect(whole.outlineFormat == .Cff2 && whole.isVariable && whole.cidSystemInfo == none && whole.cid(of: GlyphID(1)) == none)
+    expect(whole.axes.map { $0.tag } == ["wght", "wdth"] && whole.fontMatrix! == [0.001, 0, 0, 0.001, 0, 0])
+    var font = whole
+    var designs = 0
+    for line in expected("SableTestVarCff") {
+        if line[0] == "design" {
+            font = whole.varied([("wght", F32(int(line[1]))), ("wdth", F32(int(line[2])))])
+            designs += 1
+            continue
+        }
+
+        let g = GlyphID(U16(int(line[1])))
+        expect(font.advance(of: g) == int(line[2]), "design \(designs), glyph \(g.value)'s advance")
+        if line.count == 5 && line[4] == "error" {
+            expectThrows(FontError.self) { _ = try font.outline(of: g) }
+            continue
+        }
+
+        let have = words(try! font.outline(of: g))
+        let want = after(line, 4)
+        // FreeType's 2^-16 and Sable's F32 differ in the last of a sum.
+        expect(same(have, want), "design \(designs), glyph \(g.value): \(have.joined(separator: " ")), not \(want.joined(separator: " "))")
+    }
+
+    expect(designs == 8)
+}
+
+@test
+fn malformedCff2CharstringsAreTyped() {
+    let font = load("SableTestVarCff").varied([("wght", 900)])
+    let errors: FontError[] = [
+        .Corrupt("blend of 9 numbers, of 2 operands for 3 regions"),
+        .Corrupt("charstring operator 14"),
+        .Corrupt("item variation data 2 for a charstring"),
+        .Corrupt("charstring operator 12 10"),
+    ]
+    for (k, want) in errors.enumerated() {
+        expectThrows(want) { _ = try font.outline(of: GlyphID(U16(7 + k))) }
+    }
+}
+
+/// SableTestVarCff with a CFF2 table that ends with these bytes in place of
+/// its FDSelect.
+fn withFdSelect(_ select: U8[]) -> U8[] {
+    var bytes = bytesOf("SableTestVarCff")
+    let (record, offset, length) = tableRecord(bytes, "CFF2")
+    // The Top DICT's last entry is FDSelect's offset, after the table's start.
+    let at = Int(bytes.readU32(at: offset + 5 + 20, endian: .Big))
+    require(bytes[offset + at] == 3)
+    var table = bytes[offset..<offset + length][..<at].toArray()
+    table.append(contentsOf: select)
+    while bytes.count % 4 != 0 {
+        bytes.append(0)
+    }
+
+    setU32(&bytes, record + 8, bytes.count)
+    setU32(&bytes, record + 12, table.count)
+    bytes.append(contentsOf: table)
+    return bytes
+}
+
+@test
+fn anFdSelectOfWideRangesIsRead() {
+    let plain = load("SableTestVarCff").varied([("wght", 800)])
+    // Glyphs 0 and 1, 2, and the rest, of Font DICTs 0, 1 and 0.
+    let wide: U8[] = [4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 11]
+    let font = (try! Font(withFdSelect(wide))).varied([("wght", 800)])
+    for g in 0..<7 {
+        expect(try! font.outline(of: GlyphID(U16(g))) == (try! plain.outline(of: GlyphID(U16(g)))))
+    }
+
+    for (select, error) in [(wide[..<26].toArray(), FontError.Truncated), ([4, 0xFF, 0xFF, 0xFF, 0xFF], .Truncated), ([4, 0, 0], .Truncated), ([4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF], .Corrupt("an FDSelect's range 0")), ([4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 11], .Corrupt("an FDSelect's range 0")), ([5, 0, 0], .Corrupt("an FDSelect of format 5"))] {
+        expectThrows(error) { _ = try Font(withFdSelect(select)) }
+    }
+}
+
+@test(arguments: [(400 as F32, 100 as F32), (900, 100), (650, 150)])
+fn aSubsetOfACff2FontIsCffAtItsDesign(_ weight: F32, _ width: F32) throws(FontError) {
+    let font = load("SableTestVarCff").varied([("wght", weight), ("wdth", width)])
+    var options = FontSubsetOptions()
+    options.retainGlyphIds = false
+    options.cffFormat = .OpenTypeCff
+    let kept = "ABCDE ".scalars.map { font.glyph(for: $0)! }
+    let subset = try font.subset(kept, options: options)
+    let again = try Font(subset.data)
+    expect(again.outlineFormat == .Cff && !again.isVariable && again.glyphCount == 7)
+    for (k, old) in subset.glyphMap!.enumerated() {
+        let g = GlyphID(U16(k))
+        expect(again.advance(of: g) == font.advance(of: old))
+        // A charstring's numbers are of 2^-16.
+        expect(same(words(try again.outline(of: g)), words(try font.outline(of: old))), "glyph \(old.value)")
+    }
+
+    options.cffFormat = .Cff
+    expect((try font.subset(kept, options: options)).format == .Cff)
+    expectThrows(FontError.Corrupt("charstring operator 14")) { _ = try font.subset([GlyphID(8)], options: options) }
 }

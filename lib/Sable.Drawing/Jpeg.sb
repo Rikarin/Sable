@@ -307,6 +307,9 @@ struct JpegDecoder {
     /// arithmetic-coded and so on.
     var unsupported: String? = none
     var frameSeen: Bool = false
+
+    /// Whether what is read is only tables for the images read after it.
+    var tablesOnly: Bool = false
     var scans: Int = 0
     var progressive: Bool = false
 
@@ -401,7 +404,7 @@ struct JpegDecoder {
                 throw .Truncated
             }
 
-            let length = Int(readU16BigEndian(bytes, at))
+            let length = Int(bytes.readU16(at: at, endian: .Big))
             if length < 2 {
                 throw .Corrupt("a segment of \(length) bytes")
             }
@@ -423,7 +426,7 @@ struct JpegDecoder {
                     throw .Corrupt("a DRI of \(segment.count) bytes")
                 }
 
-                restartInterval = Int(readU16BigEndian(segment, 0))
+                restartInterval = Int(segment.readU16(at: 0, endian: .Big))
             } else if marker == 0xDA {
                 if headersOnly {
                     if !frameSeen {
@@ -466,6 +469,10 @@ struct JpegDecoder {
             at = next
         }
 
+        if tablesOnly {
+            return
+        }
+
         if !frameSeen {
             throw .Corrupt("no frame header")
         }
@@ -485,8 +492,8 @@ struct JpegDecoder {
     /// not baseline or extended sequential Huffman of 8 bits is noted, and
     /// refused at the scan.
     mutating fn readFrame(_ s: U8[:], _ marker: Int, _ limits: ImageLimits, _ size: Int?) throws(ImageError) {
-        if frameSeen {
-            throw .Corrupt("a second frame header")
+        if frameSeen || tablesOnly {
+            throw .Corrupt(tablesOnly ? "a frame header in JPEG tables" : "a second frame header")
         }
 
         if s.count < 6 {
@@ -494,8 +501,8 @@ struct JpegDecoder {
         }
 
         precision = Int(s[0])
-        height = Int(readU16BigEndian(s, 1))
-        width = Int(readU16BigEndian(s, 3))
+        height = Int(s.readU16(at: 1, endian: .Big))
+        width = Int(s.readU16(at: 3, endian: .Big))
         let n = Int(s[5])
         if n == 0 || s.count < 6 + 3 * n {
             throw .Corrupt("a frame header of \(s.count) bytes for \(n) components")
@@ -721,7 +728,7 @@ struct JpegDecoder {
             }
 
             for k in 0..<64 {
-                quant[place * 64 + k] = wide == 1 ? Int(readU16BigEndian(s, at + 1 + 2 * k)) : Int(s[at + 1 + k])
+                quant[place * 64 + k] = wide == 1 ? Int(s.readU16(at: at + 1 + 2 * k, endian: .Big)) : Int(s[at + 1 + k])
             }
 
             quantDefined[place] = true
@@ -736,8 +743,8 @@ struct JpegDecoder {
             return
         }
 
-        let horizontal = F64(readU16BigEndian(s, 8))
-        let vertical = F64(readU16BigEndian(s, 10))
+        let horizontal = F64(s.readU16(at: 8, endian: .Big))
+        let vertical = F64(s.readU16(at: 10, endian: .Big))
         if horizontal > 0 && vertical > 0 && (s[7] != 0 || horizontal != vertical) {
             density = ImageResolution(horizontal: horizontal, vertical: vertical, unit: s[7] == 0 ? .None : (s[7] == 1 ? .Inch : .Centimeter))
         }
@@ -841,6 +848,25 @@ struct JpegDecoder {
         }
     }
 
+    /// How Cb and Cr are sampled beside the others, where that is as
+    /// `Jpeg.encode` writes them.
+    var subsampling: JpegSubsampling? {
+        get {
+            guard components.count >= 3 && components.count <= 4 && (color == .YCbCr || color == .Ycck) else { return none }
+            let y = components[0]
+            let cb = components[1]
+            if components[2].h != cb.h || components[2].v != cb.v || (components.count == 4 && (components[3].h != y.h || components[3].v != y.v)) {
+                return none
+            }
+
+            if y.v == cb.v {
+                return y.h == cb.h ? .Full : (y.h == 2 * cb.h ? .HalvedAcross : none)
+            }
+
+            return y.h == 2 * cb.h && y.v == 2 * cb.v ? .Halved : none
+        }
+    }
+
     /// What the headers say of the coding and the color.
     var info: JpegInfo {
         get {
@@ -857,7 +883,7 @@ struct JpegDecoder {
             // Of 2 components, or more than 4, libjpeg knows no color.
             let n = components.count
             let color = n == 1 || n == 3 || n == 4 ? self.color : .YCbCr
-            return JpegInfo(components: n, color: color, adobeTransform: adobe ? adobeTransform : none, process: process, arithmetic: frameMarker >= 0xC9, decodable: unsupported == none)
+            return JpegInfo(components: n, color: color, adobeTransform: adobe ? adobeTransform : none, process: process, arithmetic: frameMarker >= 0xC9, decodable: unsupported == none, subsampling: subsampling)
         }
     }
 

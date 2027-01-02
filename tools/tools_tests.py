@@ -637,6 +637,7 @@ class WhichJobsAChangeRuns(unittest.TestCase):
                 ("tools/conformance/webauthn/server.sb", None, "", "tests/compiler/cli/repository-lint-tests.sb", "", {"test", "webauthn"}, set()),
                 ("tests/compiler/codegen/arc-tests.sb", None, "", "tests/compiler/codegen/arc-tests.sb", "", {"test"}, set()),
                 ("tests/compiler/codegen/wasi-tests.sb", None, "", "tests/compiler/codegen/wasi-tests.sb", "", {"test", "wasi"}, {"macos", "windows"}),
+                ("tests/compiler/packages/package-test-command-tests.sb", None, "", "tests/compiler/packages/package-test-command-tests.sb", "", {"test", "wasi"}, {"macos", "windows"}),
                 ("examples/01-hello.sb", None, "", "tests/compiler/codegen/example-program-tests.sb", "", {"test", "wasi", "android", "cross"}, set()),
                 ("compiler/src/Driver/Sysroots.sb", None, "", "tests/compiler/cli", "", {"test", "cross", "browser", "wasi", "ios", "android"}, {"macos", "windows"}),
                 ("editors/vscode/src/sable.js", None, "", "", "", {"vscode", "vscode-windows"}, set()),
@@ -678,6 +679,11 @@ class WhichJobsAChangeRuns(unittest.TestCase):
         for job, modules in (("wasi", select.WASI_MODULES), ("ios", select.MOBILE_MODULES), ("android", select.MOBILE_MODULES)):
             steps = re.search(rf"(?m)^  {job}:\n((?:(?:   .*| *#.*)?\n)+)", workflow)[1]
             self.assertEqual(set(re.findall(r"\btests/lib/(Sable(?:\.\w+)+)", re.sub(r"(?m)^ *#.*$", "", steps))), modules, job)
+
+    def test_the_compiler_tests_of_the_wasi_job_are_the_workflows(self):
+        workflow = self.WORKFLOW.read_text(encoding="utf-8")
+        steps = re.search(r"(?m)^  wasi:\n((?:(?:   .*| *#.*)?\n)+)", workflow)[1]
+        self.assertEqual(set(re.findall(r"\btests/compiler/[\w/-]+\.sb", re.sub(r"(?m)^ *#.*$", "", steps))), set(select.WASI_TESTS))
 
     def test_the_modules_run_at_each_width_are_the_workflows(self):
         modules = re.findall(r'(?m)^ +modules="(Sable\.[^"]+)"$', self.WORKFLOW.read_text(encoding="utf-8"))
@@ -914,12 +920,26 @@ class TheShardsWeights(unittest.TestCase):
             self.assertEqual(told(there, there), [])
             # One in eleven is no warning, two in twelve are.
             line, = told([*there, "new.sb"], [*there, "new.sb"])
-            self.assertRegex(line, r"^1 of 11 have no weight in .*weights.txt and count as the median: new.sb; --weigh renews it$")
+            self.assertRegex(line, r"^1 of 11 have no weight in .*weights.txt and are estimated: new.sb; --weigh renews it$")
             line, = told([*there, "a.sb", "b.sb"], [*there, "a.sb", "b.sb"])
             self.assertRegex(line, "^::warning::2 of 12 ")
             self.assertRegex(told([*there, "a.sb", "b.sb"], [*there, "a.sb", "b.sb"], False)[0], "^2 of 12 ")
             line, = told(there[:3], there[:-1])
             self.assertRegex(line, "^::warning::1 lines of .*weights.txt are of nothing there is: 10.sb;")
+
+    def test_a_file_with_none_weighs_its_cases(self):
+        """#6014: each weighed the median of all, one of 70 cases too."""
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(compiler_tests, "ROOT", directory):
+            for name, cases in (("a/one.sb", 1), ("a/two.sb", 2), ("a/ten.sb", 10), ("a/new.sb", 7), ("b/old.sb", 1), ("c/new.sb", 3)):
+                os.makedirs(os.path.dirname(os.path.join(directory, name)), exist_ok=True)
+                with open(os.path.join(directory, name), "w", encoding="utf-8") as f:
+                    f.write("//=== a-case\n//@ run: run\n" * cases)
+            weights = os.path.join(directory, "weights.txt")
+            with open(weights, "w", encoding="utf-8") as f:
+                f.write("3 a/one.sb\n8 a/two.sb\n50 a/ten.sb\n90 b/old.sb\n")
+            # A case of a/ takes 3, 4 and 5 seconds; c/ has no file weighed, and a unit of the library no cases.
+            self.assertEqual(compiler_tests.weights_of(["a/one.sb", "a/new.sb", "c/new.sb", "Sable.Text:doc"], weights),
+                             {"a/one.sb": 3, "a/new.sb": 28, "c/new.sb": 8, "Sable.Text:doc": 8})
 
     def test_none_is_of_what_is_gone(self):
         tests = set(compiler_tests.test_files(compiler_tests.DEFAULT_PATHS))
@@ -2738,6 +2758,33 @@ class TheJsonSchemaSuite(unittest.TestCase):
                     self.assertEqual(ended.exception.code, 1)
                     self.assertEqual(re.findall(r"(?m)^FAIL (\S+): «é» → 日本 / a text: invalid: «→», not valid", said), parts)
                     self.assertEqual(json.loads(asked[0]), {"http://localhost:1234/draft2020-12/other.json": {"type": "«"}})
+
+    def test_it_reads_the_one_set_of_tests_for_every_draft(self):
+        script = load("conformance/jsonschema/run.py")
+        for compatibility, has in (("", True), ("3", True), ("2020", True), ("9999", False), ("=2020", True), ("=2019", False), ("<=2019", False), ("7,<=2019", False),
+                                   ("7,<=2020", True), ("=3,7", True), ("<=3,7", True), ("=3,7,<=2019", False)):
+            with self.subTest(compatibility=compatibility):
+                self.assertEqual(script.has_draft(compatibility), has)
+
+        def case(name, **more):
+            return {"description": name, "schema": {}, "tests": [{"description": "a text", "data": "a", "valid": True}], **more}
+
+        files = {"type": [case("every draft"), case("an older one", compatibility="<=7")],
+                 "ref": [case("another document", externalSchemas={"http://localhost:1234/tree": {"type": "string"}})],
+                 "format-date": [case("noted", tags=["format-annotation"]), case("asserted", tags=["format-assertion"])],
+                 "optional/bignum": [case("a big number")], "proposals/new/new": [case("proposed")]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name, tests in files.items():
+                path = root / "validation/tests" / f"{name}.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"description": name, "tests": tests}), encoding="utf-8")
+            (root / "annotations/tests").mkdir(parents=True)
+            (root / "annotations/tests/core.json").write_text("{}", encoding="utf-8")
+            required = [("format-date", "noted", {}, False), ("ref", "another document", {"http://localhost:1234/tree": {"type": "string"}}, False), ("type", "every draft", {}, False)]
+            for optional, wanted in ((False, required), (True, [required[0], ("format-date", "asserted", {}, True), ("optional/bignum", "a big number", {}, False), *required[1:]])):
+                groups = [(part, group["description"], documents, formats) for part, group, documents, formats in script.groups_of(root, optional)]
+                self.assertEqual(sorted(groups, key=str), sorted(wanted, key=str))
 
 
 # Windows' own bash is WSL's, which has other paths.

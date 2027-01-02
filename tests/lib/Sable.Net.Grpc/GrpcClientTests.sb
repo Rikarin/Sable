@@ -1706,3 +1706,58 @@ fn aResponsesContentTypeIsGrpcsInAnyCase(_ type: String, _ isTaken: Bool) async 
     let failed = await unaryFailure(fake)
     expect(isTaken ? failed == none : failed == GrpcStatus(.unknown, "the response is '\(type)', not gRPC"), "\(failed:?)")
 }
+
+/// A channel over a handler of the program's ends the calls it has too; those
+/// that ended before are as they were.
+@test
+fn closingAChannelEndsTheCallsItHas() async throws {
+    let fake = FakeHttpHandler()
+    serving(fake)
+    let pipe = Pipe()
+    for _ in 0..<2 {
+        fake.respond({ _ in HttpResponse(.ok, headers: grpcFields(), body: HttpBody(stream: Gated(pipe.reader))) })
+    }
+
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: fake)
+    let over = try await Health.unaryCall(channel, method, GrpcHealthCheckRequest())
+    expect(try await over.response().status == .Serving)
+    let calls = [try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest()), try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest())]
+    for call in calls {
+        _ = try await call.headers()
+    }
+
+    channel.close()
+    for call in calls {
+        expect(call.status == GrpcStatus(.unavailable, "the channel was closed"))
+    }
+
+    expect(over.status?.code == .ok)
+}
+
+/// One that waits to be tried again is not: an hour, which the server asked
+/// for.
+@test(timeout: .seconds(60))
+fn closingAChannelEndsTheWaitOfACallToBeTriedAgain() async throws {
+    let fake = FakeHttpHandler()
+    let came = Channel<()>()
+    fake.respond({ _ in
+        came.trySend(())
+        return HttpResponse(.ok, headers: pushback(14, "3600000"))
+    })
+
+    let channel = retrying(fake)
+    let calling = Task.spawn {
+        do {
+            _ = try await Health.unary(channel, method, GrpcHealthCheckRequest())
+        } catch {
+            return error
+        }
+
+        return GrpcStatus(.ok)
+    }
+
+    _ = await came.receive()
+    await Task.settle()
+    channel.close()
+    expect(await calling.value == GrpcStatus(.unavailable, "the channel was closed"))
+}

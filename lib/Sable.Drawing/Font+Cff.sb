@@ -13,10 +13,18 @@ import Sable.Text
 // an FDSelect that says which a glyph uses. A charstring is a program of
 // a stack machine: numbers are pushed, and an operator takes them to move,
 // draw lines and cubic curves, call a subroutine or end the glyph. Hints
-// are skipped, as glyf's instructions are. CFF2 (variable fonts) is not
-// read.
+// are skipped, as glyf's instructions are.
 //
-// Every read is bounded by the table, the stack holds 48 numbers, and
+// A variable font's outlines are in `CFF2` (OpenType's specification): a
+// header with the Top DICT after it, INDEXes of 32-bit counts, always an
+// FDArray, and an item variation store. Its charstrings say no width, which
+// `hmtx` has, and end where their bytes do. `blend` adds to the numbers on
+// the stack what each varies by, a delta for each region of the item
+// variation data that `vsindex` names, or the Private DICT; each delta
+// times how far the design is within its region (`regionScalars`).
+//
+// Every read is bounded by the table, the stack holds 48 numbers (CFF2's
+// 513), and
 // subroutines nest 10 deep: what is malformed throws a FontError, at load
 // for the table's structure and when a glyph is outlined for its
 // charstring.
@@ -35,30 +43,32 @@ struct CffIndex: Sendable {
     /// No items.
     init() { }
 
-    /// The INDEX at `at`, checked to end by `limit`.
-    init(_ bytes: U8[:], _ at: Int, _ limit: Int) throws(FontError) {
-        if at < 0 || at + 2 > limit {
+    /// The INDEX at `at`, checked to end by `limit`: CFF2's where its count
+    /// is `wide`.
+    init(_ bytes: U8[:], _ at: Int, _ limit: Int, wide: Bool = false) throws(FontError) {
+        let after = at + (wide ? 4 : 2)
+        if at < 0 || after > limit {
             throw .Truncated
         }
 
-        count = fontU16(bytes, at)
+        count = wide ? fontU32(bytes, at) : fontU16(bytes, at)
         if count == 0 {
-            offsetsAt = at + 2
-            dataBase = at + 1
-            end = at + 2
+            offsetsAt = after
+            dataBase = after - 1
+            end = after
             return
         }
 
-        if at + 3 > limit {
+        if after + 1 > limit {
             throw .Truncated
         }
 
-        offSize = Int(bytes[at + 2])
+        offSize = Int(bytes[after])
         if offSize < 1 || offSize > 4 {
             throw .Corrupt("an INDEX's offsets of \(offSize) bytes")
         }
 
-        offsetsAt = at + 3
+        offsetsAt = after + 1
         let offsetsEnd = offsetsAt + (count + 1) * offSize
         if offsetsEnd > limit {
             throw .Truncated
@@ -108,13 +118,18 @@ struct CffDict {
     var starts: Int[] = []
     var operands: F64[] = []
 
-    /// The DICT in the bytes from `start` to `end`.
-    init(_ bytes: U8[:], _ start: Int, _ end: Int) throws(FontError) {
+    /// The DICT in the bytes from `start` to `end`. CFF2's has three more
+    /// operators, vsindex (22), blend (23) and vstore (24), and up to 513
+    /// operands; what blend leaves for the next one is left with blend, as no
+    /// operator read here is blended.
+    init(_ bytes: U8[:], _ start: Int, _ end: Int, isCff2: Bool = false) throws(FontError) {
+        let last = isCff2 ? 24 : 21
+        let most = isCff2 ? 513 : 48
         var at = start
         var pending = 0
         while at < end {
             let b0 = Int(bytes[at])
-            if b0 <= 21 {
+            if b0 <= last {
                 var op = b0
                 at += 1
                 if b0 == 12 {
@@ -132,8 +147,8 @@ struct CffDict {
                 continue
             }
 
-            if pending == 48 {
-                throw .Corrupt("a DICT's operator of more than 48 operands")
+            if pending == most {
+                throw .Corrupt("a DICT's operator of more than \(most) operands")
             }
 
             if b0 == 30 {
@@ -281,15 +296,17 @@ fn cffPlace(_ offset: Int, _ base: Int, _ limit: Int) throws(FontError) -> Int {
     return base + offset
 }
 
-/// A Private DICT's subroutines and widths.
+/// A Private DICT's subroutines, and the item variation data its glyphs'
+/// blends begin with.
 struct CffPrivate: Sendable {
     var subrs: CffIndex = CffIndex()
+    var variationIndex: Int = 0
 
     init() { }
 
     /// The Private DICT a Top or Font DICT points at, of the CFF table from
     /// `base` to `limit`.
-    init(_ bytes: U8[:], _ dict: CffDict, _ base: Int, _ limit: Int) throws(FontError) {
+    init(_ bytes: U8[:], _ dict: CffDict, _ base: Int, _ limit: Int, isCff2: Bool = false) throws(FontError) {
         guard let place = try dict.integers(18, 2) else { return }
         let size = place[0]
         let at = base + place[1]
@@ -297,13 +314,14 @@ struct CffPrivate: Sendable {
             throw .Truncated
         }
 
-        let p = try CffDict(bytes, at, at + size)
+        let p = try CffDict(bytes, at, at + size, isCff2: isCff2)
+        variationIndex = isCff2 ? (try p.integers(22, 1) ?? [0])[0] : 0
         if let subrs = try p.integers(19, 1) {
             if subrs[0] < 0 {
                 throw .Corrupt("a Private DICT's Subrs before it")
             }
 
-            self.subrs = try CffIndex(bytes, at + subrs[0], limit)
+            self.subrs = try CffIndex(bytes, at + subrs[0], limit, wide: isCff2)
         }
     }
 }
@@ -333,11 +351,86 @@ struct CffOutlines: Sendable {
     var cidCount: Int
     var fontMatrix: F64[]
 
+    /// Of a `CFF2` table, where its item variation store is, 0 where it has
+    /// none; -1 of a `CFF ` one.
+    var variations: Int
+
+    var isCff2: Bool => variations >= 0
+
+    /// The `CFF2` table from `base`, `length` long, of a font of `glyphs`
+    /// glyphs.
+    init(cff2 bytes: U8[:], _ base: Int, _ length: Int, _ glyphs: Int) throws(FontError) {
+        let limit = base + length
+        self.limit = limit
+        self.base = base
+        if length < 5 {
+            throw .Truncated
+        }
+
+        let major = Int(bytes[base])
+        if major != 2 {
+            throw .Unsupported("CFF2 version \(major)")
+        }
+
+        let topAt = base + Int(bytes[base + 2])
+        let topEnd = topAt + fontU16(bytes, base + 3)
+        if topAt < base + 5 || topEnd > limit {
+            throw .Corrupt("a CFF2 header of \(topAt - base) bytes, and a Top DICT of \(topEnd - topAt)")
+        }
+
+        let top = try CffDict(bytes, topAt, topEnd, isCff2: true)
+        globalSubrs = try CffIndex(bytes, topEnd, limit, wide: true)
+        strings = CffIndex()
+        ros = none
+        cidCount = 0
+        charset = 0
+        fontMatrix = [0.001, 0, 0, 0.001, 0, 0]
+        if let (a, b) = top.find(1207) {
+            if b - a != 6 {
+                throw .Corrupt("a FontMatrix of \(b - a) numbers")
+            }
+
+            fontMatrix = top.operands[a..<b].toArray()
+        }
+
+        guard let charStringsAt = try top.integers(17, 1) else { throw .Corrupt("a Top DICT without CharStrings") }
+        charStrings = try CffIndex(bytes, try cffPlace(charStringsAt[0], base, limit), limit, wide: true)
+        if charStrings.count != glyphs {
+            throw .Corrupt("\(charStrings.count) charstrings for \(glyphs) glyphs")
+        }
+
+        variations = 0
+        if let at = try top.integers(24, 1) {
+            // The store after its length.
+            variations = try cffPlace(at[0], base, limit) + 2
+        }
+
+        guard let fdArrayAt = try top.integers(1236, 1) else { throw .Corrupt("a CFF2 font without an FDArray") }
+        let fonts = try CffIndex(bytes, try cffPlace(fdArrayAt[0], base, limit), limit, wide: true)
+        if fonts.count == 0 || fonts.count > 256 {
+            throw .Corrupt("an FDArray of \(fonts.count) fonts")
+        }
+
+        privates = []
+        for k in 0..<fonts.count {
+            let (a, b) = try fonts.item(bytes, k)
+            privates.append(try CffPrivate(bytes, try CffDict(bytes, a, b, isCff2: true), base, limit, isCff2: true))
+        }
+
+        fdSelect = []
+        if let at = try top.integers(1237, 1) {
+            fdSelect = try readFdSelect(bytes, try cffPlace(at[0], base, limit), limit, glyphs, fonts.count)
+        } else if fonts.count > 1 {
+            throw .Corrupt("a CFF2 font of \(fonts.count) Font DICTs without an FDSelect")
+        }
+    }
+
     /// The table from `base`, `length` long, of a font of `glyphs` glyphs.
     init(_ bytes: U8[:], _ base: Int, _ length: Int, _ glyphs: Int) throws(FontError) {
         let limit = base + length
         self.limit = limit
         self.base = base
+        variations = -1
         if length < 4 {
             throw .Truncated
         }
@@ -594,7 +687,8 @@ struct CffOutlines: Sendable {
     }
 }
 
-/// FDSelect, formats 0 and 3: which Font DICT, of `fonts`, each glyph uses.
+/// FDSelect, formats 0, 3 and CFF2's 4: which Font DICT, of `fonts`, each
+/// glyph uses.
 fn readFdSelect(_ bytes: U8[:], _ at: Int, _ limit: Int, _ glyphs: Int, _ fonts: Int) throws(FontError) -> U8[] {
     if at >= limit {
         throw .Truncated
@@ -619,31 +713,35 @@ fn readFdSelect(_ bytes: U8[:], _ at: Int, _ limit: Int, _ glyphs: Int, _ fonts:
         return result
     }
 
-    if format != 3 {
+    if format != 3 && format != 4 {
         throw .Corrupt("an FDSelect of format \(format)")
     }
 
-    if at + 3 > limit {
+    // Format 4 has a glyph in 4 bytes and a Font DICT in 2, format 3 in
+    // half of each.
+    let wide = format == 4
+    let glyphSize = wide ? 4 : 2
+    let size = wide ? 6 : 3
+    let from = at + 1 + glyphSize
+    if from > limit {
         throw .Truncated
     }
 
-    let ranges = fontU16(bytes, at + 1)
-    if ranges == 0 || 3 * ranges + 2 > limit - at - 3 {
+    let ranges = wide ? fontU32(bytes, at + 1) : fontU16(bytes, at + 1)
+    if ranges == 0 || size * ranges + glyphSize > limit - from {
         throw .Truncated
     }
 
     for k in 0..<ranges {
-        let r = at + 3 + 3 * k
-        let first = fontU16(bytes, r)
-        let fd = bytes[r + 2]
-        let next = fontU16(bytes, r + 3)
-        if first != result.count || next <= first || next > glyphs || Int(fd) >= fonts {
+        let r = from + size * k
+        let first = wide ? fontU32(bytes, r) : fontU16(bytes, r)
+        let fd = wide ? fontU16(bytes, r + 4) : Int(bytes[r + 2])
+        let next = wide ? fontU32(bytes, r + 6) : fontU16(bytes, r + 3)
+        if first != result.count || next <= first || next > glyphs || fd >= fonts {
             throw .Corrupt("an FDSelect's range \(k)")
         }
 
-        while result.count < next {
-            result.append(fd)
-        }
+        result.append(repeating: U8(fd), count: next - first)
     }
 
     if result.count != glyphs {
@@ -675,7 +773,7 @@ fn chargeCharString(_ left: inout Int, _ start: Int, _ end: Int) throws(FontErro
 }
 
 /// A charstring's machine: its operand stack (16 slots made by the first
-/// glyph it runs, grown to 48, `count` of its numbers in use), its
+/// glyph it runs, grown to `most`, `count` of its numbers in use), its
 /// transient array, the hints seen, the point and where the outline goes.
 struct CharStringRun {
     var stack: F64[] = []
@@ -695,6 +793,19 @@ struct CharStringRun {
     // How many bytes of charstrings the glyph may run yet
     // (`chargeCharString`): a seac's glyphs share it, so `reset` leaves it.
     var left: Int = 0
+
+    // The most numbers of the stack: 48, or CFF2's 513. Of a CFF2 glyph,
+    // where the item variation store is and ends (0 of a CFF one), how far
+    // the design is within each of its regions, and the regions of the item
+    // variation data that `blend` takes: where their indices are, and how
+    // many.
+    var most: Int = 48
+    var store: Int = 0
+    var storeEnd: Int = 0
+    var scalars: F32[] = []
+    var regionsAt: Int = 0
+    var regionCount: Int = 0
+    var isCff2: Bool = false
 
     // Each point (px, py) goes to (ox + px × sx, oy + py × sy).
     var sx: F32 = 1
@@ -716,6 +827,52 @@ struct CharStringRun {
         self.sy = sy
         self.ox = ox
         self.oy = oy
+    }
+
+    /// Has `blend` take the regions of the store's item variation data of
+    /// the index.
+    mutating fn selectVariations(_ bytes: U8[:], _ index: Int) throws(FontError) {
+        if index < 0 || store == 0 || store + 8 > storeEnd || index >= fontU16(bytes, store + 6) || store + 12 + 4 * index > storeEnd {
+            throw .Corrupt("item variation data \(index) for a charstring")
+        }
+
+        let data = store + fontU32(bytes, store + 8 + 4 * index)
+        if data + 6 > storeEnd {
+            throw .Truncated
+        }
+
+        regionCount = fontU16(bytes, data + 4)
+        regionsAt = data + 6
+        if regionsAt + 2 * regionCount > storeEnd {
+            throw .Truncated
+        }
+    }
+
+    /// The top of the stack is `count` numbers, then of each of them a delta
+    /// for each region: leaves the numbers, moved by the deltas.
+    mutating fn blend(_ bytes: U8[:], _ wanted: Int) throws(FontError) {
+        // No more than the stack has, so that the product fits.
+        if wanted < 0 || wanted > count || wanted * (regionCount + 1) > count {
+            throw .Corrupt("blend of \(wanted) numbers, of \(count) operands for \(regionCount) regions")
+        }
+
+        let first = count - wanted * (regionCount + 1)
+        count = first + wanted
+        if scalars.isEmpty {
+            return
+        }
+
+        for r in 0..<(wanted == 0 ? 0 : regionCount) {
+            let which = fontU16(bytes, regionsAt + 2 * r)
+            let scalar = which < scalars.count ? F64(scalars[which]) : 0
+            if scalar == 0 {
+                continue
+            }
+
+            for k in 0..<wanted {
+                stack[first + k] += stack[first + wanted + k * regionCount + r] * scalar
+            }
+        }
     }
 
     fn point() -> PointF => PointF(x: ox + F32(x) * sx, y: oy + F32(y) * sy)
@@ -860,6 +1017,21 @@ extension Font {
             run.stack = F64[](repeating: 0, count: 16)
         }
 
+        run.isCff2 = c.isCff2
+        run.most = c.isCff2 ? 513 : 48
+        if c.isCff2 {
+            // No charstring says a width: its first operand is none.
+            run.widthSeen = true
+            run.store = c.variations
+            run.storeEnd = c.limit
+            run.scalars = instance?.cff ?? []
+            let index = c.privateOf(glyph).variationIndex
+            run.regionCount = 0
+            if index != 0 || c.variations != 0 {
+                try run.selectVariations(bytes, index)
+            }
+        }
+
         try runGlyph(c, glyph, &path, &run, true)
     }
 
@@ -897,6 +1069,10 @@ extension Font {
             run.hasWidth = hasWidth
             run.widthValue = widthValue
             return
+        }
+
+        if run.isCff2 {
+            run.finish(&path)
         }
 
         if !run.ended {
@@ -962,12 +1138,12 @@ fn cffExecute(_ bytes: U8[:], _ subrs: CffIndex, _ gsubrs: CffIndex, _ start: In
         run.count = count
         if b0 < 0 && at < end {
             // A number for a stack whose slots are full: they are grown
-            // to the 48 a charstring may have, or it is thrown past them.
-            if room >= 48 {
-                throw .Corrupt("a charstring's stack of more than 48")
+            // to those a charstring may have, or it is thrown past them.
+            if room >= run.most {
+                throw .Corrupt("a charstring's stack of more than \(run.most)")
             }
 
-            run.stack.append(contentsOf: F64[](repeating: 0, count: 48 - room))
+            run.stack.append(repeating: 0, count: run.most - room)
             continue
         }
 
@@ -1160,6 +1336,10 @@ fn cffExecute(_ bytes: U8[:], _ subrs: CffIndex, _ gsubrs: CffIndex, _ start: In
                 }
             }
             case 11 => {
+                if run.isCff2 {
+                    throw .Corrupt("charstring operator 11")
+                }
+
                 if depth == 0 {
                     throw .Corrupt("a return from no subroutine")
                 }
@@ -1168,6 +1348,10 @@ fn cffExecute(_ bytes: U8[:], _ subrs: CffIndex, _ gsubrs: CffIndex, _ start: In
             }
             case 14 => {
                 // endchar, or a seac: adx ady bchar achar.
+                if run.isCff2 {
+                    throw .Corrupt("charstring operator 14")
+                }
+
                 run.width(n == 1 || n == 5)
                 if run.count == 4 {
                     let base = try charStringIndex(run.stack[2])
@@ -1195,10 +1379,39 @@ fn cffExecute(_ bytes: U8[:], _ subrs: CffIndex, _ gsubrs: CffIndex, _ start: In
 
                 let op = Int(bytes[at])
                 at += 1
+                // Of these, CFF2 has the flexes alone.
+                if run.isCff2 && (op < 34 || op > 37) {
+                    throw .Corrupt("charstring operator 12 \(op)")
+                }
+
                 try cffEscaped(op, &run, &path)
+            }
+            case 15, 16 => {
+                // vsindex, blend.
+                try cffVary(b0, bytes, &run)
             }
             case _ => throw .Corrupt("charstring operator \(b0)")
         }
+    }
+}
+
+/// CFF2's vsindex (15) and blend (16).
+@inline(never)
+fn cffVary(_ op: Int, _ bytes: U8[:], _ run: inout CharStringRun) throws(FontError) {
+    if !run.isCff2 {
+        throw .Corrupt("charstring operator \(op)")
+    }
+
+    if run.count < 1 {
+        throw .Corrupt("vsindex or blend of no operand")
+    }
+
+    run.count -= 1
+    let operand = try charStringIndex(run.stack[run.count])
+    if op == 15 {
+        try run.selectVariations(bytes, operand)
+    } else {
+        try run.blend(bytes, operand)
     }
 }
 

@@ -29,19 +29,26 @@ fn exponentialOfAny<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
     return exponential(SIMD.select(lanes.lanesGreater(than: most), most, lanes))
 }
 
-/// The natural logarithm of each lane: -inf of ±0, NaN of less than 0.
+/// The natural logarithm of each lane, or the base-2 one: -inf of ±0, NaN of
+/// less than 0.
+///
+/// .NET's natural one takes three quarters of the time: it is of fused
+/// multiply-adds, which give another number than a product and a sum do, so a
+/// processor without them would give another than one with them (#1146).
 @inline(always)
-fn logarithm<N: Int>(_ lanes: SIMD<F32, N>) -> SIMD<F32, N> {
+fn logarithm<N: Int>(_ lanes: SIMD<F32, N>, binary: Bool = false) -> SIMD<F32, N> {
     // Of normal finite numbers, as nearly all are, there is nothing to mend.
     let usual = lanes.lanesGreaterOrEqual(to: SIMD(repeating: 1.17549435e-38)) & lanes.lanesLess(than: SIMD(repeating: .infinity))
     if usual.allTrue {
-        return logarithmOfNormal(lanes, SIMD())
+        return binary ? logarithm2OfNormal(lanes, SIMD()) : logarithmOfNormal(lanes, SIMD())
     }
 
     let zero = SIMD<F32, N>()
     // A subnormal is made normal first, and its exponent made up after.
     let tiny = lanes.lanesLess(than: SIMD(repeating: 1.17549435e-38))
-    var result = logarithmOfNormal(SIMD.select(tiny, lanes * 8388608.0, lanes), .select(tiny, SIMD(repeating: 23.0), zero))
+    let normal = SIMD.select(tiny, lanes * 8388608.0, lanes)
+    let scale = SIMD.select(tiny, SIMD(repeating: 23.0), zero)
+    var result = binary ? logarithm2OfNormal(normal, scale) : logarithmOfNormal(normal, scale)
     result = .select(lanes.lanesEqual(zero), SIMD(repeating: -F32.infinity), result)
     result = .select(lanes.lanesLess(than: zero), SIMD(repeating: .nan), result)
     // +inf and NaN are their own.
@@ -72,6 +79,29 @@ fn logarithmOfNormal<N: Int>(_ x: SIMD<F32, N>, _ scale: SIMD<F32, N>) -> SIMD<F
     y = y + e * -2.12194440e-4
     y = y - z * 0.5
     return m + y + e * 0.693359375
+}
+
+/// The base-2 logarithm of each lane, a normal number, less `scale`: exact of a
+/// power of 2, and else within a unit and a half in the last place, by a
+/// polynomial of least relative error over m - 1, whose first coefficient is 1
+/// and what is left of it, so that the 1 is not rounded.
+@inline(always)
+fn logarithm2OfNormal<N: Int>(_ x: SIMD<F32, N>, _ scale: SIMD<F32, N>) -> SIMD<F32, N> {
+    // As above.
+    let least = SIMD<I32, N>(repeating: 0x3F35_04F3)
+    let bits = SIMD<I32, N>.reinterpreting(x) &- least
+    let e = SIMD<F32, N>.converting(bits >> 23) - scale
+    let m = SIMD<F32, N>.reinterpreting((bits & SIMD(repeating: 0x007F_FFFF)) &+ least) - 1.0
+    var y = m * -0.10994942486 + 0.18617491424
+    y = y * m - 0.19106277823
+    y = y * m + 0.20460063219
+    y = y * m - 0.23961740732
+    y = y * m + 0.28856739402
+    y = y * m - 0.36069664359
+    y = y * m + 0.48089823127
+    y = y * m - 0.72134733200
+    y = y * m + 0.44269505143
+    return e + (m + m * y)
 }
 
 /// The natural logarithm of each lane: -inf of ±0, NaN of less than 0.

@@ -7,8 +7,8 @@ Each target is a package's directory (compiler, lib) or a program's file or
 directory, as `sable check` takes it. Each is checked warm (a first run,
 not compared, fills the generators' caches), then with `-j 1` and with
 `-j N` (default 4) in turn, R times each (default 1), each with the answer
-a package's earlier check kept (target/check/) removed first, so that it
-is worked out; what each run prints, and how it ends, but the time it says
+a package's earlier check kept (target/check/) removed first, and a folder's
+not asked for (SABLE_CHECK_BODIES=0), so that it is worked out; what each run prints, and how it ends, but the time it says
 it took, must be the same as the first `-j 1` run's. Binding and lowering on
 threads (#861) are held to this: the same diagnostics, in the same order.
 
@@ -26,6 +26,7 @@ that is not there, or, with --timings, is no package.
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 import shutil
@@ -60,13 +61,13 @@ def is_package(target: pathlib.Path) -> bool:
 def run(sable: str, target: pathlib.Path, jobs: int, timings: bool) -> tuple[int, str, str, float]:
     if is_package(target):
         shutil.rmtree(target / "target" / "check", ignore_errors=True)
-        command, cwd = [sable, "-j", str(jobs), "check"], target
+        command, cwd, environment = [sable, "-j", str(jobs), "check"], target, None
     else:
-        command, cwd = [sable, "-j", str(jobs), "check", str(target)], ROOT
+        command, cwd, environment = [sable, "-j", str(jobs), "check", str(target)], ROOT, dict(os.environ, SABLE_CHECK_BODIES="0")
     if timings:
         command.append("--timings")
     started = time.monotonic()
-    done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    done = subprocess.run(command, cwd=cwd, env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return done.returncode, FINISHED.sub("", done.stdout), FINISHED.sub("", done.stderr), time.monotonic() - started
 
 

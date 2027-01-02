@@ -2054,3 +2054,43 @@ fn theTlsToAProxyGoesByTheClientsClock(_ hasOwn: Bool) async throws {
     connections.closeConnections()
     proxy.close()
 }
+
+/// What a client with a timeout gives for a response, or an error, that comes
+/// once the time is up or the caller canceled, and for one that comes before:
+/// a response that came is given, an error after the time is the time's.
+@test(arguments: [
+    ("none", false, "200"), ("none", true, "the request cannot be sent: broken"), ("clock", false, "200"), ("clock", true, "no response within 1s"),
+    ("caller", false, "200"), ("caller", true, "the request was canceled"),
+], timeout: .seconds(60))
+fn aResponseThatComesOnceItsRequestIsStoppedIsGiven(_ by: String, _ fails: Bool, _ expected: String) async throws {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.respond { request in
+        if by != "none" {
+            try? await clock.sleep(for: .hours(1))
+        }
+
+        if fails {
+            throw .InvalidRequest("broken")
+        }
+
+        return HttpResponse(.ok)
+    }
+
+    let client = HttpClient(fake, timeout: .seconds(1), clock: clock)
+    let status = Atomic(0)
+    let asking = Task.spawn { await thrown { status.store((try await client.get("https://example.com/")).status.code) } }
+    if by != "none" {
+        try await clock.waitForSleepers(2)
+    }
+
+    match by {
+        case "clock"  => await clock.advance(by: .seconds(1))
+        case "caller" => asking.cancel()
+        default       => { }
+    }
+
+    let error = await asking.value
+    expect((error.isEmpty ? "\(status.load())" : error) == expected, error)
+    expect(clock.sleeperCount == 0)
+}

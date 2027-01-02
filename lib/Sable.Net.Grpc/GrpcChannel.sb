@@ -6,6 +6,46 @@ import Sable.Net.Http
 import Sable.Text
 import Sable.Time
 
+/// The calls of a channel that have not ended, and whether it was closed.
+struct GrpcCallsUnderWay {
+    var isClosed: Bool = false
+
+    /// Each at the place it was given, those left free by others first.
+    var calls: GrpcCallCore?[] = []
+    var free: Int[] = []
+
+    /// The place of the call; none once the channel was closed.
+    mutating fn add(_ call: GrpcCallCore) -> Int? {
+        if isClosed {
+            return none
+        }
+
+        if let place = free.popLast() {
+            calls[place] = call
+            return place
+        }
+
+        calls.append(call)
+        return calls.count - 1
+    }
+
+    mutating fn remove(_ place: Int) {
+        if !isClosed {
+            calls[place] = none
+            free.append(place)
+        }
+    }
+
+    /// The channel closed: the calls there were.
+    mutating fn close() -> GrpcCallCore?[] {
+        isClosed = true
+        let all = calls
+        calls = []
+        free = []
+        return all
+    }
+}
+
 /// Where a client's calls go: a server's address ("http://127.0.0.1:50051",
 /// or "https://..." for TLS), over HTTP/2 connections the channel keeps,
 /// or over a handler of the program's own (a `FakeHttpHandler`, one that
@@ -59,6 +99,11 @@ public final class GrpcChannel: Disposable {
     /// The tokens retries are throttled by, as the service config's
     /// `retryThrottling` says.
     let tokens: Mutex<F64> = Mutex(0.0)
+
+    /// The calls `close` ends, and what ends the wait of one that is to be
+    /// tried again.
+    let underWay: Mutex<GrpcCallsUnderWay> = Mutex(GrpcCallsUnderWay())
+    let closing: CancellationTokenSource = CancellationTokenSource()
 
     /// A channel of its own connections, as the options say:
     /// InvalidArgument for what is no address or target, a target without
@@ -269,8 +314,22 @@ public final class GrpcChannel: Disposable {
         return slashes == 2 && !isBare
     }
 
-    /// The connections the channel opened closed; calls still going fail.
+    /// Whether `close` was called: no call can be made any more.
+    public var isClosed: Bool => closing.isCancellationRequested
+
+    /// What the calls `close` ends fail with, and those made after it.
+    static var closed: GrpcStatus => GrpcStatus(.unavailable, "the channel was closed")
+
+    /// The connections the channel opened closed, for good: the calls still
+    /// going fail `unavailable` now, one whose connection is being made too,
+    /// and so does each call made after, at once. Closed again, it is as it
+    /// was. A handler the channel was given is not closed.
     public fn close() {
+        closing.cancel()
+        for call in underWay.withLock({ (all: inout GrpcCallsUnderWay) in all.close() }) {
+            call?.end(GrpcChannel.closed)
+        }
+
         owned?.endConnections()
         balancer?.endConnections()
     }

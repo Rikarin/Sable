@@ -1,0 +1,151 @@
+module PromiseTests
+
+// Promise, and what it and Oneshot are made of (GivenOnce.sb), tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Concurrency
+// The waits for a promise, and their cancellation, are in CancellationTests.sb.
+
+import ConcurrencySupport
+import Sable.Concurrency
+import Sable.Testing
+
+/// Counts the references let go of.
+@immutable
+final class Held {
+    let gone: Atomic<Int>
+
+    init(_ gone: Atomic<Int>) {
+        self.gone = gone
+    }
+
+    deinit {
+        gone.add(1)
+    }
+}
+
+/// A value whose place in a block is not behind the words as they are.
+@derive(Equatable)
+@align(16)
+struct Wide: Sendable {
+    var x: F64
+    var y: F64
+}
+
+// #6435: the object alone; what it holds is a block that is not counted.
+@test
+fn onePromiseGivenBeforeAnyoneWaitsIsOneObject() {
+    var sum = 0
+    let promises = allocations {
+        for i in 0..<100 {
+            let promise = Promise<Int, Never>()
+            promise.succeed(i)
+            sum += promise.outcome!.get()
+        }
+    }
+
+    let oneshots = allocations {
+        for i in 0..<100 {
+            let oneshot = Oneshot<Int>()
+            oneshot.send(i)
+            sum += oneshot.tryReceive()!
+        }
+    }
+
+    expect(promises <= 100 && oneshots <= 100 && sum == 9900)
+}
+
+@test
+fn aSecondCompletionIsRefusedAndTheFirstStays() {
+    let promise = Promise<String, Broken>()
+    expect(!promise.isCompleted && promise.outcome == none)
+    expect(promise.fail(.Down))
+    expect(!promise.succeed("late") && !promise.fail(.Down))
+    expect(promise.isCompleted && promise.outcome?.isFailure == true)
+}
+
+@test
+fn theValueIsLetGoOfWithThePromise() {
+    let gone = Atomic(0)
+    do {
+        let promise = Promise<Held, Never>()
+        promise.succeed(Held(gone))
+        promise.succeed(Held(gone))
+        // The one refused.
+        expect(gone.load() == 1)
+        expect(promise.outcome != none)
+        expect(gone.load() == 1)
+    }
+
+    expect(gone.load() == 2)
+}
+
+@test
+fn aValueNotReceivedIsLetGoOfWithTheOneshot() {
+    let gone = Atomic(0)
+    do {
+        let kept = Oneshot<Held>()
+        kept.send(Held(gone))
+        kept.close()
+        expect(gone.load() == 0)
+    }
+
+    expect(gone.load() == 1)
+    do {
+        let taken = Oneshot<Held>()
+        taken.send(Held(gone))
+        let value = taken.tryReceive()
+        expect(value != none && gone.load() == 1)
+    }
+
+    expect(gone.load() == 2)
+}
+
+@test
+fn aValueOfAnotherAlignmentIsReadAsItWasGiven() {
+    let wide = Oneshot<Wide>()
+    wide.send(Wide(x: 1.5, y: -2.0))
+    expect(wide.tryReceive() == Wide(x: 1.5, y: -2.0))
+    let small = Oneshot<U8>()
+    small.send(200)
+    expect(small.tryReceive() == 200)
+}
+
+// Of many that complete it at once one does, and every task that waits, before
+// it or after, gets that one's value.
+@test
+fn manyTasksCompleteOneAndAllThatWaitGetTheSame() async {
+    for _ in 0..<200 {
+        let promise = Promise<Int, Never>()
+        var waiting: Task<Int>[] = []
+        var completing: Task<Bool>[] = []
+        for i in 0..<4 {
+            waiting.append(Task.detached { await promise.value() })
+            completing.append(Task.detached { promise.succeed(i) })
+        }
+
+        var won: Int[] = []
+        for (i, task) in completing.enumerated() {
+            if await task.value {
+                won.append(i)
+            }
+        }
+
+        require(won.count == 1)
+        for task in waiting {
+            require(await task.value == won[0])
+        }
+    }
+}
+
+// A value that is sent as the oneshot is closed is there or was refused.
+@test
+fn aSendAndACloseAtOnceAgree() async {
+    for _ in 0..<200 {
+        let oneshot = Oneshot<Int>()
+        let receiver = Task.detached { await oneshot.receive() }
+        let closer = Task.detached { oneshot.close() }
+        let sent = oneshot.send(3)
+        await closer.value
+        require(await receiver.value == (sent ? 3 : none))
+    }
+}

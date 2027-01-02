@@ -112,6 +112,21 @@ let svgOneInitially = ["fill-opacity", "flood-opacity", "opacity", "stop-opacity
 /// are kept but ignored. Only text that is not an SVG document at all is
 /// an error.
 ///
+/// Of CSS, its `<style>` sheets and `style` attributes may have:
+/// - selectors of types, `*`, classes, ids, attributes (`[a]`, `[a=b]` and
+///   the operators `~=`, `|=`, `^=`, `$=` and `*=`), `:root`,
+///   `:first-child`, `:last-child`, `:only-child`, `:nth-child()` (without
+///   `of`) and `:not()` of compounds of these, joined by white space, `>`,
+///   `+` and `~`;
+/// - `@media` of `all` and `screen`, and of `prefers-color-scheme`, which
+///   `SvgOptions.prefersDark` answers; the rules of another query, and every
+///   other at-rule, are left out;
+/// - `!important`, and the properties that SVG has as attributes, with those
+///   of fonts, blending and `transform`.
+///
+/// A selector of anything else is left out, and its rule is that of the
+/// others in its list.
+///
 /// ```sable
 /// let svg = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg' width='4cm' height='30' viewBox='0 0 40 30'><rect width='40' height='30' fill='red'/></svg>")
 /// assert(svg.size.width == SvgLength(4, .Cm) && svg.size.height == SvgLength(30))
@@ -236,7 +251,7 @@ public struct SvgDocument {
             throw .NotSvg("the root element is <\(root.name)>, not <svg>")
         }
 
-        var builder = SvgBuilder(limit: options.maxElements.max(1))
+        var builder = SvgBuilder(limit: options.maxElements.max(1), prefersDark: options.prefersDark)
         builder.add(root, parent: -1)
         builder.cascade()
         let top = builder.nodes[0]
@@ -412,8 +427,9 @@ fn fontShorthand(_ text: String) -> (String, String)[]? {
                     // An angle may follow.
                     let after = reader.at
                     let angle = reader.nextWord()
-                    let unit = reader.source(angle).lowercased()
-                    if angle.kind != .Dimension || !(unit.hasSuffix("deg") || unit.hasSuffix("rad") || unit.hasSuffix("turn")) {
+                    if reader.angle(angle) != none {
+                        style = "oblique \(reader.source(angle))"
+                    } else {
                         reader.at = after
                     }
                 }
@@ -472,8 +488,7 @@ extension PathDataReader {
         let start = at
         while at < bytes.count {
             let b = bytes[at]
-            let letter = (b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A
-            guard letter || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x5F else { break }
+            guard b.isAsciiAlphanumeric || b == 0x2D || b == 0x5F else { break }
             at += 1
         }
 
@@ -489,8 +504,8 @@ extension PathDataReader {
         }
 
         if at + 1 < bytes.count {
-            let a = bytes[at] | 0x20
-            let b = bytes[at + 1] | 0x20
+            let a = bytes[at].asciiLowercased()
+            let b = bytes[at + 1].asciiLowercased()
             var unit: SvgUnit? = none
             if a == 0x70 && b == 0x78 {
                 unit = .Px
@@ -541,8 +556,22 @@ struct SvgBuilder {
     /// The elements' classes, where there are rules.
     var classes: [String: Bool][] = []
 
-    init(limit: Int) {
+    /// Where a rule asks it: each element's place among its parent's, from 1,
+    /// whether it is the last of them, and the one before it, -1 for none.
+    var places: (place: Int, isLast: Bool, previous: Int)[] = []
+
+    /// Of a parent, the first element in it that matches a rule's compounds
+    /// up to one, by the rule's index and the compound's (`earliest`); and
+    /// the last of the parents there are.
+    var earlier: [Int: [Int: Int]] = [:]
+    var latestParent: Int = -1
+
+    /// Whether the interface is of dark colors, which `@media` asks.
+    let prefersDark: Bool
+
+    init(limit: Int, prefersDark: Bool) {
         self.limit = limit
+        self.prefersDark = prefersDark
     }
 
     mutating fn add(_ element: XmlElement, parent: Int) {
@@ -685,7 +714,7 @@ struct SvgBuilder {
     mutating fn cascade() {
         var rules: CssRule[] = []
         for sheet in sheets {
-            parseStyleSheet(sheet, into: &rules)
+            parseStyleSheet(sheet, prefersDark: prefersDark, into: &rules)
         }
 
         let groups = CssRuleGroups(&rules)
@@ -700,8 +729,12 @@ struct SvgBuilder {
             }
         }
 
-        if rules.contains(where: { $0.selector.compounds.contains { !$0.attributes.isEmpty } }) {
+        if rules.contains(where: { $0.selector.compounds.contains { $0.asksAttributes } }) {
             written = nodes.map { $0.props }
+        }
+
+        if rules.contains(where: { $0.selector.compounds.contains { $0.asksPlace || $0.combinator == .Previous || $0.combinator == .Earlier } }) {
+            findPlaces()
         }
 
         for i in 0..<nodes.count {
@@ -709,9 +742,17 @@ struct SvgBuilder {
                 continue
             }
 
+            // Of the parents that are done, nothing is asked any more.
+            let parent = nodes[i].parent
+            if latestParent > parent {
+                earlier = earlier.filter { holder, _ in holder <= parent }
+                latestParent = parent
+            }
+
             var important: CssDeclaration[] = []
             for k in rules.isEmpty ? [] : groups.candidates(id: nodes[i].props["id"], classes: classes[i], type: nodes[i].name) {
-                if !matches(rules[k].selector, i) {
+                let isOne = rules[k].selector.compounds.count == 1
+                if isOne ? !matchesCompound(rules[k].selector.compounds[0], i) : !matches(rules[k].selector.compounds, k, i) {
                     continue
                 }
 
@@ -778,20 +819,39 @@ struct SvgBuilder {
         }
     }
 
-    /// Whether the element matches the selector: its last compound, and
-    /// each compound before it in an ancestor (or the parent, for `>`).
+    /// Finds each element's place among its parent's (`places`).
+    mutating fn findPlaces() {
+        places = (place: Int, isLast: Bool, previous: Int)[](repeating: (place: 1, isLast: true, previous: -1), count: nodes.count)
+        for node in nodes {
+            var previous = -1
+            for c in node.children {
+                if nodes[c].name != "" {
+                    if previous >= 0 {
+                        places[previous].isLast = false
+                        places[c] = (place: places[previous].place + 1, isLast: true, previous: previous)
+                    }
+
+                    previous = c
+                }
+            }
+        }
+    }
+
+    /// Whether the element matches the selector of the rule: its last
+    /// compound, and each compound before it in an ancestor, the parent
+    /// (`>`), the element before (`+`) or one before (`~`).
     ///
-    /// From the last: the compounds `>` joins are looked for together, and
-    /// where they are found nearest is where they are taken to be, as that
-    /// leaves the most ancestors to those before them. So nothing is tried
-    /// again, and no ancestor is asked for a compound more than once.
-    fn matches(_ selector: CssSelector, _ index: Int) -> Bool {
-        let parts = selector.compounds
+    /// From the last: the compounds joined by more than white space are
+    /// looked for together, and where they are found nearest is where they
+    /// are taken to be, as that leaves the most ancestors to those before
+    /// them, whichever elements beside each other they are. So nothing is
+    /// tried again, and no ancestor is asked for a compound more than once.
+    mutating fn matches(_ parts: CssCompound[], _ rule: Int, _ index: Int) -> Bool {
         var last = parts.count - 1
         var at = index
         while last >= 0 {
             var first = last
-            while first > 0 && parts[first].child {
+            while first > 0 && parts[first].combinator != .Ancestor {
                 first -= 1
             }
 
@@ -800,15 +860,8 @@ struct SvgBuilder {
                     return false
                 }
 
-                var part = last
-                var node = at
-                while part >= first && node >= 0 && matchesCompound(parts[part], node) {
-                    part -= 1
-                    node = nodes[node].parent
-                }
-
-                if part < first {
-                    at = node
+                if let parent = matchesTogether(parts, rule, first, last, at) {
+                    at = parent
                     break
                 }
 
@@ -826,6 +879,71 @@ struct SvgBuilder {
         return !parts.isEmpty
     }
 
+    /// The parent of the element that the compound `first` is found at,
+    /// where the element matches those from it to `last`, none of them joined
+    /// by white space but the first; none where it does not.
+    mutating fn matchesTogether(_ parts: CssCompound[], _ rule: Int, _ first: Int, _ last: Int, _ index: Int) -> Int? {
+        var part = last
+        var node = index
+        while true {
+            if !matchesCompound(parts[part], node) {
+                return none
+            }
+
+            if part == first {
+                return nodes[node].parent
+            }
+
+            let combinator = parts[part].combinator
+            part -= 1
+            if combinator == .Earlier {
+                var parent = nodes[node].parent
+                if parent < 0 || earliest(parts, rule, first, part, parent) >= node {
+                    return none
+                }
+
+                // The rest is found, and is as far up as its `>`s say.
+                while part > first {
+                    if parts[part].combinator == .Parent {
+                        parent = nodes[parent].parent
+                    }
+
+                    part -= 1
+                }
+
+                return parent
+            }
+
+            node = combinator == .Parent ? nodes[node].parent : places[node].previous
+            if node < 0 {
+                return none
+            }
+        }
+    }
+
+    /// The first element in the parent that matches the compounds from
+    /// `first` to `last` together, past all nodes for none: found once for
+    /// all the elements after it, which would else each go through those
+    /// before them.
+    mutating fn earliest(_ parts: CssCompound[], _ rule: Int, _ first: Int, _ last: Int, _ parent: Int) -> Int {
+        let key = rule * maximumCssCompounds + last
+        if let known = earlier[parent]?[key] {
+            return known
+        }
+
+        var found = nodes.count
+        for c in nodes[parent].children {
+            if nodes[c].name != "" && matchesTogether(parts, rule, first, last, c) != none {
+                found = c
+                break
+            }
+        }
+
+        earlier[parent, default: [:]][key] = found
+        latestParent = latestParent.max(parent)
+        return found
+    }
+
     fn matchesCompound(_ compound: CssCompound, _ index: Int) -> Bool {
         if compound.type != "" && compound.type != "*" && compound.type != nodes[index].name {
             return false
@@ -841,25 +959,17 @@ struct SvgBuilder {
             }
         }
 
-        for test in compound.attributes {
-            guard let actual = written[index][test.name] ?? leftOut[index]?[test.name] else { return false }
-            if let v = test.value {
-                if actual != v {
-                    return false
-                }
+        for condition in compound.conditions {
+            let holds = match condition {
+                case .Attribute(let test) => (written[index][test.name] ?? leftOut[index]?[test.name]).map { test.matches($0) } ?? false
+                case .Root                => nodes[index].parent < 0
+                case .LastChild           => places[index].isLast
+                case .Place(let wanted)   => wanted.contains(places[index].place)
+                case .Not(let excluded)   => !excluded.contains { matchesCompound($0, index) }
             }
-        }
 
-        if compound.firstChild {
-            let parent = nodes[index].parent
-            if parent < 0 {
+            if !holds {
                 return false
-            }
-
-            for c in nodes[parent].children {
-                if nodes[c].name != "" {
-                    return c == index
-                }
             }
         }
 

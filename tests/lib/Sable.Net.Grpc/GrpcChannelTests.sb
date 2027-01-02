@@ -1301,3 +1301,38 @@ fn aContainerClosesTheChannelItMade(_ made: Bool) async throws {
     connection.close()
     silent.close()
 }
+
+/// A call whose connection is still being made fails as the channel closes,
+/// not once that is given up; and a closed channel makes no other.
+@test(arguments: [GrpcLoadBalancing?.None, .Some(.PickFirst), .Some(.RoundRobin)], timeout: .seconds(60))
+fn aClosedChannelFailsTheCallThatConnectsAndEachAfter(_ policy: GrpcLoadBalancing?) async throws {
+    let tried = Atomic(0)
+    let came = Channel<()>()
+    let canceled = Oneshot<Bool>()
+    var options = GrpcChannelOptions()
+    options.loadBalancing = policy
+    options.connection.connect = HttpConnector { (host, port) in
+        tried.add(1)
+        came.trySend(())
+        do {
+            try await Task.sleep(for: .hours(1))
+        } catch { }
+
+        canceled.send(true)
+        throw .Canceled
+    }
+
+    let channel = try GrpcChannel("http://127.0.0.1:1", options: options)
+    let call = try await Who.start(channel, "/demo.Named/Who")
+    _ = await came.receive()
+    expect(!channel.isClosed)
+    channel.close()
+    let closed = GrpcStatus(.unavailable, "the channel was closed")
+    await expectThrows(closed) { _ = try await call.receive() }
+    expect(await canceled.receive() == true)
+    expect(channel.isClosed)
+    await expectThrows(closed) { _ = try await who(channel) }
+    await expectThrows(closed) { _ = try await Who.start(channel, "/demo.Named/Who") }
+    channel.close()
+    expect(tried.load() == 1)
+}

@@ -8,10 +8,12 @@ module Main
 // the library functions it reaches (LoweringOptions.onDemand).
 //
 // It is learned from a build that checked the library whole, and kept in
-// '$SABLE_HOME/cache/library-checked/<identity>/', under the compiler's
-// identity (CompilerIdentity), so that the next process need not learn it
-// again. A module checks as it does whatever other modules a program
-// imports: none it does not import itself is seen by it. So the files found
+// '$SABLE_HOME/cache/library-checked/<identity>/', under the identity of the
+// compiler's executable (CompilerIdentity), so that the next process need not
+// learn it again. A library read from a checkout ('SABLE_LIBRARY_SOURCE') is
+// known by its files' contents too (LibraryCheck.nameOf, wholeNameOf): an edit
+// to one module has that checked again and those that import it, and no other.
+// A module checks as it does whatever other modules a program imports: none it does not import itself is seen by it. So the files found
 // to check, of every set of modules yet, are kept as one list beside the
 // records, and a set that is new is known where all of its files are in it
 // (LibraryCheck.isCovered): a program that imports one module more has none
@@ -39,6 +41,10 @@ import Sable.Text
 final class LibraryCheck {
     let library: SourceFile[]
 
+    /// How the program it is for is parsed, and so which files of the library
+    /// it has.
+    let options: ParseOptions
+
     /// What the process knows the library by: its files of the standard
     /// library by themselves, the others by their contents.
     let key: String
@@ -60,8 +66,9 @@ final class LibraryCheck {
     /// once it is found to check, carry (Library.keepSymbols).
     var constants: Dictionary<String, U8[]>? = none
 
-    init(_ library: SourceFile[], _ key: String, _ lasting: String, covering: String? = none, always: Bool = false) {
+    init(_ library: SourceFile[], _ options: ParseOptions, _ key: String, _ lasting: String, covering: String? = none, always: Bool = false) {
         self.library = library
+        self.options = options
         self.key = key
         self.lasting = lasting
         self.covering = covering
@@ -75,7 +82,69 @@ final class LibraryCheck {
     static var records: String => LibraryCheck.recordsIn(Path.join(NativeBuild.sableHome, "cache"))
 
     /// Where they are in the build cache whose root is 'cache'.
-    static fn recordsIn(_ cache: String) -> String => Path.join(Path.join(cache, LibraryCheck.checkedDirectory), CompilerIdentity.current)
+    static fn recordsIn(_ cache: String) -> String => Path.join(Path.join(cache, LibraryCheck.checkedDirectory), CompilerIdentity.executable)
+
+    /// Whether the library is a checkout's, whose files the executable's
+    /// identity does not tell of.
+    static var isCheckout: Bool => CompilerIdentity.current != CompilerIdentity.executable
+
+    /// A file of the library as what names a record has it: its path, which
+    /// says it all of a library the compiler carries, and of a checkout's its
+    /// contents.
+    static fn nameOf(_ tree: SourceFile) -> String => LibraryCheck.isCheckout ? "\(tree.path):\(LibraryCheck.hashOf(tree))" : tree.path
+
+    /// A file as the list of those that check cleanly has it: as 'nameOf', but
+    /// of a checkout's by the contents of its whole module too and of every
+    /// module that one imports, which are all that is seen by it.
+    static fn wholeNameOf(_ tree: SourceFile, _ options: ParseOptions) -> String {
+        guard LibraryCheck.isCheckout, let name = CoreLibrary.moduleOf(tree) else {
+            return tree.path
+        }
+
+        return "\(tree.path):\(LibraryCheck.closureOf(name, options))"
+    }
+
+    /// The contents of a module and of all it imports, through others too.
+    private static fn closureOf(_ name: String, _ options: ParseOptions) -> String {
+        let key = "\(name)|\(options.targetOs)|\(options.targetArch)|\(CoreLibrary.profileOf(options))"
+        if let known = LibraryCheck.closures.withLock({ $0[key] }) {
+            return known
+        }
+
+        var modules = [CoreLibrary.moduleName, name]
+        var seen = Set(modules)
+        var files: String[] = []
+        var next = 0
+        while next < modules.count {
+            for tree in Library.module(modules[next], options) {
+                files.append("\(tree.path):\(LibraryCheck.hashOf(tree))")
+                for other in Library.importsOf(tree) where seen.insert(other) {
+                    modules.append(other)
+                }
+            }
+
+            next += 1
+        }
+
+        let made = CacheKey.checksum(Set(files).sorted().joined(separator: "\n"))
+        LibraryCheck.closures.withLock({ $0[key] = made })
+        return made
+    }
+
+    private static let closures: Mutex<Dictionary<String, String>> = Mutex([:])
+
+    /// The checksum of a library file's text, worked out once.
+    private static fn hashOf(_ tree: SourceFile) -> String {
+        if let known = LibraryCheck.hashes.withLock({ $0[tree.path] }), known.text == tree.text {
+            return known.hash
+        }
+
+        let made = CacheKey.checksum(tree.text)
+        LibraryCheck.hashes.withLock({ $0[tree.path] = (text: tree.text, hash: made) })
+        return made
+    }
+
+    private static let hashes: Mutex<Dictionary<String, (text: String, hash: String)>> = Mutex([:])
 
     /// Where what this compiler keeps of a library is kept, of the kind
     /// 'directory' names ('library-checked', 'library-symbols'), by its
@@ -84,7 +153,7 @@ final class LibraryCheck {
     /// in neither.
     static fn kept(_ directory: String, _ name: String, in cache: BuildCache = .standard) -> String? {
         for root in [[cache.root], cache.prebuilt].flatMap({ $0 }) {
-            let path = Path.join(Path.join(Path.join(root, directory), CompilerIdentity.current), name)
+            let path = Path.join(Path.join(Path.join(root, directory), CompilerIdentity.executable), name)
             if File.exists(path) {
                 return path
             }
@@ -145,7 +214,7 @@ final class LibraryCheck {
 
         others.sort()
         let key = "\(LibraryCheck.idsOf(embedded))|\(others.joined(separator: ","))|\(LibraryCheck.bindOptions)"
-        return LibraryCheck(library, key, LibraryCheck.lastingKey(embedded, others, options), covering: others.isEmpty ? LibraryCheck.coveringKey(embedded, options) : none, always: LibraryCheck.isAsked)
+        return LibraryCheck(library, options, key, LibraryCheck.lastingKey(embedded, others, options), covering: others.isEmpty ? LibraryCheck.coveringKey(embedded, options) : none, always: LibraryCheck.isAsked)
     }
 
     /// Whether 'SABLE_CHECK_LIBRARY' is set.
@@ -181,17 +250,17 @@ final class LibraryCheck {
     }
 
     /// What the record of a library checked is named by: what the standard
-    /// library's files are parsed from — their names, the target and
+    /// library's files are parsed from — their names (nameOf), the target and
     /// profile — any other files' contents (contentOf), and the binding
     /// options, under the compiler's identity (Library.lastingKey).
     static fn lastingKey(_ library: SourceFile[], _ others: String[], _ options: ParseOptions) -> String {
         var names: String[] = []
         for tree in library {
-            names.append(tree.path)
+            names.append(LibraryCheck.nameOf(tree))
         }
 
         names.sort()
-        var text = "sable-library-checked-2\n\(CompilerIdentity.current)\n\(LibraryCheck.targetOf(options))\n\(CoreLibrary.profileOf(options))\n\(names.joined(separator: "\n"))\n\(LibraryCheck.bindOptions)"
+        var text = "sable-library-checked-2\n\(CompilerIdentity.executable)\n\(LibraryCheck.targetOf(options))\n\(CoreLibrary.profileOf(options))\n\(names.joined(separator: "\n"))\n\(LibraryCheck.bindOptions)"
         if !others.isEmpty {
             text += "\nother files\n\(others.joined(separator: "\n"))"
         }
@@ -233,21 +302,22 @@ final class LibraryCheck {
             return none
         }
 
-        return CacheKey.checksum("sable-library-files-checked\n\(CompilerIdentity.current)\n\(LibraryCheck.targetOf(options))\n\(CoreLibrary.profileOf(options))\n\(LibraryCheck.bindOptions)") + ".files"
+        return CacheKey.checksum("sable-library-files-checked\n\(CompilerIdentity.executable)\n\(LibraryCheck.targetOf(options))\n\(CoreLibrary.profileOf(options))\n\(LibraryCheck.bindOptions)") + ".files"
     }
 
     /// Whether every file of 'library' is on a list of files that check
     /// cleanly, by the list's name.
-    static fn isCovered(_ library: SourceFile[], _ covering: String, in cache: BuildCache = .standard) -> Bool {
+    static fn isCovered(_ library: SourceFile[], _ options: ParseOptions, _ covering: String, in cache: BuildCache = .standard) -> Bool {
         let known = LibraryCheck.covered(covering, in: cache)
-        return !known.isEmpty && library.allSatisfy { known.contains($0.path) }
+        return !known.isEmpty && library.allSatisfy { known.contains(LibraryCheck.wholeNameOf($0, options)) }
     }
 
-    /// The files on a list of those that check cleanly, by its name.
+    /// The files on a list of those that check cleanly, by its name, each as
+    /// 'wholeNameOf' has it.
     static fn covered(_ covering: String, in cache: BuildCache = .standard) -> Set<String> {
         var known = Set<String>()
         for root in [[cache.root], cache.prebuilt].flatMap({ $0 }) {
-            let path = Path.join(Path.join(Path.join(root, LibraryCheck.checkedDirectory), CompilerIdentity.current), covering)
+            let path = Path.join(Path.join(Path.join(root, LibraryCheck.checkedDirectory), CompilerIdentity.executable), covering)
             known.formUnion(LibraryCheck.listed(path))
         }
 
@@ -286,7 +356,7 @@ final class LibraryCheck {
             }
 
             let known = LibraryCheck.covered(list)
-            let files = Set(library.filter { known.contains($0.path) })
+            let files = Set(library.filter { known.contains(LibraryCheck.wholeNameOf($0, options)) })
             return files.isEmpty ? none : { files.contains($0) }
         }
     }
@@ -306,7 +376,7 @@ final class LibraryCheck {
             return true
         }
 
-        guard let list = covering, LibraryCheck.isCovered(library, list) else {
+        guard let list = covering, LibraryCheck.isCovered(library, options, list) else {
             return false
         }
 
@@ -344,7 +414,7 @@ final class LibraryCheck {
         let path = Path.join(directory, name)
         var files = LibraryCheck.listed(path)
         let count = files.count
-        files.formUnion(Set(library.map { $0.path }))
+        files.formUnion(Set(library.map { LibraryCheck.wholeNameOf($0, options) }))
         if files.count > count {
             try? File.replaceBytes(path, files.sorted().joined(separator: "\n").utf8Bytes(), sync: false)
         }
@@ -365,7 +435,8 @@ final class LibraryCheck {
         }
     }
 
-    var functionsName: String => (covering ?? lasting) + ".functions"
+    /// Of a checkout's library, whose functions any edit may change, by all of it.
+    var functionsName: String => (covering ?? lasting) + (LibraryCheck.isCheckout ? ".\(CompilerIdentity.current)" : "") + ".functions"
 
     /// Keeps the library's functions that a check lowered and found nothing
     /// wrong with, where it was given 'before'.
@@ -394,7 +465,7 @@ final class LibraryCheck {
             return true
         }
 
-        return LibraryCheck.coveringKey(library, options).map({ LibraryCheck.isCovered(library, $0) }) ?? false
+        return LibraryCheck.coveringKey(library, options).map({ LibraryCheck.isCovered(library, options, $0) }) ?? false
     }
 
     /// Records that the standard library's 'library' — Sable.Core and the
@@ -425,6 +496,6 @@ final class LibraryCheck {
         }
 
         let key = "\(LibraryCheck.idsOf(library))||\(LibraryCheck.bindOptions)"
-        LibraryCheck(library, key, lasting, covering: LibraryCheck.coveringKey(library, options)).passed(cache: cache)
+        LibraryCheck(library, options, key, lasting, covering: LibraryCheck.coveringKey(library, options)).passed(cache: cache)
     }
 }

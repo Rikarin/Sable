@@ -29,8 +29,16 @@
 // The queue. Those ready run in the order they became so. A task made ready
 // by one that runs, in the middle of it, runs the same time, so that one that
 // waits for another goes on with it; one woken by another thread meanwhile,
-// and one that yields, the next, so that running them comes to an end
-// ('later').
+// and one that yields, the next, so that running them comes to an end.
+//
+// The lock. What another thread makes ready, or the program's own code outside
+// a turn, goes into 'inbox', under the lock. What a turn runs ('taken'), and
+// what yields in it ('kept'), only the thread of the turn touches, so that a
+// turn of tasks that yield, and one with nothing to run, takes no lock. The
+// order holds: whoever adds to 'kept' takes what is in the inbox first. And
+// whether 'arrivals' has been woken for what is ready is 'said', with no lock
+// either: one that adds to the inbox does so before it looks at 'said', and a
+// turn clears 'said' before it looks at the inbox, so one sees the other.
 //
 // A task's end elsewhere. A task has finished once its children have too, and
 // the last of them ends on a worker: maybe long after the task's body, and
@@ -68,12 +76,15 @@ typedef struct LocalExecutor {
     SpinLock lock;
     int32_t references;    // the object's, each task's until it is freed, and those of who wakes 'arrivals'
     SableWaitList *arrivals; // woken as a task is made ready and none was, or 'ended' is set
-    LocalQueue ready, later; // under the lock
-    const void *turn;      // the thread that runs those ready, by its current_task's address, or NULL; under the lock
-    int64_t unfinished;    // under the lock
-    bool ended;            // a task has finished in no turn, since the last began; under the lock
+    LocalQueue inbox;      // made ready in no turn, or by another thread in one; under the lock, but for a look at 'head'
+    const void *turn;      // the thread that runs those ready, by its current_task's address, or NULL: a thread asks only whether it is its own
+    int64_t unfinished;    // changed under the lock
+    bool said;             // 'arrivals' is woken for what is ready, since the last turn began
+    bool ended;            // a task has finished in no turn, since the last began
     LocalGroup alone;      // those started in no group
     // The owner's alone:
+    LocalQueue taken;      // what the turn has still to run
+    LocalQueue kept;       // and what has yielded in it, for the next
     LocalOwner owner;      // of those unfinished
     LocalGroup *starting;  // the group the next is started in
     SableTask *begun;      // made, and not run yet
@@ -151,11 +162,8 @@ static LocalOwner local_owner(void) {
     }
 }
 
-static int64_t local_unfinished(LocalExecutor *executor) {
-    spin_lock(&executor->lock);
-    int64_t count = executor->unfinished;
-    spin_unlock(&executor->lock);
-    return count;
+static int64_t local_unfinished(const LocalExecutor *executor) {
+    return __atomic_load_n(&executor->unfinished, __ATOMIC_ACQUIRE);
 }
 
 static bool local_is_owner(LocalExecutor *executor) {
@@ -163,11 +171,17 @@ static bool local_is_owner(LocalExecutor *executor) {
     return owner.actor == executor->owner.actor && owner.code == executor->owner.code;
 }
 
+// Stops what is not its owner, while it has tasks to share.
+static void local_check(LocalExecutor *executor) {
+    if (local_unfinished(executor) != 0 && !local_is_owner(executor)) {
+        sable_trap("a LocalExecutor is used by another task or actor than the one that started its unfinished tasks, which may share what is not Sendable with it");
+    }
+}
+
 static void local_enter(LocalExecutor *executor) {
+    local_check(executor);
     if (local_unfinished(executor) == 0) {
         executor->owner = local_owner();
-    } else if (!local_is_owner(executor)) {
-        sable_trap("a LocalExecutor is used by another task or actor than the one that started its unfinished tasks, which may share what is not Sendable with it");
     }
 }
 
@@ -197,6 +211,7 @@ static bool local_bound(const SableTask *task) {
     return __atomic_load_n(&task->actor, __ATOMIC_RELAXED) == NULL || task->local->lent;
 }
 
+// Behind those of a queue of the owner's.
 static void local_append(LocalQueue *queue, SableTask *first, SableTask *last) {
     if (queue->tail != NULL) {
         queue->tail->next = first;
@@ -207,30 +222,75 @@ static void local_append(LocalQueue *queue, SableTask *first, SableTask *last) {
     queue->tail = last;
 }
 
-static void local_push(SableTask *task, bool behind, bool counted) {
-    // Once it is in the queue it may run, finish and be freed.
-    LocalExecutor *executor = task->local->executor;
-    bool wakes = false;
-    if (!__atomic_load_n(&task->done, __ATOMIC_ACQUIRE)) {
-        spin_lock(&executor->lock);
-        __atomic_store_n(&task->runnable, 1, __ATOMIC_RELEASE);
-        task->next = NULL;
-        bool turning = executor->turn != NULL;
-        bool now = !turning || (!behind && executor->turn == &current_task);
-        LocalQueue *queue = now ? &executor->ready : &executor->later;
-        wakes = queue->head == NULL && !(turning && now);
-        local_append(queue, task, task);
-        if (wakes) {
-            __atomic_fetch_add(&executor->references, 1, __ATOMIC_RELAXED);
-        }
-
-        spin_unlock(&executor->lock);
+// What is in the inbox, put behind those of a queue of the owner's: 'begins',
+// by a turn, for which nothing has been said then of what is ready.
+static void local_gather(LocalExecutor *executor, LocalQueue *into, bool begins) {
+    if (__atomic_load_n(&executor->inbox.head, __ATOMIC_SEQ_CST) == NULL) {
+        return;
     }
 
-    // With no lock held: who waits for it may be another executor's task.
-    if (wakes) {
+    spin_lock(&executor->lock);
+    LocalQueue inbox = executor->inbox;
+    __atomic_store_n(&executor->inbox.head, NULL, __ATOMIC_RELAXED);
+    executor->inbox.tail = NULL;
+    if (begins) {
+        __atomic_store_n(&executor->said, false, __ATOMIC_RELAXED);
+    }
+
+    spin_unlock(&executor->lock);
+    if (inbox.head != NULL) {
+        local_append(into, inbox.head, inbox.tail);
+    }
+}
+
+// Made ready in the turn of its own thread: the turn keeps the executor.
+static void local_push_here(LocalExecutor *executor, SableTask *task, bool behind) {
+    __atomic_store_n(&task->runnable, 1, __ATOMIC_RELEASE);
+    task->next = NULL;
+    if (!behind) {
+        local_append(&executor->taken, task, task);
+        return;
+    }
+
+    local_gather(executor, &executor->kept, false);
+    local_append(&executor->kept, task, task);
+    if (!__atomic_load_n(&executor->said, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&executor->said, true, __ATOMIC_RELAXED);
         sable_waitlist_wake(executor->arrivals);
-        local_release(executor);
+    }
+}
+
+static void local_push(SableTask *task, bool behind, bool counted) {
+    // Once it is in the inbox it may run, finish and be freed.
+    LocalExecutor *executor = task->local->executor;
+    if (!__atomic_load_n(&task->done, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&executor->turn, __ATOMIC_RELAXED) == &current_task) {
+            local_push_here(executor, task, behind);
+        } else {
+            spin_lock(&executor->lock);
+            __atomic_store_n(&task->runnable, 1, __ATOMIC_RELEASE);
+            task->next = NULL;
+            if (executor->inbox.tail != NULL) {
+                executor->inbox.tail->next = task;
+            } else {
+                __atomic_store_n(&executor->inbox.head, task, __ATOMIC_SEQ_CST);
+            }
+
+            executor->inbox.tail = task;
+            bool wakes = !__atomic_load_n(&executor->said, __ATOMIC_SEQ_CST);
+            if (wakes) {
+                __atomic_store_n(&executor->said, true, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&executor->references, 1, __ATOMIC_RELAXED);
+            }
+
+            spin_unlock(&executor->lock);
+
+            // With no lock held: who waits for it may be another executor's task.
+            if (wakes) {
+                sable_waitlist_wake(executor->arrivals);
+                local_release(executor);
+            }
+        }
     }
 
     if (counted) {
@@ -239,18 +299,16 @@ static void local_push(SableTask *task, bool behind, bool counted) {
 }
 
 static SableTask *local_take(LocalExecutor *executor) {
-    spin_lock(&executor->lock);
-    SableTask *task = executor->ready.head;
+    SableTask *task = executor->taken.head;
     if (task != NULL) {
-        executor->ready.head = task->next;
+        executor->taken.head = task->next;
         if (task->next == NULL) {
-            executor->ready.tail = NULL;
+            executor->taken.tail = NULL;
         }
 
         __atomic_store_n(&task->runnable, 0, __ATOMIC_RELEASE);
     }
 
-    spin_unlock(&executor->lock);
     return task;
 }
 
@@ -323,7 +381,7 @@ static SableTask *local_spawn(void *(*start)(void *), bool (*resume)(void *), vo
 
     group->head = task;
     group->count++;
-    executor->unfinished++;
+    __atomic_store_n(&executor->unfinished, executor->unfinished + 1, __ATOMIC_RELEASE);
     spin_unlock(&executor->lock);
     executor->begun = task;
     return task;
@@ -354,11 +412,12 @@ static void local_leave(SableTask *task) {
 
     local->next = local->previous = NULL;
     local->group->count--;
-    executor->unfinished--;
+    __atomic_store_n(&executor->unfinished, executor->unfinished - 1, __ATOMIC_RELEASE);
     if (__atomic_load_n(&task->runnable, __ATOMIC_RELAXED) != 0) {
         // Dropped, as the program ends, with every other still here: none is
         // run again.
-        executor->ready = executor->later = (LocalQueue){ 0 };
+        executor->inbox = executor->taken = executor->kept = (LocalQueue){ 0 };
+        __atomic_store_n(&executor->said, false, __ATOMIC_RELAXED);
     }
 
     spin_unlock(&executor->lock);
@@ -369,7 +428,9 @@ static void local_leave(SableTask *task) {
 // 'done' is set before 'ended', and a turn clears 'ended' before whoever runs
 // it looks at 'done' again. So one that finds the task unfinished finds
 // 'ended' set later, by has_ready or, 'arrivals' being woken after it is set,
-// by that: a wait there takes its ticket before it asks has_ready.
+// by that: a wait there takes its ticket before it asks has_ready. Set and
+// cleared by an exchange: who finds it set, or clears it, sees all that was
+// done before it was.
 static void local_finished(SableTask *task, bool by_child) {
     if (!by_child && task->local->here) {
         return;
@@ -377,11 +438,7 @@ static void local_finished(SableTask *task, bool by_child) {
 
     // The task's reference keeps the executor, and its own the list.
     LocalExecutor *executor = task->local->executor;
-    spin_lock(&executor->lock);
-    bool wakes = !executor->ended;
-    executor->ended = true;
-    spin_unlock(&executor->lock);
-    if (wakes) {
+    if (!__atomic_exchange_n(&executor->ended, true, __ATOMIC_SEQ_CST)) {
         sable_waitlist_wake(executor->arrivals);
     }
 }
@@ -398,23 +455,34 @@ static void local_discard(SableTask *task) {
     }
 }
 
+// Whether a turn would find nothing to run, and no task's end to tell of.
+static bool local_idle(const LocalExecutor *executor) {
+    return __atomic_load_n(&executor->inbox.head, __ATOMIC_ACQUIRE) == NULL && executor->kept.head == NULL && executor->taken.head == NULL
+           && !__atomic_load_n(&executor->ended, __ATOMIC_ACQUIRE);
+}
+
 static void local_run(LocalExecutor *executor) {
-    spin_lock(&executor->lock);
-    executor->turn = &current_task;
-    executor->ended = false;
-    spin_unlock(&executor->lock);
+    if (local_idle(executor)) {
+        return;
+    }
+
+    if (__atomic_load_n(&executor->ended, __ATOMIC_RELAXED)) {
+        __atomic_exchange_n(&executor->ended, false, __ATOMIC_SEQ_CST);
+    }
+
+    if (__atomic_load_n(&executor->said, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&executor->said, false, __ATOMIC_SEQ_CST);
+    }
+
+    __atomic_store_n(&executor->turn, &current_task, __ATOMIC_RELAXED);
+    executor->taken = executor->kept;
+    executor->kept = (LocalQueue){ 0 };
+    local_gather(executor, &executor->taken, true);
     for (SableTask *task = local_take(executor); task != NULL; task = local_take(executor)) {
         local_step(executor, task);
     }
 
-    spin_lock(&executor->lock);
-    executor->turn = NULL;
-    if (executor->later.head != NULL) {
-        local_append(&executor->ready, executor->later.head, executor->later.tail);
-        executor->later = (LocalQueue){ 0 };
-    }
-
-    spin_unlock(&executor->lock);
+    __atomic_store_n(&executor->turn, NULL, __ATOMIC_RELAXED);
 }
 
 // Those ready now, run, and those they make ready.
@@ -424,7 +492,7 @@ void sable_local_executor_run(int64_t handle) {
         sable_trap("'runReady' is called by a task of the same LocalExecutor, which runs until it waits");
     }
 
-    local_enter(executor);
+    local_check(executor);
     if (workers_running() <= 0 && on_main_thread) {
         // No worker sees to the sleepers and the sockets: a loop that never
         // waits would hear of none.
@@ -436,11 +504,7 @@ void sable_local_executor_run(int64_t handle) {
 }
 
 bool sable_local_executor_has_ready(int64_t handle) {
-    LocalExecutor *executor = local_executor(handle);
-    spin_lock(&executor->lock);
-    bool ready = executor->ready.head != NULL || executor->later.head != NULL || executor->ended;
-    spin_unlock(&executor->lock);
-    return ready;
+    return !local_idle(local_executor(handle));
 }
 
 int64_t sable_local_executor_unfinished(int64_t handle) {

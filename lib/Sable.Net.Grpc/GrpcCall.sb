@@ -70,6 +70,10 @@ struct GrpcCallState {
     /// What records the call until it ends, where something does.
     var record: GrpcClientRecord? = none
 
+    /// The channel's calls, and its place among them, until it ends.
+    var among: Mutex<GrpcCallsUnderWay>? = none
+    var place: Int = 0
+
     /// The interceptors it is to be told to as it ends, if there are any.
     var watch: GrpcCallWatch? = none
 
@@ -217,7 +221,13 @@ final class GrpcCallCore {
 
         record?.end(status)
         timer?.cancel()
-        let watched = state.withLock { (all: inout GrpcCallState) in all.takeWatch() }
+        let (watched, among, place) = state.withLock { (all: inout GrpcCallState) in
+            let among = all.among
+            all.among = none
+            return (all.takeWatch(), among, all.place)
+        }
+
+        among?.withLock { $0.remove(place) }
         if let (watch, headers, trailers) = watched {
             watch.tell(status, headers: headers, trailers: trailers)
         }
@@ -408,6 +418,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     static fn begin(
         _ channel: GrpcChannel, _ method: String, _ options: GrpcCallOptions, _ deadline: GrpcDeadline?, _ single: Request?, _ record: GrpcClientRecord?
     ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        if channel.isClosed {
+            throw GrpcChannel.closed
+        }
+
         var headers = options.metadata
         if !channel.options.interceptors.isEmpty {
             headers = try await intercepted(channel.options.interceptors, method, headers, deadline)
@@ -467,6 +481,19 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             core.state.withLock { $0.expires = deadline }
         }
 
+        // Ended by `close` from here on, as it may be at once: its place is
+        // of no use then.
+        guard let place = channel.underWay.withLock({ (all: inout GrpcCallsUnderWay) in all.add(core) }) else {
+            throw GrpcChannel.closed
+        }
+
+        core.state.withLock { (all: inout GrpcCallState) in
+            if all.status == none {
+                all.among = channel.underWay
+                all.place = place
+            }
+        }
+
         let sender = channel.sender
         // The sending task has none of this one's: the call's span, and
         // whether what an exporter sends is not to be recorded, are given it.
@@ -492,11 +519,18 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 }
             }
 
-            // Not kept where it is done already, with the call or its head.
-            core.state.withLock { (all: inout GrpcCallState) in
+            // Not kept where it is done already, with the call or its head;
+            // of no use where the channel was closed meanwhile.
+            let isOver = core.state.withLock { (all: inout GrpcCallState) in
                 if all.status == none && all.response == none {
                     all.sending = sending
                 }
+
+                return all.status != none
+            }
+
+            if isOver {
+                sending.cancel()
             }
         }
 
@@ -703,9 +737,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
             call.cancel()
             do {
-                try await Task.sleep(nanoseconds: wait.totalNanoseconds)
+                let left = wait
+                try await withCancellation(channel.closing.token) { try await Task.sleep(for: left) }
             } catch {
-                throw GrpcCallState.waitCanceled
+                throw channel.isClosed ? GrpcChannel.closed : GrpcCallState.waitCanceled
             }
 
             attempt += 1

@@ -16,86 +16,54 @@ module Sable.Concurrency
 /// ```
 @immutable
 public final class Oneshot<T: Sendable> {
-    let state: Mutex<OneshotState<T>>
-    let arrived: WaitList
+    let given: GivenOnce<T>
 
     /// One with no value yet.
     public init() {
-        state = Mutex(OneshotState())
-        arrived = WaitList()
+        given = GivenOnce()
+    }
+
+    deinit {
+        given.end()
     }
 
     /// Sends the value: whether it was taken — false if a value was sent
     /// already or the oneshot is closed.
     @discardable
     public fn send(_ value: T) -> Bool {
-        Runtime.share(value)
-        let taken = state.withLock { (state: inout OneshotState<T>) in
-            if state.sent || state.closed {
-                return false
-            }
-
-            state.sent = true
-            state.value = value
-            return true
-        }
-
-        if taken {
-            arrived.wakeAll()
-        }
-
-        return taken
+        return given.give(value)
     }
 
     /// No value will be sent: a receive waiting, or to come, gets none.
     /// A value sent already is still received.
     public fn close() {
-        state.withLock { $0.closed = true }
-        arrived.wakeAll()
+        given.close()
     }
 
     /// Whether a value has been sent, or the oneshot closed: a receive now
     /// does not wait.
-    public var isCompleted: Bool => state.withLock { $0.sent || $0.closed }
+    public var isCompleted: Bool => given.state >= GivenOnceState.given
 
     /// The value, waiting for it to be sent: none if the oneshot is closed
     /// without one, if another receive took it, or if the task is canceled
     /// while it waits.
     public fn receive() async -> T? {
         while true {
-            let ticket = arrived.ticket
-            let (value, waits) = state.withLock { (state: inout OneshotState<T>) -> (T?, Bool) in
-                if let value = state.value {
-                    state.value = none
-                    return (value, false)
-                }
-
-                return (none, !state.sent && !state.closed)
+            let state = given.state
+            if state >= GivenOnceState.given || Task.isCanceled {
+                return given.take()
             }
 
-            if !waits || Task.isCanceled {
-                return value
+            let ticket = given.waiters.ticket()
+            if !isCompleted {
+                await given.waiters.parkCancellably(since: ticket)
             }
-
-            await arrived.parkCancellably(since: ticket)
         }
     }
 
     /// The value if it has been sent and not yet taken; none otherwise,
     /// without waiting.
     public fn tryReceive() -> T? {
-        return state.withLock { (state: inout OneshotState<T>) in
-            let value = state.value
-            state.value = none
-            return value
-        }
+        return given.take()
     }
-}
-
-struct OneshotState<T> {
-    var value: T? = none
-    var sent: Bool = false
-    var closed: Bool = false
-
-    init() { }
 }

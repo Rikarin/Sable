@@ -3,10 +3,8 @@ module Sable.Drawing
 import Sable.Text
 
 // The CSS of SVG documents: what design tools write in <style> and in
-// style attributes. Selectors of types, `*`, classes, ids, attributes and
-// `:first-child`, joined by descendant and child combinators; a selector
-// of anything else (another pseudo-class, a sibling combinator) is left
-// out, its rule kept for the others in its list. At-rules are skipped.
+// style attributes, as `SvgDocument` says. A selector of what is not read
+// is left out, its rule kept for the others in its list.
 
 /// A property and its value, as a declaration gives them.
 struct CssDeclaration {
@@ -79,17 +77,131 @@ struct CssCompound {
     var type: String = ""
     var id: String = ""
     var classes: String[] = []
-    var attributes: CssAttributeTest[] = []
-    var firstChild: Bool = false
 
-    /// Whether the combinator before it is `>`: the element's parent must be
-    /// what the compound before it says.
-    var child: Bool = false
+    /// What else it must be.
+    var conditions: CssCondition[] = []
+
+    /// What the element the compound before it says is to this one.
+    var combinator: CssCombinator = .Ancestor
+
+    /// Whether it asks where the element is among its parent's.
+    var asksPlace: Bool => conditions.contains { condition in
+        return match condition {
+            case .Place(_), .LastChild => true
+            case .Not(let excluded)    => excluded.contains { $0.asksPlace }
+            case _                     => false
+        }
+    }
+
+    /// Whether it tests an attribute.
+    var asksAttributes: Bool => conditions.contains { condition in
+        return match condition {
+            case .Attribute(_)      => true
+            case .Not(let excluded) => excluded.contains { $0.asksAttributes }
+            case _                  => false
+        }
+    }
 }
 
+/// What a compound asks of an element but its type, id and classes: an
+/// attribute, to be the document's root, the last of the elements in its
+/// parent, or one of the places among them (`:first-child` the first), or to
+/// be none of some compounds (`:not`).
+union CssCondition {
+    Attribute(CssAttributeTest)
+    Root
+    LastChild
+    Place(CssPlaces)
+    Not(CssCompound[])
+}
+
+/// How a compound is joined to the one before it: by white space, `>`, `+`
+/// and `~`.
+enum CssCombinator {
+    Ancestor
+    Parent
+    Previous
+    Earlier
+}
+
+/// The most compounds of a selector: one of more is left out. No sheet has
+/// them, and what is looked for before a `~` is so many calls deep.
+let maximumCssCompounds = 256
+
+/// The places `:nth-child` takes, from 1: `step` times any number from 0,
+/// plus `offset`.
+struct CssPlaces {
+    var step: Int
+    var offset: Int
+
+    fn contains(_ place: Int) -> Bool {
+        let past = place - offset
+        return step == 0 ? past == 0 : past % step == 0 && past / step >= 0
+    }
+
+    /// Those the text in `:nth-child()` says: `odd`, `even`, a number, or
+    /// `An+B`; none for what says none.
+    static fn parse(_ text: String) -> CssPlaces? {
+        let t = text.trimmed().lowercased()
+        if t == "odd" || t == "even" {
+            return CssPlaces(step: 2, offset: t == "odd" ? 1 : 0)
+        }
+
+        guard let n = t.firstIndex(of: "n") else {
+            guard let offset = signed(t) else { return none }
+            return CssPlaces(step: 0, offset: offset)
+        }
+
+        let before = String(t[..<n])
+        let after = String(t[t.index(after: n)...]).trimmed()
+        guard let step = before == "" || before == "+" ? 1 : (before == "-" ? -1 : signed(before)) else { return none }
+        if after == "" {
+            return CssPlaces(step: step, offset: 0)
+        }
+
+        // The sign may have spaces after it.
+        guard after.hasPrefix("+") || after.hasPrefix("-") else { return none }
+        let digits = String(after.dropFirst()).trimmed()
+        guard let first = digits.utf8.first, isCssDigit(first), let offset = signed(digits) else { return none }
+        return CssPlaces(step: step, offset: after.hasPrefix("-") ? -offset : offset)
+    }
+
+    /// A number with or without a sign, no larger than a place can matter.
+    private static fn signed(_ text: String) -> Int? {
+        guard let value = try? I32.parse(text.hasPrefix("+") ? String(text.dropFirst()) : text) else { return none }
+        return text.hasPrefix("+-") ? none : Int(value)
+    }
+}
+
+/// What an attribute must be: there (`Any`), the value, or have it as one
+/// of its words (`~=`), up to its first `-` (`|=`), at its start (`^=`) or
+/// end (`$=`), or anywhere (`*=`).
 struct CssAttributeTest {
     var name: String
-    var value: String?
+    var value: String
+    var relation: CssRelation
+
+    fn matches(_ actual: String) -> Bool {
+        return match relation {
+            case .Any      => true
+            case .Equal    => actual == value
+            case .Word     => value != "" && actual.splitWhitespace().contains { $0 == value }
+            case .Language => actual == value || (actual.hasPrefix(value) && actual.utf8Bytes()[value.utf8Count] == 0x2D)
+            case .Prefix   => value != "" && actual.hasPrefix(value)
+            case .Suffix   => value != "" && actual.hasSuffix(value)
+            case .Part     => value != "" && actual.contains(value)
+        }
+    }
+}
+
+enum CssRelation {
+    Any
+    Equal
+    Word
+    Language
+    Prefix
+    Suffix
+    Part
 }
 
 fn isCssSpace(_ b: U8) -> Bool => b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
@@ -237,7 +349,7 @@ struct CssReader {
             digits()
         }
 
-        if (peek(0) | 0x20) == 0x65 {
+        if peek(0).asciiLowercased() == 0x65 {
             let k = peek(1) == 0x2B || peek(1) == 0x2D ? 2 : 1
             if isCssDigit(peek(k)) {
                 at += k
@@ -304,7 +416,7 @@ struct CssReader {
             let end = at
             guard peek(0) == 0x28 else { return CssToken(kind: .Ident, start: start, end: end, from: start, to: end) }
             at += 1
-            if end - start == 3 && (bytes[start] | 0x20) == 0x75 && (bytes[start + 1] | 0x20) == 0x72 && (bytes[start + 2] | 0x20) == 0x6C {
+            if end - start == 3 && bytes[start].asciiLowercased() == 0x75 && bytes[start + 1].asciiLowercased() == 0x72 && bytes[start + 2].asciiLowercased() == 0x6C {
                 return url(start)
             }
 
@@ -478,11 +590,11 @@ struct CssReader {
     }
 }
 
-fn isCssDigit(_ b: U8) -> Bool => b >= 0x30 && b <= 0x39
+fn isCssDigit(_ b: U8) -> Bool => b.isAsciiDigit
 
 /// Whether a name may start with the byte: a letter, `_` or any character
 /// past ASCII.
-fn isCssNameStart(_ b: U8) -> Bool => ((b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A) || b == 0x5F || b >= 0x80
+fn isCssNameStart(_ b: U8) -> Bool => b.isAsciiLetter || b == 0x5F || b >= 0x80
 
 /// What closes what the token opens; none where it opens nothing.
 fn cssClosing(_ token: CssToken) -> U8? {
@@ -498,9 +610,12 @@ fn cssClosing(_ token: CssToken) -> U8? {
 }
 
 /// The style sheet's rules, added to those there are, their order after
-/// theirs.
-fn parseStyleSheet(_ text: String, into rules: inout CssRule[]) {
+/// theirs: those of an `@media` whose query holds too, in an interface of
+/// dark colors (`prefersDark`) or not.
+fn parseStyleSheet(_ text: String, prefersDark: Bool, into rules: inout CssRule[]) {
     var reader = CssReader(text)
+    // How many blocks of `@media` the reader is in.
+    var blocks = 0
     while true {
         let start = reader.at
         let token = reader.nextWord()
@@ -508,11 +623,29 @@ fn parseStyleSheet(_ text: String, into rules: inout CssRule[]) {
             case .End => return
             // The <!-- --> a sheet may be wrapped in.
             case .Wrapping => continue
-            case .AtWord   => reader.skipAtRule(nested: false)
+            case .AtWord => {
+                if reader.text(token).equalsIgnoringAsciiCase("media") {
+                    if reader.mediaQuery(prefersDark: prefersDark, nested: blocks > 0) {
+                        blocks += 1
+                    }
+                } else {
+                    reader.skipAtRule(nested: blocks > 0)
+                }
+            }
             case _ => {
+                if blocks > 0 && token.kind == .Other && token.byte == 0x7D {
+                    blocks -= 1
+                    continue
+                }
+
                 reader.at = start
                 let first = rules.count
-                guard reader.selectors(into: &rules) else { return }
+                guard reader.selectors(into: &rules, nested: blocks > 0) else {
+                    // The end of the block or of the sheet.
+                    rules.removeLast(rules.count - first)
+                    continue
+                }
+
                 let declarations = reader.declarations(nested: true)
                 for k in first..<rules.count {
                     rules[k].declarations = declarations
@@ -557,6 +690,93 @@ extension CssReader {
                 return
             }
         }
+    }
+
+    /// The rest of an `@media`, its block passed over unless one of its
+    /// queries holds: `all`, `screen` or none, and `prefers-color-scheme`.
+    /// Whether one does, and what comes next is in the block.
+    mutating fn mediaQuery(prefersDark: Bool, nested: Bool) -> Bool {
+        var holds = false
+        while true {
+            // A query holds, does not, or asks what is not known here, which
+            // does not hold, and neither does its `not`.
+            var answer: Bool? = true
+            var isNegated = false
+            var isFirst = true
+            var awaitsAnd = false
+            while true {
+                let before = at
+                let token = nextWord()
+                let byte = token.kind == .Other ? token.byte : 0
+                if token.kind == .End || byte == 0x3B {
+                    return false
+                }
+
+                if nested && byte == 0x7D {
+                    at = before
+                    return false
+                }
+
+                if byte == 0x7B || byte == 0x2C {
+                    holds = holds || (answer != none && answer! != isNegated)
+                    if byte == 0x2C {
+                        break
+                    }
+
+                    if !holds {
+                        skipOpened(token)
+                    }
+
+                    return holds
+                }
+
+                if isFirst && !isNegated && isWord(token, "not") {
+                    isNegated = true
+                    continue
+                }
+
+                if isFirst && !isNegated && isWord(token, "only") {
+                    continue
+                }
+
+                if awaitsAnd {
+                    awaitsAnd = false
+                    if !isWord(token, "and") {
+                        answer = none
+                        skipOpened(token)
+                    }
+
+                    continue
+                }
+
+                awaitsAnd = true
+                if isFirst && token.kind == .Ident {
+                    answer = isWord(token, "all") || isWord(token, "screen")
+                } else {
+                    let feature = byte == 0x28 ? mediaFeature(prefersDark) : none
+                    answer = answer == none || feature == none ? none : answer! && feature!
+                    skipOpened(token)
+                }
+
+                isFirst = false
+            }
+        }
+    }
+
+    /// Whether the feature in the brackets that open here is so; none for one
+    /// not known. Nothing is read.
+    private fn mediaFeature(_ prefersDark: Bool) -> Bool? {
+        var reader = CssReader(bytes, at: at)
+        guard reader.isWord(reader.nextWord(), "prefers-color-scheme") else { return none }
+        let token = reader.nextWord()
+        if token.kind == .Other && token.byte == 0x29 {
+            return true
+        }
+
+        let value = reader.nextWord()
+        let close = reader.nextWord()
+        guard token.kind == .Other && token.byte == 0x3A && close.kind == .Other && close.byte == 0x29 else { return none }
+        return reader.isWord(value, "dark") ? prefersDark : (reader.isWord(value, "light") ? !prefersDark : none)
     }
 
     /// The declarations up to the `}` of the block (`nested`) or to the end.
@@ -679,14 +899,22 @@ extension CssReader {
 
     /// Adds a rule without declarations for each selector of the list up to
     /// the `{`, which is read; one of what is not supported is left out.
-    /// False where the sheet ends before it.
-    mutating fn selectors(into rules: inout CssRule[]) -> Bool {
+    /// False where the sheet, or the block the rule is in (`nested`), ends
+    /// before it.
+    mutating fn selectors(into rules: inout CssRule[], nested: Bool) -> Bool {
         while true {
             let (found, specificity) = selector()
             // To the end of the selector, past what is not supported.
+            var before = at
             var token = next()
             while !(token.kind == .End || (token.kind == .Other && (token.byte == 0x2C || token.byte == 0x7B))) {
+                if nested && token.kind == .Other && token.byte == 0x7D {
+                    at = before
+                    return false
+                }
+
                 skipOpened(token)
+                before = at
                 token = next()
             }
 
@@ -709,110 +937,199 @@ extension CssReader {
     /// nothing matches. It ends before a `,`, a `{` or the end.
     private mutating fn selector() -> (CssSelector?, Int) {
         var compounds: CssCompound[] = []
-        var current = CssCompound()
-        var empty = true
-        var child = false
         var specificity = 0
+        // What joins the next compound, where more than white space does.
+        var combinator: CssCombinator? = none
         while true {
             let before = at
-            let token = next()
-            if token.kind == .End || (token.kind == .Other && (token.byte == 0x2C || token.byte == 0x7B)) {
+            let token = nextWord()
+            let byte = token.kind == .Other ? token.byte : 0
+            if token.kind == .End || byte == 0x2C || byte == 0x7B {
                 at = before
                 break
             }
 
-            let isChild = token.kind == .Other && token.byte == 0x3E
-            if token.kind == .Space || isChild {
-                if !empty {
-                    compounds.append(current)
-                    current = CssCompound()
-                    empty = true
+            if byte == 0x3E || byte == 0x2B || byte == 0x7E {
+                if compounds.isEmpty || combinator != none {
+                    return (none, 0)
                 }
 
-                if isChild {
-                    if compounds.isEmpty || child {
-                        return (none, 0)
-                    }
-
-                    child = true
-                }
-
+                combinator = byte == 0x3E ? .Parent : (byte == 0x2B ? .Previous : .Earlier)
                 continue
             }
 
-            let isFirst = empty
-            if empty {
-                current.child = child
-                child = false
-                empty = false
+            at = token.start
+            var next = CssCompound()
+            next.combinator = combinator ?? .Ancestor
+            guard let own = compound(&next, nested: false), compounds.count < maximumCssCompounds else { return (none, 0) }
+            combinator = none
+            compounds.append(next)
+            specificity += own
+        }
+
+        return (compounds.isEmpty || combinator != none ? none : CssSelector(compounds: compounds), specificity)
+    }
+
+    /// The compound selector that starts here, and its specificity; none for
+    /// what is not one, or not supported. It ends before white space, a
+    /// combinator, a `,`, a `{` or, in a `:not()` (`nested`), its `)`.
+    private mutating fn compound(_ found: inout CssCompound, nested: Bool) -> Int? {
+        var specificity = 0
+        var isFirst = true
+        while true {
+            let before = at
+            let token = next()
+            let byte = token.kind == .Other ? token.byte : 0
+            if token.kind == .End || token.kind == .Space || byte == 0x2C || byte == 0x7B || byte == 0x3E || byte == 0x2B || byte == 0x7E || (nested && byte == 0x29) {
+                at = before
+                return isFirst ? none : specificity
             }
 
             if isFirst && token.kind == .Ident {
-                current.type = text(token)
+                found.type = text(token)
                 specificity += 1
-            } else if isFirst && token.kind == .Other && token.byte == 0x2A {
-                current.type = "*"
+            } else if isFirst && byte == 0x2A {
+                found.type = "*"
             } else if token.kind == .Hash {
                 // An element has one id: none has another too.
                 let id = text(token)
-                if current.id != "" && current.id != id {
-                    return (none, 0)
-                }
-
-                current.id = id
-                specificity += 10000
-            } else if token.kind == .Other && (token.byte == 0x2E || token.byte == 0x3A) {
-                let name = next()
-                if token.byte == 0x2E && name.kind == .Ident {
-                    current.classes.append(text(name))
-                } else if token.byte == 0x3A && isWord(name, "first-child") {
-                    current.firstChild = true
-                } else {
+                if found.id != "" && found.id != id {
                     at = before
-                    return (none, 0)
+                    return none
                 }
 
+                found.id = id
+                specificity += 10000
+            } else if byte == 0x2E {
+                let name = next()
+                if name.kind != .Ident {
+                    at = before
+                    return none
+                }
+
+                found.classes.append(text(name))
                 specificity += 100
-            } else if token.kind == .Other && token.byte == 0x5B {
+            } else if byte == 0x3A {
+                guard let own = pseudoClass(&found, nested: nested) else {
+                    at = before
+                    return none
+                }
+
+                specificity += own
+            } else if byte == 0x5B {
                 guard let test = attributeTest() else {
                     at = before
-                    return (none, 0)
+                    return none
                 }
 
-                current.attributes.append(test)
+                found.conditions.append(.Attribute(test))
                 specificity += 100
             } else {
                 at = before
-                return (none, 0)
+                return none
             }
-        }
 
-        if !empty {
-            compounds.append(current)
+            isFirst = false
         }
-
-        return (compounds.isEmpty || child ? none : CssSelector(compounds: compounds), specificity)
     }
 
-    /// The rest of `[name]` or `[name=value]`, the value a name or a string.
+    /// The rest of a pseudo-class after its `:`, put in the compound, and its
+    /// specificity; none for one not read. A `:not()` has none in it.
+    private mutating fn pseudoClass(_ compound: inout CssCompound, nested: Bool) -> Int? {
+        let token = next()
+        if token.kind == .Ident {
+            match text(token).lowercased() {
+                case "first-child" => compound.conditions.append(.Place(CssPlaces(step: 0, offset: 1)))
+                case "last-child"  => compound.conditions.append(.LastChild)
+                case "only-child" => {
+                    compound.conditions.append(.Place(CssPlaces(step: 0, offset: 1)))
+                    compound.conditions.append(.LastChild)
+                }
+                case "root" => compound.conditions.append(.Root)
+                case _      => return none
+            }
+
+            return 100
+        }
+
+        if token.kind != .Function {
+            return none
+        }
+
+        let name = text(token).lowercased()
+        if name == "nth-child" {
+            let start = at
+            skipOpened(token)
+            guard at > start, bytes[at - 1] == 0x29, let places = CssPlaces.parse(withoutComments(start, at - 1)) else { return none }
+            compound.conditions.append(.Place(places))
+            return 100
+        }
+
+        if name != "not" || nested {
+            return none
+        }
+
+        // The most specific of its list counts.
+        var specificity = 0
+        var excluded: CssCompound[] = []
+        while true {
+            while peek(0) != 0 && isCssSpace(peek(0)) {
+                at += 1
+            }
+
+            var one = CssCompound()
+            guard let own = self.compound(&one, nested: true) else { return none }
+            excluded.append(one)
+            specificity = specificity.max(own)
+            let after = nextWord()
+            if after.kind != .Other || (after.byte != 0x29 && after.byte != 0x2C) {
+                return none
+            }
+
+            if after.byte == 0x29 {
+                compound.conditions.append(.Not(excluded))
+                return specificity
+            }
+        }
+    }
+
+    /// The rest of `[name]` or `[name=value]`, the value a name or a string,
+    /// with what is before its `=`.
     private mutating fn attributeTest() -> CssAttributeTest? {
         let name = nextWord()
         if name.kind != .Ident {
             return none
         }
 
-        var value: String? = none
+        var test = CssAttributeTest(name: text(name), value: "", relation: .Any)
         var token = nextWord()
-        if token.kind == .Other && token.byte == 0x3D {
+        if token.kind == .Other && token.byte != 0x5D {
+            match token.byte {
+                case 0x3D => { test.relation = .Equal }
+                case 0x7E => { test.relation = .Word }
+                case 0x7C => { test.relation = .Language }
+                case 0x5E => { test.relation = .Prefix }
+                case 0x24 => { test.relation = .Suffix }
+                case 0x2A => { test.relation = .Part }
+                case _    => return none
+            }
+
+            if token.byte != 0x3D {
+                token = next()
+                if token.kind != .Other || token.byte != 0x3D {
+                    return none
+                }
+            }
+
             token = nextWord()
             if token.kind != .Ident && token.kind != .String {
                 return none
             }
 
-            value = text(token)
+            test.value = text(token)
             token = nextWord()
         }
 
-        return token.kind == .Other && token.byte == 0x5D ? CssAttributeTest(name: text(name), value: value) : none
+        return token.kind == .Other && token.byte == 0x5D ? test : none
     }
 }

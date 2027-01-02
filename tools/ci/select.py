@@ -83,6 +83,8 @@ CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools
 WASI_MODULES = {"Sable.Core", "Sable.Text", "Sable.IO.Hashing", "Sable.Math", "Sable.Concurrency",
                 "Sable.Net", "Sable.Math.Geometry"}
 MOBILE_MODULES = {"Sable.Core", "Sable.Math.Geometry"}
+# The files of tests/compiler the WASI job runs, the second for one case of it.
+WASI_TESTS = ("tests/compiler/codegen/wasi-tests.sb", "tests/compiler/packages/package-test-command-tests.sb")
 TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency", "Sable.Net.Grpc", "Sable.Net.Http"}
 VECTOR_MODULES = {"Sable.Core", "Sable.Collections", "Sable.IO.Hashing", "Sable.Math", "Sable.Text",
                   "Sable.Math.Tensors", "Sable.Serialize.Csv", "Sable.Serialize.Json"}
@@ -374,7 +376,7 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str], wa
                        if compiler.get("count") else None)
         or (f"{sorted(used)[0]}, which the compiler imports: {reached[sorted(used)[0]]}" if used else None))
     job("browser", compiler_test("tests/compiler/cli/browser-tests.sb"))
-    job("wasi", module_in(WASI_MODULES) or compiler_test("tests/compiler/codegen/wasi-tests.sb")
+    job("wasi", module_in(WASI_MODULES) or next((why for path in WASI_TESTS if (why := compiler_test(path))), None)
         or changed_under(CROSS_EXAMPLES[0]))
     job("ios", module_in(MOBILE_MODULES) or compiler_test("tests/compiler/codegen/mobile-tests.sb"))
     job("android", module_in(MOBILE_MODULES) or compiler_test("tests/compiler/codegen/mobile-tests.sb")
@@ -393,28 +395,13 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str], wa
     return plan
 
 
-def weights(path: Path) -> dict[str, float]:
-    found: dict[str, float] = {}
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            parts = line.split(maxsplit=1)
-            if len(parts) == 2 and not line.startswith("#"):
-                try:
-                    found[parts[1].strip()] = float(parts[0].rstrip("s"))
-                except ValueError:
-                    pass
-    return found
-
-
-def shard_counts(selected: list[str], every: list[str], weighed: dict[str, float], full: dict[str, int]) -> dict[str, int]:
+def shard_counts(selected: list[str], every: list[str], weight: dict[str, float], full: dict[str, int]) -> dict[str, int]:
     """Each OS's shards for 'selected' of 'every': the full run's, cut in
-    proportion to their weight (a unit not weighed weighs the median)."""
+    proportion to their weight."""
     if not selected:
         return {}
-    known = sorted(weighed.values())
-    median = known[(len(known) - 1) // 2] if known else 1.0
-    total = sum(weighed.get(unit, median) for unit in every) or 1.0
-    part = sum(weighed.get(unit, median) for unit in selected)
+    total = sum(weight[unit] for unit in every) or 1.0
+    part = sum(weight[unit] for unit in selected)
     # No more shards than units, so that none is started empty.
     return {os_name: max(1, min(count, len(selected), math.ceil(count * part / total - 1e-9))) for os_name, count in full.items()}
 
@@ -436,8 +423,7 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
     every_file = compiler_tests.test_files(compiler_tests.DEFAULT_PATHS)
     whole = "tests/compiler" in plan.compiler_tests
     selected_files = every_file if whole else compiler_tests.test_files(sorted(plan.compiler_tests))
-    counts = shard_counts(selected_files, every_file, weights(ROOT / "tools/ci/compiler-test-weights.txt"),
-                          COMPILER_SHARDS)
+    counts = shard_counts(selected_files, every_file, compiler_tests.weights_of(every_file), COMPILER_SHARDS)
     counts = {o: n for o, n in counts.items() if o in LINUX or system_of(o) in plan.platforms}
     include = [{"os": os_name, "shard": shard, "shards": count}
                for os_name, count in counts.items() for shard in range(1, count + 1)]
@@ -448,7 +434,7 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
     split_macos(outputs, "compiler-matrix", include)
     every_unit = [f"{m}:{mode}" for m in modules for mode in ("default", "doc")]
     selected_units = [f"{m}:{mode}" for m in plan.library for mode in ("default", "doc")]
-    counts = shard_counts(selected_units, every_unit, weights(ROOT / "tools/ci/library-test-weights.txt"), LIBRARY_SHARDS)
+    counts = shard_counts(selected_units, every_unit, compiler_tests.weights_of(every_unit, str(ROOT / "tools/ci/library-test-weights.txt")), LIBRARY_SHARDS)
     include = [{"os": os_name, "shard": shard, "shards": count} for os_name, count in counts.items()
                for shard in range(1, count + 1) if os_name in LINUX or system_of(os_name) in plan.platforms]
     outputs["library-modules"] = "" if set(plan.library) == set(modules) else " ".join(plan.library)

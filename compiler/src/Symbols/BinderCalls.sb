@@ -1690,6 +1690,13 @@ extension Binder {
                     continue
                 }
 
+                // A closure of more parameters than any of them gives one.
+                if let wrong = closureCountMisfit(typeParameter, group.candidates, resolved, slots, arguments, labels, outer) {
+                    error(.ERR_NoMatchingOverload, syntax.span, wrong)
+                    argumentError = true
+                    continue
+                }
+
                 // As an argument, it is asked again with what is wanted.
                 if resolved.functionKind != .Initializer && TypeSubstitution.mentions(asNamed(resolved.returnType), typeParameter) {
                     openCalls.insert(syntax)
@@ -2044,6 +2051,51 @@ extension Binder {
         }
 
         return ""
+    }
+
+    /// What to say where a type parameter is unsaid as the closure that would
+    /// say it is written with a number of parameters that no candidate gives
+    /// one: how many it has, and how many they give. None where that is not
+    /// why.
+    fn closureCountMisfit(_ typeParameter: TypeParameterSymbol, _ candidates: FunctionSymbol[], _ resolved: FunctionSymbol, _ slots: Int[], _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution) -> String? {
+        for i in 0..<arguments.count {
+            guard let parameter = Binder.parameterFor(resolved, slots, i), TypeSubstitution.mentions(outer.apply(parameter.type), typeParameter),
+                let syntax = ExpressionSyntax.cast(arguments[i].syntax), let brace = BraceClosureExpressionSyntax.cast(Binder.unparenthesized(syntax).node), let header = brace.header else {
+                continue
+            }
+
+            let written = header.parameters.count
+            var given: Int[] = []
+            for candidate in candidates {
+                guard let taking = Binder.parameterFor(candidate, Binder.align(candidate, labels, arguments.count), i), let taken = Binder.closureType(taking.type) else {
+                    continue
+                }
+
+                // A tuple may be taken apart by the closure's parameters.
+                if taken.parameterTypes.count == written || taken.parameterTypes.count == 1 && Binder.expand(taken.parameterTypes[0]) is TupleTypeSymbol {
+                    return none
+                }
+
+                if !given.contains(taken.parameterTypes.count) {
+                    given.append(taken.parameterTypes.count)
+                }
+            }
+
+            guard let most = given.max(), let least = given.min() else {
+                continue
+            }
+
+            let name = Binder.calledName(resolved)
+            let has = "the closure has \(Binder.plural(written, "parameter"))"
+            if given.count == 1 {
+                return "'\(name)' cannot be called with these arguments: \(has), and '\(parameter.name)' takes one of \(most)"
+            }
+
+            let counts = written > most ? "\(most) at most" : written < least ? "\(least) at least" : given.sorted().map({ "\($0)" }).joined(separator: " or ")
+            return "no overload of '\(name)' takes these arguments: \(has), and '\(parameter.name)' takes one of \(counts)"
+        }
+
+        return none
     }
 
     /// The generic type or alias a type parameter is of, with an argument for

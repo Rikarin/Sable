@@ -253,54 +253,22 @@ fn within<T, C: Clock>(
         return try await body()
     }
 
-    let outcome = Mutex<Outcome<T, HttpError>?>(none)
-    var finished = false
-    unsafe {
-        finished = await withTaskGroup(of: Bool.self) { group in
-            group.spawn {
-                do {
-                    let value = try await body()
-                    outcome.withLock { $0 = .Ok(value) }
-                } catch {
-                    outcome.withLock { $0 = .Err(error) }
-                }
-
-                return true
+    match await raced(body, until: { try? await clock.sleep(for: limit) }) {
+        case .Finished(let outcome) => {
+            return try outcome.get()
+        }
+        case .Stopped(let late) => {
+            if case .Ok(let value) = late {
+                return value
             }
 
-            group.spawn {
-                do {
-                    try await clock.sleep(for: limit)
-                } catch {
-                    return false
-                }
-
-                return false
+            throw error(limit)
+        }
+        case .Canceled(let late) => {
+            if case .Ok(let value) = late {
+                return value
             }
 
-            let first = await group.next()!
-            group.cancelAll()
-            return first
-        }
-    }
-
-    // The tasks have ended: only this one has the lock.
-    let ended = unsafe {
-        outcome.withLock { $0 }
-    }
-
-    match ended! {
-        case .Ok(let value) => {
-            return value
-        }
-        case .Err(let failure) => {
-            if finished {
-                throw failure
-            }
-
-            throw Task.isCanceled ? .Canceled : error(limit)
-        }
-        default => {
             throw .Canceled
         }
     }

@@ -18,7 +18,9 @@ module Sable.Drawing
 // A seac (an endchar of four operands: an accent drawn over a base, each
 // named by its StandardEncoding code) names glyphs a CID-keyed font cannot
 // find, so its glyph is drawn out: its outline written as a charstring of
-// moves, lines and curves, its width kept, its hints not.
+// moves, lines and curves, its width kept, its hints not. So is each glyph
+// of a CFF2 font, whose charstrings no CFF reader runs: as it is at the
+// design the font is at.
 //
 // A DICT's numbers are written in the shortest of their encodings, a real
 // as packed BCD; an INDEX's offsets in as few bytes as fit. The offsets the
@@ -38,10 +40,21 @@ extension Font {
     fn cffSubset(_ c: CffOutlines, _ order: Int[:]) throws(FontError) -> U8[] {
         let base = c.base
         let limit = c.limit
-        let names = try CffIndex(bytes, base + Int(bytes[base + 2]), limit)
-        let tops = try CffIndex(bytes, names.end, limit)
-        let (topStart, topEnd) = try tops.item(bytes, 0)
-        let top = try CffDict(bytes, topStart, topEnd)
+        // CFF2 has neither a name nor what else is kept of a Top DICT.
+        let nameIndex: U8[]
+        let top: CffDict
+        if c.isCff2 {
+            nameIndex = cffIndexBytes(["Sable".utf8.toArray()])
+            top = try CffDict(bytes, base, base)
+        } else {
+            let names = try CffIndex(bytes, base + Int(bytes[base + 2]), limit)
+            let tops = try CffIndex(bytes, names.end, limit)
+            let (nameStart, nameEnd) = try names.item(bytes, 0)
+            nameIndex = cffIndexBytes([bytes[nameStart..<nameEnd].toArray()])
+            let (topStart, topEnd) = try tops.item(bytes, 0)
+            top = try CffDict(bytes, topStart, topEnd)
+        }
+
         let cidKeyed = c.ros != none
         let charset = cidKeyed ? try c.charsetValues(bytes) : []
 
@@ -52,6 +65,18 @@ extension Font {
         for g in order {
             if g < 0 {
                 charStrings.append([14])
+                continue
+            }
+
+            if c.isCff2 {
+                // As it is at the font's design, its width its advance.
+                let advance = advance(of: GlyphID(U16(g)))
+                charStrings.append(try drawnOut(g, &run, width: advance == 0 ? none : F64(advance)))
+                inlined += charStrings[charStrings.count - 1].count
+                if inlined > maximumSubsetCharStrings {
+                    throw .Unsupported("a subset of more than \(maximumSubsetCharStrings) bytes of charstrings")
+                }
+
                 continue
             }
 
@@ -67,7 +92,7 @@ extension Font {
                     throw .Corrupt("a seac in a CID-keyed font")
                 }
 
-                charStrings.append(try drawnOut(g, &run))
+                charStrings.append(try drawnOut(g, &run, width: none))
             } else {
                 charStrings.append(flat.buffer)
             }
@@ -133,7 +158,7 @@ extension Font {
                 privates.append(try privateBytes(fd, base, limit))
             }
         } else {
-            privates.append(try privateBytes(top, base, limit))
+            privates.append(c.isCff2 ? [] : try privateBytes(top, base, limit))
             if c.fontMatrix != [0.001, 0, 0, 0.001, 0, 0] {
                 matrix = c.fontMatrix
             }
@@ -168,8 +193,6 @@ extension Font {
         fdSelect.append(contentsOf: ranges)
         fontPut16(&fdSelect, order.count)
 
-        let (nameStart, nameEnd) = try names.item(bytes, 0)
-        let nameIndex = cffIndexBytes([U8[](bytes[nameStart..<nameEnd])])
         let stringIndex = cffIndexBytes(strings)
         let globalIndex = cffIndexBytes([])
         let charStringIndex = cffIndexBytes(charStrings)
@@ -275,14 +298,14 @@ extension Font {
         return writer.buffer
     }
 
-    /// A seac glyph's charstring drawn out: its width, then its outline's
-    /// moves, lines and curves, and endchar.
-    fn drawnOut(_ g: Int, _ run: inout CharStringRun) throws(FontError) -> U8[] {
+    /// A glyph's charstring drawn out: its own width or the one given, then
+    /// its outline's moves, lines and curves, and endchar.
+    fn drawnOut(_ g: Int, _ run: inout CharStringRun, width: F64?) throws(FontError) -> U8[] {
         var path = Path2D()
         try appendCharString(g, to: &path, scaleX: 1, scaleY: 1, x: 0, y: 0, using: &run)
         var buffer: U8[] = []
-        if run.hasWidth {
-            cffCharStringNumber(&buffer, run.widthValue)
+        if let given = width ?? (run.hasWidth ? run.widthValue : none) {
+            cffCharStringNumber(&buffer, given)
         }
 
         var x: F64 = 0

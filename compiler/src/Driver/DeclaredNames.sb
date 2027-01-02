@@ -261,8 +261,22 @@ struct LibraryProtocols {
 
     init() { }
 
-    /// Those a compilation has declared from their interfaces.
+    /// Those a compilation has declared from their interfaces, and those of
+    /// the library's files the program brings itself.
     init(_ compilation: Compilation, _ library: SourceFile[]) {
+        for unit in compilation.modules where CoreLibrary.isStandardLibrary(unit.name) {
+            for declared in unit.members {
+                guard let type = declared as? NamedTypeSymbol, type.typeKind == .Protocol else {
+                    continue
+                }
+
+                bases[type.name] = type.baseTypes.map { $0.name }
+                for member in type.members {
+                    requirements.insert(member.name)
+                }
+            }
+        }
+
         for tree in library {
             for declared in compilation.interfaceDeclarations(tree) {
                 guard let type = declared as? NamedTypeSymbol, type.typeKind == .Protocol else {
@@ -354,7 +368,7 @@ final class DeclaredNames {
         let parts: String[]
     }
 
-    init(_ path: String, _ program: SourceFile[], _ front: String, _ settings: String) {
+    init(_ path: String, _ program: SourceFile[], _ front: String, _ settings: String, toolchain: String = IncrementalBuild.toolchain) {
         self.path = path
         self.front = front
         self.program = program
@@ -365,7 +379,7 @@ final class DeclaredNames {
 
         self.texts = texts
         let options = program.map({ "\($0.path)\n\($0.workspace ?? "")\n\(GeneratorFrontKey.optionsText($0.options))" }).joined(separator: "\n")
-        key = IncrementalBuild.hash("\(DeclaredNames.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n\(options)")
+        key = IncrementalBuild.hash("\(DeclaredNames.version)\n\(toolchain)\n\(settings)\n\(options)")
     }
 
     /// What stands for the names of a file whose bodies were not bound.
@@ -469,6 +483,23 @@ final class DeclaredNames {
         return looked
     }
 
+    /// The modules of the library with declarations that the compiler uses
+    /// by itself where no file names them: what a literal, a loop, a closure
+    /// or an attribute is made of.
+    static var usedUnnamed: Set<String> => Set([CoreLibrary.moduleName, "Sable.Concurrency", "Sable.Diagnostics", "Sable.Interop", "Sable.Serialize", "Sable.Serialize.BitPacking", "Sable.Testing", "Sable.Validation"])
+
+    /// Whether a file is of one of those: what it declares is not followed.
+    private static fn isUsedUnnamed(_ tree: SourceFile) -> Bool => CoreLibrary.moduleOf(tree).map({ DeclaredNames.usedUnnamed.contains($0) }) ?? false
+
+    /// Whether a file declares what it did, whatever its bodies are.
+    private static fn declaresTheSame(_ before: DeclaredPart[], _ now: DeclaredPart[]) -> Bool {
+        let lines = [before, now].map { parts in
+            parts.filter({ $0.kind != .Body }).map { $0.line }
+        }
+
+        return lines[0] == lines[1]
+    }
+
     private fn look(_ bodies: Bool) -> ReachedFiles? {
         var reached = ReachedFiles()
         var parts: (file: String, part: DeclaredPart)[] = []
@@ -496,6 +527,10 @@ final class DeclaredNames {
 
             reached.files.insert(tree.path)
             let now = DeclaredPart.of(tree, bodies: bodies)
+            if DeclaredNames.isUsedUnnamed(tree), !DeclaredNames.declaresTheSame(before, now) {
+                return none
+            }
+
             parts.append(contentsOf: now.map { (file: tree.path, part: $0) })
             change.compare(before, now)
         }

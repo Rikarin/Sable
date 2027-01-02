@@ -307,6 +307,28 @@ final class AsyncLowerer {
         }
     }
 
+    /// The most bytes of objects an async function's frame holds after its
+    /// fields: a few closures' contexts, as a task has room for some hundred
+    /// bytes of frames before it takes more from the heap.
+    static var mostFramed: Int => 192
+
+    /// Whether an object that does not outlive the function may be made in
+    /// its coroutine's frame: one of a size known now, with what is there
+    /// already no larger than 'mostFramed'.
+    static fn hasRoom(_ frame: ClassType, _ object: AllocRefInst) -> Bool {
+        let type = object.classType
+        if object.unassigned || object.reuse || type.isCoroutineFrame || type.isLaidOutAtRunTime || SilType.mentionsOpaque(type) {
+            return false
+        }
+
+        var bytes = TypeLayout.roundUp(TypeLayout.object(type).size, TypeLayout.heapAlign)
+        for other in frame.framedObjects {
+            bytes += TypeLayout.roundUp(TypeLayout.object(other).size, TypeLayout.heapAlign)
+        }
+
+        return bytes <= AsyncLowerer.mostFramed
+    }
+
     /// Whether what an instruction makes of an object, an array or a text
     /// may still be it, or lead to it: a field's address, a closure of it as
     /// its context, a copy, a cast, an optional, a struct or a tuple holding
@@ -945,7 +967,9 @@ final class AsyncLowerer {
         CoroutineSplit.slotsToFields(function, fields)
 
         // An object, an array, a block or a number's text made in the frame would be gone when it suspends —
-        // but for one made and gone between two places it may (#343, #2048).
+        // but for one made and gone between two places it may (#343, #2048). An object that lives while it is
+        // suspended, as the context of a closure an async callee is given, is made in the coroutine's frame, which
+        // is there as long as the function has not finished; the others, and one it has no room for, on the heap.
         var suspensionsKnown: Suspensions? = none
         for block in function.blocks {
             for inFrame in block.instructions {
@@ -969,6 +993,11 @@ final class AsyncLowerer {
                 let known = suspensionsKnown ?? Suspensions(function)
                 suspensionsKnown = known
                 if AsyncLowerer.goneBeforeItSuspends(inFrame, known) {
+                    continue
+                }
+
+                if let object = alloc, AsyncLowerer.hasRoom(frame, object) {
+                    object.place(in: frameSelf)
                     continue
                 }
 

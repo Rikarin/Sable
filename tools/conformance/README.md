@@ -404,17 +404,17 @@ frames are put together there from `webpmux -info` and dwebp's decoding of
 each, as `WebPAnimDecoder` does.
 
 `data/libtiff/` (after `--tiff`, its `test/images/`), libtiff's test images,
-https://gitlab.com/libtiff/libtiff/-/archive/v4.7.0/libtiff-v4.7.0.tar.gz?path=test/images
+out of its release 4.7.2, https://download.osgeo.org/libtiff/tiff-4.7.2.tar.gz
 unpacked with `tar -xzf <file> --strip-components=1` (SHA-256
-`4a6c2f0d48338599fe761de70eef7cb2ed0d354d216a964f851bcb6e42f68cec` when it
-was fetched; GitLab makes its archives as they are asked for, so the tag is
-what counts): libtiff's license; not copied here, and nothing in it run.
-Each of its 30 TIFFs is decoded, page by page, and compared with what a
+`672bd7d10aee4606171afb864f3570b83340f6a33e2c186dc0512f7145ffdf6a`):
+libtiff's license; not copied here, and nothing in it run.
+Each of its 31 TIFFs is decoded, page by page, and compared with what a
 small TIFF reader in `run.py`, written from TIFF 6.0 on Python's zlib, makes
-of it, and encoded again by `Tiff.encodeAnimation`, uncompressed and Deflate;
-what the reader refuses as unsupported (old-style JPEG, JPEG, CCITT, SGILog,
-WebP, floating-point samples, old-style LZW) must be refused as unsupported,
-and an IFD chain that loops refused. Where libtiff's `tiffcp` is on PATH
+of it, and encoded again by `Tiff.encodeAnimation`, in each compression it
+writes; BigTIFF, CCITT fax, JPEG, YCbCr and the floating-point predictor are compared
+with what libtiff makes of them through Pillow, where it is installed, and what
+the reader refuses as unsupported (old-style JPEG, SGILog, WebP, old-style LZW)
+must be refused as unsupported, and an IFD chain that loops refused. Where libtiff's `tiffcp` is on PATH
 (4.7.2, Homebrew, macOS, when it was run), each of the images of 40000
 pixels or fewer that the reader reads is copied by it in 48 ways (none,
 PackBits, LZW and Deflate, with the predictor and without; strips of 7 rows
@@ -422,10 +422,11 @@ and tiles of 16; chunky and planar; little- and big-endian), and each copy
 compared the same way (tiffcp refuses some, the predictor at fewer than 8
 bits); where `tiff2rgba` is, each of one page without extra samples is
 compared with what libtiff's TIFFRGBAImage makes of it, within 1/255. The
-two of more than 2^20 pixels are compared with tiff2rgba alone, and fail
-where Sable refuses one it reads. The TIFFs
+three of more than 2^20 pixels are compared with tiff2rgba alone, or else with
+Pillow, and fail where Sable refuses one it reads. All 31 pass, with Pillow
+12.3.0 (libtiff 4.7.1) and neither of libtiff's programs. The TIFFs
 of `tests/lib/Sable.Drawing/images/` are made by `drawing/tiff-fixtures.py`
-with tiffcp, and its icons by `drawing/ico-fixtures.py` with macOS's sips.
+with tiffcp, or by Pillow (`--pillow`), and its icons by `drawing/ico-fixtures.py` with macOS's sips.
 
 ## drawing: the canvas's golden images
 
@@ -531,7 +532,12 @@ made `SableTestCff.otf` and `SableTestCid.otf` from them (their subroutines
 kept in place, those no kept glyph calls emptied, and names of their own),
 and `font.py ops` makes `SableTestOps.otf`, a font of every charstring
 operator and of a dozen malformed charstrings, which `CffTests` reads with
-their `.expected`.
+their `.expected`. `font.py variable-cff` makes `SableTestVarCff.otf`, a
+variable font of CFF2 outlines, and its `.expected`: the charstrings with each
+number that varies as it is at a design, run by the same interpreter, which
+knows no blend. FreeType 2.14.3 (in Pillow 12.3.0) draws its glyphs as Sable
+does at the eight designs, within 28 of 255 at 200 pixels to the em but for
+the 46 pixels of an edge it puts on the baseline.
 
 ## drawing: color fonts
 
@@ -806,14 +812,18 @@ comments and processing instructions, namespace declarations not compared;
 otherwise as text with white space runs made one. Cases compared by hand
 are skipped. Those `KNOWN` lists are run and are to fail, one that passes
 being a failure of the script until it is taken out of the list; `--only`
-says the answer to a case, listed or not. Each has why it is not claimed: errors
-XSLT 1.0 lets a processor recover from that the Microsoft cases want
-raised, encodings the reader does not read, external DTDs and URIs
-outside the suite, numbering and sorting by a language's rules, and
-serialization details (HTML entities, encodings, indentation) the
-references have otherwise. When those were skipped, 2724 passed, none failed and
-449 were skipped (Lotus 1626 of 1669, Microsoft 846 standard of 1073 and 252
-execution-error of 431).
+says the answer to a case, listed or not. A reference is read as UTF-16 by
+its byte order mark, or as UTF-8, or as Windows-1252 where it is none. Each
+known case has why it is not claimed: errors XSLT 1.0 lets a processor
+recover from that the Microsoft cases want raised (106), serialization
+details (HTML entities, white space in attributes, encodings, indentation,
+63), a stylesheet refused (29, nine of them for a `zero-digit` of `a`),
+numbering and sorting by a language's rules (46), white space MSXML strips
+as it reads (18), URIs outside the suite (15), encodings the reader does not
+read (14), external DTDs and entities (10), files of the suite that do not
+fit each other (9), `format-number()` (7) and characters a reference has lost
+(5). 2846 pass, none fails, 322 are known to fail and 5 are skipped (Lotus
+1636 of 1669, Microsoft 887 standard of 1073 and 323 execution-error of 431).
 
 ## xpath: System.Xml.XPath
 
@@ -874,17 +884,28 @@ an object's members unordered) with their normalized paths. All 738 pass.
 
 ## jsonschema: the JSON Schema Test Suite
 
-https://github.com/json-schema-org/JSON-Schema-Test-Suite, the release
-`23.1.0` (`archive/refs/tags/23.1.0.zip`, SHA-256 `71b397a1…e3adf61ba`), MIT;
-`tests/draft2020-12` and `remotes` of it, the remotes given to the schema as
-the documents of `http://localhost:1234/`. All 1,189 of the required tests
-pass. 21 more refer to the draft's own meta-schema, which the suite does not
-have: they are skipped unless `--meta` names the directory that
-`openapi/fetch.py` downloads it and its vocabularies into (see openapi). With
-`--optional` the optional tests run too, those of `format/` with
-`checksFormats`, which has not been counted yet: without it 1,548 of 1,800
-passed, most of the rest asserting `format`s. The 36 of `dependencies` and the one that refers to a schema of draft 2019-09 are
-schemas it refuses, as another draft's.
+https://github.com/json-schema-org/JSON-Schema-Test-Suite at
+`8f7e745eaa5ff454a220ecfadcbb8630692ff240` (`main` of 2027-01-02), MIT; of its one set of tests for
+every draft, `validation/tests`, the cases for draft 2020-12, each with the
+documents of its own. Before that the suite had a directory for each draft:
+the release `23.1.0` (`archive/refs/tags/23.1.0.zip`, SHA-256
+`71b397a1…e3adf61ba`) is read too, its `tests/draft2020-12`, with its
+`remotes` as the documents of `http://localhost:1234/`. 21 of its tests refer
+to the draft's own meta-schema, which the suite does not have: they are skipped
+unless `--meta` names the directory that `openapi/fetch.py` downloads it and its
+vocabularies into (see openapi).
+
+All 1,403 of the required tests pass, and with `--meta` all 1,210 of 23.1.0. With
+`--optional` the optional tests run too, those of formats with
+`checksFormats`: 2,086 of 2,438 pass, and 1,653 of 1,822 of 23.1.0, whose
+skipped and known cases are of the same kinds. 269 are skipped, of formats the
+library leaves an annotation (`idn-email`, `idn-hostname`, `iri`,
+`iri-reference`, `relative-json-pointer` and `uri-template`). Of the tests
+of the 13 formats it checks, 623 pass and 23 do not. What `run.py` lists as known to fail, 83:
+those 23, punycode host names that IDNA refuses; 38 whose schema is another
+draft's (`dependencies`), which is refused; 17 for which a pattern's `\d`, `\w`,
+`\s` or `.` is ECMA-262's, where the library's are Unicode's; and 5 patterns
+that `Regex` takes and ECMA-262 does not.
 
 ## net: IANA's registries
 

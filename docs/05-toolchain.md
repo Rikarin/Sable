@@ -23,7 +23,8 @@ sable check [--deny-warnings] [--json] [path...]  type-check and lint, no codege
 sable lint [path...] [--list]      the lints' findings alone; --list: the lints and their levels
 sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
-sable doc [--open] [--json]        generate documentation + symbol graph
+sable doc [-p pkg] [--deps] [--open] [--json]
+                                   generate documentation + symbol graph, a dependency's too
 sable add <pkg>[@<ver>] [--dev|--build|--tool] [--path|--git]  add a dependency, update the lock
 sable remove <pkg>
 sable update [pkg] [--dry-run]     re-resolve within semver bounds
@@ -4889,7 +4890,13 @@ one set of modules, and beside them is a list of all the files found to check,
 of any set (`LibraryCheck.isCovered`): a module sees none it does not import,
 so a set that is new, as a program's that imports one module more, is known
 where each of its modules is there whole, with all it imports, and every file
-is on the list. A fresh process then checks none of it again for a
+is on the list. The identity is that of the compiler's executable: of a library
+read from a checkout (`SABLE_LIBRARY_SOURCE`) a record is named by the contents
+of its files too, and a file is on the list with the contents of its module and
+of all that one imports, so that an edit to one module has that checked again
+and those that import it, and no other (`LibraryCheck.nameOf`, `wholeNameOf`;
+`--timings` names each `library module checked`). `sable cache prune` drops
+those not written lately, which each edit leaves some of. A fresh process then checks none of it again for a
 program that cannot change how it binds or lowers
 (`Compilation.reachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
@@ -4901,7 +4908,11 @@ its files (`sable check lib/Sable.Text`); a
 build, which makes code for those types, does not. Where the library is not
 known, its bodies are checked after the program's, and only once those have no
 error (`Pipeline.bodiesChecked`, `after`): a program with one would have the
-library checked each time, and never found to check. The build that checks the library whole, the first in a cache (or
+library checked each time, and never found to check. A check that keeps what it finds of
+a program's bodies ("The bodies of a program, kept", below) has the library
+checked before the program instead, by itself (`Pipeline.learn`): found with
+those of the library, they could not be kept, and the next check would begin
+again. The build that checks the library whole, the first in a cache (or
 each, with `SABLE_CHECK_LIBRARY` set), then compiles the program again
 that way before any pass, so that it builds the same program as every build
 after it (#750): lowered whole, the passes met the library's functions in
@@ -5816,7 +5827,9 @@ and where anything is wrong on SIL, which is said as a check of the whole says
 it. `--timings` says why, and counts the `bodies checked` and those `checked
 before`. A program of less than 200 KB keeps none, as a check of it costs no
 more than reading them; `SABLE_CHECK_BODIES=1` keeps them of any, and
-`SABLE_CHECK_BODIES=0` of none.
+`SABLE_CHECK_BODIES=0` of none. Of a library read from a checkout
+(`SABLE_LIBRARY_SOURCE`) the key holds the files the program has, and no others:
+an edit to a module it does not import leaves all that is known of it.
 
 A package's binary is a program without the tests, and is answered by the check
 of all its files where none of them names what only the tests declare
@@ -5870,6 +5883,18 @@ initializer and property with a type that might go, which of them do
 around it is in the record's key, the file's own declarations too. The reports
 are made anew from that, so their places and levels are those of the file as it
 is.
+
+**A folder checked or linted again** (#6586). `sable check <folder>` and `sable
+lint <folder>` have no `target/`, and keep the same in
+`$SABLE_HOME/cache/library-checked/<identity>/folders/` (`FolderCheck`), for each
+folder, command and target in a directory of its own, those of the twelve used
+last: what was said, which is said again where nothing changed, and the records
+of bodies, names and lints above, so that `sable check lib` after an edit checks
+what the edit reaches. A lint lowers nothing, and binds the files it lints again
+alone. The library's own files are bound with what the language calls of them
+unnamed, an operator's function or what a literal makes: an edit of what one of
+those modules declares (`DeclaredNames.usedUnnamed`) has the folder checked
+whole. Of a folder of less than 200 KB nothing is kept, as of a package.
 
 ---
 

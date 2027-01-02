@@ -2796,6 +2796,19 @@ for code inside a module; anywhere else the result's type is a metatype
 argument. Where `parse()`'s result is not annotated, `text.parse<Int>()`
 names it.
 
+### Looking a value up by its name or number
+
+Where a type is a list of values that a standard names or numbers, a value is
+found by its name with `named(_:)` and by its number with `numbered(_:)`,
+each none for one that is not in the list: `CodePage.named("latin1")`,
+`CodePage.numbered(1251)`, `Calendar.named("gregory")`,
+`Script.named("Cyrl")`, `Month.numbered(12)`, `TlsGroup.numbered(0x0018)`,
+`JwsAlgorithm.named("ES256")`, `CoseAlgorithm.numbered(-7)`. A type with a
+case for every other value has that one in place of none
+(`Signal.numbered(61)`, `KeyOperation.named(_:)`). `of` makes a value from
+its parts (`Date.of(year:month:day:)`) or reads one of any content
+(`Locale.of(_:)`).
+
 ### Flushing, closing, stopping and shutting down
 
 What ends a thing, or sends on what it holds, has the same name everywhere,
@@ -3597,7 +3610,8 @@ arithmetic above, and `sin`, `cos`, `tan`, `sinCos`, `sinPi`, `cosPi`,
 `sinCosPi`, `sinh`, `cosh`, `exp2`, `exp10`, `expm1`, `log2`, `log10`,
 `log1p`, `hypot`, `degreesToRadians` and `radiansToDegrees`, worked out in
 F64 lanes from Cephes' polynomials (`VectorElementary.sb`; F32's in F64 and
-rounded once, an argument past 10^8 reduced by libm's): F64's within 2 units
+rounded once, but for `exp2` and `log2`, which are in F32's own lanes, and an
+argument past 10^8 reduced by libm's): F64's within 2 units
 in the last place (3 for `sinh`, `cosh`, `tanh` and `sigmoid`, 4 for `tan`
 and `expm1`), and F32's within 1 of libm's (2 for `exp`, `log`, `tanh`
 and `sigmoid`). The logarithm, tangent and logistic function of `exp`, `log`,
@@ -6481,7 +6495,11 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `minimumIntegerDigits`, `minimumFractionDigits`, `maximumFractionDigits`,
   `useGrouping`, `style` (with `currency` and `currencyDisplay`) and `type`;
   any other option, or a value one cannot take, is an error of the file, in
-  the reader and in the generator (#4141).
+  the reader and in the generator (#4141). `currencyDisplay: "name"` ("5.00
+  Canadian dollars") is taken where the names of the world's currencies are
+  given, as `currencyName: .name` to `FluentResource.parse`, `Localizer.load`
+  or `embedded`: they are 300 KB, which a program has for nothing else. The
+  generator gives them where a file uses the option (#6528).
 - **Arguments.** A `MessageArgument` is a text, a number (`Integer`, `Float`
   or `Decimal`; `MessageArgument.number(_:)` makes one of any number), or a
   `Date`, a `TimeOfDay` or a `LocalDateTime`, which `{ $day }` writes in the
@@ -6498,7 +6516,8 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `zh-CN` (`Locale.likelyScript`), after those of the tag as it is
   written. A message no
   locale has is its name, and `LocalizedString.resourceNotFound` says so,
-  as in .NET.
+  as in .NET. `Localizer.missingKeys(in:)` gives what a locale's own way
+  lacks, which is shown in the default locale's language.
 - **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty
   struct or enum, with the resource directory in the package's
   `generatorInputs:`, has the module's generator write a static function
@@ -6513,7 +6532,10 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   there or a missing argument does not compile; a translation's message,
   attribute or variable the default locale does not have, a reference to
   what its locale lacks, a function other than `NUMBER` and `DATETIME` and a file that is
-  not Fluent are the generator's errors. The generator is compiled with the
+  not Fluent are the generator's errors. What a translation lacks is said
+  only where `missing: "warning"` or `missing: "error"` asks for it, once for
+  each locale with the names (#5919): most are translated after the message
+  is written. The generator is compiled with the
   library's reader of Fluent (docs/08 §8.2), so a file that builds loads.
 - **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
   middleware for a Sable.Web application, in a module of its own,

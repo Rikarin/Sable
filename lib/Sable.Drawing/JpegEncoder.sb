@@ -1,18 +1,25 @@
 module Sable.Drawing
 
-/// How a JPEG's chroma is sampled where it is written: in full (4:4:4),
-/// or halved each way (4:2:0), as cameras and cjpeg write it.
+/// How a JPEG's chroma is sampled: in full (4:4:4), halved across (4:2:2),
+/// as many cameras write it, or halved each way (4:2:0), as most do and
+/// cjpeg does.
 ///
 /// ```sable
 /// let img = Image(width: 16, height: 16, fill: Rgb8(r: 200, g: 30, b: 90))
 /// let full = Jpeg.encode(img, subsampling: .Full)
 /// let halved = Jpeg.encode(img, subsampling: .Halved)
 /// assert(halved.count < full.count)
+/// // What is read and written again keeps its sampling.
+/// let found = try! ImageInfo.read(Jpeg.encode(img, subsampling: .HalvedAcross)).jpeg?.subsampling
+/// assert(found == .HalvedAcross)
 /// ```
-@derive(Equatable, Debug)
+@derive(Equatable, Hashable, Debug)
 public enum JpegSubsampling {
     /// Each pixel's Cb and Cr kept: 4:4:4.
     Full
+
+    /// A Cb and a Cr of each 2 pixels across: 4:2:2.
+    HalvedAcross
 
     /// A Cb and a Cr of each 2 by 2 pixels: 4:2:0.
     Halved
@@ -35,8 +42,16 @@ extension Jpeg {
     /// its chroma as `subsampling` says. Alpha is not kept; a premultiplied
     /// image is written straight.
     ///
+    /// A `progressive` one is sent coarse first, over several scans, and is
+    /// mostly a little smaller: as `cjpeg -progressive` writes it, by
+    /// libjpeg's own script of scans, each with Huffman tables made for it
+    /// whatever `optimizedHuffman` says. It takes the memory of all its
+    /// coefficients, 2 bytes each, where a baseline one takes a row of
+    /// blocks'.
+    ///
     /// A `restartInterval` of more than 0 puts a restart marker between
-    /// each so many MCUs. An `orientation` other than `.Normal` is written
+    /// each so many MCUs; in a scan of one component, each so many of its
+    /// blocks. An `orientation` other than `.Normal` is written
     /// as EXIF's (APP1), and an `iccProfile` in APP2 chunks, as
     /// `Jpeg.decode` and `ImageInfo.read` read them. A JPEG holds at most
     /// 255 such chunks, a profile of 16,707,345 bytes: a longer one traps.
@@ -46,18 +61,27 @@ extension Jpeg {
     /// let bytes = Jpeg.encode(img, quality: 90, subsampling: .Full)
     /// let back = try! Jpeg.decode(bytes) as Image<Rgb8>
     /// assert(back.width == 16 && back[15, 0].r > 200 && back[0, 15].g > 200)
+    /// let sent = Jpeg.encode(img, quality: 90, subsampling: .Full, progressive: true)
+    /// assert(try! Jpeg.decode(sent) as Image<Rgb8> == back)
     /// let turned = Jpeg.encode(img, orientation: .Rotated90, iccProfile: [1, 2, 3])
     /// let info = try! ImageInfo.read(turned)
     /// assert(info.orientation == .Rotated90 && info.iccProfile == [1, 2, 3])
     /// ```
-    public static fn encode<P: Pixel>(_ image: Image<P>, quality: Int = 75, subsampling: JpegSubsampling = .Halved, optimizedHuffman: Bool = false, restartInterval: Int = 0, orientation: ImageOrientation = .Normal, iccProfile: U8[:] = []) -> U8[] {
+    public static fn encode<P: Pixel>(_ image: Image<P>, quality: Int = 75, subsampling: JpegSubsampling = .Halved, optimizedHuffman: Bool = false, progressive: Bool = false, restartInterval: Int = 0, orientation: ImageOrientation = .Normal, iccProfile: U8[:] = []) -> U8[] {
         precondition(image.width >= 1 && image.width <= 65535 && image.height >= 1 && image.height <= 65535, "a JPEG is of 1 to 65535 pixels each way")
         precondition(restartInterval >= 0 && restartInterval <= 65535, "a restart interval is of 0 to 65535 MCUs")
         precondition(iccProfile.count <= 255 * jpegIccChunk, "an ICC profile of \(iccProfile.count) bytes, where a JPEG holds \(255 * jpegIccChunk)")
         let source = image.alphaMode == .Premultiplied ? image.unpremultiplied() : image
-        var encoder = JpegEncoder(width: image.width, height: image.height, gray: P.channelCount < 3, halved: subsampling == .Halved, quality: quality, restartInterval: restartInterval, optimized: optimizedHuffman)
-        encoder.writeHeaders(orientation, iccProfile)
-        if optimizedHuffman {
+        var encoder = JpegEncoder(width: image.width, height: image.height, gray: P.channelCount < 3, subsampling: subsampling, quality: quality, restartInterval: restartInterval, keepsAll: optimizedHuffman || progressive)
+        encoder.writeHeaders(orientation, iccProfile, progressive: progressive)
+        if progressive {
+            for my in 0..<encoder.mcusY {
+                encoder.fill(source, my)
+                encoder.transform(my, my * encoder.stripBlocks * 64)
+            }
+
+            encoder.writeProgressive()
+        } else if optimizedHuffman {
             for my in 0..<encoder.mcusY {
                 encoder.fill(source, my)
                 encoder.transform(my, my * encoder.stripBlocks * 64)
@@ -93,8 +117,9 @@ struct JpegEncoder {
     /// 1 (gray) or 3 (YCbCr).
     let components: Int
 
-    /// Luma's sampling factor each way: 2 where chroma is halved.
-    let factor: Int
+    /// Luma's sampling factors across and down: 2 where chroma is halved.
+    let factorX: Int
+    let factorY: Int
     let mcusX: Int
     let mcusY: Int
 
@@ -106,7 +131,8 @@ struct JpegEncoder {
     /// Samples a full-resolution row of the strip holds: MCUs' worth.
     let rowLength: Int
 
-    /// Blocks of an MCU, and of a strip.
+    /// Blocks of an MCU, luma's and all, and of a strip.
+    let lumaBlocks: Int
     let mcuBlocks: Int
     let stripBlocks: Int
     let restartInterval: Int
@@ -147,17 +173,19 @@ struct JpegEncoder {
     var bytes: U8[] = []
     var length: Int = 0
 
-    init(width: Int, height: Int, gray: Bool, halved: Bool, quality: Int, restartInterval: Int, optimized: Bool) {
+    init(width: Int, height: Int, gray: Bool, subsampling: JpegSubsampling, quality: Int, restartInterval: Int, keepsAll: Bool) {
         self.width = width
         self.height = height
         components = gray ? 1 : 3
-        factor = !gray && halved ? 2 : 1
-        mcusX = (width + 8 * factor - 1) / (8 * factor)
-        mcusY = (height + 8 * factor - 1) / (8 * factor)
+        factorX = !gray && subsampling != .Full ? 2 : 1
+        factorY = !gray && subsampling == .Halved ? 2 : 1
+        mcusX = (width + 8 * factorX - 1) / (8 * factorX)
+        mcusY = (height + 8 * factorY - 1) / (8 * factorY)
         blocksX = (width + 7) / 8
         blocksY = (height + 7) / 8
-        rowLength = mcusX * 8 * factor
-        mcuBlocks = factor * factor + components - 1
+        rowLength = mcusX * 8 * factorX
+        lumaBlocks = factorX * factorY
+        mcuBlocks = lumaBlocks + components - 1
         stripBlocks = mcuBlocks * mcusX
         self.restartInterval = restartInterval
         // libjpeg's jpeg_quality_scaling, and steps of 1 to 255.
@@ -186,13 +214,13 @@ struct JpegEncoder {
             divisors[at + 128] = r
         }
 
-        let rows = 8 * factor
+        let rows = 8 * factorY
         luma = U8[](repeating: 0, count: rowLength * rows)
         cb = U8[](repeating: 0, count: gray ? 0 : rowLength * rows)
         cr = U8[](repeating: 0, count: gray ? 0 : rowLength * rows)
-        cbHalf = U8[](repeating: 0, count: factor == 2 ? mcusX * 64 : 0)
-        crHalf = U8[](repeating: 0, count: factor == 2 ? mcusX * 64 : 0)
-        coefficients = I16[](repeating: 0, count: stripBlocks * 64 * (optimized ? mcusY : 1))
+        cbHalf = U8[](repeating: 0, count: factorX == 2 ? mcusX * 64 : 0)
+        crHalf = U8[](repeating: 0, count: factorX == 2 ? mcusX * 64 : 0)
+        coefficients = I16[](repeating: 0, count: stripBlocks * 64 * (keepsAll ? mcusY : 1))
         bytes.reserveCapacity(width * height / 4 + 1024)
         var at = 0
         while at < jpegStandardHuffman.count {
@@ -208,7 +236,7 @@ struct JpegEncoder {
 
     /// SOI, JFIF's APP0, EXIF's and the ICC profile's, and the DQTs and the
     /// frame, as libjpeg writes them.
-    mutating fn writeHeaders(_ orientation: ImageOrientation, _ icc: U8[:]) {
+    mutating fn writeHeaders(_ orientation: ImageOrientation, _ icc: U8[:], progressive: Bool) {
         bytes.append(contentsOf: [0xFF, 0xD8])
         segment(0xE0, [0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
         if orientation != .Normal {
@@ -235,37 +263,23 @@ struct JpegEncoder {
             segment(0xDB, dqt)
         }
 
-        var sof = [8, U8(height >> 8), U8(height & 0xFF), U8(width >> 8), U8(width & 0xFF), U8(components), 1, U8(factor << 4 | factor), 0]
+        var sof = [8, U8(height >> 8), U8(height & 0xFF), U8(width >> 8), U8(width & 0xFF), U8(components), 1, U8(factorX << 4 | factorY), 0]
         if components == 3 {
             sof.append(contentsOf: [2, 0x11, 1, 3, 0x11, 1])
         }
 
-        segment(0xC0, sof)
+        segment(progressive ? 0xC2 : 0xC0, sof)
     }
 
     /// The DHTs of the tables the scan uses, the DRI, and the SOS; and the
     /// tables' codes.
     mutating fn writeTablesAndScan() {
         for t in 0..<(components == 1 ? 2 : 4) {
-            var body = [U8((t & 1) << 4 | t >> 1)]
-            body.append(contentsOf: tables[t])
-            segment(0xC4, body)
-            var code = 0
-            var k = 0
-            for length in 1...16 {
-                for _ in 0..<Int(tables[t][length - 1]) {
-                    let v = Int(tables[t][16 + k])
-                    huffman[t * 256 + v] = code << 8 | length
-                    code += 1
-                    k += 1
-                }
-
-                code = code << 1
-            }
+            writeTable(t)
         }
 
         if restartInterval > 0 {
-            segment(0xDD, [U8(restartInterval >> 8), U8(restartInterval & 0xFF)])
+            writeInterval()
         }
 
         var sos = [U8(components), 1, 0x00]
@@ -278,6 +292,30 @@ struct JpegEncoder {
         length = bytes.count
     }
 
+    /// The DHT of a table, and its codes.
+    mutating fn writeTable(_ t: Int) {
+        var body = [U8((t & 1) << 4 | t >> 1)]
+        body.append(contentsOf: tables[t])
+        segment(0xC4, body)
+        var code = 0
+        var k = 0
+        for length in 1...16 {
+            for _ in 0..<Int(tables[t][length - 1]) {
+                let v = Int(tables[t][16 + k])
+                huffman[t * 256 + v] = code << 8 | length
+                code += 1
+                k += 1
+            }
+
+            code = code << 1
+        }
+    }
+
+    /// The DRI.
+    mutating fn writeInterval() {
+        segment(0xDD, [U8(restartInterval >> 8), U8(restartInterval & 0xFF)])
+    }
+
     mutating fn segment(_ marker: U8, _ body: U8[:]) {
         bytes.append(contentsOf: [0xFF, marker, U8((body.count + 2) >> 8), U8((body.count + 2) & 0xFF)])
         bytes.append(contentsOf: body)
@@ -286,10 +324,10 @@ struct JpegEncoder {
     /// The strip of MCU row `my` as YCbCr (libjpeg's rgb_ycc_convert),
     /// each row taken to the MCUs' width with its last pixel and the rows
     /// below the image copies of its last; chroma halved as libjpeg's
-    /// h2v2_downsample does, its rows below the image's halved ones copies
-    /// of the last of those.
+    /// h2v1_downsample does, or its h2v2_downsample, then the rows below
+    /// the image's halved ones copies of the last of those.
     mutating fn fill<P: Pixel>(_ image: Image<P>, _ my: Int) {
-        let rows = 8 * factor
+        let rows = 8 * factorY
         for r in 0..<rows {
             let y = my * rows + r
             let at = r * rowLength
@@ -307,7 +345,14 @@ struct JpegEncoder {
             }
         }
 
-        if factor == 2 {
+        if factorX == 2 && factorY == 1 {
+            let half = mcusX * 8
+            for r in 0..<8 {
+                let from = r * rowLength
+                jpegHalveRow(cb[from..<from + rowLength], &cbHalf[r * half..<r * half + half])
+                jpegHalveRow(cr[from..<from + rowLength], &crHalf[r * half..<r * half + half])
+            }
+        } else if factorX == 2 {
             let half = mcusX * 8
             // The last row of chroma the image has.
             let last = (height + 1) / 2 - 1 - my * 8
@@ -323,8 +368,8 @@ struct JpegEncoder {
     /// `at`; luma's blocks beyond the image (where chroma is halved)
     /// libjpeg's dummy blocks: no AC, and the DC of the block before.
     mutating fn transform(_ my: Int, _ at: Int) {
-        let halved = factor == 2
-        let layout = JpegStrip(mcusX: mcusX, factor: factor, stride: rowLength, chromaStride: halved ? mcusX * 8 : rowLength, blocksX: blocksX, blockRows: (blocksY - my * factor).min(factor), color: components == 3)
+        let halved = factorX == 2
+        let layout = JpegStrip(mcusX: mcusX, factorX: factorX, factorY: factorY, stride: rowLength, chromaStride: halved ? mcusX * 8 : rowLength, blocksX: blocksX, blockRows: (blocksY - my * factorY).min(factorY), color: components == 3)
         jpegTransformStrip(luma, halved ? cbHalf : cb, halved ? crHalf : cr, divisors, layout, &coefficients[at..<at + stripBlocks * 64])
     }
 
@@ -334,7 +379,7 @@ struct JpegEncoder {
     mutating fn code(_ at: Int, _ gather: Bool) {
         let strip = coefficients[at..<at + stripBlocks * 64]
         if gather {
-            jpegGatherStrip(strip, factor, mcuBlocks, restartInterval, &scan, &counts)
+            jpegGatherStrip(strip, lumaBlocks, mcuBlocks, restartInterval, &scan, &counts)
             return
         }
 
@@ -348,7 +393,7 @@ struct JpegEncoder {
             let free = bytes.capacity - length
             reserve(wanted.min(16384).min(free).max(mcuRoom))
             let room = (bytes.count - length).min(wanted)
-            mx = jpegCodeStrip(strip, huffman, factor, mcuBlocks, restartInterval, mx, mcuRoom, &scan, &bytes[length..<length + room])
+            mx = jpegCodeStrip(strip, huffman, lumaBlocks, mcuBlocks, restartInterval, mx, mcuRoom, &scan, &bytes[length..<length + room])
             length += scan.written
         }
     }
@@ -445,6 +490,15 @@ fn jpegHalveRows(_ rows: U8[:], _ stride: Int, _ half: inout U8[:]) {
     }
 }
 
+/// A row of samples halved across as libjpeg's h2v1_downsample does, its
+/// bias 0 and 1 by turns, into the slice.
+fn jpegHalveRow(_ row: U8[:], _ half: inout U8[:]) {
+    for x in 0..<half.count {
+        let at = 2 &* x
+        half[x] = ((Int(row[at]) &+ Int(row[at &+ 1]) &+ (x & 1)) >> 1) unchecked as U8
+    }
+}
+
 /// The block's DCT (8 times T.81's) quantized as libjpeg-turbo's quantize
 /// rounds it, by the table's reciprocals of the steps (64 multipliers, 64
 /// corrections and 64 shifts), to `target` at `at`, in natural order. Of at most
@@ -537,12 +591,13 @@ fn jpegForwardDct(_ samples: U8[:], _ at: Int, _ stride: Int, _ d: inout Int[64]
 }
 
 /// How a strip is laid out, for its transform: MCUs across, luma's
-/// sampling factor, a row's samples at full resolution and of chroma as it
+/// sampling factors, a row's samples at full resolution and of chroma as it
 /// is coded, luma's blocks across the image, and the rows of them of this
 /// strip that are in it.
 struct JpegStrip {
     let mcusX: Int
-    let factor: Int
+    let factorX: Int
+    let factorY: Int
     let stride: Int
     let chromaStride: Int
     let blocksX: Int
@@ -571,9 +626,9 @@ fn jpegTransformStrip(_ luma: U8[:], _ blue: U8[:], _ red: U8[:], _ divisors: In
     var work = Int[64](repeating: 0)
     var o = 0
     for mx in 0..<layout.mcusX {
-        for by in 0..<layout.factor {
-            for bx in 0..<layout.factor {
-                let x = mx * layout.factor + bx
+        for by in 0..<layout.factorY {
+            for bx in 0..<layout.factorX {
+                let x = mx * layout.factorX + bx
                 if x < layout.blocksX && by < layout.blockRows {
                     let s = by * 8 * layout.stride + x * 8
                     jpegForwardDct(luma, s, layout.stride, &work)
@@ -602,8 +657,7 @@ fn jpegTransformStrip(_ luma: U8[:], _ blue: U8[:], _ red: U8[:], _ divisors: In
 
 /// A strip's symbols counted as libjpeg's encode_mcu_gather counts them,
 /// into the counts of the four tables, 257 each.
-fn jpegGatherStrip(_ strip: I16[:], _ factor: Int, _ mcuBlocks: Int, _ restartInterval: Int, _ scan: inout JpegScan, _ counts: inout Int[:]) {
-    let luma = factor * factor
+fn jpegGatherStrip(_ strip: I16[:], _ luma: Int, _ mcuBlocks: Int, _ restartInterval: Int, _ scan: inout JpegScan, _ counts: inout Int[:]) {
     var o = 0
     while o < strip.count {
         if restartInterval > 0 && scan.mcuCount > 0 && scan.mcuCount % restartInterval == 0 {
@@ -648,8 +702,7 @@ fn jpegGatherStrip(_ strip: I16[:], _ factor: Int, _ mcuBlocks: Int, _ restartIn
 /// writes them, by the four tables' codes, 256 each, with restart markers
 /// where they fall, into `target` while it has `mcuRoom` bytes left: the
 /// MCU it stops before.
-fn jpegCodeStrip(_ strip: I16[:], _ huffman: Int[:], _ factor: Int, _ mcuBlocks: Int, _ restartInterval: Int, _ from: Int, _ mcuRoom: Int, _ scan: inout JpegScan, _ target: inout U8[:]) -> Int {
-    let luma = factor * factor
+fn jpegCodeStrip(_ strip: I16[:], _ huffman: Int[:], _ luma: Int, _ mcuBlocks: Int, _ restartInterval: Int, _ from: Int, _ mcuRoom: Int, _ scan: inout JpegScan, _ target: inout U8[:]) -> Int {
     let mcus = strip.count / (mcuBlocks * 64)
     var n = 0
     var held = scan.held

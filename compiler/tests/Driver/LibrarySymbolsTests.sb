@@ -272,20 +272,72 @@ fn aSetOfModulesIsKnownToCheckByItsFiles() throws {
         require(both.count > first.count && both.count > second.count)
         let list = require(LibraryCheck.coveringKey(both, .host))
         fn passes(_ files: SourceFile[]) {
-            LibraryCheck(files, "aSetOfModulesIsKnownToCheckByItsFiles", LibraryCheck.lastingKey(files, [], .host), covering: LibraryCheck.coveringKey(files, .host)).passed(cache: root)
+            LibraryCheck(files, .host, "aSetOfModulesIsKnownToCheckByItsFiles", LibraryCheck.lastingKey(files, [], .host), covering: LibraryCheck.coveringKey(files, .host)).passed(cache: root)
         }
 
-        expect(!LibraryCheck.isCovered(both, list, in: cache))
+        expect(!LibraryCheck.isCovered(both, .host, list, in: cache))
         passes(first)
-        expect(LibraryCheck.isCovered(first, list, in: cache))
-        expect(!LibraryCheck.isCovered(both, list, in: cache))
+        expect(LibraryCheck.isCovered(first, .host, list, in: cache))
+        expect(!LibraryCheck.isCovered(both, .host, list, in: cache))
         // Of the two together only the modules of the second are to be checked.
-        expect(LibraryCheck.covered(list, in: cache) == Set(first.map { $0.path }))
+        expect(LibraryCheck.covered(list, in: cache) == Set(first.map { LibraryCheck.wholeNameOf($0, .host) }))
         passes(second)
-        expect(LibraryCheck.isCovered(both, list, in: cache))
+        expect(LibraryCheck.isCovered(both, .host, list, in: cache))
 
         // Not whole: a module without one of its files, or without one it imports.
         expect(LibraryCheck.coveringKey(both.dropLast(1).toArray(), .host) == none)
         expect(LibraryCheck.coveringKey(first.filter { !$0.path.hasPrefix("lib/Sable.Core/") }, .host) == none)
     })
+}
+
+// ---- What every public enum of the library can do (#6201) ---------------------
+
+/// The public enums among the symbols, and in their types, that have a case:
+/// one with none is a namespace.
+fn publicEnums(_ symbols: Symbol[], _ found: inout NamedTypeSymbol[]) {
+    for symbol in symbols {
+        guard let type = symbol as? NamedTypeSymbol, type.declaredAccessibility == .Public else {
+            continue
+        }
+
+        if type.typeKind == .Enum && type.members.contains(where: { $0.kind == .EnumCase }) {
+            found.append(type)
+        }
+
+        publicEnums(type.members, &found)
+    }
+}
+
+/// An enum is compared, a dictionary's key, and printed: one of the library's
+/// that lacks any of the three takes it from every type that holds it too.
+@test
+fn everyPublicEnumOfTheLibraryIsEquatableHashableAndDebug() {
+    var text = ""
+    for name in Library.moduleNames() {
+        text += "import \(name)\n"
+    }
+
+    // The symbols have what `@derive` gave, which a compilation from source
+    // only has once it is checked.
+    guard let compilation = SymbolsTesting.against(SymbolsTesting.parse(text)) else {
+        return
+    }
+
+    var enums: NamedTypeSymbol[] = []
+    for each in compilation.modules {
+        publicEnums(each.members, &enums)
+    }
+
+    expect(enums.count > 200, "only \(enums.count) public enums were found")
+    var lacking: String[] = []
+    for name in ["Equatable", "Hashable", "Debug"] {
+        let wanted = compilation.core.unit.type(named: name)!
+        for type in enums {
+            if !Conversions.satisfies(type, wanted) {
+                lacking.append("\(type.containingModule?.name ?? "-").\(type.name) is not \(name)")
+            }
+        }
+    }
+
+    expect(lacking.isEmpty, lacking.joined(separator: "\n"))
 }

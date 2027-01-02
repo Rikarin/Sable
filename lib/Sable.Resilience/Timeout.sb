@@ -5,10 +5,8 @@ import Sable.Time
 
 // Polly's timeout strategy: the call canceled, and TimeoutError thrown once
 // it has stopped, if it has not finished within the time. A TimeoutError
-// the call itself throws goes through as it is, not reported. The call's
-// outcome comes out of its child through a lock, as HttpClient's does: the
-// child is waited for, so the value is never seen by two tasks at once, and
-// one that comes after the time is let go.
+// the call itself throws goes through as it is, not reported. A value that
+// comes after the time is let go.
 @immutable
 final class TimeoutStrategy<T>: Sendable {
     let timeout: Duration
@@ -21,51 +19,20 @@ final class TimeoutStrategy<T>: Sendable {
     fn execute(_ next: @escaping @Sendable async () throws -> T, _ context: PipelineContext<T>) async throws -> T {
         let limit = timeout
         let clock = context.clock
-        let slot = Mutex<Outcome<T, any Error>?>(none)
-        var finished = false
-        unsafe {
-            finished = await withTaskGroup(of: Bool.self) { group in
-                group.spawn {
-                    let got = await capture(next)
-                    slot.withLock { $0 = got }
-                    return true
-                }
-
-                group.spawn {
-                    do {
-                        try await clock.sleep(for: limit)
-                    } catch {
-                        return false
-                    }
-
-                    return false
-                }
-
-                let first = await group.next()!
-                group.cancelAll()
-                return first
+        match await raced(next, until: { try? await clock.sleep(for: limit) }) {
+            case .Finished(let outcome) => {
+                return try outcome.get()
             }
-        }
-
-        // The tasks have ended: only this one has the lock.
-        let outcome = unsafe {
-            slot.withLock { $0 }
-        }
-
-        if !finished {
             // A call that gave a value all the same, too late.
-            if let late = outcome {
+            case .Canceled(let late) => {
                 context.drop(late)
-            }
-
-            if Task.isCanceled {
                 throw CancellationError()
             }
-
-            throw expired(context)
+            case .Stopped(let late) => {
+                context.drop(late)
+                throw expired(context)
+            }
         }
-
-        return try outcome!.get()
     }
 
     // As `execute` on the monotonic clock, by the runtime's own timer, as

@@ -4,8 +4,9 @@ module TiffTests
 // TIFF in ImageFormat and ImageInfo. images/tiff-*.tif are a picture of 19
 // by 13 that rgb below works out, written by
 // tools/conformance/drawing/tiff-fixtures.py and copied by libtiff's tiffcp
-// into each compression and layout; the rest are built here. libtiff's own
-// test images are tools/conformance/drawing's.
+// into each compression and layout, and images/tiff-fax-*.tif another, of
+// black and white, by libtiff's fax encoders; the rest are built here.
+// libtiff's own test images are tools/conformance/drawing's.
 
 import DrawingSupport
 import Sable.Drawing
@@ -86,7 +87,7 @@ fn decodesAsTiffcpWrote(_ name: String) throws(ImageError) {
     let img = try Image<Rgba16>.decode(bytes)
     expect(img == expected(name), "\(name): its pixels")
     // And back, through the encoder, each way.
-    for compression in [TiffCompression.None, .Deflate] {
+    for compression in [TiffCompression.None, .PackBits, .Lzw, .Deflate] {
         expect((try Tiff.decode(Tiff.encode(img, compression: compression)) as Image<Rgba16>) == img, "\(name) encoded again")
     }
 }
@@ -212,11 +213,12 @@ fn packBitsRunsAndLiterals() throws(ImageError) {
 }
 
 @test(arguments: [
-    ((259, 3, 1, 7), ImageError.Unsupported("JPEG inside a TIFF")),
-    ((259, 3, 1, 4), .Unsupported("TIFF compression 4")),
-    ((339, 3, 1, 3), .Unsupported("floating-point samples")),
+    ((259, 3, 1, 6), ImageError.Unsupported("JPEG of the old kind inside a TIFF")),
+    ((259, 3, 1, 9), .Unsupported("TIFF compression 9")),
+    ((259, 3, 1, 4), .Corrupt("fax data of 1 samples of 8 bits")),
+    ((339, 3, 1, 3), .Unsupported("8 bits a floating-point sample")),
     ((339, 3, 1, 2), .Unsupported("TIFF sample format 2")),
-    ((262, 3, 1, 6), .Unsupported("YCbCr in a TIFF")),
+    ((262, 3, 1, 6), .Corrupt("1 samples for 3 of color")),
     ((262, 3, 1, 8), .Unsupported("photometric interpretation 8")),
     ((258, 3, 1, 12), .Unsupported("12 bits a sample")),
     ((284, 3, 1, 3), .Corrupt("planar configuration 3")),
@@ -238,7 +240,6 @@ fn whatIsNotReadIsSaid(_ entry: (Int, Int, Int, Int), _ error: ImageError) {
 @test
 fn brokenFilesAreRefused() {
     expectThrows(ImageError.Unsupported("an ink set other than CMYK")) { _ = try Tiff.decode(gray(false, [(262, 3, 1, 5), (332, 3, 1, 2)])) as Image<L8> }
-    expectThrows(ImageError.Unsupported("BigTIFF")) { _ = try Image<L8>.decode(tiff(false, [], magic: 43)) }
     expectThrows(ImageError.UnknownFormat) { _ = try Tiff.decode([0x49, 0x49, 7, 0, 8, 0, 0, 0]) as Image<L8> }
     expectThrows(ImageError.Truncated) { _ = try Tiff.decode([0x49, 0x49, 42]) as Image<L8> }
     expectThrows(ImageError.Truncated) { _ = try Tiff.decode([0x49, 0x49, 42, 0, 8]) as Image<L8> }
@@ -503,7 +504,7 @@ fn thePredictorIsOfLzwAndDeflateAlone() throws(ImageError) {
     expect((try Tiff.decode(gray(false, [(258, 3, 1, 1), (317, 3, 1, 2)], data: [0x40, 0x80])) as Image<L8>).pixels.map { $0.value } == [0, 255, 255, 0])
     for compression in [5, 8, 32946] {
         for (entries, error) in [
-            ([(317, 3, 1, 3)], ImageError.Unsupported("the floating-point predictor")),
+            ([(317, 3, 1, 3)], ImageError.Corrupt("predictor 3 of whole numbers")),
             ([(317, 3, 1, 9)], .Corrupt("predictor 9")),
             ([(258, 3, 1, 1), (317, 3, 1, 2)], .Unsupported("the horizontal predictor at 1 bits")),
         ] {
@@ -575,4 +576,550 @@ fn encodingSixteenBitsAllocatesNothingForAPixel() {
     }
 
     expect(made[1] < made[0] + 8, "\(made)")
+}
+
+// ---- Fax ---------------------------------------------------------------------------
+
+/// Whether the faxes' picture is black there, as tiff-fixtures.py's ink.
+fn ink(_ x: Int, _ y: Int) -> Bool => (x + y % 3 * 2) / (1 + (y / 3) * (y / 3) * 60) % 2 == 1
+
+@test(arguments: ["rle", "g3", "g3-2d", "g4"])
+fn aFaxIsReadAsLibtiffWroteIt(_ name: String) throws(ImageError) {
+    let bytes = image("tiff-fax-\(name).tif")
+    let page = try Tiff.decode(bytes) as Image<L8>
+    expect(page == Image(width: 2600, height: 24) { x, y in L8(value: ink(x, y) ? 0 : 255) })
+    expect(try ImageInfo.read(bytes).bitDepth == 1)
+    for cut in 0..<bytes.count where cut % 7 == 0 {
+        expectThrows(ImageError.self) { _ = try Tiff.decode(bytes[..<cut]) as Image<L8> }
+    }
+
+    var state: U32 = 3
+    for at in 0..<bytes.count {
+        var flipped = bytes
+        state = state &* 1103515245 &+ 12345
+        flipped[at] ^= U8(state >> 24) | 1
+        _ = try? Tiff.decode(flipped, limits: ImageLimits(maximumBytes: 1 << 20)) as Image<L8>
+    }
+}
+
+/// The bits of the text, zeros after them to a byte, and no more than these.
+fn bits(_ text: String) -> U8[] {
+    let all = text.scalars.filter { $0 != ' ' }.map { $0 == '1' ? 1 as U8 : 0 }
+    return (0..<(all.count + 7) / 8).map { b in
+        (0..<8).reduce(0 as U8) { v, i in v << 1 | (8 * b + i < all.count ? all[8 * b + i] : 0) }
+    }
+}
+
+/// A fax of 8 pixels by so many rows, white 1, of the compression.
+fn fax(_ compression: Int, _ options: Int, rows: Int, _ data: U8[]) -> U8[] {
+    let entries = [(256, 3, 1, 8), (257, 3, 1, rows), (258, 3, 1, 1), (259, 3, 1, compression), (262, 3, 1, 1), (273, 4, 1, 8 + 2 + 12 * 9 + 4), (277, 3, 1, 1), (279, 4, 1, data.count), (compression == 4 ? 293 : 292, 4, 1, options)]
+    return tiff(false, entries, data)
+}
+
+@test
+fn eachFaxCodeIsRead() throws(ImageError) {
+    fn rows(_ compression: Int, _ options: Int, _ count: Int, _ text: String) throws(ImageError) -> String[] {
+        let page = try Tiff.decode(fax(compression, options, rows: count, bits(text))) as Image<L8>
+        return (0..<count).map { y in
+            (0..<8).map { x in page[x, y].value == 0 ? "." : "#" }.joined(separator: "")
+        }
+    }
+
+    // White 2, black 3, white 3; then white 0, black 8: with end-of-line
+    // codes and without them, and one after zeros.
+    let eol = "000000000001"
+    expect(try rows(3, 0, 2, eol + "0111 10 1000" + "0000" + eol + "00110101 000101") == ["..###...", "########"])
+    expect(try rows(3, 0, 2, "0111 10 1000 00110101 000101") == ["..###...", "########"])
+    expect(try rows(2, 0, 2, "0111 10 1000 000000 00110101 000101") == ["..###...", "########"])
+    // Group 4: horizontal, white 2 and black 3, and to the end; the changes
+    // one and two to the right; three and one to the left; the two passed
+    // over; where there is none above; and one three left of the end.
+    let text = "001 0111 10 1" + "011 000011 1" + "0000010 010 1" + "0001 1" + "1" + "0000010 1"
+    expect(try rows(4, 0, 6, text) == ["..###...", "...####.", "######..", "........", "........", ".....###"])
+    // Group 3 of two dimensions: a row by its runs (1), and one by the last.
+    expect(try rows(3, 1, 2, eol + "1 0111 10 1000" + eol + "0 1 1 1") == ["..###...", "..###..."])
+    // A row that starts with two runs of no pixels, white and black, as
+    // libtiff's testfax4.tiff has it: the next one's first passes over both.
+    let empty = "001 00110101 0000110111 001 1000 11 1" + "0001 001 000111 11 1" + "1 1 1"
+    expect(try rows(4, 0, 3, empty) == ["...##...", ".##.....", ".##....."])
+
+    for (compression, options, text, error) in [
+        (4, 0, "0000001111", ImageError.Unsupported("fax data that is not compressed")),
+        (4, 0, "0000000 000000000000000000", .Corrupt("no fax mode at bit 0")),
+        // Nine pixels of white; a change left of the one before; a change
+        // right of the row's end.
+        (4, 0, "001 10100 10", .Corrupt("a fax row of more than 8 pixels")),
+        (4, 0, "001 1011 10 000010 0000000000000", .Corrupt("a fax change at 6, after one at 7 of 8")),
+        (4, 0, "011 0000000000000", .Corrupt("a fax change at 9, after one at -1 of 8")),
+        (2, 0, "000000001 00000000000000", .Corrupt("no fax code at bit 0")),
+        (2, 0, "10100", .Corrupt("a fax row of more than 8 pixels")),
+        (3, 1, "0111 10 1000 0000000000", .Corrupt("a fax row without its end-of-line code")),
+        (3, 0, "00000000 00000000", .Truncated),
+        (4, 0, "", .Truncated),
+    ] {
+        expectThrows(error) { _ = try rows(compression, options, 1, text) }
+    }
+}
+
+// ---- JPEG and YCbCr ----------------------------------------------------------------
+
+/// A TIFF of the tags, whose values are SHORTs, or of 347 bytes and of 529
+/// and 532 rationals over 100, and of the strips or the tiles.
+fn whole(_ tags: (Int, Int[])[], _ chunks: U8[][], tiled: Bool = false) -> U8[] {
+    var body = ByteBuffer(endian: .Little)
+    var offsets: Int[] = []
+    for chunk in chunks {
+        offsets.append(body.count)
+        body.write(bytes: chunk)
+    }
+
+    var all: (Int, Int, Int[])[] = []
+    for (tag, values) in tags {
+        all.append((tag, tag == 347 ? 7 : tag == 529 || tag == 532 ? 5 : 3, values))
+    }
+
+    let after = 8 + 2 + 12 * (tags.count + 2) + 4
+    all.append((tiled ? 324 : 273, 4, offsets.map { $0 + after }))
+    all.append((tiled ? 325 : 279, 4, chunks.map { $0.count }))
+    all.sort { $0.0 < $1.0 }
+    var entries: (Int, Int, Int, Int)[] = []
+    for (tag, kind, values) in all {
+        if kind != 5 && values.count == 1 {
+            entries.append((tag, kind, 1, values[0]))
+            continue
+        }
+
+        let at = after + body.count
+        for v in values {
+            match kind {
+                case 7 => body.writeU8(U8(v))
+                case 3 => body.writeU16(U16(v))
+                case 4 => body.writeU32(U32(v))
+                case _ => {
+                    body.writeU32(U32(v))
+                    body.writeU32(100)
+                }
+            }
+        }
+
+        // Two SHORTs are in the entry itself.
+        entries.append((tag, kind, values.count, kind == 3 && values.count == 2 ? values[0] | values[1] << 16 : at))
+    }
+
+    return tiff(false, entries, body.takeBytes())
+}
+
+@test
+fn aTiffOfJpegIsReadAsLibtiffWroteIt() throws(ImageError) {
+    let bytes = image("tiff-jpeg-ycbcr.tif")
+    let page = try Tiff.decode(bytes) as Image<Rgb8>
+    require(page.width == 60 && page.height == 40)
+    var apart = 0
+    for y in 0..<40 {
+        for x in 0..<60 {
+            let p = page[x, y]
+            apart += (Int(p.r) - x * 4).abs() + (Int(p.g) - y * 6).abs() + (Int(p.b) - (255 - x * 2 - y * 3)).abs()
+        }
+    }
+
+    // Less than 1 apart a sample.
+    expect(apart < 3 * 60 * 40, "\(apart)")
+    let info = try ImageInfo.read(bytes)
+    expect(info.width == 60 && info.bitDepth == 8 && !info.hasAlpha)
+    var state: U32 = 9
+    for at in 0..<bytes.count {
+        expectThrows(ImageError.self) { _ = try Tiff.decode(bytes[..<at]) as Image<Rgb8> }
+        var flipped = bytes
+        state = state &* 1103515245 &+ 12345
+        flipped[at] ^= U8(state >> 24) | 1
+        _ = try? Tiff.decode(flipped, limits: ImageLimits(maximumBytes: 1 << 20)) as Image<Rgb8>
+    }
+}
+
+@test
+fn eachTileOfJpegIsAnImageOfItsOwn() throws(ImageError) {
+    let picture = Image(width: 48, height: 32) { x, y in Rgb8(r: U8(x * 5), g: U8(y * 7), b: U8(x * y / 8)) }
+    fn part(_ x: Int, _ y: Int) -> Image<Rgb8> => picture.cropped(Rect(x: x, y: y, width: 16, height: 16))
+    let tiles = (0..<6).map { k in Jpeg.encode(part(k % 3 * 16, k / 3 * 16), quality: 90) }
+    // 40 by 20 of the tiles: what is past the edges is left out.
+    fn tags(_ photometric: Int) -> (Int, Int[])[] => [(256, [40]), (257, [20]), (258, [8, 8, 8]), (259, [7]), (262, [photometric]), (277, [3]), (322, [16]), (323, [16])]
+    let page = try Tiff.decode(whole(tags(6), tiles, tiled: true)) as Image<Rgb8>
+    let stored = try Tiff.decode(whole(tags(2), tiles, tiled: true)) as Image<Rgb8>
+    for y in 0..<20 {
+        for x in 0..<40 {
+            let k = y / 16 * 3 + x / 16
+            let one = try Jpeg.decode(tiles[k]) as Image<Rgb8>
+            expect(page[x, y] == one[x % 16, y % 16], "\(x), \(y)")
+            // RGB is taken as it is, whatever the JPEG's markers say.
+            let samples = try Jpeg.decodeSamples(tiles[k], transform: false)
+            expect(stored[x, y].r == samples.bytes[3 * (y % 16 * 16 + x % 16)])
+        }
+    }
+
+    // Planes, a gray JPEG each: of RGB, and of YCbCr.
+    let plane = Image(width: 16, height: 16) { x, y in L8(value: U8(x * 9 + y)) }
+    let gray = Jpeg.encode(plane, quality: 100)
+    let mid = Jpeg.encode(Image(width: 16, height: 16, fill: L8(value: 128)))
+    fn planar(_ photometric: Int) -> (Int, Int[])[] => [(256, [16]), (257, [16]), (258, [8, 8, 8]), (259, [7]), (262, [photometric]), (277, [3]), (284, [2])]
+    let values = (try Jpeg.decode(gray) as Image<L8>).pixels.map { $0.value }
+    expect((try Tiff.decode(whole(planar(2), [gray, mid, gray])) as Image<Rgb8>).pixels.map { $0.b } == values)
+    expect((try Tiff.decode(whole(planar(6), [gray, mid, mid])) as Image<Rgb8>).pixels.map { $0.g } == values)
+}
+
+@test
+fn jpegsThatAreNotTheirStripsAreRefused() {
+    let small = Jpeg.encode(Image(width: 16, height: 8, fill: L8(value: 5)))
+    let good = Jpeg.encode(Image(width: 16, height: 16, fill: L8(value: 5)))
+    fn page(_ data: U8[], _ more: (Int, Int[])[] = [], bits: Int = 8) -> U8[] {
+        var tags = [(256, [16]), (257, [16]), (258, [bits]), (259, [7]), (262, [1]), (277, [1])]
+        tags.append(contentsOf: more)
+        return whole(tags, [data])
+    }
+
+    expect((try! Tiff.decode(page(good)) as Image<L8>)[15, 15].value == 5)
+    let wide = Jpeg.encode(Image(width: 24, height: 16, fill: L8(value: 5)))
+    let color = Jpeg.encode(Image(width: 16, height: 16, fill: Rgb8(r: 1, g: 2, b: 3)))
+    for (bytes, error) in [
+        (page(small), ImageError.Corrupt("a JPEG of 16 by 8, of 1 components, in 16 by 16 of 1")),
+        (page(wide), .Corrupt("a JPEG of 24 by 16 in 16 by 16")),
+        (page(color), .Corrupt("a JPEG of 16 by 16, of 3 components, in 16 by 16 of 1")),
+        (page([1, 2, 3, 4]), .UnknownFormat),
+        (page(good, [(347, good.map { Int($0) })]), .Corrupt("a frame header in JPEG tables")),
+        (page(good, [], bits: 16), .Unsupported("JPEG of 16 bits a sample inside a TIFF")),
+    ] {
+        expectThrows(error) { _ = try Tiff.decode(bytes) as Image<L8> }
+    }
+
+    expectThrows(ImageError.TooLarge(width: 16, height: 16)) { _ = try Tiff.decode(page(good), limits: ImageLimits(maximumBytes: 600)) as Image<L8> }
+}
+
+@test
+fn whatJpegTilesHavePastTheEdgeIsBoundedTogether() {
+    // 2,000 tiles of 16 by 65,520, a megabyte each of a few thousand bytes,
+    // for an image one pixel high.
+    let tile = Jpeg.encode(Image(width: 16, height: 65520, fill: L8(value: 5)))
+    var body: U8[] = []
+    let count = 2000
+    let after = 8 + 2 + 12 * 9 + 4
+    for _ in 0..<count {
+        body.append(contentsOf: [U8((after + 8 * count) & 0xFF), U8((after + 8 * count) >> 8), 0, 0])
+    }
+
+    for _ in 0..<count {
+        body.append(contentsOf: [U8(tile.count & 0xFF), U8(tile.count >> 8 & 0xFF), U8(tile.count >> 16), 0])
+    }
+
+    body.append(contentsOf: tile)
+    let entries = [(256, 4, 1, 16 * count), (257, 3, 1, 1), (258, 3, 1, 8), (259, 3, 1, 7), (262, 3, 1, 1), (322, 3, 1, 16), (323, 4, 1, 65520), (324, 4, count, after), (325, 4, count, after + 4 * count)]
+    expectThrows(ImageError.TooLarge(width: 16 * count, height: 1)) { _ = try Tiff.decode(tiff(false, entries, body), limits: ImageLimits(maximumBytes: 1 << 24)) as Image<L8> }
+}
+
+@test
+fn ycbcrIsReadWithItsChromaSpread() throws(ImageError) {
+    fn page(_ width: Int, _ height: Int, _ data: U8[], _ more: (Int, Int[])[]) throws(ImageError) -> U8[][] {
+        var tags = [(256, [width]), (257, [height]), (258, [8, 8, 8]), (262, [6]), (277, [3])]
+        tags.append(contentsOf: more)
+        return (try Tiff.decode(whole(tags, [data])) as Image<Rgb8>).pixels.map { [$0.r, $0.g, $0.b] }
+    }
+
+    // One chroma sample each: gray, red (Cr 255 adds 178, takes 90.7 of
+    // green), blue (Cb 255 adds 225, takes 43.7).
+    expect(try page(3, 1, [50, 128, 128, 50, 128, 255, 20, 255, 128], [(530, [1, 1])]) == [[50, 50, 50], [228, 0, 50], [20, 0, 245]])
+    // Two across and two down, where it does not say: units of four of luma
+    // and the two of chroma, past the edges too.
+    let units: U8[] = [10, 20, 30, 40, 128, 128, 50, 99, 60, 99, 128, 255, 70, 80, 99, 99, 128, 128, 90, 99, 99, 99, 128, 128]
+    let want: U8[][] = [[10, 10, 10], [20, 20, 20], [228, 0, 50], [30, 30, 30], [40, 40, 40], [238, 0, 60], [70, 70, 70], [80, 80, 80], [90, 90, 90]]
+    expect(try page(3, 3, units, []) == want)
+    expect(try page(3, 3, Zlib.compress(units), [(259, [8])]) == want)
+    // Four across; and one across and two down.
+    expect(try page(5, 1, [1, 2, 3, 4, 128, 128, 5, 0, 0, 0, 128, 128], [(530, [4, 1])]).map { $0[1] } == [1, 2, 3, 4, 5])
+    expect(try page(1, 3, [1, 2, 128, 128, 3, 0, 128, 128], [(530, [1, 2])]).map { $0[1] } == [1, 2, 3])
+    // Black at 16 and white at 235, and luma of green alone.
+    expect(try page(3, 1, [16, 128, 128, 235, 128, 128, 126, 128, 128], [(530, [1, 1]), (532, [1600, 23500, 12800, 24000, 12800, 24000])]) == [[0, 0, 0], [255, 255, 255], [128, 128, 128]])
+    expect(try page(1, 1, [100, 255, 128], [(530, [1, 1]), (529, [0, 100, 0])]) == [[100, 100, 255]])
+
+    for (more, error) in [
+        ([(530, [3, 1])], ImageError.Corrupt("YCbCr subsampling of 3 by 1")),
+        ([(530, [2])], .Corrupt("YCbCr subsampling of 0 by 0")),
+        ([(529, [30, 0, 11])], .Corrupt("YCbCr coefficients of [0.3, 0.0, 0.11]")),
+        ([(529, [30, 59])], .Corrupt("tag 529 of 16 bytes")),
+        ([(258, [16, 16, 16])], .Unsupported("YCbCr of 16 bits")),
+        ([(284, [2])], .Unsupported("subsampled YCbCr that is planar, of 3 samples or of predictor 1")),
+    ] as ((Int, Int[])[], ImageError)[] {
+        expectThrows(error) { _ = try page(1, 1, [1, 2, 3, 4, 5, 6], more) }
+    }
+}
+
+// ---- BigTIFF -----------------------------------------------------------------------
+
+/// The classic TIFF as a BigTIFF: after its bytes, each page's IFD again with
+/// counts and offsets of 64 bits, all its values where they were but those
+/// that an entry holds now, and its strips' places as LONG8.
+fn big(_ classic: U8[]) -> U8[] {
+    let endian: Endian = classic[0] == 0x4D ? .Big : .Little
+    // The header is 8 bytes more, so that everything is 8 bytes on.
+    var file = ByteBuffer(endian: endian)
+    file.write(bytes: classic[..<2])
+    file.writeU16(43)
+    file.writeU16(8)
+    file.writeU16(0)
+    file.writeU64(0)
+    file.write(bytes: classic[8...])
+    var link = 8
+    var ifd = Int(classic.readU32(at: 4, endian: endian))
+    while ifd != 0 {
+        var entries = ByteBuffer(endian: endian)
+        let count = Int(classic.readU16(at: ifd, endian: endian))
+        for k in 0..<count {
+            let entry = ifd + 2 + 12 * k
+            let tag = classic.readU16(at: entry, endian: endian)
+            let kind = classic.readU16(at: entry + 2, endian: endian)
+            let values = Int(classic.readU32(at: entry + 4, endian: endian))
+            let length = values * [0, 1, 1, 2, 4, 8, 1, 1][Int(kind)]
+            let at = length <= 4 ? entry + 8 : Int(classic.readU32(at: entry + 8, endian: endian))
+            entries.writeU16(tag)
+            if tag == 273 || tag == 324 {
+                // Each 8 bytes on, as LONG8.
+                entries.writeU16(16)
+                entries.writeU64(U64(values))
+                let own = kind == 3 ? 2 : 4
+                let moved = (0..<values).map { i in 8 + (own == 2 ? Int(classic.readU16(at: at + 2 * i, endian: endian)) : Int(classic.readU32(at: at + 4 * i, endian: endian))) }
+                entries.writeU64(U64(values == 1 ? moved[0] : file.count))
+                if values > 1 {
+                    for v in moved {
+                        file.writeU64(U64(v))
+                    }
+                }
+
+                continue
+            }
+
+            entries.writeU16(kind)
+            entries.writeU64(U64(values))
+            if length <= 8 {
+                entries.write(bytes: classic[at..<at + length])
+                entries.write(bytes: U8[](repeating: 0, count: 8 - length))
+            } else {
+                entries.writeU64(U64(at + 8))
+            }
+        }
+
+        file.writeU64(U64(file.count), at: link)
+        file.writeU64(U64(count))
+        file.write(bytes: entries.takeBytes())
+        link = file.count
+        file.writeU64(0)
+        ifd = Int(classic.readU32(at: ifd + 2 + 12 * count, endian: endian))
+    }
+
+    return file.takeBytes()
+}
+
+@test(arguments: ["tiff-rgb8.tif", "tiff-rgb8-lzw-predictor-tiles-be.tif", "tiff-rgba8-lzw.tif", "tiff-rgb16-deflate-predictor-be.tif", "tiff-palette4-lzw.tif", "tiff-pages.tif", "tiff-fax-g4.tif", "tiff-jpeg-ycbcr.tif"])
+fn aBigTiffIsReadAsTheClassicOneIs(_ name: String) throws(ImageError) {
+    let classic = image(name)
+    let bytes = big(classic)
+    expect(ImageFormat.detect(bytes) == .Tiff)
+    expect(try Tiff.decodeAnimation(bytes) as Animation<Rgba16> == (try Tiff.decodeAnimation(classic) as Animation<Rgba16>))
+    expect(try ImageInfo.read(bytes) == ImageInfo.read(classic))
+    for cut in 0..<bytes.count where cut < 64 || cut % 11 == 0 {
+        expectThrows(ImageError.self) { _ = try Tiff.decodeAnimation(bytes[..<cut]) as Animation<Rgba8> }
+    }
+
+    var state: U32 = 5
+    for at in 0..<bytes.count where at < 16 || at > bytes.count - 1500 {
+        var flipped = bytes
+        state = state &* 1103515245 &+ 12345
+        flipped[at] ^= U8(state >> 24) | 1
+        _ = try? Tiff.decodeAnimation(flipped, limits: ImageLimits(maximumBytes: 1 << 22)) as Animation<Rgba8>
+        _ = try? ImageInfo.read(flipped)
+    }
+}
+
+@test
+fn aBigTiffsNumbersPastWhatThereIsAreErrors() throws(ImageError) {
+    let classic = gray(false, [(274, 3, 1, 6), (278, 4, 1, 2)])
+    let bytes = big(classic)
+    expect(try ImageInfo.read(bytes).orientation == .Rotated90)
+    expect(try Tiff.decode(bytes) as Image<L8> == (try Tiff.decode(classic) as Image<L8>))
+    let ifd = Int(bytes.readU64(at: 8, endian: .Little))
+    // The count of entries, and an entry's of values.
+    for (at, error) in [(8, ImageError.Truncated), (ifd, .Truncated), (ifd + 8 + 4, .Truncated), (ifd + 8 + 20 * 5 + 12, .Truncated)] {
+        for value in [U64.max, 1 << 63, (1 << 63) - 1, 1 << 61] as U64[] {
+            var bad = bytes
+            bad.writeU64(value, at: at, endian: .Little)
+            expectThrows(error) { _ = try Tiff.decode(bad) as Image<L8> }
+        }
+    }
+
+    // A number of rows a strip past 32 bits is all of them.
+    var all = bytes
+    let rows = ifd + 8 + 20 * 9
+    require(all.readU16(at: rows, endian: .Little) == 278)
+    all.writeU16(16, at: rows + 2, endian: .Little)
+    all.writeU64(.max, at: rows + 12, endian: .Little)
+    expect(try Tiff.decode(all) as Image<L8> == (try Tiff.decode(classic) as Image<L8>))
+    var narrow = bytes
+    narrow[4] = 4
+    expectThrows(ImageError.Corrupt("a BigTIFF whose offsets are not of 8 bytes")) { _ = try Tiff.decode(narrow) as Image<L8> }
+}
+
+@test
+fn theStripsAreWrittenInEachCompression() throws(ImageError) {
+    // Flat rows, each its own gray, in strips of 64 KiB, and as many bytes a
+    // row as a run cannot hold.
+    let flat = Image(width: 1000, height: 200) { x, y in L8(value: U8(y)) }
+    for (compression, code, most) in [(TiffCompression.None, 1, 201_000), (.PackBits, 32773, 4000), (.Lzw, 5, 4000), (.Deflate, 8, 2000)] {
+        let bytes = Tiff.encode(flat, compression: compression)
+        expect((try Tiff.decode(bytes) as Image<L8>) == flat)
+        expect(bytes.count < most, "\(compression): \(bytes.count)")
+        let ifd = Int(bytes.readU32(at: 4, endian: .Little))
+        expect(bytes.readU16(at: ifd + 2 + 12 * 3, endian: .Little) == 259 && Int(bytes.readU16(at: ifd + 2 + 12 * 3 + 8, endian: .Little)) == code)
+    }
+
+    // A run ends with its row, though the next one's goes on.
+    let two = Tiff.encode(Image(width: 4, height: 2, fill: L8(value: 7)), compression: .PackBits)
+    expect(two[8..<12] == [0xFD, 7, 0xFD, 7])
+}
+
+// ---- Floating-point samples --------------------------------------------------------
+
+@test
+fn heightsAreReadAsTheyAre() throws(ImageError) {
+    let bytes = image("tiff-float32-lzw-predictor.tif")
+    let heights = Image(width: 19, height: 13) { x, y in LF32(value: F32(x) * 100.25 - F32(y) * 1000.5) }
+    expect((try Tiff.decode(bytes) as Image<LF32>) == heights)
+    expect((try Tiff.decode(big(bytes)) as Image<LF32>) == heights)
+    expect((try Tiff.decode(bytes) as Image<L8>) == heights.converted(to: L8.self))
+    expect(try ImageInfo.read(bytes).bitDepth == 32)
+    var state: U32 = 5
+    for at in 0..<bytes.count {
+        expectThrows(ImageError.self) { _ = try Tiff.decode(bytes[..<at]) as Image<LF32> }
+        var flipped = bytes
+        state = state &* 1103515245 &+ 12345
+        flipped[at] ^= U8(state >> 24) | 1
+        _ = try? Tiff.decode(flipped, limits: ImageLimits(maximumBytes: 1 << 20)) as Image<Rgba8>
+    }
+}
+
+/// A floating-point TIFF of 2 by 1 with these samples, of 16, 32 or 64 bits.
+fn floating(_ isBig: Bool, _ bits: Int, _ samples: F32[], _ tags: (Int, Int, Int, Int)[], predicted: Bool = false) -> U8[] {
+    var data = ByteBuffer(endian: isBig ? .Big : .Little)
+    for v in samples {
+        match bits {
+            case 16 => data.writeF16(F16(v))
+            case 32 => data.writeF32(v)
+            case _  => data.writeF64(F64(v))
+        }
+    }
+
+    var stored = data.takeBytes()
+    if predicted {
+        // Each sample's highest bytes first, as differences.
+        let size = bits / 8
+        let perPixel = samples.count / 2
+        var bytes: U8[] = []
+        for b in 0..<size {
+            for k in 0..<samples.count {
+                bytes.append(stored[k * size + (isBig ? b : size - 1 - b)])
+            }
+        }
+
+        stored = Zlib.compress((0..<bytes.count).map { i in i < perPixel ? bytes[i] : bytes[i] &- bytes[i - perPixel] })
+    }
+
+    var entries = [(256, 3, 1, 2), (257, 3, 1, 1), (258, 3, 1, bits), (339, 3, 1, 3), (279, 4, 1, stored.count)]
+    entries.append(contentsOf: tags)
+    if predicted {
+        entries.append((259, 3, 1, 8))
+        entries.append((317, 3, 1, 3))
+    }
+
+    entries.append((273, 4, 1, 8 + 2 + 12 * (entries.count + 1) + 4))
+    return tiff(isBig, entries, stored)
+}
+
+@test(arguments: [16, 32, 64])
+fn floatsOfEachSizeAndLayoutAreRead(_ bits: Int) throws(ImageError) {
+    for isBig in [false, true] {
+        for predicted in [false, true] {
+            let gray = floating(isBig, bits, [-1.5, 2048], [(262, 3, 1, 1)], predicted: predicted)
+            expect((try Tiff.decode(gray) as Image<LF32>).pixels.map { $0.value } == [-1.5, 2048])
+            let white = floating(isBig, bits, [0.25, 1], [(262, 3, 1, 0)], predicted: predicted)
+            expect((try Tiff.decode(white) as Image<LF32>).pixels.map { $0.value } == [0.75, 0])
+            // RGB with associated alpha, divided out.
+            let color = floating(isBig, bits, [1, 2, 3, 0.5, 4, 5, 6, 1], [(262, 3, 1, 2), (277, 3, 1, 4), (338, 3, 1, 1)], predicted: predicted)
+            expect((try Tiff.decode(color) as Image<RgbaF32>).pixels == [RgbaF32(r: 2, g: 4, b: 6, a: 0.5), RgbaF32(r: 4, g: 5, b: 6, a: 1)])
+        }
+
+        // What is no number, or past the others, is no trap in a pixel of 8 bits.
+        let odd = floating(isBig, bits, [.nan, .infinity], [(262, 3, 1, 1)])
+        expect((try Tiff.decode(odd) as Image<L8>).pixels.map { $0.value } == [0, 255])
+        expect((try Tiff.decode(odd) as Image<LF32>).pixels[0].value.isNaN)
+    }
+
+    for (tags, error) in [
+        ([(262, 3, 1, 3), (320, 3, 1, 0)], ImageError.Unsupported("floating-point samples of photometric interpretation 3, compression 1")),
+        ([(262, 3, 1, 1), (339, 3, 1, 2)], .Unsupported("TIFF sample format 2")),
+    ] as ((Int, Int, Int, Int)[], ImageError)[] {
+        expectThrows(error) { _ = try Tiff.decode(floating(false, bits, [1, 2], tags)) as Image<LF32> }
+    }
+}
+
+@test
+fn planesOfFloatsArePutTogether() throws(ImageError) {
+    var data = ByteBuffer(endian: .Little)
+    for v in [1, 2, 3, 4, 5, 6] as F32[] {
+        data.writeF32(v)
+    }
+
+    let after = 8 + 2 + 12 * 9 + 4
+    var body = ByteBuffer(endian: .Little)
+    for v in [after + 24, after + 32, after + 40, 8, 8, 8] {
+        body.writeU32(U32(v))
+    }
+
+    body.write(bytes: data.takeBytes())
+    let entries = [(256, 3, 1, 2), (257, 3, 1, 1), (258, 3, 1, 32), (262, 3, 1, 2), (273, 4, 3, after), (277, 3, 1, 3), (279, 4, 3, after + 12), (284, 3, 1, 2), (339, 3, 1, 3)]
+    expect((try Tiff.decode(tiff(false, entries, body.takeBytes())) as Image<RgbaF32>).pixels == [RgbaF32(r: 1, g: 3, b: 5, a: 1), RgbaF32(r: 2, g: 4, b: 6, a: 1)])
+}
+
+// libtiff's test_float64_predictor2 files are of this kind.
+@test(arguments: [16, 32, 64])
+fn theHorizontalPredictorIsOfTheBitsOfFloatsToo(_ bits: Int) throws(ImageError) {
+    for isBig in [false, true] {
+        let size = bits / 8
+        // The bits of each sample less those of the pixel before, which borrow
+        // from byte to byte.
+        fn differences(_ samples: F32[], _ perPixel: Int) -> U8[] {
+            var data = ByteBuffer(endian: isBig ? .Big : .Little)
+            var before = U64[](repeating: 0, count: perPixel)
+            for (i, v) in samples.enumerated() {
+                let pattern = bits == 16 ? U64(F16(v).bits) : bits == 32 ? U64(v.bits) : F64(v).bits
+                let less = pattern &- before[i % perPixel]
+                before[i % perPixel] = pattern
+                match size {
+                    case 2  => data.writeU16(.truncating(less))
+                    case 4  => data.writeU32(.truncating(less))
+                    default => data.writeU64(less)
+                }
+            }
+
+            return Zlib.compress(data.takeBytes())
+        }
+
+        fn page(_ samples: F32[], _ tags: (Int, Int, Int, Int)[]) -> U8[] {
+            let perPixel = samples.count / 2
+            let stored = differences(samples, perPixel)
+            var entries = [(256, 3, 1, 2), (257, 3, 1, 1), (258, 3, 1, bits), (259, 3, 1, 8), (317, 3, 1, 2), (339, 3, 1, 3), (279, 4, 1, stored.count)]
+            entries.append(contentsOf: tags)
+            entries.append((273, 4, 1, 8 + 2 + 12 * (entries.count + 1) + 4))
+            return tiff(isBig, entries, stored)
+        }
+
+        let gray = page([2048, -1.5], [(262, 3, 1, 1)])
+        expect((try Tiff.decode(gray) as Image<LF32>).pixels.map { $0.value } == [2048, -1.5])
+        let color = page([1, 2, 3, 0.5, 4, 0.25], [(262, 3, 1, 2), (277, 3, 1, 3)])
+        expect((try Tiff.decode(color) as Image<RgbaF32>).pixels == [RgbaF32(r: 1, g: 2, b: 3, a: 1), RgbaF32(r: 0.5, g: 4, b: 0.25, a: 1)])
+    }
 }

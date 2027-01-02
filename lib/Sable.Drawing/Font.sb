@@ -82,9 +82,9 @@ public struct FontMetrics: Sendable {
 /// untrusted: every read is
 /// bounded, and what is malformed throws a `FontError`, at once for the
 /// tables, or when a glyph is outlined for its data. Outlines are glyf's
-/// quadratics or, in an OpenType font of CFF outlines ('OTTO'), the `CFF `
-/// table's cubics; CFF2's (variable fonts) are not read, and throw
-/// `.Unsupported`. A font without `cmap` (as a subset for a PDF may be)
+/// quadratics or, in an OpenType font of CFF outlines ('OTTO'), the cubics
+/// of the `CFF ` table or a variable font's `CFF2`. A font for the web
+/// (WOFF, WOFF2) is unpacked into one. A font without `cmap` (as a subset for a PDF may be)
 /// maps no character. A face of a collection (`.ttc`) is read by its index
 /// (`Font(_:index:)`); its tables, names and the fields of `head`, `hhea`
 /// and `OS/2` that a PDF writer describes a font by are public
@@ -178,7 +178,7 @@ public struct Font: Sendable {
     var verticalBearingCount: Int => vertical?.bearingCount ?? 0
     var vorgOffset: Int => vertical?.vorg ?? 0
 
-    // The CFF table's charstrings, subroutines and Private DICTs, in place
+    // The CFF or CFF2 table's charstrings, subroutines and Private DICTs, in place
     // of loca and glyf.
     var cff: CffOutlines?
 
@@ -237,9 +237,10 @@ public struct Font: Sendable {
     }
 
     /// The font in the bytes: its tables are found and checked, and what
-    /// is wrong with them thrown. Of a collection (`.ttc`), the face of the
-    /// index, 0 to `collectionCount(_:)` - 1; of one font, the index must
-    /// be 0.
+    /// is wrong with them thrown. A WOFF or WOFF2 font's are unpacked, to
+    /// 128 MiB at most and a thousand times the file's size. Of a
+    /// collection (`.ttc`, or a WOFF2 one), the face of the index, 0 to
+    /// `collectionCount(_:)` - 1; of one font, the index must be 0.
     ///
     /// ```sable
     /// let bytes = try! File.readBytes("tests/lib/Sable.Drawing/fonts/SableTestPair.ttc")
@@ -248,6 +249,12 @@ public struct Font: Sendable {
     /// assert(second.collectionIndex == 1 && second.outlineFormat == .Cff)
     /// ```
     public init(_ bytes: U8[], index: Int = 0) throws(FontError) {
+        if isPackedFont(bytes) {
+            self = try Font(try unpackedFont(bytes, index))
+            collectionIndex = index
+            return
+        }
+
         self.bytes = bytes
         let directory = try FontDirectory(bytes, index)
         tables = directory.tables
@@ -340,15 +347,13 @@ public struct Font: Sendable {
         glyfLength = 0
         cff = none
         if directory.cff {
-            guard let table = directory.find("CFF ") else {
-                if directory.find("CFF2") != none {
-                    throw .Unsupported("CFF2 outlines")
-                }
-
+            if let table = directory.find("CFF2") {
+                cff = try CffOutlines(cff2: bytes, table.offset, table.length, glyphCount)
+            } else if let table = directory.find("CFF ") {
+                cff = try CffOutlines(bytes, table.offset, table.length, glyphCount)
+            } else {
                 throw .Corrupt("no CFF table")
             }
-
-            cff = try CffOutlines(bytes, table.offset, table.length, glyphCount)
         } else if directory.find("glyf") == none && (directory.find("CBLC") != none || directory.find("sbix") != none) {
             // Bitmaps alone, as Noto Color Emoji's: no outlines.
         } else {
@@ -810,8 +815,8 @@ public struct Font: Sendable {
     /// The face's table of the tag, its four characters.
     fn findTable(_ tag: String) -> FontTable? => findFontTable(tables, tag)
 
-    /// Whether it has a GSUB, GPOS or GDEF table.
-    var hasLayoutTables: Bool => findTable("GSUB") != none || findTable("GPOS") != none || findTable("GDEF") != none
+    /// Whether it has a GSUB, GPOS, GDEF or `morx` table.
+    var hasLayoutTables: Bool => findTable("GSUB") != none || findTable("GPOS") != none || findTable("GDEF") != none || findTable("morx") != none
 }
 
 /// A table of the directory: where it is in the bytes.

@@ -209,3 +209,61 @@ public final class WaitList {
     @builtin("task_waitlist_ticket")
     static fn ticketOf(_ handle: Int) -> Int
 }
+
+/// A wait list made as the first task comes to wait in it, its handle in a
+/// word of raw memory that is 0 until then: for what is mostly there before
+/// anyone waits, as a Promise's value is, and so mostly needs none. The word is
+/// its owner's, who says 'end()' of it once no task can reach it.
+package struct LateWaitList {
+    let word: Int
+
+    /// The list whose handle the word at the address, which is 0, will hold.
+    package init(word: Int) {
+        self.word = word
+    }
+
+    /// Wakes every task parked, if any has come to wait. Whoever waits makes
+    /// the list before it looks at what it waits for, and whoever wakes changes
+    /// that before this: of the two, one sees the other.
+    package fn wakeAll() {
+        let handle = Int.atomicLoad(word, MemoryOrdering.SequentiallyConsistent.code)
+        if handle != 0 {
+            WaitList.wake(handle)
+        }
+    }
+
+    /// The list's ticket, as a WaitList's: taken before a look at what is
+    /// waited for.
+    package fn ticket() -> Int {
+        var handle = Int.atomicLoad(word, MemoryOrdering.SequentiallyConsistent.code)
+        if handle == 0 {
+            let made = WaitList.make()
+            let (found, isOurs) = Int.atomicCompareExchange(word, 0, made, MemoryOrdering.SequentiallyConsistent.code)
+            if !isOurs {
+                WaitList.free(made)
+            }
+
+            handle = isOurs ? made : found
+        }
+
+        return WaitList.ticketOf(handle)
+    }
+
+    /// Parks the running task, as 'WaitList.park(since:)'.
+    package fn park(since ticket: Int) async {
+        await Task.parkCancellably(.atomicLoad(word, MemoryOrdering.Acquire.code), -2 - ticket)
+    }
+
+    /// Parks the running task, as 'WaitList.parkCancellably(since:)'.
+    package fn parkCancellably(since ticket: Int) async {
+        await Task.parkCancellably(.atomicLoad(word, MemoryOrdering.Acquire.code), ticket)
+    }
+
+    /// The list let go of, if there is one.
+    package fn end() {
+        let handle = Int.atomicLoad(word, MemoryOrdering.Acquire.code)
+        if handle != 0 {
+            WaitList.free(handle)
+        }
+    }
+}

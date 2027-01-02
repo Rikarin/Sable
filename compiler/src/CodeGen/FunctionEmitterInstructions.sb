@@ -1211,8 +1211,9 @@ extension FunctionEmitter {
 
         // An async function's frame: on its task's slab, never counted (AsyncLowering).
         if classType.isCoroutineFrame {
+            let fixed = framedOffset(classType, classType.framedObjects.count)
             if classType.tailSlots.isEmpty {
-                define(alloc, builder.call("sable_frame_alloc", .pointer, [size], as: name))
+                define(alloc, builder.call("sable_frame_alloc", .pointer, [fixed], as: name))
                 return
             }
 
@@ -1222,7 +1223,7 @@ extension FunctionEmitter {
             var offsets: LlvmValue[] = []
             let more = builder.integer(.i64, 15)
             let whole = builder.integer(.i64, -16)
-            var running = builder.binary(.And, builder.binary(.Add, size, more), whole)
+            var running = builder.binary(.And, builder.binary(.Add, fixed, more), whole)
             for slot in classType.tailSlots {
                 offsets.append(running)
                 let grown = builder.name()
@@ -1283,7 +1284,13 @@ extension FunctionEmitter {
         if alloc.onStack {
             // In the frame: the header made there, freed with it.
             // Aligned as the heap's blocks are, which the layout assumes.
-            let memory = scratch(objectType, align: LlvmEmitter.heapAlign)
+            var memory: LlvmValue
+            if let frame = alloc.frame, let room = alloc.room {
+                memory = builder.advance(pointer(frame), by: framedOffset(frame.type as! ClassType, room), .i8)
+            } else {
+                memory = scratch(objectType, align: LlvmEmitter.heapAlign)
+            }
+
             let metadata = madeAtRunTime ? runTimeMetadata(classType) : builder.named(emitter.classMetadataName(classType))
             define(alloc, builder.call("sable_stack_object", .pointer, [memory, metadata, size], as: name))
             return
@@ -1297,6 +1304,24 @@ extension FunctionEmitter {
             ?? builder.call("sable_alloc_uninitialized", .pointer, [metadata, size], as: name)
         define(alloc, object)
         clearFields(object, size)
+    }
+
+    /// Where an async function's frame has the room of the index for an
+    /// object that lives while it is suspended (ClassType.framedObjects):
+    /// after its fields and the rooms before, aligned as the slab aligns
+    /// frames. Of the index after the last, how large it is.
+    fn framedOffset(_ frame: ClassType, _ index: Int) -> LlvmValue {
+        let fields = builder.sizeOf(LlvmEmitter.objectLayout(frame).llvm)
+        if frame.framedObjects.isEmpty {
+            return fields
+        }
+
+        var before = TypeLayout.heapAlign - 1
+        for object in frame.framedObjects[..<index] {
+            before += TypeLayout.roundUp(TypeLayout.object(object).size, TypeLayout.heapAlign)
+        }
+
+        return builder.binary(.And, builder.binary(.Add, fields, builder.integer(.i64, before)), builder.integer(.i64, -TypeLayout.heapAlign))
     }
 
     /// The metadata of objects of a class that is made at run time: the

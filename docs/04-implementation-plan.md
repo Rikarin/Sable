@@ -1369,7 +1369,7 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
   is the same), and `TypeInfo.of(T.self)` requires it — the binder's usual
   constraint error otherwise, and `@reflectable` on a protocol is S3080.
   `TypeInfo` gives the name, kind, stored fields (type, mutability,
-  visibility), methods, initializers and operators (signature, parameter
+  visibility, and whether they can be set where they can be read), methods, initializers and operators (signature, parameter
   names and types, return type, static/public/mutating), union and enum
   cases with their payloads, declared conformances and the attributes as
   written, and the program's own attributes as values
@@ -2248,7 +2248,10 @@ function, the body, which runs from where the frame's state says until it
 finishes or must wait, and says which. Every slot the body makes is a field
 of the frame, and so is every value live across a point where it may
 suspend — stored as it is made and read back where it is used, as bits,
-since its ownership is the body's as before. A call to an async function
+since its ownership is the body's as before. An object the escape analysis
+put in the function's stack frame that lives across such a point, as a
+closure's context does that a callee is given, has room in the coroutine's
+frame, after the fields (`ClassType.framedObjects`). A call to an async function
 starts the callee's frame and polls it there and then, so an await that
 need not wait costs a bump of the slab and a call; when the callee must
 wait, the caller records its state and returns, and so on up to the task.
@@ -3565,14 +3568,19 @@ any test.
   `test`, `bench` and `debug` ends with a note naming `sable explain` and the
   codes in it that have a page, as rustc's does; `sable lint` points at it
   under each warning.
-- **`sable doc [paths] [--std] [-p member] [-o dir] [--json] [--open]`**: HTML (index with a
+- **`sable doc [paths] [--std] [-p package] [--deps] [-o dir] [--json] [--open]`**: HTML (index with a
   filter box, a page per module and per type, signatures rendered from the
   symbols with type names linked, `///` and `//!` comments as light Markdown)
   or a JSON symbol graph (symbols, `memberOf`/`conformsTo`/`extends` edges).
   Tested on the whole standard library: every public declaration appears and
   every link resolves. In a package, with no paths, it documents the
   package's library as a build compiles it — with its dependencies, not its
-  `tests/` — into `target/doc` at the workspace root; `--open` opens it in
+  `tests/` — into `target/doc` at the workspace root. `-p` names a member or
+  a dependency, and `--deps` stands for all the package is built with: each at
+  the version the lock file names and with what generators write for it under
+  the workspace's `target/`, so that nothing is written in, nor fetched for, a
+  checkout that is there; the symbol graph says the package of each module and
+  symbol (#1790). `--open` opens it in
   `$BROWSER` or the system's browser. A run removes the pages the last one
   wrote to the folder that are gone, which `.sable-doc-pages` there lists, and
   no other file. `sable test --doc` runs the examples of

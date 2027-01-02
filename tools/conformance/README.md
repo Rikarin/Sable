@@ -880,19 +880,28 @@ an object's members unordered) with their normalized paths. All 738 pass.
 
 ## jsonschema: the JSON Schema Test Suite
 
-https://github.com/json-schema-org/JSON-Schema-Test-Suite, the release
-`23.1.0` (`archive/refs/tags/23.1.0.zip`, SHA-256 `71b397a1…e3adf61ba`), MIT;
-`tests/draft2020-12` and `remotes` of it, the remotes given to the schema as
-the documents of `http://localhost:1234/`. All 1,189 of the required tests
-pass. 21 more refer to the draft's own meta-schema, which the suite does not
-have: they are skipped unless `--meta` names the directory that
-`openapi/fetch.py` downloads it and its vocabularies into (see openapi). With
-`--optional` the optional tests run too, those of `format/` with
-`checksFormats`, which has not been counted yet: without it 1,548 of 1,800
-passed, most of the rest asserting `format`s. The 36 of `dependencies` and the one that refers to a schema of draft 2019-09 are
-schemas it refuses, as another draft's. The layout of the suite's main branch,
-one set of tests for every draft in `validation/tests`, is read too; its tests
-have not been run.
+https://github.com/json-schema-org/JSON-Schema-Test-Suite at
+`8f7e745eaa5ff454a220ecfadcbb8630692ff240` (`main` of 2027-01-02), MIT; of its one set of tests for
+every draft, `validation/tests`, the cases for draft 2020-12, each with the
+documents of its own. Before that the suite had a directory for each draft:
+the release `23.1.0` (`archive/refs/tags/23.1.0.zip`, SHA-256
+`71b397a1…e3adf61ba`) is read too, its `tests/draft2020-12`, with its
+`remotes` as the documents of `http://localhost:1234/`. 21 of its tests refer
+to the draft's own meta-schema, which the suite does not have: they are skipped
+unless `--meta` names the directory that `openapi/fetch.py` downloads it and its
+vocabularies into (see openapi).
+
+All 1,403 of the required tests pass, and with `--meta` all 1,210 of 23.1.0. With
+`--optional` the optional tests run too, those of formats with
+`checksFormats`: 2,086 of 2,438 pass, and 1,653 of 1,822 of 23.1.0, whose
+skipped and known cases are of the same kinds. 269 are skipped, of formats the
+library leaves an annotation (`idn-email`, `idn-hostname`, `iri`,
+`iri-reference`, `relative-json-pointer` and `uri-template`). Of the tests
+of the 13 formats it checks, 623 pass and 23 do not. What `run.py` lists as known to fail, 83:
+those 23, punycode host names that IDNA refuses; 38 whose schema is another
+draft's (`dependencies`), which is refused; 17 for which a pattern's `\d`, `\w`,
+`\s` or `.` is ECMA-262's, where the library's are Unicode's; and 5 patterns
+that `Regex` takes and ECMA-262 does not.
 
 ## net: IANA's registries
 

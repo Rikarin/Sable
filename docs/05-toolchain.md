@@ -4890,7 +4890,13 @@ one set of modules, and beside them is a list of all the files found to check,
 of any set (`LibraryCheck.isCovered`): a module sees none it does not import,
 so a set that is new, as a program's that imports one module more, is known
 where each of its modules is there whole, with all it imports, and every file
-is on the list. A fresh process then checks none of it again for a
+is on the list. The identity is that of the compiler's executable: of a library
+read from a checkout (`SABLE_LIBRARY_SOURCE`) a record is named by the contents
+of its files too, and a file is on the list with the contents of its module and
+of all that one imports, so that an edit to one module has that checked again
+and those that import it, and no other (`LibraryCheck.nameOf`, `wholeNameOf`;
+`--timings` names each `library module checked`). `sable cache prune` drops
+those not written lately, which each edit leaves some of. A fresh process then checks none of it again for a
 program that cannot change how it binds or lowers
 (`Compilation.reachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
@@ -5817,7 +5823,9 @@ and where anything is wrong on SIL, which is said as a check of the whole says
 it. `--timings` says why, and counts the `bodies checked` and those `checked
 before`. A program of less than 200 KB keeps none, as a check of it costs no
 more than reading them; `SABLE_CHECK_BODIES=1` keeps them of any, and
-`SABLE_CHECK_BODIES=0` of none.
+`SABLE_CHECK_BODIES=0` of none. Of a library read from a checkout
+(`SABLE_LIBRARY_SOURCE`) the key holds the files the program has, and no others:
+an edit to a module it does not import leaves all that is known of it.
 
 A package's binary is a program without the tests, and is answered by the check
 of all its files where none of them names what only the tests declare

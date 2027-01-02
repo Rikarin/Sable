@@ -102,6 +102,13 @@ def pillow():
         path = IMAGES / f"tiff-fax-{name}.tif"
         fax.save(path, compression=compression, tiffinfo={262: 0, **tags})
         print(path.name, path.stat().st_size)
+    # JPEG of YCbCr, chroma halved each way, in strips of 16 rows whose tables
+    # are the page's.
+    slope = Image.new("RGB", (60, 40))
+    slope.putdata([(x * 4, y * 6, 255 - x * 2 - y * 3) for y in range(40) for x in range(60)])
+    path = IMAGES / "tiff-jpeg-ycbcr.tif"
+    slope.save(path, compression="jpeg", quality=95, tiffinfo={278: 16})
+    print(path.name, path.stat().st_size)
 
 
 def main():

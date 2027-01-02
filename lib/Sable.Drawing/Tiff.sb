@@ -3,14 +3,19 @@ module Sable.Drawing
 import Sable.IO.Compression
 
 /// The Tagged Image File Format (TIFF 6.0), its common subset: little- and
-/// big-endian, in strips or in tiles, uncompressed, PackBits, CCITT fax
-/// (Modified Huffman, Group 3 and Group 4) at 1 bit, and LZW and Deflate,
-/// with the horizontal predictor or without (of data in neither the Predictor
-/// tag says nothing, as in libtiff); WhiteIsZero and BlackIsZero gray, RGB, a palette and separated CMYK, at 1, 2, 4, 8 and 16 bits a sample,
-/// chunky or planar, with an extra sample of alpha, associated or not.
+/// big-endian, in strips or in tiles, chunky or planar, with an extra sample
+/// of alpha, associated or not. The data may be uncompressed, PackBits, LZW
+/// or Deflate, with the horizontal predictor or without (of other data the
+/// Predictor tag says nothing, as in libtiff); CCITT fax at 1 bit (Modified
+/// Huffman, Group 3 and Group 4); and JPEG at 8 bits. The samples are
+/// WhiteIsZero and BlackIsZero gray, RGB, a palette and separated CMYK, at 1,
+/// 2, 4, 8 and 16 bits each, and YCbCr at 8, subsampled or not.
+///
 /// Each page is a frame of `decodeAnimation`; `decode` reads the first, and
-/// turns it as its Orientation tag says unless asked not to. JPEG inside,
-/// BigTIFF, YCbCr and floating-point or signed samples are `.Unsupported`.
+/// turns it as its Orientation tag says unless asked not to. BigTIFF, and
+/// floating-point and signed samples, are `.Unsupported`, as are JPEG of the
+/// old kind (compression 6), other compressions, such as LogLuv and WebP, and
+/// other colors, such as CIE L*a*b*.
 /// It writes 8 or 16 bits a sample, gray or RGB, with alpha (unassociated)
 /// where the pixels have it, uncompressed or Deflate with the predictor.
 ///
@@ -222,6 +227,12 @@ struct TiffPage {
     // T4Options or T6Options.
     var faxOptions = 0
 
+    // JPEGTables; YCbCrSubSampling, YCbCrCoefficients, ReferenceBlackWhite.
+    var jpegTables = 0
+    var chroma = 0
+    var coefficients = 0
+    var blackWhite = 0
+
     /// Where the entries of the IFD at `at` end, which is where the offset
     /// of the next IFD is.
     static fn end(_ bytes: U8[:], _ endian: Endian, _ at: Int) throws(ImageError) -> Int {
@@ -267,11 +278,17 @@ struct TiffPage {
                 case 332      => { page.inkSet = try tiffValue(bytes, endian, entry) }
                 case 338      => { page.extra = try tiffArray(bytes, endian, entry) }
                 case 339      => { page.sampleFormat = try tiffValue(bytes, endian, entry) }
-                case 34675 => {
+                case 347, 529, 532, 34675 => {
                     _ = try tiffPlace(bytes, endian, entry)
-                    page.iccProfile = entry
+                    match tag {
+                        case 347 => { page.jpegTables = entry }
+                        case 529 => { page.coefficients = entry }
+                        case 532 => { page.blackWhite = entry }
+                        case _   => { page.iccProfile = entry }
+                    }
                 }
-                case _ => { }
+                case 530 => { page.chroma = try tiffArray(bytes, endian, entry) }
+                case _   => { }
             }
         }
 
@@ -294,6 +311,10 @@ struct TiffPage {
     /// Whether the data is of one of CCITT's compressions.
     var isFax: Bool => compression >= 2 && compression <= 4
 
+    /// Whether chroma may have fewer samples than luma: JPEG's own is not
+    /// what the page says.
+    var hasSparseChroma: Bool => photometric == 6 && compression != 7
+
     /// The most bytes read of a strip or a tile that makes so many: twice
     /// that, but a fax's pixel may take six bits, and its row an end-of-line
     /// code and zeros before it.
@@ -310,13 +331,13 @@ struct TiffPage {
             throw .Corrupt("\(samples) samples a pixel")
         }
 
-        if compression == 6 || compression == 7 {
-            throw .Unsupported("JPEG inside a TIFF")
+        if compression == 6 {
+            throw .Unsupported("JPEG of the old kind inside a TIFF")
         }
 
         match compression {
-            case 1...5, 8, 32773, 32946 => { }
-            case _                      => throw .Unsupported("TIFF compression \(compression)")
+            case 1...5, 7, 8, 32773, 32946 => { }
+            case _                         => throw .Unsupported("TIFF compression \(compression)")
         }
 
         if sampleFormat == 3 {
@@ -348,6 +369,10 @@ struct TiffPage {
             throw .Corrupt("fax data of \(samples) samples of \(depth) bits")
         }
 
+        if compression == 7 && depth != 8 {
+            throw .Unsupported("JPEG of \(depth) bits a sample inside a TIFF")
+        }
+
         var color = 0
         match photometric {
             case 0, 1 => {
@@ -371,7 +396,14 @@ struct TiffPage {
                 color = 4
             }
             case 6 => {
-                throw .Unsupported("YCbCr in a TIFF")
+                if depth != 8 {
+                    throw .Unsupported("YCbCr of \(depth) bits")
+                }
+
+                color = 3
+                if hasSparseChroma && (try subsampling(bytes, endian)) != (1, 1) && (samples > 3 || planar != 1 || hasPredictor && predictor != 1) {
+                    throw .Unsupported("subsampled YCbCr that is planar, of \(samples) samples or of predictor \(predictor)")
+                }
             }
             case -1 => {
                 throw .Corrupt("no PhotometricInterpretation")
@@ -453,9 +485,12 @@ struct TiffPage {
         let planeBytes = F64(planes) * F64(rowBytes) * F64(height)
         let chunkBytes = F64(chunkRowBytes) * F64(highest)
         let places = 16 * F64(chunks) * F64(planes)
+        let sparse = hasSparseChroma ? try subsampling(bytes, endian) : (1, 1)
+        let isSparse = sparse != (1, 1)
         let turned = fillOrder == 2 && compression != 1 ? F64(bytes.count).minimum(mostRead(chunkBytes, rows: highest)) : 0
         let made = F64(width) * F64(height) * F64(MemoryLayout<P>.stride) + (photometric == 3 ? F64(8 * (3 << depth)) : 0)
-        if planeBytes + (tiled ? chunkBytes : 0) + places + turned.maximum(made) > F64(limits.maximumBytes) {
+        let beside = (tiled ? chunkBytes : 0) + (isSparse ? chunkBytes : 0) + places
+        if planeBytes + beside + turned.maximum(made) > F64(limits.maximumBytes) {
             throw .TooLarge(width: width, height: height)
         }
 
@@ -487,6 +522,19 @@ struct TiffPage {
         var raw = U8[](repeating: 0, count: planes * rowBytes * height)
         var chunk = U8[](repeating: 0, count: tiled ? chunkRowBytes * highest : 0)
         var work = TiffWork()
+        work.chunkHeight = tiled ? chunkHeight : (chunkHeight + 15) / 16 * 16
+        work.sparse = sparse
+        work.past = past
+        work.mostPast = limits.maximumBytes.max(tiffPastAlways)
+        work.room = limits.maximumBytes - Int(planeBytes + beside)
+        if compression == 7 {
+            work.jpeg = try jpegDecoder(bytes, endian)
+        }
+
+        defer {
+            past = work.past
+        }
+
         for plane in 0..<planes {
             for c in 0..<chunks {
                 let index = plane * chunks + c
@@ -528,6 +576,16 @@ struct TiffPage {
         }
 
         let colors = photometric == 3 ? try tiffValues(bytes, endian, colorMap, 3 << depth) : []
+        if photometric == 6 {
+            if compression != 7 || planar != 1 {
+                try convertYcbcr(&raw, bytes, endian)
+            }
+
+            var made = self
+            made.photometric = 2
+            return try made.pixels(raw, layout, rowBytes, endian, colors)
+        }
+
         return try pixels(raw, layout, rowBytes, endian, colors)
     }
 
@@ -536,6 +594,23 @@ struct TiffPage {
     /// bytes as they are stored, compressed or not, each with its bits in the
     /// other order, as libtiff reads them.
     fn inflate(_ stored: U8[:], _ width: Int, _ rowBytes: Int, _ output: inout U8[:], _ work: inout TiffWork) throws(ImageError) {
+        if compression == 7 {
+            try inflateJpeg(stored[0..<stored.count.min(2 * work.chunkHeight * rowBytes + 16384)], width, rowBytes, &output, &work)
+            return
+        }
+
+        if work.sparse != (1, 1) {
+            let (across, down) = work.sparse
+            work.sparse = (1, 1)
+            let rows = output.count / rowBytes
+            let unitRow = (width + across - 1) / across * (across * down + 2)
+            var units = U8[](repeating: 0, count: (rows + down - 1) / down * unitRow)
+            try inflate(stored, width, unitRow, &units, &work)
+            spreadChroma(units, width, &output, across: across, down: down)
+            work.sparse = (across, down)
+            return
+        }
+
         let expected = output.count
         let reversed = fillOrder == 2
         // No more is read than twice what sound data takes: strips may all name
@@ -697,6 +772,18 @@ struct TiffPage {
 struct TiffWork {
     var lzw = LzwTable()
     var fax = FaxDecoder()
+
+    // Of JPEG: what has read the page's tables, how high a strip or a tile
+    // is at most, the bytes it may take, and those unpacked past images'
+    // edges so far and at most.
+    var jpeg = JpegDecoder()
+    var chunkHeight = 0
+    var room = 0
+    var past = 0
+    var mostPast = 0
+
+    // How many luma samples across and down there are to one of chroma.
+    var sparse: (Int, Int) = (1, 1)
 }
 
 /// What `TiffPage.check` makes of the samples.

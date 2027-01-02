@@ -64,7 +64,7 @@ in strips and in tiles; chunky and planar; little- and big-endian), must
 decode, page by page, to what the small TIFF reader below makes of it, and
 come back the same from the TIFF encoder; what the reader refuses as
 unsupported must be refused as unsupported, and what it finds broken
-refused. What it leaves to libtiff (the faxes) is held to what Pillow, where
+refused. What it leaves to libtiff (fax, JPEG, YCbCr) is held to what Pillow, where
 it is installed, makes of it. Where tiff2rgba is on PATH, each of one page without extra
 samples must also be within 1/255 of what libtiff's TIFFRGBAImage makes of
 it."""
@@ -807,7 +807,7 @@ def webp(program, data, tally, scratch):
 
 TIFF_TYPES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
 TIFF_COMPRESSIONS = {1, 5, 8, 32773, 32946}
-TIFF_ELSEWHERE = {2, 3, 4}
+TIFF_ELSEWHERE = {2, 3, 4, 7}
 
 
 class TiffElsewhere(Exception):
@@ -920,6 +920,8 @@ def tiff_page(data, order, tags):
     depth = bits[0]
     if compression in TIFF_ELSEWHERE:
         raise TiffElsewhere(f"compression {compression}")
+    if photometric == 6 and compression != 6:
+        raise TiffElsewhere("YCbCr")
     if compression not in TIFF_COMPRESSIONS:
         raise TiffRefused(True, f"compression {compression}")
     if one(339, 1) != 1:

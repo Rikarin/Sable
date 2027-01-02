@@ -1,0 +1,149 @@
+module Sable.Drawing
+
+// A TIFF's JPEG strips and tiles (compression 7: TIFF Technical Note 2), each
+// an image of its own whose tables may be the page's, and its YCbCr (TIFF
+// 6.0 §21), with chroma of fewer samples than luma or as many.
+
+/// Of the JPEG strips and tiles of a file, the bytes unpacked past their
+/// images' edges that there may be, where the limit on bytes is less.
+let tiffPastAlways: Int = 1 << 26
+
+extension TiffPage {
+    /// The decoder of the page's strips or tiles, which has read its tables.
+    fn jpegDecoder(_ bytes: U8[:], _ endian: Endian) throws(ImageError) -> JpegDecoder {
+        var decoder = JpegDecoder()
+        if jpegTables != 0 {
+            let (start, length) = try tiffPlace(bytes, endian, jpegTables)
+            decoder.tablesOnly = true
+            try decoder.read(bytes[start..<start + length], limits: ImageLimits(), pixelSize: none, headersOnly: true)
+            decoder.tablesOnly = false
+        }
+
+        return decoder
+    }
+
+    /// A strip's or a tile's JPEG decoded into the output's rows, YCbCr made
+    /// RGB where the page is of it, chunky: no smaller than they are, and no
+    /// larger than the strip or the tile.
+    fn inflateJpeg(_ stored: U8[:], _ width: Int, _ rowBytes: Int, _ output: inout U8[:], _ work: inout TiffWork) throws(ImageError) {
+        var decoder = work.jpeg
+        let samples = rowBytes / width
+        let rows = output.count / rowBytes
+        do {
+            try decoder.read(stored, limits: ImageLimits(maximumWidth: width, maximumHeight: work.chunkHeight, maximumBytes: work.room), pixelSize: none, headersOnly: false)
+        } catch {
+            if case .TooLarge(let w, let h) = error, w > width || h > work.chunkHeight {
+                throw .Corrupt("a JPEG of \(w) by \(h) in \(width) by \(work.chunkHeight)")
+            }
+
+            throw error
+        }
+
+        if decoder.width != width || decoder.height < rows || decoder.components.count != samples {
+            throw .Corrupt("a JPEG of \(decoder.width) by \(decoder.height), of \(decoder.components.count) components, in \(width) by \(rows) of \(samples)")
+        }
+
+        work.past += (decoder.height - rows) * rowBytes
+        if work.past > work.mostPast {
+            throw .TooLarge(width: self.width, height: height)
+        }
+
+        let made = decoder.samples(transform: photometric == 6 && samples == 3)
+        for i in 0..<output.count {
+            output[i] = made.bytes[i]
+        }
+    }
+
+    /// How many luma samples across and down there are to one of chroma.
+    fn subsampling(_ bytes: U8[:], _ endian: Endian) throws(ImageError) -> (Int, Int) {
+        let (x, y) = match chroma == 0 ? [2, 2] : try tiffValues(bytes, endian, chroma, 2) {
+            case let v where v.count == 2 => (v[0], v[1])
+            case _                        => (0, 0)
+        }
+
+        if x != 1 && x != 2 && x != 4 || y != 1 && y != 2 && y != 4 {
+            throw .Corrupt("YCbCr subsampling of \(x) by \(y)")
+        }
+
+        return (x, y)
+    }
+
+    /// The rows of YCbCr, a chroma sample beside each of luma, from data
+    /// units: `across * down` samples of luma and one each of Cb and Cr.
+    fn spreadChroma(_ units: U8[:], _ width: Int, _ output: inout U8[:], across: Int, down: Int) {
+        let rows = output.count / (3 * width)
+        let size = across * down + 2
+        let unitBytes = (width + across - 1) / across * size
+        for y in 0..<rows {
+            let row = y / down * unitBytes
+            let line = y % down * across
+            var to = 3 * y * width
+            for x in 0..<width {
+                let unit = row + x / across * size
+                output[to] = units[unit + line + x % across]
+                output[to + 1] = units[unit + size - 2]
+                output[to + 2] = units[unit + size - 1]
+                to += 3
+            }
+        }
+    }
+
+    /// The samples of YCbCr made RGB, chunky or planar, as libtiff makes
+    /// them: of the page's coefficients, and of its black and white.
+    fn convertYcbcr(_ raw: inout U8[], _ bytes: U8[:], _ endian: Endian) throws(ImageError) {
+        let luma = try tiffRationals(bytes, endian, coefficients, [0.299, 0.587, 0.114])
+        let range = try tiffRationals(bytes, endian, blackWhite, [0, 255, 128, 255, 128, 255])
+        if luma[1] == 0 {
+            throw .Corrupt("YCbCr coefficients of \(luma)")
+        }
+
+        let red = (2 - 2 * luma[0]).maximum(0).minimum(2)
+        let blue = (2 - 2 * luma[2]).maximum(0).minimum(2)
+        let greenOfRed = (luma[0] * (2 - 2 * luma[0]) / luma[1]).maximum(0).minimum(2)
+        let greenOfBlue = (luma[2] * (2 - 2 * luma[2]) / luma[1]).maximum(0).minimum(2)
+        fn level(_ v: Int, _ black: F64, _ white: F64, _ most: F64) -> F64 {
+            return ((F64(v) - black) * most / (white == black ? 1 : white - black)).maximum(-4096).minimum(4096)
+        }
+
+        // Of each value, what it adds, 65,536 times.
+        fn table(_ factor: F64, _ place: Int) -> Int[] {
+            return (0..<256).map { v in Int((factor * 65536).rounded()) * Int(level(v, range[place], range[place + 1], 127)) }
+        }
+
+        let y = (0..<256).map { v in Int(level(v, range[0], range[1], 255)) * 65536 + 32768 }
+        let redOfCr = table(red, 4)
+        let greenOfCr = table(greenOfRed, 4)
+        let greenOfCb = table(greenOfBlue, 2)
+        let blueOfCb = table(blue, 2)
+        let step = planar == 1 ? 3 : 1
+        let plane = planar == 1 ? 1 : width * height
+        var at = 0
+        for _ in 0..<width * height {
+            let light = y[Int(raw[at])]
+            let cb = Int(raw[at + plane])
+            let cr = Int(raw[at + 2 * plane])
+            raw[at] = jpegClamp((light + redOfCr[cr]) >> 16)
+            raw[at + plane] = jpegClamp((light - greenOfCr[cr] - greenOfCb[cb]) >> 16)
+            raw[at + 2 * plane] = jpegClamp((light + blueOfCb[cb]) >> 16)
+            at += step
+        }
+    }
+}
+
+/// An entry's rationals, as many as there are of the others, which they are
+/// where the entry is none.
+fn tiffRationals(_ bytes: U8[:], _ endian: Endian, _ entry: Int, _ others: F64[]) throws(ImageError) -> F64[] {
+    if entry == 0 {
+        return others
+    }
+
+    let (at, length) = try tiffPlace(bytes, endian, entry)
+    if bytes.readU16(at: entry + 2, endian: endian) != 5 || length < 8 * others.count {
+        throw .Corrupt("tag \(bytes.readU16(at: entry, endian: endian)) of \(length) bytes")
+    }
+
+    return (0..<others.count).map { k in
+        let denominator = bytes.readU32(at: at + 8 * k + 4, endian: endian)
+        return denominator == 0 ? 0 : F64(bytes.readU32(at: at + 8 * k, endian: endian)) / F64(denominator)
+    }
+}

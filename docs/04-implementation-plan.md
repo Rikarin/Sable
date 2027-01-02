@@ -1464,7 +1464,7 @@ Written so far (`tests/compiler/codegen/library-tests.sb`):
   `find`, `contains`, `replacing`, `splitting`, padding, case mapping, and
   `TextBuilder`. Formatting and parsing (`text-library-tests.sb`): integers
   in any radix from 2 to 36 with a width, a fill (a '0' goes after the
-  sign) and a letter case, `parseInt` in a radix (none on overflow), and
+  sign) and a letter case, and
   `formatted(x, decimals: n)` for F64 — the digits of `%.*f`, rounded half
   to even on the value's exact binary expansion, worked out in Sable with
   base-10^9 limbs rather than asked of printf or .NET, so native and
@@ -1473,7 +1473,7 @@ Written so far (`tests/compiler/codegen/library-tests.sb`):
   `removingPrefix`/`removingSuffix`, `findLast`, `occurrences` and
   `escapedHtml`. (Since removed: the string functions are String's own
   members, and `format`/`formatted` gave way to interpolation's format
-  specs, `"\(x:.2f)"`; `escapedHtml`, `parseInt` and `TextBuilder` stay.)
+  specs, `"\(x:.2f)"`; `TextBuilder` stays.)
 - `Sable.Collections`: `Stack`, `Queue` (since removed, #1168: `Deque` does it), `Set` (a `[Element: Bool]`
   underneath, iterating in insertion order; the `HashMap` that was here
   became the built-in dictionary, docs/06 "Dictionaries and hashing"), `Deque` (a ring

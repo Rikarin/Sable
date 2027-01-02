@@ -612,10 +612,63 @@ class WhichJobsAChangeRuns(unittest.TestCase):
 
     WORKFLOW = pathlib.Path(HERE).parent / ".github" / "workflows" / "ci.yml"
 
-    def outputs(self, file, module=None):
+    @classmethod
+    def setUpClass(cls):
+        # The repository is read once, not for each change.
+        index, imports, scripts = affected_tests.Index(), select.compiler_imports(), {"affected_tests": affected_tests, "compiler_tests": compiler_tests}
+        for patch in (mock.patch.object(affected_tests, "Index", lambda: index), mock.patch.object(select, "compiler_imports", lambda: imports),
+                      mock.patch.object(select, "_load", lambda name, path: scripts[name])):
+            patch.start()
+            cls.addClassCleanup(patch.stop)
+
+    def outputs(self, file, module=None, was=""):
         lib = {"tests": [{"name": f"tests/lib/{module}", "kind": "program", "reason": file}] if module else [], "everything": None}
         modules = ["Sable.Math.Tensors", "Sable.Text"]
-        return select.matrices(select.choose([file], lib, {"tests": [], "reached": []}, modules), modules)
+        return select.matrices(select.choose([file], lib, {"tests": [], "reached": []}, modules, lambda path: was), modules)
+
+    def test_what_a_changed_file_selects(self):
+        every = set(select.JOBS)
+        for file, module, was, files, modules, jobs, systems in (
+                ("runtime/arrays.c", None, "", None, None, every, {"macos", "windows"}),
+                (".github/workflows/ci.yml", None, "", None, None, every, {"macos", "windows"}),
+                ("lib/Sable.Text/Hex.sb", "Sable.Text", "", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Text", {"test", "vectorized", "symbols-interface", "wasi"}, set()),
+                ("lib/Sable.Text/Gone.sb", "Sable.Text", "#if os(windows)\n#endif\n", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Text", {"test", "vectorized", "symbols-interface", "wasi"}, {"windows"}),
+                ("tests/compiler/codegen/arc-tests.sb", None, "", "tests/compiler/codegen/arc-tests.sb", "", {"test"}, set()),
+                ("tests/compiler/codegen/wasi-tests.sb", None, "", "tests/compiler/codegen/wasi-tests.sb", "", {"test", "wasi"}, {"macos", "windows"}),
+                ("examples/01-hello.sb", None, "", "tests/compiler/codegen/example-program-tests.sb", "", {"test", "wasi", "android", "cross"}, set()),
+                ("compiler/src/Driver/Sysroots.sb", None, "", "tests/compiler/cli", "", {"test", "cross", "browser", "wasi", "ios", "android"}, {"macos", "windows"}),
+                ("editors/vscode/src/sable.js", None, "", "", "", {"vscode"}, set())):
+            with self.subTest(file):
+                outputs = self.outputs(file, module, was)
+                self.assertEqual(outputs["full"], "true" if file.startswith(".github/") else "false")
+                # No paths and no modules, where there is a matrix, are all of them.
+                if files is None:
+                    self.assertEqual((outputs["compiler-paths"], outputs["library-modules"]), ("", ""))
+                    self.assertTrue(outputs["compiler-matrix"] and outputs["library-matrix"])
+                else:
+                    self.assertIn(files, outputs["compiler-paths"].split(" "))
+                    self.assertEqual(outputs["library-modules"], modules)
+                    self.assertEqual((outputs["compiler-matrix"] != "", outputs["library-matrix"] != ""), (files != "", modules != ""))
+                found = {job for job in every if outputs[job] == "true"}
+                # The compiler's unit tests are of the modules it imports, and
+                # the extension's of every Sable file.
+                self.assertEqual(found - {"unit-tests", "vscode"}, jobs - {"unit-tests", "vscode"})
+                self.assertIn("vscode", found)
+                self.assertEqual(outputs["macos"], "true" if "macos" in systems else "false")
+                self.assertEqual("windows-2025" in json.loads(outputs["oses"]), "windows" in systems)
+                for name in ("compiler-matrix", "library-matrix"):
+                    linux, macos = ({entry["os"] for entry in json.loads(text)["include"]} if text else set() for text in (outputs[name], outputs[name + "-macos"]))
+                    self.assertNotIn("macos-15", linux)
+                    self.assertEqual(macos, {"macos-15"} if linux and "macos" in systems else set())
+                    self.assertEqual("windows-2025" in linux, bool(linux) and "windows" in systems)
+                for name in ("oses", "test-oses"):
+                    self.assertNotIn("macos-15", json.loads(outputs[name]))
+
+    def test_the_modules_of_a_job_are_the_workflows(self):
+        workflow = self.WORKFLOW.read_text(encoding="utf-8")
+        for job, modules in (("wasi", select.WASI_MODULES), ("ios", select.MOBILE_MODULES), ("android", select.MOBILE_MODULES)):
+            steps = re.search(rf"(?m)^  {job}:\n((?:(?:   .*| *#.*)?\n)+)", workflow)[1]
+            self.assertEqual(set(re.findall(r"\btests/lib/(Sable(?:\.\w+)+)", re.sub(r"(?m)^ *#.*$", "", steps))), modules, job)
 
     def test_the_modules_run_at_each_width_are_the_workflows(self):
         modules = re.findall(r'(?m)^ +modules="(Sable\.[^"]+)"$', self.WORKFLOW.read_text(encoding="utf-8"))

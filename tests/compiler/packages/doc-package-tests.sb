@@ -155,3 +155,96 @@ fn area(_ d: Declaration, into output: inout Output) {
 
     output.add(file: "\(d.name).area.sb", "extension \(d.name) {\n    /// Its area.\n    public fn area() -> Int => 4\n}\n")
 }
+//=== a-dependency-is-documented-as-the-lock-has-it-and-where-it-is-nothing-is-written
+//@ steps
+//@ requires: git
+//@ timeout: 1200
+//@ env: SABLE_HOME={case}/home GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z
+//@ env: GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=url.{case}/repos/util.insteadOf GIT_CONFIG_VALUE_0=https://example.invalid/util GIT_CONFIG_KEY_1=commit.gpgsign GIT_CONFIG_VALUE_1=false GIT_CONFIG_KEY_2=tag.gpgsign GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3=core.autocrlf GIT_CONFIG_VALUE_3=false
+// #1790: 'util' is from git at a tag, and has a generator and a dependency of
+// its own. Once it is fetched the repository is out of reach, and the newer
+// commit's 'later' is not what the lock names.
+cd repos/util
+$ git -c init.defaultBranch=main init -q
+$ git add -A
+$ git commit -q -m one
+$ git tag v0.1.0
+copy edits/lib.sb repos/util/src/lib.sb
+$ git commit -q -a -m two
+cd app
+sable -q check
+$ {python} -I ../show.py before
+sable doc -q -p util --json=out/util.json | grep ^(?!wrote)
+$ {python} -I ../show.py out/util.json
+sable doc -q --deps --json=out/all.json | grep ^(?!wrote)
+$ {python} -I ../show.py out/all.json
+sable doc -q -p circles --json=out/none.json
+sable doc --deps --std
+$ {python} -I ../show.py after
+//--- show.py
+import json, os, sys
+
+what = sys.argv[1]
+if what in ("before", "after"):
+    os.chdir("..")
+    if what == "before":
+        os.rename("repos", "gone")
+    checkouts = os.path.join("home", "cache", "git", "checkouts")
+    for top, folders, files in os.walk(checkouts):
+        folders[:] = sorted(f for f in folders if f != ".git")
+        for name in sorted(files):
+            if name.endswith(".sb") or name == "sable.lock" or "target" in top:
+                print(what, name)
+else:
+    with open(what, encoding="utf-8") as text:
+        graph = json.load(text)
+    for symbol in graph["symbols"]:
+        print(symbol["package"], symbol["module"], symbol["name"])
+//--- repos/util/package.sb
+import Sable.Build
+
+let manifest = Package { name: "util", version: "0.1.0", dependencies: [.path("gen", "gen")] }
+//--- repos/util/src/lib.sb
+module Util
+
+/// A shape.
+@area
+public struct Shape {
+    let side: Int
+}
+//--- repos/util/gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0" }
+//--- repos/util/gen/src/lib.sb
+module Gen
+
+public fn made() -> Int => 1
+//--- repos/util/gen/generators/area.sb
+module Areas
+
+import Sable.Generators
+
+@generator("area")
+fn area(_ d: Declaration, into output: inout Output) {
+    output.add(file: "\(d.name).area.sb", "extension \(d.name) {\n    /// Its area.\n    public fn area() -> Int => 4\n}\n")
+}
+//--- edits/lib.sb
+module Util
+
+public fn later() -> Int => 2
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.git("util", "https://example.invalid/util", tag: "v0.1.0")],
+}
+//--- app/src/lib.sb
+module App
+
+import Util
+
+/// The app's.
+public fn own(_ shape: Shape) -> Int => shape.area()

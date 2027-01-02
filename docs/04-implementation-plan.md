@@ -3568,14 +3568,19 @@ any test.
   `test`, `bench` and `debug` ends with a note naming `sable explain` and the
   codes in it that have a page, as rustc's does; `sable lint` points at it
   under each warning.
-- **`sable doc [paths] [--std] [-p member] [-o dir] [--json] [--open]`**: HTML (index with a
+- **`sable doc [paths] [--std] [-p package] [--deps] [-o dir] [--json] [--open]`**: HTML (index with a
   filter box, a page per module and per type, signatures rendered from the
   symbols with type names linked, `///` and `//!` comments as light Markdown)
   or a JSON symbol graph (symbols, `memberOf`/`conformsTo`/`extends` edges).
   Tested on the whole standard library: every public declaration appears and
   every link resolves. In a package, with no paths, it documents the
   package's library as a build compiles it — with its dependencies, not its
-  `tests/` — into `target/doc` at the workspace root; `--open` opens it in
+  `tests/` — into `target/doc` at the workspace root. `-p` names a member or
+  a dependency, and `--deps` stands for all the package is built with: each at
+  the version the lock file names and with what generators write for it under
+  the workspace's `target/`, so that nothing is written in, nor fetched for, a
+  checkout that is there; the symbol graph says the package of each module and
+  symbol (#1790). `--open` opens it in
   `$BROWSER` or the system's browser. A run removes the pages the last one
   wrote to the folder that are gone, which `.sable-doc-pages` there lists, and
   no other file. `sable test --doc` runs the examples of

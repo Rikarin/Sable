@@ -8,8 +8,10 @@ module Main
 // In a package, and given no paths, it documents the package as a build
 // sees it: its library's modules, compiled with its dependencies and the
 // features asked for, and with what its generators and theirs write (#1353),
-// not its 'tests/', and not its dependencies' modules, which are theirs to
-// document.
+// not its 'tests/'. Its dependencies' modules are documented where they are
+// asked for, one package's by '-p' or all by '--deps': at the versions the
+// package's lock has, with what generators write for them kept in the
+// package's own target/, so that nothing is written where they are.
 
 import Compiler.CodeGen
 import Compiler.Symbols
@@ -26,6 +28,7 @@ struct DocCommand {
         let opening = parsed.flag("open")
         let standardLibrary = parsed.flag("std")
         let member = parsed.value("package")
+        let dependencies = parsed.flag("deps")
         if !paths.isEmpty && (standardLibrary || member != none) || standardLibrary && member != none {
             return ToolCommands.badUsage("doc", "files, --std and -p each say what to document: give one of them")
         }
@@ -42,7 +45,7 @@ struct DocCommand {
             return ToolCommands.badUsage("doc", problem)
         }
 
-        if standardLibrary || !paths.isEmpty, let given = PackageCommand.firstGiven(parsed, ["locked", "features", "no-default-features", "all-features"]) {
+        if standardLibrary || !paths.isEmpty, let given = PackageCommand.firstGiven(parsed, ["deps", "locked", "features", "no-default-features", "all-features"]) {
             return ToolCommands.badUsage("doc", "'\(given)' is for a package, and none is documented")
         }
 
@@ -57,7 +60,7 @@ struct DocCommand {
                     output = SourceFolders.combine(workspace.targetDirectory, TargetFolders.doc)
                 }
 
-                let (built, errors) = try DocCommand.forPackage(workspace, try PackageOperations.member(workspace, member), locked: parsed.flag("locked"), .of(parsed))
+                let (built, errors) = try DocCommand.forPackage(workspace, member, dependencies: dependencies, locked: parsed.flag("locked"), .of(parsed))
                 documented = built
                 for error in errors {
                     Lines.error(error)
@@ -166,28 +169,52 @@ struct DocCommand {
 
     /// The documentation of a package: its library's modules (or, with no
     /// library, its first binary's), compiled as a build compiles them;
-    /// none, with the errors, when they do not compile. DocCommand.forPackage.
-    static fn forPackage(_ workspace: Workspace, _ member: LocalPackage, locked: Bool, _ features: FeatureRequest) throws(PackageError) -> (DocSet?, String[]) {
+    /// none, with the errors, when they do not compile. The package is the
+    /// member 'named', or else the one of that name that the members are built
+    /// with. With 'dependencies', the modules of all that it is built with,
+    /// and not its own.
+    static fn forPackage(_ workspace: Workspace, _ named: String?, dependencies: Bool, locked: Bool, _ features: FeatureRequest) throws(PackageError) -> (DocSet?, String[]) {
         var request = BuildRequest()
-        request.packageNames = [member.name]
         request.locked = locked
         request.features = features
+        // One that is no member is as the members' lock has it.
+        let isMember = named == none || workspace.members.contains(where: { $0.name == named! }) || workspace.broken.contains(where: { $0.name == named! })
+        var bins: BinTarget[] = []
+        var name = named ?? ""
+        if isMember {
+            let member = try PackageOperations.member(workspace, named)
+            name = member.name
+            request.packageNames = [name]
+            bins = member.librarySources().isEmpty ? member.bins : []
+        }
+
         let graph = try PackageBuilder.resolve(workspace, request)
-        let generated = PackageGenerators.run(graph, member.name, optimize: false)
+        if graph.packages[name] == none {
+            throw PackageError("the workspace has no member called '\(name)', and is built with no package of that name")
+        }
+
+        let generated = PackageGenerators.run(graph, name, optimize: false)
         PackageBuilder.report(generated.warnings)
         if !generated.errors.isEmpty {
             return (none, generated.errors)
         }
 
-        let bin = member.librarySources().isEmpty ? member.bins.first : none
-        let program = try PackageBuilder.program(graph, member.name, bin, generated)
-        if program.isEmpty {
-            throw PackageError("package '\(member.name)' has no source files to document")
-        }
-
+        let program = try PackageBuilder.program(graph, name, bins.first, generated)
         // What its build script and its generators wrote is the package's,
         // and documented with it.
-        return DocCommand.forSources(program, documented: program.filter { $0.packageName == member.name })
+        let documented = program.filter({ ($0.packageName == name) != dependencies }).toArray()
+        if documented.isEmpty {
+            throw PackageError(dependencies ? "package '\(name)' has no dependencies to document" : "package '\(name)' has no source files to document")
+        }
+
+        let (set, errors) = DocCommand.forSources(program, documented: documented)
+        for tree in documented {
+            if let moduleName = tree.moduleName {
+                set?.packages[moduleName] = tree.packageName
+            }
+        }
+
+        return (set, errors)
     }
 
     /// The documentation of the modules some files declare, compiled with

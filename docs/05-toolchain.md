@@ -23,7 +23,8 @@ sable check [--deny-warnings] [--json] [path...]  type-check and lint, no codege
 sable lint [path...] [--list]      the lints' findings alone; --list: the lints and their levels
 sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
-sable doc [--open] [--json]        generate documentation + symbol graph
+sable doc [-p pkg] [--deps] [--open] [--json]
+                                   generate documentation + symbol graph, a dependency's too
 sable add <pkg>[@<ver>] [--dev|--build|--tool] [--path|--git]  add a dependency, update the lock
 sable remove <pkg>
 sable update [pkg] [--dry-run]     re-resolve within semver bounds

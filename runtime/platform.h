@@ -119,6 +119,11 @@ static bool line_sections(LineSections *sections);
 // a shell, on every platform.
 _Noreturn static void stop_trapped(void);
 
+// The message of the trap that is ending the program, and its place or NULL,
+// for the system's report of the crash: macOS's has it as 'asi' (Application
+// Specific Information). Nothing where the system has no place for it.
+static void trap_note(const char *message, size_t length, const char *site);
+
 // Ends the program with the status at once: nothing is done at exit, and no
 // loaded library's destructors are run.
 _Noreturn static void stop_at_once(int status);

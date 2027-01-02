@@ -9083,6 +9083,9 @@ Panics (`fatalError`, a failed `precondition`, `todo()`, `unimplemented()`,
 print `fatal error: ` and the message, the caller's place, a backtrace with
 `SABLE_BACKTRACE` set (each frame by its line in a `-g` build), and call `abort()` — or
 run the program's panic hook in place of the report (`Panic.setHook`, Sable.Diagnostics).
+On macOS the message and the place are also in the crash report the system writes, as its
+`asi` (the annotations of the program's `__DATA,__crash_info` section, `trap_note`), for a
+program whose standard error nobody reads.
 An error that leaves `main` is reported the same way, as `uncaught error: `, and ends the
 program with status 1. Supervisors and test harnesses that must survive a
 panic run the code in `Task.catchingPanic { … }` (SYNTAX.md §18): the

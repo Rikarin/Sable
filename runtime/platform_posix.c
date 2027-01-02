@@ -636,6 +636,35 @@ _Noreturn static void stop_at_once(int status) {
     _exit(status);
 }
 
+#if defined(__APPLE__)
+// What ReportCrash reads of each image in the process that crashed, and shows
+// as its "asi" (Application Specific Information): the layout is the system's
+// (CrashReporterClient.h), which Swift's and Rust's runtimes fill in too.
+static struct {
+    uint64_t version, message, signature, backtrace, message2, thread, dialog_mode, abort_cause;
+} crash_annotations __attribute__((used, section("__DATA,__crash_info"))) = { .version = 5 };
+#endif
+
+// Called from a signal's handler too: no memory is made, no lock taken.
+static void trap_note(const char *message, size_t length, const char *site) {
+#if defined(__APPLE__)
+    static char told[4096];
+    size_t at = 0;
+    const char *parts[] = { "fatal error: ", message, site == NULL ? "" : "\n  at ", site == NULL ? "" : site };
+    for (int i = 0; i < 4; i++) {
+        size_t count = i == 1 ? length : strlen(parts[i]);
+        for (size_t j = 0; j < count && at < sizeof told - 1; j++) {
+            told[at++] = parts[i][j] == '\0' ? ' ' : parts[i][j];
+        }
+    }
+
+    told[at] = '\0';
+    __atomic_store_n(&crash_annotations.message, (uint64_t)(uintptr_t)told, __ATOMIC_RELEASE);
+#else
+    (void)message, (void)length, (void)site;
+#endif
+}
+
 // abort() has the system hear of the crash: macOS's ReportCrash writes a
 // report, and shows a dialog where the process has a window; Linux's
 // systemd-coredump or apport keeps a core. A trap the program expects ends
@@ -1065,6 +1094,8 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         static const char message[] = "fatal error: stack overflow: calls nested too deeply\n";
         ssize_t written = write(STDERR_FILENO, message, sizeof message - 1);
         (void)written;
+        static const char said[] = "stack overflow: calls nested too deeply";
+        trap_note(said, sizeof said - 1, NULL);
         signal(SIGABRT, SIG_DFL);
         stop_trapped();
     }

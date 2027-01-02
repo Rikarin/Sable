@@ -373,6 +373,8 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
     first_message = message;
     first_length = message_length;
     first_site = site;
+    // Before the hook, which may end the program itself.
+    trap_note(message, (size_t)message_length, site);
     __atomic_store_n(&trap_hooked, 1, __ATOMIC_RELEASE);
     bool said = run_trap_hook(message, message_length, site, own);
     __atomic_store_n(&trap_hooked, 0, __ATOMIC_RELEASE);

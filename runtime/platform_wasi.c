@@ -95,6 +95,10 @@ _Noreturn static void stop_at_once(int status) {
     _Exit(status);
 }
 
+static void trap_note(const char *message, size_t length, const char *site) {
+    (void)message, (void)length, (void)site;
+}
+
 // A trap ends the module with an 'unreachable', as abort() does: the
 // engine stops it, and wasmtime exits as POSIX reports an abort, status
 // 134 (3 on Windows), after the trap's own report. An exit with that

@@ -531,7 +531,12 @@ made `SableTestCff.otf` and `SableTestCid.otf` from them (their subroutines
 kept in place, those no kept glyph calls emptied, and names of their own),
 and `font.py ops` makes `SableTestOps.otf`, a font of every charstring
 operator and of a dozen malformed charstrings, which `CffTests` reads with
-their `.expected`.
+their `.expected`. `font.py variable-cff` makes `SableTestVarCff.otf`, a
+variable font of CFF2 outlines, and its `.expected`: the charstrings with each
+number that varies as it is at a design, run by the same interpreter, which
+knows no blend. FreeType 2.14.3 (in Pillow 12.3.0) draws its glyphs as Sable
+does at the eight designs, within 28 of 255 at 200 pixels to the em but for
+the 46 pixels of an edge it puts on the baseline.
 
 ## drawing: color fonts
 

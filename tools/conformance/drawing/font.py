@@ -798,7 +798,7 @@ def sfnt(tables):
     power = 1
     while power * 2 <= n:
         power *= 2
-    version = 0x4F54544F if "CFF " in tables else 0x00010000
+    version = 0x4F54544F if "CFF " in tables or "CFF2" in tables else 0x00010000
     out = bytearray(struct.pack(">IHHHH", version, n, 16 * power, int(math.log2(power)), 16 * n - 16 * power))
     at = 12 + 16 * n
     body = bytearray()
@@ -992,6 +992,52 @@ def variable_font():
     return sfnt(t)
 
 
+# The designs SableTestVarCff.expected has each glyph's advance and outline at.
+CFF2_DESIGNS = [(400, 100), (900, 100), (650, 100), (775, 125), (400, 200), (100, 50), (250, 150), (900, 200)]
+
+
+def variable_cff_font():
+    """SableTestVarCff.otf: cff.py's CFF2_GLYPHS, of the axes of
+    SableTestVar.ttf without its avar, and HVAR by glyph."""
+    glyphs = cfflib.CFF2_GLYPHS
+    n = len(glyphs)
+    advances = [g[2] for g in glyphs]
+    t = {"CFF2": cfflib.cff2_table()}
+    t["head"] = struct.pack(">IIIIHHQQhhhhHHhhh", 0x00010000, 0x00010000, 0, 0x5F0F3CF5, 3, 1000, 0, 0,
+                            0, 0, 800, 700, 0, 8, 2, 0, 0)
+    t["hhea"] = struct.pack(">IhhhHhhhhhhhhhhhH", 0x00010000, 800, -200, 0, max(advances), 0, 0, 0, 1, 0, 0,
+                            0, 0, 0, 0, 0, n)
+    t["maxp"] = struct.pack(">IH", 0x00005000, n)
+    t["hmtx"] = b"".join(struct.pack(">Hh", a, 0) for a in advances)
+    t["cmap"] = cmap_of({ord(g[0]): k for k, g in enumerate(glyphs) if g[0]})
+    records, data = [], b""
+    for nid, text in ((1, "Sable Test Var Cff"), (2, "Regular")):
+        raw = text.encode("utf-16-be")
+        records.append(struct.pack(">HHHHHH", 3, 1, 0x409, nid, len(raw), len(data)))
+        data += raw
+    t["name"] = struct.pack(">HHH", 0, len(records), 6 + 12 * len(records)) + b"".join(records) + data
+    t["post"] = struct.pack(">IihhIIIII", 0x00030000, 0, -100, 50, 0, 0, 0, 0, 0)
+    axes = [(b"wght", 100, 400, 900), (b"wdth", 50, 100, 200)]
+    t["fvar"] = struct.pack(">HHHHHHHH", 1, 0, 16, 2, 2, 20, 0, 12) + b"".join(
+        struct.pack(">4siiiHH", tag, low << 16, mid << 16, high << 16, 0, 256) for tag, low, mid, high in axes)
+    t["HVAR"] = struct.pack(">HHIIII", 1, 0, 20, 0, 0, 0) + cfflib.variation_store([([0], [[g[3]] for g in glyphs])])
+    return sfnt(t)
+
+
+def variable_cff_expected():
+    """Each glyph's advance and outline at each of CFF2_DESIGNS."""
+    def normalized(v, low, mid, high):
+        return round(((v - mid) / (mid - low) if v < mid else (v - mid) / (high - mid)) * 16384) / 16384
+    lines = []
+    for wght, wdth in CFF2_DESIGNS:
+        place = (normalized(wght, 100, 400, 900), normalized(wdth, 50, 100, 200))
+        lines.append(f"design {wght} {wdth}")
+        for k, (_, _, advance, delta, _) in enumerate(cfflib.CFF2_GLYPHS):
+            path = "error" if k >= len(cfflib.CFF2_GLYPHS) - cfflib.CFF2_MALFORMED else path_text(cfflib.cff2_outline(k, place))
+            lines.append(f"glyph {k} {math.floor(advance + delta * cfflib.cff2_scalars(place)[0] + 0.5)} 0 {path}".rstrip())
+    return lines
+
+
 # Golden renders of text.
 
 def texts():
@@ -1147,6 +1193,7 @@ def main(args):
     command("collection", "out", "font", nargs="+")
     command("ops", "out")
     command("variable", "out")
+    command("variable-cff", "out")
     options = arguments.parse_args(args)
     if options.command == "check":
         check(options.font)
@@ -1160,6 +1207,9 @@ def main(args):
         options.out.write_bytes(collection([font.read_bytes() for font in options.font]))
     elif options.command == "ops":
         options.out.write_bytes(ops_font())
+    elif options.command == "variable-cff":
+        options.out.write_bytes(variable_cff_font())
+        options.out.with_suffix(".expected").write_text("\n".join(variable_cff_expected()) + "\n", encoding="utf-8", newline="\n")
     else:
         options.out.write_bytes(variable_font())
     return 0

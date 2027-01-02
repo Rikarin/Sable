@@ -288,8 +288,9 @@ def bias(count):
 class Run:
     """One charstring's run: a stack, the hints counted, the point."""
 
-    def __init__(self, cff, fd, out, calls):
+    def __init__(self, cff, fd, out, calls, most=48):
         self.cff = cff
+        self.most = most
         self.fd = fd
         self.private = cff.privates[fd]
         self.out = out
@@ -368,7 +369,7 @@ class Run:
                         raise Bad("number cut")
                     v = struct.unpack_from(">i", data, at)[0] / 65536
                     at += 4
-                if len(self.stack) >= 48:
+                if len(self.stack) >= self.most:
                     raise Bad("stack")
                 self.stack.append(v)
                 continue
@@ -779,7 +780,7 @@ OPS = {"hstem": 1, "vstem": 3, "vmoveto": 4, "rlineto": 5, "hlineto": 6, "vlinet
        "and": 1203, "or": 1204, "not": 1205, "abs": 1209, "add": 1210, "sub": 1211, "div": 1212,
        "neg": 1214, "eq": 1215, "drop": 1218, "put": 1220, "get": 1221, "ifelse": 1222, "random": 1223,
        "mul": 1224, "sqrt": 1226, "dup": 1227, "exch": 1228, "index": 1229, "roll": 1230,
-       "hflex": 1234, "flex": 1235, "hflex1": 1236, "flex1": 1237}
+       "vsindex": 15, "blend": 16, "hflex": 1234, "flex": 1235, "hflex1": 1236, "flex1": 1237}
 
 
 def charstring(tokens):
@@ -893,3 +894,162 @@ def ops_cff():
     assert len(private) == private_size
     out = header + name + index_bytes([top((charset_at, cs_at, at))]) + strings + gsubrs + charset + cs
     return out + private + index_bytes([charstring(t) for t in OPS_SUBRS]), [a for _, a, _ in OPS_GLYPHS]
+
+
+# A variable font of CFF2 outlines: fonts/SableTestVarCff.otf.
+#
+# A number that varies is a tuple here, its default and then its delta for
+# each region of the item variation data in use: data 0 has regions 0 (the
+# first axis at its most), 1 (the second at its most) and 3 (the first at its
+# least), data 1 has region 2 alone (the first axis, halfway there). `mixed`
+# writes them with blend, and `at` as the numbers they are at a design, in a
+# charstring that the interpreter above runs: one that knows no blend.
+
+CFF2_REGIONS = [((0, 1, 1), (0, 0, 0)), ((0, 0, 0), (0, 1, 1)), ((0, 0.5, 1), (0, 0, 0)), ((-1, -1, 0), (0, 0, 0))]
+CFF2_DATA = [[0, 1, 3], [2]]
+
+# (character, Font DICT, advance, its delta for region 0, tokens); Font DICT
+# 1's Private DICT says data 1. The last four are malformed.
+CFF2_GLYPHS = [
+    (None, 0, 500, 0, [50, 0, "rmoveto", 400, "hlineto", 700, "vlineto", -400, "hlineto"]),
+    # Hints that vary before masks, and lines.
+    ("A", 0, 600, 90, [(20, 5, 0, -5), 10, "hstemhm", 30, (40, 10, 10, 0), "hintmask", b"\xc0",
+                       (100, -20, -40, 15), 0, "rmoveto", (150, 30, 60, -25), (700, 0, 0, 0), (150, 10.5, 60, -5), -700, "rlineto",
+                       (-60, -20, 0, 10), (250, -30, -20, 20), (-180, 0, -100, 10), 0, "rlineto"]),
+    # Curves, of the other data.
+    ("B", 1, 550, 40, [(60, 31), (10, -3), "rmoveto", 0, (200, 20), (100, -50), 100, (200, 77), 0, "rrcurveto",
+                       (100, 9), (-50, 5), (50, -5), (-100, 9), "hvcurveto", (-400, -35), "hlineto"]),
+    # The data named in the charstring, and more numbers than CFF's 48.
+    ("C", 0, 800, 10, [1, "vsindex", (40, 8), (20, -8), "rmoveto"] + [(7, 1), (11, -2), (13, 3), (-5, 4)] * 20 + ["rlineto"]),
+    # Subroutines that blend, and end where their bytes do.
+    ("D", 0, 700, 60, [(30, 10, 0, 0), "hmoveto", -107, "callsubr", -107, "callgsubr", (25, 1, 2, 3), "vlineto"]),
+    ("E", 0, 650, 0, [(10, 5, 15, 25), "vmoveto", (50, 1, 2, 3), 10, 50, (20, 4, 4, 4), 50, 0, 50, -20, 50, -10, 50, 0, 50, "flex",
+                      40, (30, 3, 3, 3), (20, -2, -2, -2), 40, 30, 20, 40, "hflex", 60, 70, "rlineto"]),
+    (" ", 0, 250, 20, []),
+    ("F", 0, 500, 0, [10, 10, "rmoveto", 1, 2, 9, "blend", "rlineto"]),
+    ("G", 0, 500, 0, [10, 10, "rmoveto", 20, 20, "rlineto", "endchar"]),
+    ("H", 0, 500, 0, [2, "vsindex", 10, 10, "rmoveto"]),
+    ("I", 0, 500, 0, [1, 2, "add", 10, "rmoveto"]),
+]
+CFF2_SUBRS = [[(100, 20, 30, 40), 50, "rlineto", -106, "callsubr"], [(10, 1, 1, 1), 200, -40, (30, -6, 0, 6), "rlineto"]]
+CFF2_GSUBRS = [[(-60, -1, -2, -3), "hlineto", -106, "callsubr"]]
+CFF2_MALFORMED = 4
+
+
+def mixed(tokens):
+    """The tokens with each run of numbers that vary blended."""
+    out = []
+    k = 0
+    while k < len(tokens):
+        n = k
+        while n < len(tokens) and isinstance(tokens[n], tuple):
+            n += 1
+        if n == k:
+            out.append(tokens[k])
+            k += 1
+            continue
+        out += [t[0] for t in tokens[k:n]] + [d for t in tokens[k:n] for d in t[1:]] + [n - k, "blend"]
+        k = n
+    return out
+
+
+def at(tokens, scalars):
+    """The tokens with each number that varies as it is at the design."""
+    data = 1 if "vsindex" in tokens else 0
+    if "vsindex" in tokens:
+        tokens = tokens[tokens.index("vsindex") + 1:]
+    out = []
+    for t in tokens:
+        if isinstance(t, tuple):
+            regions = CFF2_DATA[data if len(t) == 4 else 1]
+            t = float(t[0] + sum(d * scalars[r] for d, r in zip(t[1:], regions)))
+        out.append(t)
+    return out
+
+
+def cff2_scalars(place):
+    """How far the normalized coordinates are within each region."""
+    def tent(v, start, peak, end):
+        if peak == 0 or v == peak:
+            return 1.0
+        if v <= start or v >= end:
+            return 0.0
+        return (v - start) / (peak - start) if v < peak else (end - v) / (end - peak)
+    return [tent(place[0], *a) * tent(place[1], *b) for a, b in CFF2_REGIONS]
+
+
+def cff2_outline(glyph, place):
+    """The glyph's path elements at the normalized coordinates."""
+    import types
+    scalars = cff2_scalars(place)
+    data = b""
+    spans = []
+    for group in (CFF2_SUBRS, CFF2_GSUBRS, [CFF2_GLYPHS[glyph][4] + ["endchar"]]):
+        made = []
+        for tokens in group:
+            program = charstring(at(tokens, scalars))
+            made.append((len(data), len(data) + len(program)))
+            data += program
+        spans.append(made)
+    private = types.SimpleNamespace(subrs=spans[0], default=0, nominal=0)
+    out = []
+    run = Run(types.SimpleNamespace(data=data, gsubrs=spans[1], privates=[private]), 0, out, None, most=513)
+    run.width_done = True
+    run.start(spans[2][0])
+    return out
+
+
+def index2_bytes(items):
+    """An INDEX of CFF2's: its count of 32 bits."""
+    return struct.pack(">I", len(items)) + (index_bytes(items)[2:] if items else b"")
+
+
+def f2dot14(v):
+    return struct.pack(">h", round(v * 16384))
+
+
+def variation_store(data):
+    """An item variation store of CFF2_REGIONS, and item variation data of
+    (region indices, rows of 16-bit deltas)."""
+    regions = struct.pack(">HH", 2, len(CFF2_REGIONS)) + b"".join(f2dot14(v) for r in CFF2_REGIONS for a in r for v in a)
+    at_ = 8 + 4 * len(data)
+    out = struct.pack(">HIH", 1, at_, len(data))
+    at_ += len(regions)
+    body = b""
+    for indices, rows in data:
+        out += struct.pack(">I", at_ + len(body))
+        body += struct.pack(f">HHH{len(indices)}H", len(rows), len(indices) if rows else 0, len(indices), *indices)
+        body += b"".join(struct.pack(f">{len(r)}h", *r) for r in rows)
+    return out + regions + body
+
+
+def cff2_table():
+    """The CFF2 table, its FDSelect (of format 3) the last of it."""
+    privates = []
+    for k in range(2):
+        # BlueValues that vary, as fonts' do, before what is read.
+        head = (number(k) + op_bytes(22) if k else b"") + b"".join(number(v) for v in ([-10, 10, 2, 1] if k else [-10, 10, 1, 1, 1, 2, 2, 2])) + number(2) + op_bytes(23) + op_bytes(6)
+        size = len(head) + 6
+        privates.append(head + int5(size) + op_bytes(19) + index2_bytes([charstring(mixed(t)) for t in CFF2_SUBRS]))
+    sizes = [len(p) - len(index2_bytes([charstring(mixed(t)) for t in CFF2_SUBRS])) for p in privates]
+    gsubrs = index2_bytes([charstring(mixed(t)) for t in CFF2_GSUBRS])
+    charstrings = index2_bytes([charstring(mixed(g[4])) for g in CFF2_GLYPHS])
+    store = variation_store([(indices, []) for indices in CFF2_DATA])
+    store = struct.pack(">H", len(store)) + store
+    ranges = []
+    for g, glyph in enumerate(CFF2_GLYPHS):
+        if not ranges or ranges[-1][1] != glyph[1]:
+            ranges.append((g, glyph[1]))
+    select = struct.pack(">BH", 3, len(ranges)) + b"".join(struct.pack(">HB", *r) for r in ranges) + struct.pack(">H", len(CFF2_GLYPHS))
+    top_size = 6 * 2 + 7 * 2
+    place = 5 + top_size + len(gsubrs)
+    parts = []
+    places = []
+    for part in [store, charstrings, *privates]:
+        places.append(place)
+        parts.append(part)
+        place += len(part)
+    fonts = index2_bytes([int5(sizes[k]) + int5(places[2 + k]) + op_bytes(18) for k in range(2)])
+    top = int5(places[1]) + op_bytes(17) + int5(places[0]) + op_bytes(24) + int5(place) + op_bytes(1236) + int5(place + len(fonts)) + op_bytes(1237)
+    assert len(top) == top_size
+    return struct.pack(">BBBH", 2, 0, 5, top_size) + top + gsubrs + b"".join(parts) + fonts + select

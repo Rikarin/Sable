@@ -80,6 +80,7 @@ KNOWN = {"no-final-newline", "run", "agree", "agree-env", "view", "check", "stdi
          "nightly", "stderr", "no-file", "steps"}
 WEIGHTS = os.path.join(ROOT, "tools", "ci", "compiler-test-weights.txt")
 RECORDED = re.compile(r"^\s*(\d+(?:\.\d*)?)s?\s+(\S+)\s*$")
+CASE_START = re.compile(r"(?m)^//=== ")
 
 
 # ---------------------------------------------------------------------------
@@ -2710,18 +2711,41 @@ def read_weights(paths):
     return weights
 
 
+def median(values):
+    """The lower of the two in the middle; 1 of none."""
+    return sorted(values)[(len(values) - 1) // 2] if values else 1.0
+
+
+def weights_of(names, weights=WEIGHTS):
+    """What each name weighs: its seconds in the weights, and where it has
+    none, for a test file of tests/compiler its cases by what one takes in the
+    median file of its directory; for anything else the median of all."""
+    listed = read_weights([weights])
+
+    def cases(name):
+        path = os.path.join(ROOT, name)
+        return max(1, len(CASE_START.findall(read_text(path)))) if name.endswith(".sb") and os.path.isfile(path) else 0
+
+    per_case = {}
+    for directory in {os.path.dirname(name) for name in names if name not in listed and cases(name)}:
+        taken = [spent / cases(name) for name, spent in listed.items() if os.path.dirname(name) == directory and cases(name)]
+        if taken:
+            per_case[directory] = median(taken)
+    otherwise = median(listed.values())
+    return {name: listed[name] if name in listed else
+            per_case[os.path.dirname(name)] * cases(name) if os.path.dirname(name) in per_case and cases(name) else otherwise
+            for name in names}
+
+
 def shard_plan(tests, count, weights=WEIGHTS):
     """Each test file's shard (1..count), and each shard's weight. A file
     weighs its seconds in the weights (tools/ci/compiler-test-weights.txt),
-    or the median of those listed when it is not; the heaviest goes first,
+    or what `weights_of` takes it for when it is not; the heaviest goes first,
     each to the shard weighing least so far (the first of those that tie).
     So the assignment depends on the files and the weights alone, the same
     on every machine, and each file is in exactly one shard.
     tools/library-tests.py splits the library's tests with it too."""
-    listed = read_weights([weights])
-    known = sorted(listed.values())
-    otherwise = known[(len(known) - 1) // 2] if known else 1.0
-    weight = {test: listed.get(test, otherwise) for test in tests}
+    weight = weights_of(tests, weights)
     totals, plan = [0.0] * count, {}
     for test in sorted(tests, key=lambda t: (-weight[t], t)):
         best = min(range(count), key=lambda s: (totals[s], s))
@@ -2730,7 +2754,7 @@ def shard_plan(tests, count, weights=WEIGHTS):
     return plan, totals
 
 
-# How much of what is split may weigh the median before CI warns of it.
+# How much of what is split may have no weight before CI warns of it.
 UNWEIGHED = 0.1
 
 
@@ -2744,7 +2768,7 @@ def weights_told(names, every, weights, renew, warning):
     gone = sorted(set(listed) - set(every))
     told = []
     if unweighed:
-        text = f"{len(unweighed)} of {len(names)} have no weight in {relative_to_root(weights)} and count as the median: {', '.join(unweighed[:5])}"
+        text = f"{len(unweighed)} of {len(names)} have no weight in {relative_to_root(weights)} and are estimated: {', '.join(unweighed[:5])}"
         told.append((text + (", ..." if len(unweighed) > 5 else ""), len(unweighed) > UNWEIGHED * len(names)))
     if gone:
         told.append((f"{len(gone)} lines of {relative_to_root(weights)} are of nothing there is: {', '.join(gone[:5])}" + (", ..." if len(gone) > 5 else ""), True))
@@ -2761,7 +2785,8 @@ WEIGHTS_HEADER = (
     "# Seconds each test file's cases took in CI (their runs added up), the\n"
     "# most of any OS, by which tools/compiler-tests.py --shard balances the\n"
     "# shards. Written by 'tools/compiler-tests.py --weigh' from the records\n"
-    "# CI's shards upload; a file not listed weighs the median.\n")
+    "# CI's shards upload; a file not listed weighs its cases by\n"
+    "# what one takes in the median file of its directory.\n")
 
 
 def weigh(records, out=WEIGHTS, header=WEIGHTS_HEADER):

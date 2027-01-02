@@ -920,12 +920,26 @@ class TheShardsWeights(unittest.TestCase):
             self.assertEqual(told(there, there), [])
             # One in eleven is no warning, two in twelve are.
             line, = told([*there, "new.sb"], [*there, "new.sb"])
-            self.assertRegex(line, r"^1 of 11 have no weight in .*weights.txt and count as the median: new.sb; --weigh renews it$")
+            self.assertRegex(line, r"^1 of 11 have no weight in .*weights.txt and are estimated: new.sb; --weigh renews it$")
             line, = told([*there, "a.sb", "b.sb"], [*there, "a.sb", "b.sb"])
             self.assertRegex(line, "^::warning::2 of 12 ")
             self.assertRegex(told([*there, "a.sb", "b.sb"], [*there, "a.sb", "b.sb"], False)[0], "^2 of 12 ")
             line, = told(there[:3], there[:-1])
             self.assertRegex(line, "^::warning::1 lines of .*weights.txt are of nothing there is: 10.sb;")
+
+    def test_a_file_with_none_weighs_its_cases(self):
+        """#6014: each weighed the median of all, one of 70 cases too."""
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(compiler_tests, "ROOT", directory):
+            for name, cases in (("a/one.sb", 1), ("a/two.sb", 2), ("a/ten.sb", 10), ("a/new.sb", 7), ("b/old.sb", 1), ("c/new.sb", 3)):
+                os.makedirs(os.path.dirname(os.path.join(directory, name)), exist_ok=True)
+                with open(os.path.join(directory, name), "w", encoding="utf-8") as f:
+                    f.write("//=== a-case\n//@ run: run\n" * cases)
+            weights = os.path.join(directory, "weights.txt")
+            with open(weights, "w", encoding="utf-8") as f:
+                f.write("3 a/one.sb\n8 a/two.sb\n50 a/ten.sb\n90 b/old.sb\n")
+            # A case of a/ takes 3, 4 and 5 seconds; c/ has no file weighed, and a unit of the library no cases.
+            self.assertEqual(compiler_tests.weights_of(["a/one.sb", "a/new.sb", "c/new.sb", "Sable.Text:doc"], weights),
+                             {"a/one.sb": 3, "a/new.sb": 28, "c/new.sb": 8, "Sable.Text:doc": 8})
 
     def test_none_is_of_what_is_gone(self):
         tests = set(compiler_tests.test_files(compiler_tests.DEFAULT_PATHS))

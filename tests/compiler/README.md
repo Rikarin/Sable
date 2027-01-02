@@ -42,7 +42,8 @@ python -I tools/compiler-tests.py --sable compiler/target/release/sable --shard 
 exactly one, and the split depends only on the files and their weights, so
 it is the same on every machine: the heaviest file goes first, each to the
 shard weighing least so far. A file weighs the seconds its cases took in CI
-(`tools/ci/compiler-test-weights.txt`; one not listed weighs the median).
+(`tools/ci/compiler-test-weights.txt`; one not listed weighs its
+cases by what one takes in the median file of its directory).
 Each shard uploads its files' times (`--record <file>`, the artifacts
 `compiler-test-times-<os>-<shard>`); to weigh the files again, each by its
 most on any OS:

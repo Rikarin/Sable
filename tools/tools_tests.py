@@ -629,7 +629,7 @@ class WhichJobsAChangeRuns(unittest.TestCase):
     def test_what_a_changed_file_selects(self):
         every = set(select.JOBS)
         for file, module, was, files, modules, jobs, systems in (
-                ("runtime/arrays.c", None, "", None, None, every, {"macos", "windows"}),
+                ("runtime/arrays.c", None, "", None, None, every - {"vscode-windows"}, {"macos", "windows"}),
                 (".github/workflows/ci.yml", None, "", None, None, every, {"macos", "windows"}),
                 ("lib/Sable.Text/Hex.sb", "Sable.Text", "", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Text", {"test", "vectorized", "symbols-interface", "wasi"}, set()),
                 ("lib/Sable.Text/Gone.sb", "Sable.Text", "#if os(windows)\n#endif\n", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Text", {"test", "vectorized", "symbols-interface", "wasi"}, {"windows"}),
@@ -639,7 +639,8 @@ class WhichJobsAChangeRuns(unittest.TestCase):
                 ("tests/compiler/codegen/wasi-tests.sb", None, "", "tests/compiler/codegen/wasi-tests.sb", "", {"test", "wasi"}, {"macos", "windows"}),
                 ("examples/01-hello.sb", None, "", "tests/compiler/codegen/example-program-tests.sb", "", {"test", "wasi", "android", "cross"}, set()),
                 ("compiler/src/Driver/Sysroots.sb", None, "", "tests/compiler/cli", "", {"test", "cross", "browser", "wasi", "ios", "android"}, {"macos", "windows"}),
-                ("editors/vscode/src/sable.js", None, "", "", "", {"vscode"}, set())):
+                ("editors/vscode/src/sable.js", None, "", "", "", {"vscode", "vscode-windows"}, set()),
+                ("editors/vim/syntax/sable.vim", None, "", "", "", {"vscode"}, set())):
             with self.subTest(file):
                 outputs = self.outputs(file, module, was)
                 self.assertEqual(outputs["full"], "true" if file.startswith(".github/") else "false")

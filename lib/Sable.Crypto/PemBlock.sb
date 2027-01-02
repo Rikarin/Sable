@@ -90,17 +90,12 @@ public struct PemBlock: Equatable, Sendable {
     }
 
     /// Gives each block's label and bytes, in order, up to where the text is
-    /// no PEM, which it throws for. The Base64 is copied to one array, which is
-    /// zeroed after, and so are the bytes the closure does not take out. Where
+    /// no PEM, which it throws for. The Base64 is decoded where it lies, and
+    /// the bytes the closure does not take out are zeroed after. Where
     /// it is told to leave out what is damaged, a block that ends and has no
     /// good Base64, or has headers, or whose first line has no label, is
     /// passed over; one that does not end is thrown for still.
     package static fn read(_ text: String, leavingOutDamaged: Bool = false, _ take: (String, inout U8[]) -> Void) throws(CryptoError) {
-        var content: U8[] = []
-        defer {
-            content.zeroSecurely()
-        }
-
         let all = text.utf8Slice()
         var at = 0
         // Whether nothing but white space, or a block, is before it on its line.
@@ -142,17 +137,16 @@ public struct PemBlock: Equatable, Sendable {
             }
 
             let name = String.fromUtf8Lossy(written)
-            content.zeroSecurely()
-            content.removeAll(keepingCapacity: true)
-            content.reserveCapacity(all.count - close)
-            at = try PemBlock.readContent(text, close + 5, name, leavingOutDamaged, into: &content)
+            let start = close + 5
+            let end = try PemBlock.endOfContent(all, start, name, leavingOutDamaged)
+            at = end + 14 + name.utf8Count
             var bytes: U8[] = []
             defer {
                 bytes.zeroSecurely()
             }
 
             do {
-                try Base64.append(decoding: content, to: &bytes, padding: .Required)
+                try Base64.append(decoding: all[start..<end], to: &bytes, padding: .Required, ignoringWhiteSpace: true)
             } catch {
                 if leavingOutDamaged {
                     continue
@@ -165,14 +159,11 @@ public struct PemBlock: Equatable, Sendable {
         }
     }
 
-    /// Adds what is in a block from the place on, without its white space,
-    /// and gives where its end has ended. The end is before white space or the
-    /// text's end.
-    static fn readContent(_ text: String, _ start: Int, _ name: String, _ leavingOutDamaged: Bool, into content: inout U8[]) throws(CryptoError) -> Int {
-        let all = text.utf8Slice()
+    /// Where the end of a block whose first line has ended at the place
+    /// begins. The end is before white space or the text's end.
+    static fn endOfContent(_ all: U8[:], _ start: Int, _ name: String, _ leavingOutDamaged: Bool) throws(CryptoError) -> Int {
         let ending = "-----END \(name)-----".utf8Bytes()
         var startsLine = false
-        var run = start
         var at = start
         while at < all.count {
             let plain = PemBlock.skipPlain(all, at)
@@ -184,18 +175,15 @@ public struct PemBlock: Equatable, Sendable {
 
             let byte = all[at]
             if PemBlock.isSpace(byte) {
-                content.append(utf8: text, from: run, to: at)
                 startsLine = startsLine || PemBlock.endsLine(byte)
                 at += 1
-                run = at
                 continue
             }
 
             if byte == 0x2D && PemBlock.has(all, at, ending) {
                 let end = at + ending.count
                 if end == all.count || PemBlock.isSpace(all[end]) {
-                    content.append(utf8: text, from: run, to: at)
-                    return end
+                    return at
                 }
             }
 

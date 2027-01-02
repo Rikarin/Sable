@@ -2,7 +2,7 @@ module Sable.Audio
 
 import Sable.Math
 
-// CELT's inverse MDCT (RFC 6716 §4.3.7; clt_mdct_backward in its reference
+// CELT's MDCT and its inverse (RFC 6716 §4.3.7; clt_mdct_backward in its reference
 // implementation): a pre-rotation, an inverse complex FFT of a quarter of
 // the MDCT's size (Sable.Math's FourierTransform, unscaled), a
 // post-rotation and the windowed overlap of the halves, for MDCTs of 1920
@@ -122,6 +122,60 @@ struct OpusMdct {
             xp += 1
             wp1 += 1
             wp2 -= 1
+        }
+    }
+
+    // The MDCT of the (1920 >> shift) / 2 + overlap samples of `input` from
+    // inAt, into every stride'th of `output` from outAt: backward()'s
+    // transpose, step by step in the other order, over a quarter of the size,
+    // so that backward() of what it gives overlaps to the input.
+    mutating fn forward(_ input: F32[], _ inAt: Int, _ output: inout F32[], _ outAt: Int, _ window: F32[:], _ overlap: Int, _ shift: Int, _ stride: Int) {
+        let n = 1920 >> shift
+        let n2 = n >> 1
+        let n4 = n >> 2
+        let sine = F32(2 * F64.pi * 0.125 / F64(n))
+        let scale = 1 / F32(n4)
+        let o = inAt - ((n2 - overlap) >> 1)
+        let half = overlap / 2
+        // Folded by the window: first the half that backward() mirrors
+        // about the block's start, then the one about its end.
+        for i in 0..<(n4 - half) {
+            shuffled[n4 - 1 - i] = input[o + n2 - 1 - i]
+            shuffled[n4 + i] = input[o + n2 + i]
+        }
+
+        for i in 0..<half {
+            let rising = window[i]
+            let falling = window[overlap - 1 - i]
+            let k = n4 - half + i
+            shuffled[half - 1 - i] = falling * input[o + n2 - 1 - k] - rising * input[o + n4 - half + i]
+            shuffled[n4 + k] = falling * input[o + n2 + k] + rising * input[o + n - 1 - (n4 - half) - i]
+        }
+
+        for i in 0..<n4 {
+            let re = -shuffled[2 * i]
+            let im = shuffled[2 * (n4 - 1 - i) + 1]
+            let tc = trig[i << shift]
+            let ts = trig[(n4 - i) << shift]
+            let yr = re * tc + im * ts
+            let yi = im * tc - re * ts
+            f2[i] = Complex((yr + yi * sine) * scale, (yi - yr * sine) * scale)
+        }
+
+        plans[shift].forward(f2[0..<n4], into: &f)
+        var xp1 = outAt
+        var xp2 = outAt + stride * (n2 - 1)
+        for i in 0..<n4 {
+            let re = f[i].real
+            let im = f[i].imaginary
+            let tc = trig[i << shift]
+            let ts = trig[(n4 - i) << shift]
+            let yr = re * tc + im * ts
+            let yi = im * tc - re * ts
+            output[xp2] = -(yr + yi * sine)
+            output[xp1] = -(yi - yr * sine)
+            xp1 += 2 * stride
+            xp2 -= 2 * stride
         }
     }
 }

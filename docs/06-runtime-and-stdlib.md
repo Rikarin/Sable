@@ -1724,7 +1724,7 @@ Sable.Collections   Dictionary Set Deque OrderedDictionary
                     OrderedSet, FrozenDictionary FrozenSet,
                     WeakKeyDictionary (below)
 Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
-                    by its CRCs and MD5), OpusDecoder (RFC 6716 and
+                    by its CRCs and MD5), OpusEncoder, OpusDecoder (RFC 6716 and
                     8251), OggOpusFile (RFC 7845), VorbisDecoder and
                     OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
                     Mp3FrameHeader (MPEG audio Layer III), AudioReader
@@ -3392,12 +3392,16 @@ bound.
   before a CELT packet. `OggOpusFile(parsing:)` reads Ogg pages
   (RFC 3533, each CRC checked, and none missing by their numbers) and OpusHead (RFC 7845), and decodes at
   48 kHz less the pre-skip, cut at the last granule position, counted from
-  where the positions begin, at the output gain, in one or two channels; the streams of a chain are decoded
-  one after another. RFC 6716's twelve
+  where the positions begin, at the output gain, in one or two channels; the
+  streams of a chain are decoded one after another. RFC 6716's twelve
   test vectors (tools/conformance/audio) decode with every packet's final
   range the encoder's, in stereo and in mono, and pass `opus_compare`
-  against RFC 8251's outputs; SILK alone matches them exactly. Nothing is
-  encoded.
+  against RFC 8251's outputs; SILK alone matches them exactly.
+  `OpusEncoder` writes CELT packets, of 2.5 to 20 ms at a constant bitrate:
+  low delay, for music, and for voice from about 32 kbit/s. It has short
+  blocks where a sound starts, intensity and dual stereo, and more bits for a
+  band that stands out, and allocates nothing a frame. It does not write SILK
+  or hybrid packets, nor in-band error correction (#3221).
 - **Vorbis.** `VorbisDecoder` reads the three headers (codebooks ordered,
   sparse or not, of lookup types 1 and 2; floors 0 and 1; residues 0, 1 and
   2; mappings with coupling and submaps) and decodes packets into floats,

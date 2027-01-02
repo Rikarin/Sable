@@ -1,0 +1,213 @@
+module OpusEncoderTests
+
+// OpusEncoder (Sable.Audio): each packet is decoded by OpusDecoder, whose
+// range coder must end where the encoder's did, which it does only if both
+// agree on every symbol; and what is heard is what went in, 2.5 ms late, to
+// as much as the bitrate has room for.
+
+import Sable.Audio
+import Sable.Math
+import Sable.Testing
+
+// `frames` frames of n samples a channel of two tones, another pair in the
+// second channel, and with `clicks` a click in every tenth frame.
+fn tones(_ rate: Int, _ channels: Int, _ n: Int, frames: Int, clicks: Bool = false) -> F32[][] {
+    var all: F32[][] = []
+    for f in 0..<frames {
+        var frame: F32[] = []
+        for i in 0..<n {
+            let t = 2 * F64.pi * F64(f * n + i) / F64(rate)
+            let click = clicks && f % 10 == 5 && i == n / 2 ? 0.5 : 0.0
+            for c in 0..<channels {
+                frame.append(F32(0.2 * F64.sin((440 + 220 * F64(c)) * t) + 0.1 * F64.sin(1234 * t) + click))
+            }
+        }
+
+        all.append(frame)
+    }
+
+    return all
+}
+
+// The frames encoded and decoded, each packet checked; and how far what is
+// heard is from what went in, in dB.
+fn heard(_ frames: F32[][], _ encoder: inout OpusEncoder, bytes: Int = 0) throws(AudioError) -> (F32[], F64) {
+    var decoder = try OpusDecoder(sampleRate: encoder.sampleRate, channels: encoder.channels)
+    var all: F32[] = []
+    var decoded: F32[] = []
+    var packet: U8[] = []
+    for frame in frames {
+        packet.removeAll(keepingCapacity: true)
+        let count = try encoder.encode(frame, into: &packet)
+        expect(count == packet.count && (bytes == 0 || count == bytes))
+        assertEqual(try decoder.decode(packet, into: &decoded), frame.count / encoder.channels)
+        assertEqual(decoder.finalRange, encoder.finalRange)
+        all.append(contentsOf: frame)
+    }
+
+    let late = encoder.delay * encoder.channels
+    var power = 1e-9
+    var error = 1e-9
+    for i in 0..<decoded.count - late {
+        let off = F64(decoded[i + late]) - F64(all[i])
+        power += F64(all[i]) * F64(all[i])
+        error += off * off
+    }
+
+    return (decoded, 10 * F64.log10(power / error))
+}
+
+@test(arguments: [
+    // The rate, the channels, a frame, the bitrate, a packet's bytes, and how
+    // near what is heard is at least, in dB.
+    (48000, 1, 960, 64_000, 160, 20.0),
+    (48000, 2, 960, 128_000, 320, 20.0),
+    (48000, 1, 480, 64_000, 80, 20.0),
+    (48000, 1, 240, 64_000, 40, 18.0),
+    (48000, 1, 120, 64_000, 20, 15.0),
+    (48000, 2, 120, 96_000, 30, 8.0),
+    (48000, 1, 960, 32_000, 80, 16.0),
+    (48000, 2, 960, 32_000, 80, 8.0),
+    (48000, 1, 960, 510_000, 1275, 30.0),
+    (48000, 2, 960, 510_000, 1275, 30.0),
+    (24000, 2, 480, 64_000, 160, 15.0),
+    (16000, 1, 320, 32_000, 80, 18.0),
+    (12000, 1, 60, 40_000, 25, 14.0),
+    (8000, 1, 160, 24_000, 60, 18.0),
+])
+fn whatIsEncodedIsHeard(_ rate: Int, _ channels: Int, _ n: Int, _ bitrate: Int, _ bytes: Int, _ least: F64) throws(AudioError) {
+    var encoder = try OpusEncoder(sampleRate: rate, channels: channels, bitrate: bitrate)
+    expect(encoder.delay == rate / 400)
+    let (_, near) = try heard(tones(rate, channels, n, frames: 30, clicks: true), &encoder, bytes: bytes)
+    expect(near > least, "\(near) dB")
+}
+
+// Any samples at any rate: the decoder is never led astray, and no packet is
+// longer than it may be.
+@test
+fn everyBitrateAndFrameIsReadAsItWasWritten() throws(AudioError) {
+    var random = SeededRandomNumberGenerator(seed: 7)
+    for channels in 1...2 {
+        var encoder = try OpusEncoder(sampleRate: 48000, channels: channels)
+        var frames: F32[][] = []
+        for k in 0..<120 {
+            let n = 120 << (k % 4)
+            let loud = F32(F64.pow(10, -F64(k % 7)))
+            var frame: F32[] = []
+            for i in 0..<n * channels {
+                let noise = F32(random.next(upperBound: U64(2001))) / 1000 - 1
+                // Noise, a start from nothing, one channel alone, a level.
+                frame.append(match k / 4 % 4 {
+                    case 0  => noise * loud
+                    case 1  => i < n ? 0 : noise
+                    case 2  => i % channels == 0 ? noise * loud : 0
+                    default => loud
+                })
+            }
+
+            frames.append(frame)
+        }
+
+        for bitrate in [0, 6000, 9000, 14_000, 23_000, 41_000, 77_000, 150_000, 300_000, 1_000_000] {
+            encoder.bitrate = bitrate
+            _ = try heard(frames, &encoder)
+        }
+    }
+}
+
+@test
+fn silenceTakesThreeBytesAndEndsAsItBegan() throws(AudioError) {
+    var encoder = try OpusEncoder(sampleRate: 48000, channels: 1, bitrate: 64_000)
+    let sound = tones(48000, 1, 960, frames: 3)
+    let silence = F32[](repeating: 0, count: 960)
+    var packet: U8[] = []
+    assertEqual(try encoder.encode(silence, into: &packet), 3)
+    for frame in sound {
+        assertEqual(try encoder.encode(frame, into: &packet), 160)
+    }
+
+    // The sound's end is still to come out.
+    assertEqual(try encoder.encode(silence, into: &packet), 160)
+    assertEqual(try encoder.encode(silence, into: &packet), 3)
+    // Each is added to what was there.
+    assertEqual(packet.count, 3 + 4 * 160 + 3)
+    var again = try OpusEncoder(sampleRate: 48000, channels: 1, bitrate: 64_000)
+    var frames = [silence]
+    frames.append(contentsOf: sound)
+    frames.append(contentsOf: [silence, silence, silence])
+    let (decoded, near) = try heard(frames, &again)
+    expect(near > 20)
+    expect(decoded[..<960].allSatisfy { $0 == 0 })
+    expect(decoded[5 * 960 + 200..<6 * 960].allSatisfy { $0.abs() < 0.01 })
+}
+
+@test
+fn samplesThatAreNoSoundAreTakenAsSome() throws(AudioError) {
+    var encoder = try OpusEncoder(sampleRate: 48000, channels: 2, bitrate: 64_000)
+    var decoder = try OpusDecoder(sampleRate: 48000, channels: 2)
+    for value in [F32.nan, F32.infinity, -F32.infinity, F32.greatestFiniteMagnitude, 1e-40] {
+        var frame = F32[](repeating: 0.1, count: 480)
+        for i in 0..<480 where i % 7 == 0 {
+            frame[i] = value
+        }
+
+        var packet: U8[] = []
+        var samples: F32[] = []
+        try encoder.encode(frame, into: &packet)
+        try decoder.decode(packet, into: &samples)
+        assertEqual(decoder.finalRange, encoder.finalRange)
+        expect(samples.allSatisfy { $0.abs() < 20 })
+    }
+}
+
+@test
+fn aResetEncoderIsAsNew() throws(AudioError) {
+    let frames = tones(48000, 2, 480, frames: 5)
+    var encoder = try OpusEncoder(bitrate: 96_000)
+    var first: U8[] = []
+    for frame in frames {
+        try encoder.encode(frame, into: &first)
+    }
+
+    encoder.reset()
+    var second: U8[] = []
+    for frame in frames {
+        try encoder.encode(frame, into: &second)
+    }
+
+    expect(first == second)
+}
+
+@test
+fn whatCannotBeEncodedIsRefused() throws(AudioError) {
+    expectThrows(AudioError.Unsupported("Opus at 44100 Hz: 8000, 12000, 16000, 24000 or 48000")) { _ = try OpusEncoder(sampleRate: 44100) }
+    expectThrows(AudioError.Unsupported("Opus in 3 channels: 1 or 2")) { _ = try OpusEncoder(channels: 3) }
+    var encoder = try OpusEncoder()
+    var packet: U8[] = []
+    for count in [0, 1, 238, 241, 961, 1919, 3840] {
+        expectThrows(AudioError.Unsupported("an Opus frame of \(count) samples: 2.5, 5, 10 or 20 ms in each channel")) {
+            try encoder.encode(F32[](repeating: 0, count: count), into: &packet)
+        }
+    }
+
+    expect(packet.isEmpty)
+}
+
+@test
+fn aSteadyStreamOfFramesAllocatesNothing() throws(AudioError) {
+    let frames = tones(48000, 2, 960, frames: 12, clicks: true)
+    var encoder = try OpusEncoder(bitrate: 128_000)
+    var packet: U8[] = []
+    packet.reserveCapacity(2000)
+    for frame in frames {
+        packet.removeAll(keepingCapacity: true)
+        try encoder.encode(frame, into: &packet)
+    }
+
+    try assertNoAllocations {
+        for frame in frames {
+            packet.removeAll(keepingCapacity: true)
+            try encoder.encode(frame, into: &packet)
+        }
+    }
+}

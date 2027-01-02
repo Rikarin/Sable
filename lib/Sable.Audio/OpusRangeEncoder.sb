@@ -1,0 +1,221 @@
+module Sable.Audio
+
+// Opus's range encoder (RFC 6716 §5.1), what OpusRangeDecoder reads: symbols
+// from the front of a frame's bytes, raw bits from its back. It writes no
+// more than the bytes it is given room for; what would go past them is
+// dropped, and CELT's budget keeps that from happening.
+struct OpusRangeEncoder {
+    // The frame's bytes are `storage` of these, from `start`.
+    var bytes: U8[]
+    let start: Int
+    let storage: Int
+
+    // How many bytes are written at the front, and at the back.
+    var offset: Int
+    var endOffset: Int
+
+    // Raw bits not yet written, and how many.
+    var endWindow: Int
+    var endBits: Int
+
+    // Bits written, ever, for tell().
+    var totalBits: Int
+
+    var range: Int
+    var value: Int
+
+    // The last byte, to which a carry may come, -1 before any; and how many
+    // of 255 after it, which one would go through.
+    var remainder: Int
+    var held: Int
+
+    // Over the last `count` bytes of an array, which are zeros.
+    init(_ bytes: U8[], count: Int) {
+        self.bytes = bytes
+        start = bytes.count - count
+        storage = count
+        offset = 0
+        endOffset = 0
+        endWindow = 0
+        endBits = 0
+        totalBits = 33
+        range = 0x8000_0000
+        value = 0
+        remainder = -1
+        held = 0
+    }
+
+    mutating fn writeByte(_ byte: Int) {
+        if offset + endOffset < storage {
+            bytes[start + offset] = U8(byte)
+            offset += 1
+        }
+    }
+
+    mutating fn carry(_ symbol: Int) {
+        if symbol == 255 {
+            held += 1
+            return
+        }
+
+        let over = symbol >> 8
+        if remainder >= 0 {
+            writeByte(remainder + over)
+        }
+
+        while held > 0 {
+            writeByte((255 + over) & 255)
+            held -= 1
+        }
+
+        remainder = symbol & 255
+    }
+
+    @inline(always)
+    mutating fn normalize() {
+        while range <= 0x80_0000 {
+            carry(value >> 23)
+            value = (value << 8) & 0x7FFF_FFFF
+            range <<= 8
+            totalBits += 8
+        }
+    }
+
+    // The symbol of frequencies low..<high of a total.
+    mutating fn encode(_ low: Int, _ high: Int, _ total: Int) {
+        let r = range / total
+        if low > 0 {
+            value += range - r * (total - low)
+            range = r * (high - low)
+        } else {
+            range -= r * (total - high)
+        }
+
+        normalize()
+    }
+
+    // A bit whose chance of being 1 is 1 / 2^logp.
+    mutating fn bit(_ one: Bool, logp: Int) {
+        let s = range >> logp
+        if one {
+            value += range - s
+            range = s
+        } else {
+            range -= s
+        }
+
+        normalize()
+    }
+
+    // A symbol of an inverse cumulative distribution of total 2^bits.
+    mutating fn icdf(_ symbol: Int, _ table: U8[:], bits: Int) {
+        let high = 1 << bits
+        encode(symbol == 0 ? 0 : high - Int(table[symbol - 1]), high - Int(table[symbol]), high)
+    }
+
+    // A whole number below total, of which 8 bits at most are range coded.
+    mutating fn uint(_ number: Int, _ total: Int) {
+        let top = total - 1
+        let bits = ilog(top) - 8
+        if bits > 0 {
+            encode(number >> bits, (number >> bits) + 1, (top >> bits) + 1)
+            raw(number & ((1 << bits) - 1), bits)
+        } else {
+            encode(number, number + 1, total)
+        }
+    }
+
+    // `count` raw bits at the back, the lowest first.
+    mutating fn raw(_ bits: Int, _ count: Int) {
+        endWindow |= bits << endBits
+        endBits += count
+        totalBits += count
+        while endBits >= 8 {
+            if offset + endOffset < storage {
+                endOffset += 1
+                bytes[start + storage - endOffset] = U8(endWindow & 255)
+            }
+
+            endWindow >>= 8
+            endBits -= 8
+        }
+    }
+
+    // A Laplace-distributed value: the one written, which is nearer 0 where
+    // the distribution has none so far out.
+    mutating fn laplace(_ wanted: Int, _ startFrequency: Int, decay: Int) -> Int {
+        var fs = startFrequency
+        if wanted == 0 {
+            encode(0, fs, 32768)
+            return 0
+        }
+
+        let most = wanted.abs()
+        var v = 1
+        var fl = fs
+        fs = ((32768 - 32 - fs) * (16384 - decay) >> 15) + 1
+        while fs > 1 && v < most {
+            fs *= 2
+            fl += fs
+            fs = (((fs - 2) * decay) >> 15) + 1
+            v += 1
+        }
+
+        if fs <= 1 {
+            // A frequency of 1 each, for as far as there are, two a step.
+            let more = (most - v).min((32768 - fl - 2) >> 1)
+            v += more
+            fl += 2 * more
+        }
+
+        if wanted > 0 {
+            fl += fs
+        }
+
+        encode(fl, fl + fs, 32768)
+        return wanted < 0 ? -v : v
+    }
+
+    // Bits used so far, rounded up, and in eighths of one.
+    var tell: Int => totalBits - ilog(range)
+    var tellFraction: Int => opusTellFraction(totalBits, range)
+
+    // The fewest bits that say where the range is, then the raw bits left.
+    mutating fn finish() {
+        var left = 32 - ilog(range)
+        var mask = 0x7FFF_FFFF >> left
+        var end = (value + mask) & ~mask
+        if (end | mask) >= value + range {
+            left += 1
+            mask >>= 1
+            end = (value + mask) & ~mask
+        }
+
+        while left > 0 {
+            carry(end >> 23)
+            end = (end << 8) & 0x7FFF_FFFF
+            left -= 8
+        }
+
+        if remainder >= 0 || held > 0 {
+            carry(0)
+        }
+
+        // In a byte both ends share, the front's last bits are zeros.
+        if endBits > 0 && endOffset < storage {
+            bytes[start + storage - endOffset - 1] |= U8(endWindow & 255)
+        }
+    }
+}
+
+extension OpusRangeEncoder: OpusRangeCoder {
+    mutating fn code(_ value: Bool, logp: Int) -> Bool {
+        bit(value, logp: logp)
+        return value
+    }
+
+    mutating fn code(_ value: Int, below total: Int) -> Int {
+        uint(value, total)
+        return value
+    }
+}

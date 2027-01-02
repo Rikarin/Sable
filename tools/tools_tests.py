@@ -637,6 +637,7 @@ class WhichJobsAChangeRuns(unittest.TestCase):
                 ("tools/conformance/webauthn/server.sb", None, "", "tests/compiler/cli/repository-lint-tests.sb", "", {"test", "webauthn"}, set()),
                 ("tests/compiler/codegen/arc-tests.sb", None, "", "tests/compiler/codegen/arc-tests.sb", "", {"test"}, set()),
                 ("tests/compiler/codegen/wasi-tests.sb", None, "", "tests/compiler/codegen/wasi-tests.sb", "", {"test", "wasi"}, {"macos", "windows"}),
+                ("tests/compiler/packages/package-test-command-tests.sb", None, "", "tests/compiler/packages/package-test-command-tests.sb", "", {"test", "wasi"}, {"macos", "windows"}),
                 ("examples/01-hello.sb", None, "", "tests/compiler/codegen/example-program-tests.sb", "", {"test", "wasi", "android", "cross"}, set()),
                 ("compiler/src/Driver/Sysroots.sb", None, "", "tests/compiler/cli", "", {"test", "cross", "browser", "wasi", "ios", "android"}, {"macos", "windows"}),
                 ("editors/vscode/src/sable.js", None, "", "", "", {"vscode", "vscode-windows"}, set()),
@@ -678,6 +679,11 @@ class WhichJobsAChangeRuns(unittest.TestCase):
         for job, modules in (("wasi", select.WASI_MODULES), ("ios", select.MOBILE_MODULES), ("android", select.MOBILE_MODULES)):
             steps = re.search(rf"(?m)^  {job}:\n((?:(?:   .*| *#.*)?\n)+)", workflow)[1]
             self.assertEqual(set(re.findall(r"\btests/lib/(Sable(?:\.\w+)+)", re.sub(r"(?m)^ *#.*$", "", steps))), modules, job)
+
+    def test_the_compiler_tests_of_the_wasi_job_are_the_workflows(self):
+        workflow = self.WORKFLOW.read_text(encoding="utf-8")
+        steps = re.search(r"(?m)^  wasi:\n((?:(?:   .*| *#.*)?\n)+)", workflow)[1]
+        self.assertEqual(set(re.findall(r"\btests/compiler/[\w/-]+\.sb", re.sub(r"(?m)^ *#.*$", "", steps))), set(select.WASI_TESTS))
 
     def test_the_modules_run_at_each_width_are_the_workflows(self):
         modules = re.findall(r'(?m)^ +modules="(Sable\.[^"]+)"$', self.WORKFLOW.read_text(encoding="utf-8"))

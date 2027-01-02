@@ -83,6 +83,8 @@ CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools
 WASI_MODULES = {"Sable.Core", "Sable.Text", "Sable.IO.Hashing", "Sable.Math", "Sable.Concurrency",
                 "Sable.Net", "Sable.Math.Geometry"}
 MOBILE_MODULES = {"Sable.Core", "Sable.Math.Geometry"}
+# The files of tests/compiler the WASI job runs, the second for one case of it.
+WASI_TESTS = ("tests/compiler/codegen/wasi-tests.sb", "tests/compiler/packages/package-test-command-tests.sb")
 TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency", "Sable.Net.Grpc", "Sable.Net.Http"}
 VECTOR_MODULES = {"Sable.Core", "Sable.Collections", "Sable.IO.Hashing", "Sable.Math", "Sable.Text",
                   "Sable.Math.Tensors", "Sable.Serialize.Csv", "Sable.Serialize.Json"}
@@ -374,7 +376,7 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str], wa
                        if compiler.get("count") else None)
         or (f"{sorted(used)[0]}, which the compiler imports: {reached[sorted(used)[0]]}" if used else None))
     job("browser", compiler_test("tests/compiler/cli/browser-tests.sb"))
-    job("wasi", module_in(WASI_MODULES) or compiler_test("tests/compiler/codegen/wasi-tests.sb")
+    job("wasi", module_in(WASI_MODULES) or next((why for path in WASI_TESTS if (why := compiler_test(path))), None)
         or changed_under(CROSS_EXAMPLES[0]))
     job("ios", module_in(MOBILE_MODULES) or compiler_test("tests/compiler/codegen/mobile-tests.sb"))
     job("android", module_in(MOBILE_MODULES) or compiler_test("tests/compiler/codegen/mobile-tests.sb")

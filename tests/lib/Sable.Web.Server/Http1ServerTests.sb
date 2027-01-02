@@ -1478,3 +1478,48 @@ async fn aHandlerAroundAnotherHandsOnARequestOfAnotherPathAndMethod() {
     client.close()
     await running.stop()
 }
+
+/// `stop` waits for a request under way as `shutdown` does, until its token is
+/// canceled: what is left is cut off then, though the shutdown's own time, a
+/// year, is not up.
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aStopLetsRequestsEndUntilItsTokenIsCanceled(_ isCut: Bool) async throws {
+    let clock = TestClock()
+    let gate = Gate()
+    var options = HttpServerOptions(endpoints: [.loopback(port: 0)])
+    options.limits.shutdownTimeout = .days(365)
+    options.limits.requestHeadersTimeout = .days(365)
+    options.limits.keepAliveTimeout = .days(365)
+    let running = await start(options, clock: clock) { _ in
+        gate.arrive()
+        if isCut {
+            _ = await CancellationTokenSource().token.cancellationRequested()
+        } else {
+            await gate.pass()
+        }
+
+        return text("done")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    await gate.waitedAt()
+    let server = running.server
+    let deadline = CancellationTokenSource()
+    let stopping = Task.spawn { try! await server.stop(cancellation: deadline.token) }
+    await Task.settle()
+    expect(!stopping.isFinished && server.connectionCount == 1)
+    if isCut {
+        deadline.cancel()
+    } else {
+        gate.open()
+    }
+
+    expect((await raw.response())?.1 == (isCut ? none : "done"))
+    raw.close()
+    await stopping.value
+    expect(server.connectionCount == 0 && server.addresses.isEmpty)
+    // Nothing is left for another.
+    try await server.stop(cancellation: .never)
+    await running.stop()
+}

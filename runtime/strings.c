@@ -206,36 +206,34 @@ static int utf8_sequence(const uint8_t *bytes, int64_t i, int64_t length) {
     return need + 1;
 }
 
+// Where the first byte is that is no part of a well-formed sequence, or -1.
+static int64_t first_invalid_utf8(const uint8_t *bytes, int64_t length);
+
 // Bytes from outside the program — a file, a line, an argument, the
 // environment — as a string. A String holds well-formed UTF-8, which its
 // scalar count and indexing rely on, so each byte of an ill-formed sequence
 // becomes U+FFFD, as inline layout's text does. Well-formed input, the usual
-// case, is copied as it is.
+// case, is copied as it is; any other is gone through a sequence at a time,
+// from the first mistake on.
 static SableString *make_text(const char *text, int64_t length) {
     const uint8_t *bytes = (const uint8_t *)text;
-    int64_t count = 0, size = 0;
-    for (int64_t i = 0; i < length;) {
-        // Sixteen ASCII bytes at once, the usual run: each its own scalar.
-        if (i + 16 <= length && !any16((sable_mask16)(load16(text + i) & (uint8_t)0x80))) {
-            i += 16;
-            count += 16;
-            size += 16;
-            continue;
-        }
+    int64_t fine = first_invalid_utf8(bytes, length);
+    if (fine < 0) {
+        return make_string(text, length);
+    }
 
+    int64_t count = count_scalars(text, fine), size = fine;
+    for (int64_t i = fine; i < length;) {
         int width = utf8_sequence(bytes, i, length);
         size += width == 0 ? 3 : width;
         i += width == 0 ? 1 : width;
         count++;
     }
 
-    if (size == length) {
-        return make_counted(text, length, count);
-    }
-
     SableString *string = new_string(size, count);
-    char *out = string->bytes;
-    for (int64_t i = 0; i < length;) {
+    memcpy(string->bytes, text, (size_t)fine);
+    char *out = string->bytes + fine;
+    for (int64_t i = fine; i < length;) {
         int width = utf8_sequence(bytes, i, length);
         if (width == 0) {
             memcpy(out, "\xEF\xBF\xBD", 3);

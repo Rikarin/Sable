@@ -18,7 +18,8 @@ import Sable.IO.Compression
 /// (compression 6), other compressions, such as LogLuv and WebP, and other
 /// colors, such as CIE L*a*b*.
 /// It writes 8 or 16 bits a sample, gray or RGB, with alpha (unassociated)
-/// where the pixels have it, uncompressed or Deflate with the predictor.
+/// where the pixels have it, uncompressed, PackBits, or LZW or Deflate with
+/// the predictor.
 ///
 /// ```sable
 /// let img = Image<Rgba8>(width: 5, height: 3) { x, y in Rgba8(r: U8(x * 50), g: U8(y * 80), b: 7, a: 200) }
@@ -124,14 +125,31 @@ public struct Tiff {
 /// ```sable
 /// let img = Image(width: 64, height: 64, fill: L8(value: 7))
 /// assert(Tiff.encode(img, compression: .Deflate).count < Tiff.encode(img, compression: .None).count)
+/// assert((try! Tiff.decode(Tiff.encode(img, compression: .Lzw)) as Image<L8>) == img)
 /// ```
 @derive(Equatable, Hashable, Debug)
 public enum TiffCompression {
     /// Not at all.
     None
 
+    /// Runs of equal bytes, a row at a time: little work, and little gained
+    /// but where an image is flat. Every reader of TIFF has it.
+    PackBits
+
+    /// LZW of the rows after the horizontal predictor: what readers that do
+    /// not know Deflate read.
+    Lzw
+
     /// Deflate (zlib) of the rows after the horizontal predictor.
     Deflate
+
+    /// What the Compression tag says for it.
+    var code: Int => match self {
+        case .None     => 1
+        case .PackBits => 32773
+        case .Lzw      => 5
+        case .Deflate  => 8
+    }
 }
 
 /// How a TIFF's numbers are written: its byte order, and whether it is a
@@ -1102,13 +1120,23 @@ fn tiffWritePage<P: Pixel>(_ output: inout ByteBuffer, _ image: Image<P>, _ comp
         }
 
         offsets.append(output.count)
-        if compression == .Deflate {
+        if compression == .Lzw || compression == .Deflate {
             tiffApplyPredictor(&row[0..<i], rowBytes, samples, depth)
-            counts.append(Zlib.compress(row[0..<i], into: &output, level: 6))
-        } else {
-            output.write(bytes: row[0..<i])
-            counts.append(i)
         }
+
+        match compression {
+            case .None => output.write(bytes: row[0..<i])
+            case .PackBits => {
+                // No run goes from one row into the next.
+                for r in 0..<rows {
+                    RunLength.encode(row[r * rowBytes..<(r + 1) * rowBytes], into: &output, packBits: true)
+                }
+            }
+            case .Lzw     => Lzw.encode(row[0..<i], into: &output)
+            case .Deflate => Zlib.compress(row[0..<i], into: &output, level: 6)
+        }
+
+        counts.append(output.count - offsets[s])
     }
 
     if output.count % 2 == 1 {
@@ -1129,7 +1157,7 @@ fn tiffWritePage<P: Pixel>(_ output: inout ByteBuffer, _ image: Image<P>, _ comp
     tags.append((256, 4, [width]))
     tags.append((257, 4, [height]))
     tags.append((258, 3, Int[](repeating: depth, count: samples)))
-    tags.append((259, 3, [compression == .Deflate ? 8 : 1]))
+    tags.append((259, 3, [compression.code]))
     tags.append((262, 3, [gray ? 1 : 2]))
     tags.append((273, 4, offsets))
     if orientation != .Normal {
@@ -1140,7 +1168,7 @@ fn tiffWritePage<P: Pixel>(_ output: inout ByteBuffer, _ image: Image<P>, _ comp
     tags.append((278, 4, [rowsPerStrip]))
     tags.append((279, 4, counts))
     tags.append((284, 3, [1]))
-    if compression == .Deflate {
+    if compression == .Lzw || compression == .Deflate {
         tags.append((317, 3, [2]))
     }
 

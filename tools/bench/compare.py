@@ -988,6 +988,16 @@ def against_base(arguments, folders, shard, shards):
     return 1 if failing or nothing or side_failed else 0
 
 
+# The options of the comparison with other languages alone: the default, and what it is.
+MEASURING = {
+    "--samples": (15, "samples of each benchmark"),
+    "--warm-up-ms": (1000, "milliseconds each benchmark runs before it is measured: .NET's JIT needs most of it"),
+    "--sample-ms": (20, "milliseconds a sample lasts at least"),
+    "--budget-ms": (1000, "milliseconds after which no more samples are taken, once there are five"),
+    "--require": ("", "fail where the compiler of one of these is not there: dotnet, rust, c and go, with commas between"),
+}
+
+
 def positive(text):
     """An option's whole number, over 0."""
     if (number := int(text)) < 1:
@@ -1001,27 +1011,31 @@ def main():
     # tables' '×' and 'µ'), whatever the locale says: Windows' is a code page.
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--samples", type=int, default=15)
-    parser.add_argument("--warm-up-ms", type=int, default=1000, help="of each benchmark: .NET's JIT needs most of it")
-    parser.add_argument("--sample-ms", type=int, default=20)
-    parser.add_argument("--budget-ms", type=int, default=1000)
-    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="how many harnesses to build at once")
-    parser.add_argument("--markdown", type=pathlib.Path, metavar="FILE")
-    parser.add_argument("--require", default="", metavar="LANGUAGES")
-    parser.add_argument("--shard", default="1/1", metavar="I/N", help="every Nth benchmark from the Ith: one of N runners' share")
-    parser.add_argument("--base", type=pathlib.Path, metavar="SABLE", help="branch over base: the base's compiler")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name, (default, what) in MEASURING.items():
+        kind = {"--require": str, "--warm-up-ms": int}.get(name, positive)
+        parser.add_argument(name, metavar="LANGUAGES" if name == "--require" else "N", help=f"{what} (default: {default or 'none'}; not with --base)", type=kind)
+    parser.add_argument("--jobs", type=positive, default=min(4, os.cpu_count() or 1), metavar="N", help="how many harnesses to build at once (default: %(default)s)")
+    parser.add_argument("--markdown", type=pathlib.Path, metavar="FILE", help="a file the tables are appended to, as Markdown (default: none)")
+    parser.add_argument("--shard", default="1/1", metavar="I/N", help="every Nth benchmark from the Ith: one of N runners' share (default: %(default)s, all)")
+    parser.add_argument("--base", type=pathlib.Path, metavar="SABLE", help="compare with this compiler, the base's, and no other language: branch over base (default: none)")
     parser.add_argument("--base-ref", metavar="REF", help="what the change is since (default: the merge base with origin/master)")
-    parser.add_argument("--base-env", action="append", default=[], metavar="NAME=VALUE", help="for the base compiler's builds")
-    parser.add_argument("--time-ab", choices=["reached", "all", "none"], default="reached", help="which benchmarks are timed against the base")
-    parser.add_argument("--allow", type=pathlib.Path, default=BENCHMARKS / "allowed-increases.tsv", metavar="FILE", help="the increases allowed, each with a reason")
-    parser.add_argument("--instructions-tolerance", type=float, default=1.0, metavar="PERCENT")
-    parser.add_argument("--size-tolerance", type=float, default=1.0, metavar="PERCENT", help="how much a part of a program may grow")
-    parser.add_argument("--cachegrind", default="", metavar="NAMES", help="instructions under cachegrind too: comma-separated names, or 'all'")
-    parser.add_argument("--timeout", type=positive, default=limit, metavar="SECONDS", help="how long a build or a program measured may take before it is stopped")
-    parser.add_argument("names", nargs="*")
+    parser.add_argument("--base-env", action="append", default=[], metavar="NAME=VALUE", help="a variable of the base compiler's environment; may be given again")
+    parser.add_argument("--time-ab", choices=["reached", "all", "none"], default="reached", help="which benchmarks are timed against the base: those the change can reach, all or none (default: %(default)s)")
+    parser.add_argument("--allow", type=pathlib.Path, default=BENCHMARKS / "allowed-increases.tsv", metavar="FILE", help="the increases allowed over the base, each with a reason (default: benchmarks/allowed-increases.tsv)")
+    parser.add_argument("--instructions-tolerance", type=float, default=1.0, metavar="PERCENT", help="how much a benchmark's instructions may rise over the base's (default: %(default)s)")
+    parser.add_argument("--size-tolerance", type=float, default=1.0, metavar="PERCENT", help="how much a part of a program may grow over the base's (default: %(default)s)")
+    parser.add_argument("--cachegrind", default="", metavar="NAMES", help="instructions under cachegrind too: comma-separated names, or 'all' (default: none)")
+    parser.add_argument("--timeout", type=positive, default=limit, metavar="SECONDS", help="how long a build or a program measured may take before it is stopped (default: %(default)s)")
+    parser.add_argument("names", nargs="*", metavar="name", help="a benchmark, 'map-int' or 'library/map-int', or with --base a program's size, 'size/hello' (default: all)")
     arguments = parser.parse_args()
     limit = arguments.timeout
+    for name, (default, _) in MEASURING.items():
+        field = name[2:].replace("-", "_")
+        if getattr(arguments, field) is None:
+            setattr(arguments, field, default)
+        elif arguments.base:
+            parser.error(f"{name} is of the comparison with other languages, and has no effect with --base")
     required = [x for x in arguments.require.split(",") if x]
     try:
         shard, shards = (int(x) for x in arguments.shard.split("/"))

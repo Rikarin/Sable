@@ -161,8 +161,8 @@ def best(executables, runs):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--runs", type=int, default=11)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--runs", type=int, default=11, metavar="N", help="how often each program is run; the fastest counts (default: %(default)s)")
     arguments = parser.parse_args()
 
     libraries = [] if os.name == "nt" else ["-lm"]

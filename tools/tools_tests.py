@@ -1410,6 +1410,30 @@ class ABenchmarkThatHangs(unittest.TestCase):
         self.assertIn("the base's compiler does not build library/small: timed out", self.said.getvalue())
 
 
+class WhatABenchmarkScriptSaysOfItself(unittest.TestCase):
+    """#6054: --help named options and did not say what they are."""
+
+    def said(self, script, *arguments):
+        return subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(HERE, "bench", script), *arguments], capture_output=True, text=True, encoding="utf-8")
+
+    def test_help_has_the_description_and_a_line_for_each_option(self):
+        for script, module in (("compare.py", compare), ("arc_overhead.py", arc_overhead)):
+            with self.subTest(script=script):
+                done = self.said(script, "--help")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(module.__doc__.strip(), done.stdout)
+                options = done.stdout.split("\noptions:\n")[1]
+                # An option is followed by its help, on its line or the next.
+                for option in re.findall(r"(?m)^  (--.+(?:\n {10,}.+)*)", options):
+                    self.assertRegex(option, r"^--\S+ \S+\s{2,}\S", option)
+
+    def test_a_measuring_option_is_refused_with_a_base(self):
+        for name, value in (("--samples", "3"), ("--warm-up-ms", "0"), ("--sample-ms", "5"), ("--budget-ms", "9"), ("--require", "rust")):
+            done = self.said("compare.py", "--base", "sable", name, value)
+            self.assertEqual(done.returncode, 2, name)
+            self.assertIn(f"error: {name} is of the comparison with other languages", done.stderr)
+
+
 class EventsSeqHasAlready(unittest.TestCase):
     """#6080: conformance/clef/run.py against a stand-in for Seq, which keeps
     what every run sends, and a stand-in for events.sb."""

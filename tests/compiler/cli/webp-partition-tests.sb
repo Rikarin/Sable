@@ -1,0 +1,109 @@
+// What a lossy WebP does where VP8's first partition is full (#5684). It
+// holds 512 KiB of the modes of every macroblock, which takes an image of
+// some 20 megapixels: too many for a test. The encoder takes the limit as an
+// argument, which is internal to Sable.Drawing, so this builds with a copy of
+// the library whose Sable.Drawing has one more file, that passes it on.
+//=== modes-that-do-not-fit-the-first-partition-are-simpler
+//@ steps
+//@ timeout: 1200
+//@ env: SABLE_HOME={case}/home
+//@ env: SABLE_LIBRARY_SOURCE={case}/checkout
+$ {python} -I -X utf8 checkout.py {root}
+sable run -O2 main.sb
+//--- checkout.py
+import pathlib
+import shutil
+import sys
+
+root = pathlib.Path(sys.argv[1])
+for name in ("lib", "runtime"):
+    shutil.copytree(root / name, pathlib.Path("checkout") / name, ignore=shutil.ignore_patterns("target"))
+
+shutil.copy("within.txt", "checkout/lib/Sable.Drawing/EncodedWithin.sb")
+//--- within.txt
+module Sable.Drawing
+
+/// The VP8 frame of the pixels, its first partition of `limit` bytes at most.
+public fn encodedWithin(_ argb: U32[:], _ side: Int, _ quality: Int, _ limit: Int) -> U8[]? {
+    return vp8Encode(argb, side, side, quality, limit: limit)
+}
+//--- main.sb
+module Main
+
+import Sable.Drawing
+
+let side = 320
+
+/// An image of much detail: small blocks of colors unlike each other, and
+/// noise of 4 bits on them.
+fn detailed() -> Image<Rgba8> {
+    var s: U64 = 88172645463325252
+    return Image(width: side, height: side) { x, y in
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        let block = (x / 5 * 73 + y / 3 * 151) * 2654435761 >> 7
+        return Rgba8(r: U8((block & 127) + Int(s >> 40 & 15)), g: U8((block >> 7 & 127) + Int(s >> 20 & 15)), b: U8((block >> 14 & 127) + Int(s >> 50 & 15)))
+    }
+}
+
+/// A file of the frame.
+fn file(_ frame: U8[]) -> U8[] {
+    fn word(_ value: Int) -> U8[] => (0..<4).map { k in U8(value >> (8 * k) & 255) }.toArray()
+    let padded = frame.count + frame.count % 2
+    var bytes: U8[] = [0x52, 0x49, 0x46, 0x46]
+    bytes.append(contentsOf: word(12 + padded))
+    bytes.append(contentsOf: [0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20])
+    bytes.append(contentsOf: word(frame.count))
+    bytes.append(contentsOf: frame)
+    if padded != frame.count {
+        bytes.append(0)
+    }
+
+    return bytes
+}
+
+/// How long the frame's first partition is, as its tag says.
+fn partition(_ frame: U8[]) -> Int => (Int(frame[0]) | Int(frame[1]) << 8 | Int(frame[2]) << 16) >> 5
+
+fn squaredError(_ a: Image<Rgba8>, _ b: Image<Rgba8>) -> Int {
+    var sum = 0
+    for (p, q) in zip(a.pixels, b.pixels) {
+        let r = Int(p.r) - Int(q.r)
+        let g = Int(p.g) - Int(q.g)
+        let b = Int(p.b) - Int(q.b)
+        sum += r * r + g * g + b * b
+    }
+
+    return sum
+}
+
+fn main() throws {
+    let image = detailed()
+    let argb = image.pixels.map { p in U32(0xFF) << 24 | U32(p.r) << 16 | U32(p.g) << 8 | U32(p.b) }.toArray()
+    let whole = encodedWithin(argb, side, 80, (1 << 19) - 1)!
+    let most = partition(whole)
+    let error = squaredError(image, try WebP.decode(file(whole)))
+
+    // From the least that any modes fit in to more than the whole takes, by
+    // what the encoder leaves for the tokens' probabilities, 2 KB at most.
+    let least = (1..<most).first(where: { limit in encodedWithin(argb, side, 80, limit) != none })!
+    var within = true
+    var near = true
+    var lengths: Int[] = []
+    for limit in stride(from: least, to: most + 2048, by: 97) {
+        let frame = encodedWithin(argb, side, 80, limit)!
+        let length = partition(frame)
+        within = within && length <= limit
+        near = near && squaredError(image, try WebP.decode(file(frame))) * 10 < error * 11
+        if length != lengths.last {
+            lengths.append(length)
+        }
+    }
+
+    print("the simplest modes take less than half: \(lengths[0] * 2 < most)")
+    print("each partition is within its limit: \(within)")
+    print("and they fill up bit by bit: \(lengths.count > 10)")
+    print("no image is a tenth further from the source: \(near)")
+    print("where all fits, it is the frame there is without a limit: \(encodedWithin(argb, side, 80, most + 2048)! == whole)")
+}

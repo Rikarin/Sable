@@ -64,7 +64,7 @@ in strips and in tiles; chunky and planar; little- and big-endian), must
 decode, page by page, to what the small TIFF reader below makes of it, and
 come back the same from the TIFF encoder; what the reader refuses as
 unsupported must be refused as unsupported, and what it finds broken
-refused. What it leaves to libtiff (fax, JPEG, YCbCr) is held to what Pillow, where
+refused. What it leaves to libtiff (BigTIFF, fax, JPEG, YCbCr) is held to what Pillow, where
 it is installed, makes of it. Where tiff2rgba is on PATH, each of one page without extra
 samples must also be within 1/255 of what libtiff's TIFFRGBAImage makes of
 it."""
@@ -831,7 +831,7 @@ def tiff_ifds(data):
         raise TiffRefused(False, "no TIFF")
     magic = struct.unpack(order + "H", data[2:4])[0]
     if magic == 43:
-        raise TiffRefused(True, "BigTIFF")
+        raise TiffElsewhere("BigTIFF")
     offset = struct.unpack(order + "I", data[4:8])[0]
     pages, seen = [], set()
     while offset:

@@ -12,10 +12,11 @@ import Sable.IO.Compression
 /// 2, 4, 8 and 16 bits each, and YCbCr at 8, subsampled or not.
 ///
 /// Each page is a frame of `decodeAnimation`; `decode` reads the first, and
-/// turns it as its Orientation tag says unless asked not to. BigTIFF, and
-/// floating-point and signed samples, are `.Unsupported`, as are JPEG of the
-/// old kind (compression 6), other compressions, such as LogLuv and WebP, and
-/// other colors, such as CIE L*a*b*.
+/// turns it as its Orientation tag says unless asked not to. A BigTIFF, whose
+/// counts and offsets are of 64 bits, is read as any other. Floating-point
+/// and signed samples are `.Unsupported`, as are JPEG of the old kind
+/// (compression 6), other compressions, such as LogLuv and WebP, and other
+/// colors, such as CIE L*a*b*.
 /// It writes 8 or 16 bits a sample, gray or RGB, with alpha (unassociated)
 /// where the pixels have it, uncompressed or Deflate with the predictor.
 ///
@@ -36,15 +37,15 @@ public struct Tiff {
     /// turned.
     public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
         let file = try TiffFile.read(bytes, pages: 1)
-        let page = try TiffPage.read(bytes, file.endian, file.pages[0])
-        let orientation = applyOrientation ? exifOrientation(bytes) ?? .Normal : .Normal
+        let page = try TiffPage.read(bytes, file.form, file.pages[0])
+        let orientation = applyOrientation ? page.orientation : .Normal
         if orientation != .Normal {
-            _ = try page.check(bytes, file.endian)
+            _ = try page.check(bytes, file.form)
             try limits.check(width: page.width, height: page.height, bytesPerPixel: 2 * MemoryLayout<P>.stride)
         }
 
         var past = 0
-        let image: Image<P> = try page.decode(bytes, file.endian, limits, &past)
+        let image: Image<P> = try page.decode(bytes, file.form, limits, &past)
         return image.oriented(orientation)
     }
 
@@ -64,8 +65,8 @@ public struct Tiff {
         var left = limits
         var past = 0
         for at in file.pages {
-            let page = try TiffPage.read(bytes, file.endian, at)
-            let image: Image<P> = try page.decode(bytes, file.endian, left, &past)
+            let page = try TiffPage.read(bytes, file.form, at)
+            let image: Image<P> = try page.decode(bytes, file.form, left, &past)
             left.maximumBytes -= image.pixelCount * MemoryLayout<P>.stride
             frames.append(AnimationFrame(image: image, delay: 0))
         }
@@ -133,9 +134,30 @@ public enum TiffCompression {
     Deflate
 }
 
-/// A TIFF's byte order and where its pages' IFDs are.
-struct TiffFile {
+/// How a TIFF's numbers are written: its byte order, and whether it is a
+/// BigTIFF, whose counts and offsets are of 64 bits.
+struct TiffForm {
     var endian: Endian = .Little
+    var isBig: Bool = false
+
+    /// The bytes of an entry, and of what goes before them, their count.
+    var entryBytes: Int => isBig ? 20 : 12
+    var countBytes: Int => isBig ? 8 : 2
+
+    /// Where in an entry its value or its offset is, and how many bytes it
+    /// has for it.
+    var valueAt: Int => isBig ? 12 : 8
+    var offsetBytes: Int => isBig ? 8 : 4
+
+    /// The count or the offset there, the greatest `Int` where it is more.
+    fn offset(_ bytes: U8[:], at: Int) -> Int {
+        return isBig ? Int(bytes.readU64(at: at, endian: endian).min(U64(Int.max))) : Int(bytes.readU32(at: at, endian: endian))
+    }
+}
+
+/// A TIFF's form and where its pages' IFDs are.
+struct TiffFile {
+    var form = TiffForm()
     var pages: Int[] = []
 
     /// The header and up to `pages` IFDs of the chain, which is followed
@@ -151,27 +173,28 @@ struct TiffFile {
 
         var file = TiffFile()
         if bytes[0] == 0x49 && bytes[1] == 0x49 {
-            file.endian = .Little
+            file.form.endian = .Little
         } else if bytes[0] == 0x4D && bytes[1] == 0x4D {
-            file.endian = .Big
+            file.form.endian = .Big
         } else {
             throw .UnknownFormat
         }
 
-        let magic = bytes.readU16(at: 2, endian: file.endian)
-        if magic == 43 {
-            throw .Unsupported("BigTIFF")
-        }
-
-        if magic != 42 {
+        let magic = bytes.readU16(at: 2, endian: file.form.endian)
+        if magic != 42 && magic != 43 {
             throw .UnknownFormat
         }
 
-        if bytes.count < 8 {
+        file.form.isBig = magic == 43
+        if bytes.count < (file.form.isBig ? 16 : 8) {
             throw .Truncated
         }
 
-        var offset = Int(bytes.readU32(at: 4, endian: file.endian))
+        if file.form.isBig && (bytes.readU16(at: 4, endian: file.form.endian) != 8 || bytes.readU16(at: 6, endian: file.form.endian) != 0) {
+            throw .Corrupt("a BigTIFF whose offsets are not of 8 bytes")
+        }
+
+        var offset = file.form.offset(bytes, at: file.form.offsetBytes)
         var seen = Dictionary<Int, Bool>()
         var read = 0
         while offset != 0 && file.pages.count < limit {
@@ -180,16 +203,16 @@ struct TiffFile {
             }
 
             seen[offset] = true
-            let end = try TiffPage.end(bytes, file.endian, offset)
+            let end = try TiffPage.end(bytes, file.form, offset)
             // No two share a byte, or a small file could have an IFD of
             // 65,535 entries begin at every few of its bytes.
-            read += end + 4 - offset
+            read += end + file.form.offsetBytes - offset
             if read > bytes.count {
                 throw .Corrupt("IFDs that overlap, at \(offset)")
             }
 
             file.pages.append(offset)
-            offset = Int(bytes.readU32(at: end, endian: file.endian))
+            offset = file.form.offset(bytes, at: end)
         }
 
         if file.pages.isEmpty {
@@ -223,6 +246,13 @@ struct TiffPage {
     var sampleFormat = 1
     var inkSet = 1
     var iccProfile = 0
+    var orientation: ImageOrientation = .Normal
+
+    // XResolution, YResolution and ResolutionUnit: inches where it does not
+    // say.
+    var horizontal = 0
+    var vertical = 0
+    var resolutionUnit = 2
 
     // T4Options or T6Options.
     var faxOptions = 0
@@ -235,51 +265,60 @@ struct TiffPage {
 
     /// Where the entries of the IFD at `at` end, which is where the offset
     /// of the next IFD is.
-    static fn end(_ bytes: U8[:], _ endian: Endian, _ at: Int) throws(ImageError) -> Int {
+    static fn end(_ bytes: U8[:], _ form: TiffForm, _ at: Int) throws(ImageError) -> Int {
         if at < 8 || at > bytes.count - 2 {
             throw at < 8 ? .Corrupt("an IFD at \(at)") : .Truncated
         }
 
-        let count = Int(bytes.readU16(at: at, endian: endian))
-        let end = at + 2 + 12 * count
-        if end + 4 > bytes.count {
+        if at > bytes.count - form.countBytes - form.offsetBytes {
             throw .Truncated
         }
 
-        return end
+        let count = form.isBig ? form.offset(bytes, at: at) : Int(bytes.readU16(at: at, endian: form.endian))
+        if count > (bytes.count - at - form.countBytes - form.offsetBytes) / form.entryBytes {
+            throw .Truncated
+        }
+
+        return at + form.countBytes + form.entryBytes * count
     }
 
     /// The IFD at `at`.
-    static fn read(_ bytes: U8[:], _ endian: Endian, _ at: Int) throws(ImageError) -> TiffPage {
-        let count = (try end(bytes, endian, at) - at) / 12
+    static fn read(_ bytes: U8[:], _ form: TiffForm, _ at: Int) throws(ImageError) -> TiffPage {
+        let first = at + form.countBytes
+        let count = (try end(bytes, form, at) - first) / form.entryBytes
         var page = TiffPage()
         for i in 0..<count {
-            let entry = at + 2 + 12 * i
-            let tag = Int(bytes.readU16(at: entry, endian: endian))
+            let entry = first + form.entryBytes * i
+            let tag = Int(bytes.readU16(at: entry, endian: form.endian))
             match tag {
-                case 256      => { page.width = try tiffValue(bytes, endian, entry) }
-                case 257      => { page.height = try tiffValue(bytes, endian, entry) }
-                case 258      => { page.bits = try tiffArray(bytes, endian, entry) }
-                case 259      => { page.compression = try tiffValue(bytes, endian, entry) }
-                case 262      => { page.photometric = try tiffValue(bytes, endian, entry) }
-                case 266      => { page.fillOrder = try tiffValue(bytes, endian, entry) }
-                case 273      => { page.offsets = try tiffArray(bytes, endian, entry) }
-                case 277      => { page.samples = try tiffValue(bytes, endian, entry) }
-                case 278      => { page.rowsPerStrip = try tiffValue(bytes, endian, entry) }
-                case 279      => { page.counts = try tiffArray(bytes, endian, entry) }
-                case 284      => { page.planar = try tiffValue(bytes, endian, entry) }
-                case 292, 293 => { page.faxOptions = try tiffValue(bytes, endian, entry) }
-                case 317      => { page.predictor = try tiffValue(bytes, endian, entry) }
-                case 320      => { page.colorMap = try tiffArray(bytes, endian, entry) }
-                case 322      => { page.tileWidth = try tiffValue(bytes, endian, entry) }
-                case 323      => { page.tileHeight = try tiffValue(bytes, endian, entry) }
-                case 324      => { page.offsets = try tiffArray(bytes, endian, entry) }
-                case 325      => { page.counts = try tiffArray(bytes, endian, entry) }
-                case 332      => { page.inkSet = try tiffValue(bytes, endian, entry) }
-                case 338      => { page.extra = try tiffArray(bytes, endian, entry) }
-                case 339      => { page.sampleFormat = try tiffValue(bytes, endian, entry) }
+                case 256 => { page.width = try tiffValue(bytes, form, entry) }
+                case 257 => { page.height = try tiffValue(bytes, form, entry) }
+                case 258 => { page.bits = try tiffArray(bytes, form, entry) }
+                case 259 => { page.compression = try tiffValue(bytes, form, entry) }
+                case 262 => { page.photometric = try tiffValue(bytes, form, entry) }
+                case 266 => { page.fillOrder = try tiffValue(bytes, form, entry) }
+                case 273 => { page.offsets = try tiffArray(bytes, form, entry) }
+                // A wrong one of these is passed over: it is not the image.
+                case 274      => { page.orientation = ImageOrientation.fromExif((try? tiffValue(bytes, form, entry)) ?? 0) ?? page.orientation }
+                case 282      => { page.horizontal = entry }
+                case 283      => { page.vertical = entry }
+                case 296      => { page.resolutionUnit = (try? tiffValue(bytes, form, entry)) ?? 0 }
+                case 277      => { page.samples = try tiffValue(bytes, form, entry) }
+                case 278      => { page.rowsPerStrip = try tiffValue(bytes, form, entry) }
+                case 279      => { page.counts = try tiffArray(bytes, form, entry) }
+                case 284      => { page.planar = try tiffValue(bytes, form, entry) }
+                case 292, 293 => { page.faxOptions = try tiffValue(bytes, form, entry) }
+                case 317      => { page.predictor = try tiffValue(bytes, form, entry) }
+                case 320      => { page.colorMap = try tiffArray(bytes, form, entry) }
+                case 322      => { page.tileWidth = try tiffValue(bytes, form, entry) }
+                case 323      => { page.tileHeight = try tiffValue(bytes, form, entry) }
+                case 324      => { page.offsets = try tiffArray(bytes, form, entry) }
+                case 325      => { page.counts = try tiffArray(bytes, form, entry) }
+                case 332      => { page.inkSet = try tiffValue(bytes, form, entry) }
+                case 338      => { page.extra = try tiffArray(bytes, form, entry) }
+                case 339      => { page.sampleFormat = try tiffValue(bytes, form, entry) }
                 case 347, 529, 532, 34675 => {
-                    _ = try tiffPlace(bytes, endian, entry)
+                    _ = try tiffPlace(bytes, form, entry)
                     match tag {
                         case 347 => { page.jpegTables = entry }
                         case 529 => { page.coefficients = entry }
@@ -287,7 +326,7 @@ struct TiffPage {
                         case _   => { page.iccProfile = entry }
                     }
                 }
-                case 530 => { page.chroma = try tiffArray(bytes, endian, entry) }
+                case 530 => { page.chroma = try tiffArray(bytes, form, entry) }
                 case _   => { }
             }
         }
@@ -295,13 +334,24 @@ struct TiffPage {
         return page
     }
 
+    /// How many pixels there are to an inch or a centimeter, where the page
+    /// says so and nothing of it is wrong.
+    fn resolution(_ bytes: U8[:], _ form: TiffForm) -> ImageResolution? {
+        if horizontal == 0 || vertical == 0 {
+            return none
+        }
+
+        guard let x = try? tiffRationals(bytes, form, horizontal, [0]), let y = try? tiffRationals(bytes, form, vertical, [0]), let unit = exifUnit(resolutionUnit), x[0] > 0 && y[0] > 0 else { return none }
+        return ImageResolution(horizontal: x[0], vertical: y[0], unit: unit)
+    }
+
     /// The color profile the page names: empty for none.
-    fn profile(_ bytes: U8[:], _ endian: Endian) throws(ImageError) -> U8[] {
+    fn profile(_ bytes: U8[:], _ form: TiffForm) throws(ImageError) -> U8[] {
         if iccProfile == 0 {
             return []
         }
 
-        let (start, length) = try tiffPlace(bytes, endian, iccProfile)
+        let (start, length) = try tiffPlace(bytes, form, iccProfile)
         return bytes[start..<start + length].toArray()
     }
 
@@ -322,7 +372,7 @@ struct TiffPage {
 
     /// How the samples are laid out, checked: the bits of each, how many
     /// are color, which is alpha and whether it is associated.
-    fn check(_ bytes: U8[:], _ endian: Endian) throws(ImageError) -> TiffLayout {
+    fn check(_ bytes: U8[:], _ form: TiffForm) throws(ImageError) -> TiffLayout {
         if width <= 0 || height <= 0 {
             throw .Corrupt("a size of \(width) by \(height)")
         }
@@ -349,7 +399,7 @@ struct TiffPage {
         }
 
         // One bit where it does not say, and one number for each sample.
-        let depths = bits == 0 ? [1] : try tiffValues(bytes, endian, bits, samples)
+        let depths = bits == 0 ? [1] : try tiffValues(bytes, form, bits, samples)
         if depths.isEmpty {
             throw .Corrupt("no BitsPerSample")
         }
@@ -383,7 +433,7 @@ struct TiffPage {
             }
             case 3 => {
                 color = 1
-                let count = colorMap == 0 ? 0 : Int(bytes.readU32(at: colorMap + 4, endian: endian))
+                let count = colorMap == 0 ? 0 : form.offset(bytes, at: colorMap + 4)
                 if count != 3 << depth {
                     throw .Corrupt("a color map of \(count) for \(depth) bits")
                 }
@@ -401,7 +451,7 @@ struct TiffPage {
                 }
 
                 color = 3
-                if hasSparseChroma && (try subsampling(bytes, endian)) != (1, 1) && (samples > 3 || planar != 1 || hasPredictor && predictor != 1) {
+                if hasSparseChroma && (try subsampling(bytes, form)) != (1, 1) && (samples > 3 || planar != 1 || hasPredictor && predictor != 1) {
                     throw .Unsupported("subsampled YCbCr that is planar, of \(samples) samples or of predictor \(predictor)")
                 }
             }
@@ -443,7 +493,7 @@ struct TiffPage {
         var alpha = -1
         var associated = false
         if samples > color && extra != 0 {
-            let first = try tiffValues(bytes, endian, extra, 1)
+            let first = try tiffValues(bytes, form, extra, 1)
             if first == [1] || first == [2] {
                 alpha = color
                 associated = first == [1]
@@ -457,8 +507,8 @@ struct TiffPage {
     /// pages before it unpacked beyond their images' right edges, to which
     /// this page's are added: `TooLarge` where they are more than the limit
     /// on bytes.
-    fn decode<P: Pixel>(_ bytes: U8[:], _ endian: Endian, _ limits: ImageLimits, _ past: inout Int) throws(ImageError) -> Image<P> {
-        let layout = try check(bytes, endian)
+    fn decode<P: Pixel>(_ bytes: U8[:], _ form: TiffForm, _ limits: ImageLimits, _ past: inout Int) throws(ImageError) -> Image<P> {
+        let layout = try check(bytes, form)
         try limits.check(width: width, height: height, bytesPerPixel: MemoryLayout<P>.stride)
         let depth = layout.depth
         let tiled = tileWidth > 0 || tileHeight > 0
@@ -485,7 +535,7 @@ struct TiffPage {
         let planeBytes = F64(planes) * F64(rowBytes) * F64(height)
         let chunkBytes = F64(chunkRowBytes) * F64(highest)
         let places = 16 * F64(chunks) * F64(planes)
-        let sparse = hasSparseChroma ? try subsampling(bytes, endian) : (1, 1)
+        let sparse = hasSparseChroma ? try subsampling(bytes, form) : (1, 1)
         let isSparse = sparse != (1, 1)
         let turned = fillOrder == 2 && compression != 1 ? F64(bytes.count).minimum(mostRead(chunkBytes, rows: highest)) : 0
         let made = F64(width) * F64(height) * F64(MemoryLayout<P>.stride) + (photometric == 3 ? F64(8 * (3 << depth)) : 0)
@@ -494,8 +544,8 @@ struct TiffPage {
             throw .TooLarge(width: width, height: height)
         }
 
-        let offsets = self.offsets == 0 ? [] : try tiffValues(bytes, endian, self.offsets, chunks * planes)
-        let counts = self.counts == 0 ? [] : try tiffValues(bytes, endian, self.counts, chunks * planes)
+        let offsets = self.offsets == 0 ? [] : try tiffValues(bytes, form, self.offsets, chunks * planes)
+        let counts = self.counts == 0 ? [] : try tiffValues(bytes, form, self.counts, chunks * planes)
         if offsets.count < chunks * planes || counts.count < chunks * planes {
             if counts.isEmpty && offsets.count == 1 && chunks * planes == 1 && compression == 1 {
                 // A strip without its count is the rest of the file.
@@ -528,7 +578,7 @@ struct TiffPage {
         work.mostPast = limits.maximumBytes.max(tiffPastAlways)
         work.room = limits.maximumBytes - Int(planeBytes + beside)
         if compression == 7 {
-            work.jpeg = try jpegDecoder(bytes, endian)
+            work.jpeg = try jpegDecoder(bytes, form)
         }
 
         defer {
@@ -555,12 +605,12 @@ struct TiffPage {
                     // A strip's rows are the image's: uncompressed in place.
                     let at = base + cy * rowBytes
                     try inflate(bytes[start..<start + length], width, chunkRowBytes, &raw[at..<at + expected], &work)
-                    tiffUndo(&raw[at..<at + expected], chunkRowBytes, perPixel, depth, endian)
+                    tiffUndo(&raw[at..<at + expected], chunkRowBytes, perPixel, depth, form.endian)
                     continue
                 }
 
                 try inflate(bytes[start..<start + length], chunkWidth, chunkRowBytes, &chunk[0..<expected], &work)
-                tiffUndo(&chunk[0..<expected], chunkRowBytes, perPixel, depth, endian)
+                tiffUndo(&chunk[0..<expected], chunkRowBytes, perPixel, depth, form.endian)
                 // Each row of the tile to its place, as much of it as is in
                 // the image.
                 let xByte = cx * perPixel * depth / 8
@@ -575,18 +625,18 @@ struct TiffPage {
             }
         }
 
-        let colors = photometric == 3 ? try tiffValues(bytes, endian, colorMap, 3 << depth) : []
+        let colors = photometric == 3 ? try tiffValues(bytes, form, colorMap, 3 << depth) : []
         if photometric == 6 {
             if compression != 7 || planar != 1 {
-                try convertYcbcr(&raw, bytes, endian)
+                try convertYcbcr(&raw, bytes, form)
             }
 
-            var made = self
-            made.photometric = 2
-            return try made.pixels(raw, layout, rowBytes, endian, colors)
+            var page = self
+            page.photometric = 2
+            return try page.pixels(raw, layout, rowBytes, form.endian, colors)
         }
 
-        return try pixels(raw, layout, rowBytes, endian, colors)
+        return try pixels(raw, layout, rowBytes, form.endian, colors)
     }
 
     /// A strip's or a tile's data uncompressed into `output`, which must be
@@ -776,7 +826,7 @@ struct TiffWork {
     // Of JPEG: what has read the page's tables, how high a strip or a tile
     // is at most, the bytes it may take, and those unpacked past images'
     // edges so far and at most.
-    var jpeg = JpegDecoder()
+    var jpeg: JpegDecoder? = none
     var chunkHeight = 0
     var room = 0
     var past = 0
@@ -796,21 +846,23 @@ struct TiffLayout {
     let associated: Bool
 }
 
-/// The size of a value of each field type, 1 to 13: 0 for one not known.
+/// The size of a value of each field type, 1 to 13 and BigTIFF's 16 to 18:
+/// 0 for one not known.
 fn tiffTypeSize(_ kind: Int) -> Int {
     return match kind {
         case 1, 2, 6, 7   => 1
         case 3, 8         => 2
         case 4, 9, 11, 13 => 4
         case 5, 10, 12    => 8
+        case 16, 17, 18   => 8
         case _            => 0
     }
 }
 
 /// Where an entry's values are, and how many bytes they take.
-fn tiffPlace(_ bytes: U8[:], _ endian: Endian, _ entry: Int) throws(ImageError) -> (Int, Int) {
-    let kind = Int(bytes.readU16(at: entry + 2, endian: endian))
-    let count = Int(bytes.readU32(at: entry + 4, endian: endian))
+fn tiffPlace(_ bytes: U8[:], _ form: TiffForm, _ entry: Int) throws(ImageError) -> (Int, Int) {
+    let kind = Int(bytes.readU16(at: entry + 2, endian: form.endian))
+    let count = form.offset(bytes, at: entry + 4)
     let size = tiffTypeSize(kind)
     if size == 0 {
         throw .Corrupt("field type \(kind)")
@@ -821,11 +873,11 @@ fn tiffPlace(_ bytes: U8[:], _ endian: Endian, _ entry: Int) throws(ImageError) 
     }
 
     let length = count * size
-    if length <= 4 {
-        return (entry + 8, length)
+    if length <= form.offsetBytes {
+        return (entry + form.valueAt, length)
     }
 
-    let at = Int(bytes.readU32(at: entry + 8, endian: endian))
+    let at = form.offset(bytes, at: entry + form.valueAt)
     if at > bytes.count - length {
         throw .Truncated
     }
@@ -835,20 +887,20 @@ fn tiffPlace(_ bytes: U8[:], _ endian: Endian, _ entry: Int) throws(ImageError) 
 
 /// The entry, whose values are read later: thrown where `tiffValues` could
 /// not read them.
-fn tiffArray(_ bytes: U8[:], _ endian: Endian, _ entry: Int) throws(ImageError) -> Int {
-    _ = try tiffValues(bytes, endian, entry, 0)
+fn tiffArray(_ bytes: U8[:], _ form: TiffForm, _ entry: Int) throws(ImageError) -> Int {
+    _ = try tiffValues(bytes, form, entry, 0)
     return entry
 }
 
-/// An entry's values, of BYTE, SHORT or LONG: the first `limit` of them, or
+/// An entry's values, of BYTE, SHORT, LONG or BigTIFF's LONG8: the first `limit` of them, or
 /// all where there are fewer.
-fn tiffValues(_ bytes: U8[:], _ endian: Endian, _ entry: Int, _ limit: Int) throws(ImageError) -> Int[] {
-    let kind = Int(bytes.readU16(at: entry + 2, endian: endian))
-    if kind != 1 && kind != 3 && kind != 4 {
-        throw .Corrupt("tag \(bytes.readU16(at: entry, endian: endian)) of type \(kind)")
+fn tiffValues(_ bytes: U8[:], _ form: TiffForm, _ entry: Int, _ limit: Int) throws(ImageError) -> Int[] {
+    let kind = Int(bytes.readU16(at: entry + 2, endian: form.endian))
+    if kind != 1 && kind != 3 && kind != 4 && kind != 16 {
+        throw .Corrupt("tag \(bytes.readU16(at: entry, endian: form.endian)) of type \(kind)")
     }
 
-    let (at, all) = try tiffPlace(bytes, endian, entry)
+    let (at, all) = try tiffPlace(bytes, form, entry)
     let size = tiffTypeSize(kind)
     let count = (all / size).min(limit)
     let length = count * size
@@ -859,9 +911,11 @@ fn tiffValues(_ bytes: U8[:], _ endian: Endian, _ entry: Int, _ limit: Int) thro
         if size == 1 {
             values.append(Int(bytes[i]))
         } else if size == 2 {
-            values.append(Int(bytes.readU16(at: i, endian: endian)))
+            values.append(Int(bytes.readU16(at: i, endian: form.endian)))
+        } else if size == 4 {
+            values.append(Int(bytes.readU32(at: i, endian: form.endian)))
         } else {
-            values.append(Int(bytes.readU32(at: i, endian: endian)))
+            values.append(Int(bytes.readU64(at: i, endian: form.endian).min(U64(Int.max))))
         }
 
         i += size
@@ -870,14 +924,14 @@ fn tiffValues(_ bytes: U8[:], _ endian: Endian, _ entry: Int, _ limit: Int) thro
     return values
 }
 
-/// An entry's first value.
-fn tiffValue(_ bytes: U8[:], _ endian: Endian, _ entry: Int) throws(ImageError) -> Int {
-    let values = try tiffValues(bytes, endian, entry, 1)
+/// An entry's first value, or the greatest of 32 bits where it is more.
+fn tiffValue(_ bytes: U8[:], _ form: TiffForm, _ entry: Int) throws(ImageError) -> Int {
+    let values = try tiffValues(bytes, form, entry, 1)
     if values.isEmpty {
-        throw .Corrupt("tag \(bytes.readU16(at: entry, endian: endian)) of no value")
+        throw .Corrupt("tag \(bytes.readU16(at: entry, endian: form.endian)) of no value")
     }
 
-    return values[0]
+    return values[0].min(0xFFFF_FFFF)
 }
 
 /// The byte with its bits in the other order: FillOrder 2's.

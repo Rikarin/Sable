@@ -412,7 +412,7 @@ what counts): libtiff's license; not copied here, and nothing in it run.
 Each of its 30 TIFFs is decoded, page by page, and compared with what a
 small TIFF reader in `run.py`, written from TIFF 6.0 on Python's zlib, makes
 of it, and encoded again by `Tiff.encodeAnimation`, uncompressed and Deflate;
-CCITT fax, JPEG and YCbCr are compared with what libtiff makes of it through Pillow, where it
+BigTIFF, CCITT fax, JPEG and YCbCr are compared with what libtiff makes of it through Pillow, where it
 is installed, and what the reader refuses as unsupported (old-style JPEG,
 SGILog, WebP, floating-point samples, old-style LZW) must be refused as unsupported,
 and an IFD chain that loops refused. Where libtiff's `tiffcp` is on PATH

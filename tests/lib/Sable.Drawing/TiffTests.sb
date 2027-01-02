@@ -240,7 +240,6 @@ fn whatIsNotReadIsSaid(_ entry: (Int, Int, Int, Int), _ error: ImageError) {
 @test
 fn brokenFilesAreRefused() {
     expectThrows(ImageError.Unsupported("an ink set other than CMYK")) { _ = try Tiff.decode(gray(false, [(262, 3, 1, 5), (332, 3, 1, 2)])) as Image<L8> }
-    expectThrows(ImageError.Unsupported("BigTIFF")) { _ = try Image<L8>.decode(tiff(false, [], magic: 43)) }
     expectThrows(ImageError.UnknownFormat) { _ = try Tiff.decode([0x49, 0x49, 7, 0, 8, 0, 0, 0]) as Image<L8> }
     expectThrows(ImageError.Truncated) { _ = try Tiff.decode([0x49, 0x49, 42]) as Image<L8> }
     expectThrows(ImageError.Truncated) { _ = try Tiff.decode([0x49, 0x49, 42, 0, 8]) as Image<L8> }
@@ -845,4 +844,118 @@ fn ycbcrIsReadWithItsChromaSpread() throws(ImageError) {
     ] as ((Int, Int[])[], ImageError)[] {
         expectThrows(error) { _ = try page(1, 1, [1, 2, 3, 4, 5, 6], more) }
     }
+}
+
+// ---- BigTIFF -----------------------------------------------------------------------
+
+/// The classic TIFF as a BigTIFF: after its bytes, each page's IFD again with
+/// counts and offsets of 64 bits, all its values where they were but those
+/// that an entry holds now, and its strips' places as LONG8.
+fn big(_ classic: U8[]) -> U8[] {
+    let endian: Endian = classic[0] == 0x4D ? .Big : .Little
+    // The header is 8 bytes more, so that everything is 8 bytes on.
+    var file = ByteBuffer(endian: endian)
+    file.write(bytes: classic[..<2])
+    file.writeU16(43)
+    file.writeU16(8)
+    file.writeU16(0)
+    file.writeU64(0)
+    file.write(bytes: classic[8...])
+    var link = 8
+    var ifd = Int(classic.readU32(at: 4, endian: endian))
+    while ifd != 0 {
+        var entries = ByteBuffer(endian: endian)
+        let count = Int(classic.readU16(at: ifd, endian: endian))
+        for k in 0..<count {
+            let entry = ifd + 2 + 12 * k
+            let tag = classic.readU16(at: entry, endian: endian)
+            let kind = classic.readU16(at: entry + 2, endian: endian)
+            let values = Int(classic.readU32(at: entry + 4, endian: endian))
+            let length = values * [0, 1, 1, 2, 4, 8, 1, 1][Int(kind)]
+            let at = length <= 4 ? entry + 8 : Int(classic.readU32(at: entry + 8, endian: endian))
+            entries.writeU16(tag)
+            if tag == 273 || tag == 324 {
+                // Each 8 bytes on, as LONG8.
+                entries.writeU16(16)
+                entries.writeU64(U64(values))
+                let own = kind == 3 ? 2 : 4
+                let moved = (0..<values).map { i in 8 + (own == 2 ? Int(classic.readU16(at: at + 2 * i, endian: endian)) : Int(classic.readU32(at: at + 4 * i, endian: endian))) }
+                entries.writeU64(U64(values == 1 ? moved[0] : file.count))
+                if values > 1 {
+                    for v in moved {
+                        file.writeU64(U64(v))
+                    }
+                }
+
+                continue
+            }
+
+            entries.writeU16(kind)
+            entries.writeU64(U64(values))
+            if length <= 8 {
+                entries.write(bytes: classic[at..<at + length])
+                entries.write(bytes: U8[](repeating: 0, count: 8 - length))
+            } else {
+                entries.writeU64(U64(at + 8))
+            }
+        }
+
+        file.writeU64(U64(file.count), at: link)
+        file.writeU64(U64(count))
+        file.write(bytes: entries.takeBytes())
+        link = file.count
+        file.writeU64(0)
+        ifd = Int(classic.readU32(at: ifd + 2 + 12 * count, endian: endian))
+    }
+
+    return file.takeBytes()
+}
+
+@test(arguments: ["tiff-rgb8.tif", "tiff-rgb8-lzw-predictor-tiles-be.tif", "tiff-rgba8-lzw.tif", "tiff-rgb16-deflate-predictor-be.tif", "tiff-palette4-lzw.tif", "tiff-pages.tif", "tiff-fax-g4.tif", "tiff-jpeg-ycbcr.tif"])
+fn aBigTiffIsReadAsTheClassicOneIs(_ name: String) throws(ImageError) {
+    let classic = image(name)
+    let bytes = big(classic)
+    expect(ImageFormat.detect(bytes) == .Tiff)
+    expect(try Tiff.decodeAnimation(bytes) as Animation<Rgba16> == (try Tiff.decodeAnimation(classic) as Animation<Rgba16>))
+    expect(try ImageInfo.read(bytes) == ImageInfo.read(classic))
+    for cut in 0..<bytes.count where cut < 64 || cut % 11 == 0 {
+        expectThrows(ImageError.self) { _ = try Tiff.decodeAnimation(bytes[..<cut]) as Animation<Rgba8> }
+    }
+
+    var state: U32 = 5
+    for at in 0..<bytes.count where at < 16 || at > bytes.count - 1500 {
+        var flipped = bytes
+        state = state &* 1103515245 &+ 12345
+        flipped[at] ^= U8(state >> 24) | 1
+        _ = try? Tiff.decodeAnimation(flipped, limits: ImageLimits(maximumBytes: 1 << 22)) as Animation<Rgba8>
+        _ = try? ImageInfo.read(flipped)
+    }
+}
+
+@test
+fn aBigTiffsNumbersPastWhatThereIsAreErrors() throws(ImageError) {
+    let classic = gray(false, [(274, 3, 1, 6), (278, 4, 1, 2)])
+    let bytes = big(classic)
+    expect(try ImageInfo.read(bytes).orientation == .Rotated90)
+    expect(try Tiff.decode(bytes) as Image<L8> == (try Tiff.decode(classic) as Image<L8>))
+    let ifd = Int(bytes.readU64(at: 8, endian: .Little))
+    // The count of entries, and an entry's of values.
+    for (at, error) in [(8, ImageError.Truncated), (ifd, .Truncated), (ifd + 8 + 4, .Truncated), (ifd + 8 + 20 * 5 + 12, .Truncated)] {
+        for value in [U64.max, 1 << 63, (1 << 63) - 1, 1 << 61] as U64[] {
+            var bad = bytes
+            bad.writeU64(value, at: at, endian: .Little)
+            expectThrows(error) { _ = try Tiff.decode(bad) as Image<L8> }
+        }
+    }
+
+    // A number of rows a strip past 32 bits is all of them.
+    var all = bytes
+    let rows = ifd + 8 + 20 * 9
+    require(all.readU16(at: rows, endian: .Little) == 278)
+    all.writeU16(16, at: rows + 2, endian: .Little)
+    all.writeU64(.max, at: rows + 12, endian: .Little)
+    expect(try Tiff.decode(all) as Image<L8> == (try Tiff.decode(classic) as Image<L8>))
+    var narrow = bytes
+    narrow[4] = 4
+    expectThrows(ImageError.Corrupt("a BigTIFF whose offsets are not of 8 bytes")) { _ = try Tiff.decode(narrow) as Image<L8> }
 }

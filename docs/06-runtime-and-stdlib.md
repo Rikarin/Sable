@@ -1728,7 +1728,7 @@ Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
                     8251), OggOpusFile (RFC 7845), VorbisDecoder and
                     OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
                     Mp3FrameHeader (MPEG audio Layer III), AudioReader
-                    (each file a block at a time), SampleBuffer
+                    (each file a block at a time), AudioTags, SampleBuffer
                     AudioBuffer, AudioResampler, AudioMixer, AudioOutput
                     and AudioInput (WASAPI, Audio Queue Services, ALSA)
 Sable.Drawing       2D drawing: Canvas (paths filled and stroked,
@@ -3357,6 +3357,12 @@ bound.
   files, tools/conformance/audio) all decode with their MD5s matching. ID3
   tags, which are not FLAC's but some taggers write, are passed over.
   Ogg FLAC is not read; nothing is encoded but WAV.
+- **Tags.** `tags` of each compressed file is an `AudioTags`: the comments
+  of Vorbis, Opus and FLAC, `NAME=text` as written, and `values(of:)`, a
+  name's texts whatever its case. An MP3's ID3v2 text frames (2.2 to 2.4) come
+  under the same names. A FLAC or Opus file whose comments are longer than
+  what holds them is refused; a Vorbis stream keeps those before the cut, as
+  its specification has it, and so does an ID3v2 tag.
 - **How long a file is.** Silence is next to nothing in a file, so a few KB
   of FLAC, Opus, Vorbis or MP3 may be gigabytes decoded. `decode(limit:)` of
   each file takes the most frames there may be, and throws

@@ -1,5 +1,5 @@
 """HarfBuzz's Indic, Khmer and Myanmar categories and positions, as
-gen-indic-table.py derives them (to be folded into tools/shaping-tables.py)."""
+gen-indic-table.py derives them. tools/shaping-tables.py imports this module."""
 
 import os
 

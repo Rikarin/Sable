@@ -1,5 +1,5 @@
 """The Universal Shaping Engine's categories, as gen-use-table.py derives
-them (to be folded into tools/shaping-tables.py)."""
+them. tools/shaping-tables.py imports this module."""
 
 import os
 import ucd

@@ -134,8 +134,8 @@ fn anAttributeSetAgainKeepsItsNamespace() throws {
     assertEqual(try root.evaluate("count(b/@p:x) + count(b/@p:y)", namespaces: ["p": "urn:p"]).number, 2.0)
 
     // Out of the tree it still says what its prefix is.
-    _ = b.removeAttribute("q:w")
-    _ = b.removeFromParent()
+    b.removeAttribute("q:w")
+    b.removeFromParent()
     let again = try Xml.parse(try Xml.print(b)).root
     assertEqual(again.attribute("x", namespace: "urn:p"), "2")
     assertEqual(again.attribute("y", namespace: "urn:p"), "3")
@@ -178,7 +178,7 @@ fn anIndexIsRightAfterInsertsAndRemovals() throws {
             }
             case 3 => {
                 if !elements.isEmpty {
-                    _ = elements[at % elements.count].removeFromParent()
+                    elements[at % elements.count].removeFromParent()
                 }
             }
             default => root.insert(.Element(XmlElement("e\(i)")), at: at)
@@ -311,4 +311,102 @@ fn anElementIsNotPutIntoItselfNorBelow() {
     // One below is moved up.
     root.append(inner)
     expect(root.elements.map({ $0.name }) == ["b", "c"])
+}
+
+// ---- Copies, comparison, replacement (#5238) ----------------------------
+
+let mixed = "<r xmlns='urn:r' xmlns:p='urn:p' p:k='1' j='2'>a<![CDATA[b]]><!--c--><?d e?><p:s><t>u</t></p:s></r>"
+
+@test
+fn aCopyIsATreeOfItsOwn() throws {
+    let root = try Xml.parse(mixed).root
+    let copy = root.copy()
+    expect(copy.parent == none && copy.document == none && copy.isEqual(to: root))
+    assertEqual(try Xml.print(copy), try Xml.print(root))
+    copy.elements[0].elements[0].append(text: "v")
+    copy.setAttribute("j", "3")
+    assertEqual(try Xml.print(root), try Xml.print(Xml.parse(mixed).root))
+    expect(!copy.isEqual(to: root))
+
+    let inner = root.elements[0].copy()
+    assertEqual(inner.namespace, "urn:p")
+    expect(inner.isEqual(to: root.elements[0]) && inner.parent == none)
+}
+
+@test
+fn aDeepTreeIsCopiedAndCompared() {
+    var deep = XmlElement("last")
+    for _ in 0..<100000 {
+        deep = XmlElement("a", children: [.Element(deep), .Text("t")])
+    }
+
+    let copy = deep.copy()
+    expect(copy.isEqual(to: deep))
+    copy.elements[0].elements[0].setAttribute("k", "1")
+    expect(!copy.isEqual(to: deep))
+}
+
+@test(arguments: [
+    ("<a/>", "<a></a>", true),
+    ("<a x='1' y='2'/>", "<a y='2' x='1'/>", true),
+    ("<a x='1' y='2'/>", "<a x='1'/>", false),
+    ("<a x='1'/>", "<a x='1' y='2'/>", false),
+    ("<a x='1'/>", "<a x='2'/>", false),
+    ("<a xmlns='urn:a'/>", "<q:a xmlns:q='urn:a'/>", true),
+    ("<a xmlns='urn:a'/>", "<a/>", false),
+    ("<a xmlns:p='urn:a' p:x='1'/>", "<a xmlns:q='urn:a' q:x='1'/>", true),
+    ("<a>t&amp;u</a>", "<a>t<![CDATA[&u]]></a>", true),
+    ("<a>t</a>", "<a>u</a>", false),
+    ("<a>t<b/></a>", "<a><b/>t</a>", false),
+    ("<a><b/><c/></a>", "<a><b/></a>", false),
+    ("<a><b/></a>", "<a><b/><c/></a>", false),
+    ("<a><b/></a>", "<a>t</a>", false),
+    ("<a><!--c--></a>", "<a><!--c--></a>", true),
+    ("<a><!--c--></a>", "<a><!--d--></a>", false),
+    ("<a><!--c--></a>", "<a/>", false),
+    ("<a>t<!--c-->u</a>", "<a>tu</a>", false),
+    ("<a><?p q?></a>", "<a><?p q?></a>", true),
+    ("<a><?p q?></a>", "<a><?p r?></a>", false),
+    ("<a><b><c>1</c></b></a>", "<a><b><c>2</c></b></a>", false),
+])
+fn elementsAreEqualByWhatTheySay(_ one: String, _ other: String, _ expected: Bool) throws {
+    let (a, b) = (try Xml.parse(one).root, try Xml.parse(other).root)
+    expect(a.isEqual(to: b) == expected && b.isEqual(to: a) == expected)
+}
+
+@test
+fn anEntityIsEqualToItselfAlone() {
+    let made = { (name: String) in XmlElement("a", children: [.EntityReference(name)]) }
+    expect(made("e").isEqual(to: made("e")) && !made("e").isEqual(to: made("f")))
+}
+
+@test
+fn aNodeTakesThePlaceOfAnother() throws {
+    let root = try Xml.parse("<r><a/>t<b/><c/></r>").root
+    let print = { try! Xml.print(root) }
+    let a = root.elements[0]
+    expect(root.replace(at: 0, with: .Element(XmlElement("n"))).element === a && a.parent == none)
+    root.replace(at: 1, with: .Comment("u"))
+    assertEqual(print(), "<r><n/><!--u--><b/><c/></r>")
+
+    // One of its own children, from after and from before.
+    let c = root.elements[2]
+    root.replace(at: 0, with: .Element(c))
+    assertEqual(print(), "<r><c/><!--u--><b/></r>")
+    root.replace(at: 2, with: .Element(c))
+    assertEqual(print(), "<r><!--u--><c/></r>")
+
+    // By itself.
+    expect(root.replace(at: 1, with: .Element(c)).element === c)
+    assertEqual(print(), "<r><!--u--><c/></r>")
+}
+
+@test
+fn anAttributeIsRemovedByItsNamespace() throws {
+    let a = try Xml.parse("<a xmlns:p='urn:p' p:x='1' x='2' y='3'/>").root
+    expect(!a.removeAttribute("x", namespace: "urn:q") && !a.removeAttribute("p:x", namespace: "urn:p"))
+    expect(a.removeAttribute("x", namespace: ""))
+    assertEqual(a.attribute("p:x"), "1")
+    expect(a.removeAttribute("x", namespace: "urn:p") && a.removeAttribute("y"))
+    assertEqual(try Xml.print(a), "<a xmlns:p=\"urn:p\"/>")
 }

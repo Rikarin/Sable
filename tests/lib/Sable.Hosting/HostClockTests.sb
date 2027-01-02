@@ -1,0 +1,66 @@
+module HostClockTests
+
+// What of a host goes by the date and what by the time that passes
+// (Sable.Hosting's HostClock): the date set years on while no time passes.
+
+import Sable.Concurrency
+import Sable.Hosting
+import Sable.Testing
+import Sable.Time
+
+import HostingSupport
+
+@test
+fn aDateSetOnEndsNoTimeoutOfAStart() async {
+    let record = Record()
+    let dates = TestClock(at: UtcDateTime.unixEpoch)
+    let time = TestClock()
+    let builder = quietBuilder(FakeHostClock())
+    builder.clock = HostClock(dates, monotonic: time)
+    builder.options.startupTimeout = .minutes(5)
+    builder.services.add("slow", Recorded("slow", record, failing: "stuck start"))
+    let host = try! await builder.build()
+    let running = Task.spawn { await outcome(host) }
+    await record.awaitLine("start-slow")
+    try! await time.waitForSleepers()
+    await dates.advance(by: .days(20_000))
+    expect(dates.sleeperCount == 0 && time.sleeperCount == 1)
+    await time.advance(by: .minutes(5))
+    assertEqual(await running.value, "the service 'slow' did not start in time")
+}
+
+@test
+fn anIntervalIsOfTheTimeThatPassesAndACronJobIsOfTheDate() async {
+    let record = Record()
+    let dates = TestClock(at: UtcDateTime.unixEpoch)
+    let time = TestClock()
+    let checks = HealthChecks()
+    let builder = quietBuilder(FakeHostClock())
+    builder.clock = HostClock(dates, monotonic: time)
+    builder.services.addRecurring(every: .minutes(5)) { _context, _cancellation in record.add("interval") }
+    try! builder.services.addRecurring("0 * * * *") { _context, _cancellation in record.add("cron") }
+    builder.services.addHealthChecks(checks, publishers: [ClosureHealthCheckPublisher { _report in record.add("health") }], options: HealthCheckPublishing(delay: .minutes(20), period: .minutes(20)))
+    builder.services.addWorker("worker") { context, token in
+        try await context.sleep(for: .minutes(30), cancellation: token)
+        record.add("slept")
+    }
+
+    let host = try! await builder.build()
+    let running = Task.spawn { await outcome(host) }
+    try! await dates.waitForSleepers()
+    try! await time.waitForSleepers(3)
+    await dates.advance(by: .hours(1))
+    await record.awaitLine("cron", 1)
+    try! await dates.waitForSleepers()
+    expect(record.count("interval") == 0 && record.count("slept") == 0 && record.count("health") == 0)
+    await time.advance(by: .minutes(5))
+    await record.awaitLine("interval", 1)
+    try! await time.waitForSleepers(3)
+    await time.advance(by: .minutes(25))
+    await record.awaitLine("slept", 1)
+    await record.awaitLine("health", 1)
+    await record.awaitLine("interval", 2)
+    expect(record.count("cron") == 1)
+    host.lifetime.requestStop()
+    assertEqual(await running.value, "")
+}

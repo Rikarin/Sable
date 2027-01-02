@@ -255,6 +255,60 @@ final class XPathEvaluator {
         return chosen
     }
 
+    // ---- The first element -----------------------------------------------
+
+    // The last step of a path that selects elements alone, down or forward
+    // from one node, and that node: the nodes the step selects are then in the
+    // axis's order, and the first of them can be looked for alone. None for
+    // any other expression.
+    fn lastStep(_ expression: XPathExpression, _ node: XPathNode) throws(XPathError) -> (XPathStep, XPathNode)? {
+        guard case .Path(let start, let absolute, let steps, let offset) = expression, let last = steps.last, case .Name(_, _) = last.test else {
+            return none
+        }
+
+        let isForward = last.axis == xpathChild || last.axis == xpathDescendant || last.axis == xpathDescendantOrSelf
+            || last.axis == xpathFollowing || last.axis == xpathFollowingSibling
+        if !isForward || last.predicates.contains(where: { xpathAsks("last", $0) }) {
+            return none
+        }
+
+        if start == none && steps.count == 1 {
+            return (last, absolute ? xpathRoot(node) : node)
+        }
+
+        // The nodes the steps before it select are found first: children of
+        // children are few, and of a walk of the whole tree nothing is saved.
+        if start != none || steps.dropLast(1).contains(where: { $0.axis != xpathChild && $0.axis != xpathSelf && $0.axis != xpathParent }) {
+            return none
+        }
+
+        let before = try nodes(.Path(start: none, absolute: absolute, steps: steps.dropLast(1).toArray(), offset: offset), node, 1, 1, offset, "/")
+        return before.count == 1 ? (last, before[0]) : none
+    }
+
+    // The first element the step selects from the node: looked for among the
+    // first few that the axis has, and then among more.
+    fn first(_ step: XPathStep, from context: XPathNode) throws(XPathError) -> XmlElement? {
+        var wanted = step.predicates.isEmpty ? 1 : 8
+        while true {
+            var chosen = xpathAxis(step.axis, context, step.test, upTo: wanted)
+            let isAll = chosen.count < wanted
+            for predicate in step.predicates {
+                chosen = try filter(chosen, predicate)
+            }
+
+            if let found = chosen.first {
+                return found.element
+            }
+
+            if isAll {
+                return none
+            }
+
+            wanted *= 4
+        }
+    }
+
     // ---- Functions (§4) --------------------------------------------------
 
     fn negated(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
@@ -472,7 +526,7 @@ fn xpathAxis(_ axis: Int, _ context: XPathNode, _ test: XPathTest, upTo wanted: 
             if axis == xpathAttribute {
                 all = context.attributes
             } else if axis == xpathNamespace {
-                all = context.namespaces()
+                all = context.namespaces
             } else {
                 if axis == xpathSelf || axis == xpathAncestorOrSelf {
                     all.append(context)
@@ -728,16 +782,7 @@ fn xpathPasses(_ test: XPathTest, _ node: XPathNode, _ principal: XPathNodeKind)
 fn xpathCompare(_ op: Int, _ left: XPathValue, _ right: XPathValue) -> Bool {
     if let nodes = left.nodes {
         if let others = right.nodes {
-            for node in nodes {
-                let value = XPathValue.Text(node.value)
-                for other in others {
-                    if xpathCompareAtoms(op, value, .Text(other.value)) {
-                        return true
-                    }
-                }
-            }
-
-            return false
+            return xpathCompareSets(op, nodes, others)
         }
 
         return xpathCompareSet(op, nodes, right, false)
@@ -748,6 +793,64 @@ fn xpathCompare(_ op: Int, _ left: XPathValue, _ right: XPathValue) -> Bool {
     }
 
     return xpathCompareAtoms(op, left, right)
+}
+
+// Whether a node of the one set and a node of the other compare so. The
+// string value of each is made once.
+fn xpathCompareSets(_ op: Int, _ nodes: XPathNode[], _ others: XPathNode[]) -> Bool {
+    if nodes.isEmpty || others.isEmpty {
+        return false
+    }
+
+    if op == xpathEqual {
+        // Those of the smaller set are looked up.
+        let (few, many) = nodes.count < others.count ? (nodes, others) : (others, nodes)
+        if few.count == 1 {
+            let only = few[0].value
+            return many.contains(where: { $0.value == only })
+        }
+
+        let values = Set(few.map { $0.value })
+        return many.contains(where: { values.contains($0.value) })
+    }
+
+    if op == xpathNotEqual {
+        // None differs from another only where all of them are the same.
+        let first = nodes[0].value
+        return others.contains(where: { $0.value != first }) || nodes.dropFirst(1).contains(where: { $0.value != first })
+    }
+
+    // One is less than another where the least of its set is less than the
+    // greatest of the other's.
+    guard let (least, greatest) = xpathBounds(nodes), let (otherLeast, otherGreatest) = xpathBounds(others) else {
+        return false
+    }
+
+    if op == xpathLess || op == xpathLessOrEqual {
+        return op == xpathLess ? least < otherGreatest : least <= otherGreatest
+    }
+
+    return op == xpathGreater ? greatest > otherLeast : greatest >= otherLeast
+}
+
+// The least and the greatest number the nodes are; none where none is one.
+fn xpathBounds(_ nodes: XPathNode[]) -> (F64, F64)? {
+    var bounds: (F64, F64)? = none
+    for node in nodes {
+        let number = xpathNumber(node.value)
+        if number.isNaN {
+            continue
+        }
+
+        guard let (least, greatest) = bounds else {
+            bounds = (number, number)
+            continue
+        }
+
+        bounds = (number < least ? number : least, number > greatest ? number : greatest)
+    }
+
+    return bounds
 }
 
 // Whether a node of the set and the value compare so; flipped, the value
@@ -842,7 +945,7 @@ fn xpathScalars(_ text: String) -> Int[] {
 fn xpathString(_ codes: Int[]) -> String {
     var bytes: U8[] = []
     for code in codes {
-        xmlAppend(code, to: &bytes)
+        Char.fromCodePoint(code)!.encodeUtf8(into: &bytes)
     }
 
     return xmlString(bytes)

@@ -179,38 +179,51 @@ public final class Mediator {
         }
     }
 
-    // Each handler in a task of its own; the first error, in their order,
-    // once all have finished. One that could not be made threw that.
+    // Each handler in a task of its own; once all have finished, the error
+    // there was, or all of them in the handlers' order. One that could not be
+    // made threw that.
     static async fn all<N: Notification>(_ handlers: Outcome<BoundHandler<N>, any Error>[], _ notification: N) throws {
-        let failed = await withTaskGroup(of: HandlerOutcome.self) { group in
-            var first: HandlerOutcome? = none
+        var failed: HandlerFailure[] = []
+        for (index, made) in handlers.enumerated() {
+            if let error = made.error {
+                failed.append(HandlerFailure { index: index, error: error })
+            }
+        }
+
+        let thrown = await withTaskGroup(of: HandlerFailure?.self) { group in
             for (index, made) in handlers.enumerated() {
                 guard let each = made.ok else {
-                    first = first ?? HandlerOutcome { index: index, error: made.error }
                     continue
                 }
 
                 group.spawn {
                     do {
                         try await each.call(notification)
-                        return HandlerOutcome { index: index, error: none }
+                        return none
                     } catch {
-                        return HandlerOutcome { index: index, error: error }
+                        return HandlerFailure { index: index, error: error }
                     }
                 }
             }
 
+            var all: HandlerFailure[] = []
             for await outcome in group {
-                if outcome.error != none && (first == none || outcome.index < first!.index) {
-                    first = outcome
+                if let failure = outcome {
+                    all.append(failure)
                 }
             }
 
-            return first
+            return all
         }
 
-        if let error = failed?.error {
-            throw error
+        failed.append(contentsOf: thrown)
+        if failed.count == 1 {
+            throw failed[0].error
+        }
+
+        if failed.count > 1 {
+            failed.sort(by: { $0.index < $1.index })
+            throw AggregateError(failed.map { $0.error })
         }
     }
 
@@ -248,9 +261,9 @@ public final class Mediator {
     }
 }
 
-// What a handler that publishing called all at once ended with, and where
-// it is in their order.
-struct HandlerOutcome: Sendable {
+// What a handler that publishing called with the others threw, and where it
+// is in their order.
+struct HandlerFailure: Sendable {
     let index: Int
-    let error: (any Error)?
+    let error: any Error
 }

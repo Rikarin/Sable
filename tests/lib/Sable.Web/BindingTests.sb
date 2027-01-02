@@ -77,7 +77,7 @@ fn extractorsReadTheirParts() async throws {
     expect(try await RequestContext.extract(from: given).route("a") == "1")
     let empty = context("/")
     await expectThrows(BindingError.Missing("route value")) { _ = try await RouteValue<Int>.extract(from: empty) }
-    await expectThrows(BindingError.Missing("second route value")) { _ = try await RouteValues<Int, Int>.extract(from: empty) }
+    await expectThrows(BindingError.Missing("route value")) { _ = try await RouteValues<Int, Int>.extract(from: empty) }
     await expectThrows(BindingError.NoService("the application has no services")) { _ = try await Service<String>.extract(from: empty) }
     expect(RouteValue(3).value == 3 && Query([QueryItem("q", "1")])["q"] == "1")
 }
@@ -584,4 +584,66 @@ async fn everyVerbTakesAHandlerOfEachNumberOfParameters() throws {
             expect(response.status == .ok && try await response.body.text() == "9", "\(method.name) \(count)")
         }
     }
+}
+
+// Two numbers of the route, and the route's two values by a type of one's own.
+struct Pair: FromRequest {
+    let text: String
+
+    static var routeValueCount: Int => 2
+
+    static fn extract(from context: RequestContext) async throws -> Pair {
+        let first = try await RouteValue<Int>.extract(from: context)
+        let second = try await RouteValue<Int>.extract(from: context)
+        return Pair(text: "\(first.value)-\(second.value)")
+    }
+}
+
+fn answer(_ app: WebApplication, _ path: String) async throws -> String {
+    return try await (await app.handle(HttpServerRequest(.get, path))).body.text()
+}
+
+/// Each route value a handler takes is the route's next.
+@test
+fn aHandlersRouteValuesAreTheRoutesInOrder() async throws {
+    let app = WebApplication()
+    app.get("/two/{a:int}/{b:int}") { (a: RouteValue<Int>, b: RouteValue<Int>) in "\(a.value) \(b.value)" }
+    app.get("/among/{a:int}/{b}") { (a: RouteValue<Int>, query: Query, b: RouteValue<String>) in "\(a.value) \(query["q"] ?? "") \(b.value)" }
+    app.get("/mixed/{a}/{b}/{c}/{d}/{e}") { (a: RouteValue<Int>, b: RouteValues<Int, Int>, d: Pair) in "\(a.value) \(b.first) \(b.second) \(d.text)" }
+    app.get("/part/{name}.{ext}/{*rest}") { (a: RouteValue<String>, b: RouteValue<String>, c: RouteValue<String>) in "\(a.value) \(b.value) \(c.value)" }
+    app.get("/optional/{a:int}/{b:int?}") { (a: RouteValue<Int>?, b: RouteValue<Int>?) in "\(a!.value) \(b?.value ?? 0)" }
+    app.get("/named/{a}/{b}") { (context: RequestContext) in try context.route("b", as: String.self) }
+    app.get("/twice/{a:int}/{b:int}") { (a: RouteValue<Int>, b: RouteValue<Int>) in "\(a.value) \(b.value)" }.filter { context, next in
+        _ = try await next.run(context)
+        return try await next.run(context)
+    }
+
+    app.group("/of/{tenant}").get("/{id:int}") { (tenant: RouteValue<String>, id: RouteValue<Int>) in "\(tenant.value) \(id.value)" }
+    expect(try await answer(app, "/two/1/2") == "1 2")
+    expect(try await answer(app, "/among/1/x?q=y") == "1 y x")
+    expect(try await answer(app, "/mixed/1/2/3/4/5") == "1 2 3 4-5")
+    expect(try await answer(app, "/part/a.b/c/d") == "a b c/d")
+    expect(try await answer(app, "/optional/1/2") == "1 2" && try await answer(app, "/optional/1") == "1 0")
+    expect(try await answer(app, "/named/1/2") == "2")
+    expect(try await answer(app, "/twice/1/2") == "1 2")
+    expect(try await answer(app, "/of/acme/7") == "acme 7")
+}
+
+/// A handler that takes some of the route's values, or more than it has, is
+/// refused as the routes are made, and none of its requests is answered by
+/// another value.
+@test
+fn aHandlerOfAnotherNumberOfRouteValuesIsRefused() async throws {
+    let fewer = WebApplication()
+    fewer.group("/{tenant}").get("/orders/{id:int}") { (id: RouteValue<Int>) in "\(id.value)" }
+    expectThrows(RouteError.UnmatchedValues("/{tenant}/orders/{id:int}", taken: 1, of: 2)) { _ = try fewer.routes() }
+    expect((await fewer.handle(HttpServerRequest(.get, "/5/orders/7"))).status == .internalServerError)
+    let more = WebApplication()
+    more.get("/{a:int}") { (a: RouteValue<Int>, b: RouteValue<Int>?) in "\(a.value)" }
+    expectThrows(RouteError.UnmatchedValues("/{a:int}", taken: 2, of: 1)) { _ = try more.routes() }
+    let nothing = WebApplication()
+    nothing.get("/") { (pair: Pair) in pair.text }
+    expectThrows(RouteError.UnmatchedValues("/", taken: 2, of: 0)) { _ = try nothing.routes() }
+    let said = RouteError.UnmatchedValues("/{a}/{b}", taken: 1, of: 2).description()
+    expect(said.contains("'/{a}/{b}' takes 1") && said.contains("has 2") && said.contains("RequestContext.route(_:as:)"))
 }

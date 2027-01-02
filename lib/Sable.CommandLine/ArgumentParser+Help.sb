@@ -5,7 +5,8 @@ import Sable.Text
 
 extension ArgumentParser {
     /// The usage line: the command, `[options]`, its required
-    /// options, then its arguments or `<command>`. A value written `...`
+    /// options, then its arguments or `<command>`, which is `[<command>]`
+    /// where none is needed. A value written `...`
     /// is one or more: an argument that repeats, or an option's that
     /// `takesSeveral`.
     ///
@@ -23,12 +24,17 @@ extension ArgumentParser {
 
     /// The help `--help` gives: what the command does, its usage, then its
     /// subcommands, arguments and options, each with its help, the
-    /// options' defaults, environment variables, choices and aliases; what
+    /// options' defaults, environment variables, choices and aliases, and
+    /// what they go with; what
     /// is hidden is left out. `--help` after a subcommand gives its parents'
     /// options too, and their version, which it takes as its own. Styled for a stream that shows
     /// `support`, as clap's: the headings bold and underlined, the names of
-    /// commands and options bold. `parseOrExit` and `run` give `--help` so,
-    /// as their standard output shows.
+    /// commands and options bold. With a `width`, in a terminal's columns,
+    /// what is longer is wrapped between words, the later lines of a help
+    /// under its first; a help that has fewer than twenty columns beside the
+    /// names goes under them. A word wider than its column is not parted.
+    /// `parseOrExit` and `run` give `--help` so, as their standard output
+    /// shows and as wide as the terminal is.
     ///
     /// ```sable
     /// let parser = ArgumentParser("ssg", about: "Builds a static site.").version("1.0").option("output", short: 'o', help: "Where to write", defaultValue: "out").argument("site", help: "The site")
@@ -50,27 +56,48 @@ extension ArgumentParser {
     /// let styled = parser.help(for: .Basic)
     /// assert(styled.contains("\u{1B}[1;4mUsage:\u{1B}[0m \u{1B}[1mssg\u{1B}[0m [options] <site>"))
     /// assert(styled.contains("  \u{1B}[1m-o, --output\u{1B}[0m <output>  Where to write"))
+    ///
+    /// let narrow = ArgumentParser("ssg").flag("draft", help: "With the drafts, which are left out of it otherwise").help(width: 40)
+    /// assert(narrow.contains("""
+    ///       --draft  With the drafts, which
+    ///                are left out of it
+    ///                otherwise
+    /// """))
     /// ```
-    public fn help(for support: ColorSupport = .None) -> String {
-        return ArgumentParser.help(of: [self], colors: support)
+    public fn help(for support: ColorSupport = .None, width: Int? = none) -> String {
+        return ArgumentParser.help(of: [self], colors: support, width: width)
     }
 
     // The usage of the last of the levels, with what its parents require.
-    static fn usage(of levels: ArgumentParser[], colors: ColorSupport = .None) -> String {
+    static fn usage(of levels: ArgumentParser[], colors: ColorSupport = .None, width: Int? = none) -> String {
         let last = levels.last!
         // There is always --help.
-        let heading = Style().bold().underlined()
-        let literal = Style().bold()
-        var parts = [heading.apply(to: "Usage:", for: colors), literal.apply(to: levels.map({ $0.name }).joined(separator: " "), for: colors), "[options]"]
-        for taken in ArgumentParser.taken(by: levels) where taken.option.isRequired {
-            parts.append("--\(taken.option.name) " + taken.option.shownValue)
+        let command = levels.map({ $0.name }).joined(separator: " ")
+        var parts: String[] = []
+        let taken = ArgumentParser.taken(by: levels)
+        for option in taken.map({ $0.option }) where option.isRequired {
+            parts.append("--\(option.name) " + option.shownValue)
+        }
+
+        let groups = ArgumentParser.neededGroups(of: levels)
+        for group in groups {
+            let shown = group.map { (name, text) in
+                taken.first(where: { $0.option.name == name }).map { $0.option.isFlag ? text : text + " " + $0.option.shownValue } ?? text
+            }
+
+            parts.append("(" + shown.joined(separator: " | ") + ")")
         }
 
         if !last.commands.isEmpty {
-            parts.append("<command>")
+            parts.append(last.needsSubcommand && last.defaultName == none ? "<command>" : "[<command>]")
         }
 
         for positional in last.positionals {
+            // One of a group is written there.
+            if groups.contains(where: { $0.contains(where: { $0.name == positional.name }) }) {
+                continue
+            }
+
             let shown = positional.repeats ? "<\(positional.name)>..." : "<\(positional.name)>"
             parts.append(positional.isRequired ? shown : "[\(shown)]")
         }
@@ -79,11 +106,28 @@ extension ArgumentParser {
             parts.append("[-- <\(passed)>...]")
         }
 
-        return parts.joined(separator: " ")
+        // Wrapped between the parts, under what follows the command's name
+        // where that leaves room, else under the name.
+        var text = Style().bold().underlined().apply(to: "Usage:", for: colors) + " " + Style().bold().apply(to: command, for: colors) + " [options]"
+        var column = "Usage: ".count + command.columnWidth()
+        let margin = width != none && column + 21 <= width! ? column + 1 : "Usage: ".count
+        column += " [options]".count
+        for part in parts {
+            let columns = part.columnWidth()
+            if let width = width, column + 1 + columns > width {
+                text += "\n" + " ".repeated(margin) + part
+                column = margin + columns
+            } else {
+                text += " " + part
+                column += 1 + columns
+            }
+        }
+
+        return text
     }
 
     // The help of the last of the levels, with what its parents give it.
-    static fn help(of levels: ArgumentParser[], colors: ColorSupport) -> String {
+    static fn help(of levels: ArgumentParser[], colors: ColorSupport, width: Int? = none) -> String {
         let last = levels.last!
         if let written = last.writtenHelp {
             return written
@@ -95,6 +139,10 @@ extension ArgumentParser {
         for command in last.commands {
             if !command.isHiddenCommand {
                 var text = command.about
+                if command.name == last.defaultName {
+                    text = ArgumentParser.joined(text, "[default]")
+                }
+
                 if !command.aliasNames.isEmpty {
                     text = ArgumentParser.joined(text, "[aliases: \(command.aliasNames.joined(separator: ", "))]")
                 }
@@ -109,11 +157,20 @@ extension ArgumentParser {
                 text = ArgumentParser.joined(text, "[default: \(fallback)]")
             }
 
+            for note in last.notes(on: positional.name) {
+                text = ArgumentParser.joined(text, note)
+            }
+
             rows[1].append(("<\(positional.name)>", "", text))
         }
 
         for taken in ArgumentParser.taken(by: levels) where !taken.option.isHidden {
-            rows[taken.isOwn ? 2 : 3].append(ArgumentParser.row(taken))
+            var (written, value, text) = ArgumentParser.row(taken)
+            for note in levels[taken.level].notes(on: taken.option.name) {
+                text = ArgumentParser.joined(text, note)
+            }
+
+            rows[taken.isOwn ? 2 : 3].append((written, value, text))
         }
 
         let helping = ArgumentParser.helpSwitch(in: levels)
@@ -127,20 +184,26 @@ extension ArgumentParser {
 
         // The names' column is as wide as the widest, in a terminal's
         // columns: a name in Japanese takes twice its count.
-        var width = 0
+        var named = 0
         for section in rows {
             for (name, after, _) in section {
                 let columns = name.columnWidth() + after.columnWidth()
-                if columns > width {
-                    width = columns
+                if columns > named {
+                    named = columns
                 }
             }
         }
 
+        // Beside the names, or under them where that leaves too few columns:
+        // clap's next_line_help.
+        let isBelow = width != none && width! - named - 4 < 20
+        let margin = isBelow ? 10 : named + 4
+        let room = width.map { $0 - margin }
+
         let heading = Style().bold().underlined()
         let literal = Style().bold()
-        var text = last.about.isEmpty ? "" : last.about + "\n\n"
-        text += ArgumentParser.usage(of: levels, colors: colors) + "\n"
+        var text = last.about.isEmpty ? "" : ArgumentParser.wrapped(last.about, to: width).joined(separator: "\n") + "\n\n"
+        text += ArgumentParser.usage(of: levels, colors: colors, width: width) + "\n"
         let titles = ["Commands:", "Arguments:", "Options:", "Global options:"]
         for (k, section) in rows.enumerated() {
             if section.isEmpty {
@@ -152,11 +215,92 @@ extension ArgumentParser {
                 // The name's spaces before it are not bold.
                 let trimmed = name.trimmedStart()
                 let left = " ".repeated(name.count - trimmed.count) + literal.apply(to: trimmed, for: colors) + after
-                text += right.isEmpty ? "  \(left)\n" : "  " + left + " ".repeated(width - name.columnWidth() - after.columnWidth()) + "  " + right + "\n"
+                text += "  " + left
+                if !right.isEmpty {
+                    let between = isBelow ? "\n" + " ".repeated(margin) : " ".repeated(named - name.columnWidth() - after.columnWidth() + 2)
+                    text += between
+                    for (i, line) in ArgumentParser.wrapped(right, to: room).enumerated() {
+                        text += (i == 0 ? "" : line.isEmpty ? "\n" : "\n" + " ".repeated(margin)) + line
+                    }
+                }
+
+                text += "\n"
             }
         }
 
         return text
+    }
+
+    // The text's lines, each parted between words, or between ideographs,
+    // where it is wider than the room; one word wider than it stays whole.
+    static fn wrapped(_ text: String, to room: Int?) -> String[] {
+        var lines: String[] = []
+        for written in text.split(separator: '\n') {
+            let line = written.trimmedEnd().toString()
+            guard let room = room, line.columnWidth() > room else {
+                lines.append(line)
+                continue
+            }
+
+            var made = ""
+            var word = ""
+            var start = line.startIndex
+            for opportunity in line.lineBreaks {
+                let piece = line[start..<opportunity.index].toString()
+                start = opportunity.index
+                word += piece
+                // Not after a hyphen or a slash, which an option or a path
+                // has: where a space is, or what takes two columns.
+                let isEnd = piece.last.map { $0.isWhitespace || $0.columnWidth() == 2 } ?? true
+                if !isEnd && start < line.endIndex && line[start].columnWidth() != 2 {
+                    continue
+                }
+
+                if !made.isEmpty && (made + word.trimmedEnd()).columnWidth() > room {
+                    lines.append(made.trimmedEnd())
+                    made = ""
+                }
+
+                made += word
+                word = ""
+            }
+
+            lines.append(made.trimmedEnd())
+        }
+
+        return lines
+    }
+
+    // What the command's rules say of the option or argument, for its help.
+    fn notes(on name: String) -> String[] {
+        // A hidden one is not told of.
+        let shown = { (names: String[]) in
+            names.filter { other in
+                other != name && !self.options.contains(where: { $0.name == other && $0.isHidden })
+            }
+        }
+
+        var apart: String[] = []
+        var notes: String[] = []
+        for rule in rules {
+            match rule {
+                case .Alone(name, let others) => {
+                    let beside = shown(others).map { written($0) }
+                    notes.append(beside.isEmpty ? "[alone]" : "[alone, or with: \(beside.joined(separator: ", "))]")
+                }
+                case .OneOf(let names, _) where names.contains(name)           => apart.append(contentsOf: shown(names))
+                case .Apart(let names, let others) where names.contains(name)  => apart.append(contentsOf: shown(others))
+                case .Apart(let names, let others) where others.contains(name) => apart.append(contentsOf: shown(names))
+                case .Needs(name, let others) where !shown(others).isEmpty     => notes.append("[with: \(shown(others).map({ written($0) }).joined(separator: " or "))]")
+                case _                                                         => { }
+            }
+        }
+
+        if !apart.isEmpty {
+            notes.append("[not with: \(apart.map({ written($0) }).joined(separator: ", "))]")
+        }
+
+        return notes
     }
 
     // An option's row in the help.

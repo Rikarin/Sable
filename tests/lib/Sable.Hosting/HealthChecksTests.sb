@@ -33,11 +33,7 @@ async fn aReportIsTheWorstOfTheChecks() throws {
     let checks = HealthChecks(clock: clock)
     checks.add("self", tags: ["live"]) { HealthCheckResult.healthy("up") }
     checks.add(HealthCheckRegistration("database", Failing(), tags: ["ready"], failureStatus: .Degraded))
-    checks.add("disk", tags: ["ready"]) {
-        var result = HealthCheckResult.healthy()
-        result.data["free"] = "40%"
-        return result
-    }
+    checks.add("disk", tags: ["ready"]) { HealthCheckResult.healthy(data: ["free": "40%"]) }
 
     checks.add("slow", tags: ["slow"], timeout: .seconds(1)) {
         try await clock.sleep(for: .seconds(5))
@@ -49,7 +45,7 @@ async fn aReportIsTheWorstOfTheChecks() throws {
     let ready = await checks.report { $0.tags.contains("ready") }
     expect(ready.status == .Degraded && ready.entries.count == 2)
     expect(ready.entries[0].name == "database" && ready.entries[0].error == "no connection" && ready.entries[0].description == "the check failed")
-    expect(ready.entries[1].status == "Healthy" && ready.entries[1].data["free"] == "40%" && ready.entries[1].tags == ["ready"])
+    expect(ready.entries[1].status == .Healthy && ready.entries[1].data["free"] == "40%" && ready.entries[1].tags == ["ready"])
     let json = ready.json()
     expect(json.contains("\"status\":\"Degraded\"") && json.contains("\"free\":\"40%\""))
     expect((await checks.report { $0.tags.contains("quick") }).status == .Healthy)
@@ -159,7 +155,7 @@ async fn aCheckThatIgnoresItsCancellationIsNotWaitedForPastItsTimeout() throws {
         await clock.advance(by: .seconds(1))
         let report = await making.value
         expect(report.status == .Unhealthy && report.entries[0].description == "the check took longer than 1s")
-        expect(report.entries[1].status == "Healthy")
+        expect(report.entries[1].status == .Healthy)
         expect(record.count("check") == 1)
     }
 
@@ -279,4 +275,30 @@ fn aPeriodNotAboveZeroTraps(_ period: Duration) {
     expectPanic("the period of a host's health checks must be above zero") {
         ApplicationBuilder().services.addHealthChecks(HealthChecks(), publishers: [], options: HealthCheckPublishing(delay: .zero, period: period))
     }
+}
+
+@test
+fn aSecondCheckOfANameIsRefused() {
+    let checks = HealthChecks()
+    checks.add("db") { HealthCheckResult.unhealthy("refused") }
+    checks.add("cache") { HealthCheckResult.healthy() }
+    expectPanic("there is a health check named 'db' already") { checks.add("db") { HealthCheckResult.healthy() } }
+    expectPanic("there is a health check named 'db' already") { checks.add(HealthCheckRegistration("db", Failing())) }
+    expect(checks.all.map { $0.name } == ["db", "cache"])
+}
+
+@test
+async fn aReportsEntriesAreTypedAndItsJsonIsText() {
+    let clock = TestClock()
+    let checks = HealthChecks(clock: clock)
+    checks.add("mirror", tags: ["ready"], failureStatus: .Degraded) {
+        await clock.advance(by: .milliseconds(1500))
+        throw TestError("gone")
+    }
+
+    let report = await checks.report()
+    expect(report.status == .Degraded && report.entries[0].status == .Degraded && report.entries[0].duration == .milliseconds(1500))
+    assertEqual(report.json(), "{\"status\":\"Degraded\",\"totalDurationMilliseconds\":1500.0,\"entries\":[{\"name\":\"mirror\",\"status\":\"Degraded\",\"description\":\"the check failed\",\"durationMilliseconds\":1500.0,\"error\":\"gone\",\"tags\":[\"ready\"],\"data\":{}}]}")
+    expect(HealthCheckResult.degraded(data: ["a": "1"]).data == ["a": "1"] && HealthCheckResult.unhealthy(data: ["a": "1"]).data == ["a": "1"])
+    expect(HealthStatus.Unhealthy < .Degraded && HealthStatus.Healthy > .Degraded)
 }

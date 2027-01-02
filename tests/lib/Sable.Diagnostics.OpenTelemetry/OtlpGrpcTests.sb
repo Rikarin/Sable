@@ -68,6 +68,7 @@ fn eachSignalCallsItsService(_ compression: OtlpCompression) async {
     for call in calls {
         expect(call.metadata["api-key"] == "s3cret")
         expect(call.metadata["content-type"] == "application/grpc")
+        expect(call.metadata["user-agent"] == "OTel-OTLP-Exporter-Sable/" + OpenTelemetry.version)
         expect(call.metadata["grpc-encoding"] == (compression == .Gzip ? "gzip" : none))
     }
 
@@ -156,7 +157,7 @@ fn aRetryDelayPastTheTimeoutFailsTheExport() async {
         exporter.export([span(name)])
     }
 
-    expect(await exporter.forceFlush())
+    expect(await exporter.flush(timeout: .seconds(30)))
     await exporter.shutdown()
     await collector.stop()
     expect(collector.calls.count == 3)
@@ -176,7 +177,7 @@ fn theAttemptsShareTheTimeout() async throws {
         await clock.advance(by: .seconds(4))
     }
 
-    expect(await exporter.forceFlush(timeout: none))
+    expect(await exporter.flush(timeout: none))
     expect(collector.calls.count == 3 && exporter.failed == 1)
     await exporter.shutdown()
     await collector.stop()
@@ -196,14 +197,14 @@ fn aFlushEndsByItsTimeout() async throws {
     let collector = await GrpcCollector.start(statuses: [exhausted(9, 0)])
     let clock = TestClock()
     let exporter = try await waiting(collector, clock)
-    let flushing = Task.spawn { await exporter.forceFlush(timeout: .seconds(2)) }
+    let flushing = Task.spawn { await exporter.flush(timeout: .seconds(2)) }
     try await clock.waitForSleepers(2)
     await clock.advance(by: .seconds(2))
     expect(!(await flushing.value))
     expect(exporter.exported == 0 && exporter.failed == 0)
     // It is still being sent.
     await clock.advance(by: .seconds(7))
-    expect(await exporter.forceFlush(timeout: none))
+    expect(await exporter.flush(timeout: none))
     expect(exporter.exported == 3)
     await exporter.shutdown()
     await collector.stop()
@@ -223,13 +224,13 @@ fn aFlushWaitsForAFullQueue() async throws {
     exporter.export([span("b")])
     exporter.export([span("c")])
     expect(exporter.dropped == 1)
-    let late = Task.spawn { await exporter.forceFlush(timeout: .seconds(2)) }
+    let late = Task.spawn { await exporter.flush(timeout: .seconds(2)) }
     try await clock.waitForSleepers(2)
     await clock.advance(by: .seconds(2))
     expect(!(await late.value))
     expect(exporter.exported == 0)
-    let inTime = Task.spawn { await exporter.forceFlush(timeout: .seconds(20)) }
-    let unlimited = Task.spawn { await exporter.forceFlush(timeout: none) }
+    let inTime = Task.spawn { await exporter.flush(timeout: .seconds(20)) }
+    let unlimited = Task.spawn { await exporter.flush(timeout: none) }
     try await clock.waitForSleepers(2)
     await clock.advance(by: .seconds(7))
     expect(await inTime.value && await unlimited.value)
@@ -256,7 +257,7 @@ fn aShutdownEndsByItsTimeout(_ canceled: Bool) async throws {
     expect(collector.calls.count == 1)
     expect(exporter.exported == 0 && exporter.failed == 3)
     exporter.export([span("d")])
-    expect(exporter.dropped == 1 && !(await exporter.forceFlush()))
+    expect(exporter.dropped == 1 && !(await exporter.flush(timeout: .seconds(30))))
 }
 
 @test
@@ -290,7 +291,7 @@ fn eachSignalMayHaveAnEndpointOfItsOwn() async {
     let http = OtlpExporter(endpoint: "http://c:4318", resource: resource, tracesEndpoint: "http://t:9/spans", pipeline: fake)
     expect(http.tracesEndpoint == "http://t:9/spans" && http.metricsEndpoint == "http://c:4318/v1/metrics" && http.logsEndpoint == "http://c:4318/v1/logs")
     http.export([span("a")])
-    await http.forceFlush()
+    await http.flush(timeout: .seconds(30))
     http.export([counter(1.0)])
     await http.shutdown()
     expect(fake.requests.map { $0.url.href } == ["http://t:9/spans", "http://c:4318/v1/metrics"])
@@ -315,7 +316,7 @@ fn grpcListensOnItsOwnPortUnlessTold() {
 // ---- Jaeger's SamplingManager -------------------------------------------------
 
 fn sampled(_ sampler: JaegerRemoteSampler, _ name: String, _ low: U64) -> SamplingDecision {
-    return sampler.shouldSample(traceId: TraceId(high: 0, low: low), parent: none, name: name, kind: .Server)
+    return sampler.shouldSample(SpanStarting(name, kind: .Server, traceId: TraceId(high: 0, low: low)))
 }
 
 @test

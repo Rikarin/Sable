@@ -59,17 +59,18 @@ public final class ProgressBar {
     /// A bar of 'total' steps (none for not known, which shows a spinner)
     /// drawn on the target, standard error if a terminal by default, whose
     /// time is the clock's: `TestClock` in a test. The label goes before
-    /// it, right-aligned in twelve columns as Cargo's status lines are.
-    public convenience init<C: Clock>(total: Int?, label: String = "", message: String = "", target: ProgressTarget = ProgressTarget.standardError(), clock: C) {
+    /// it, right-aligned in twelve columns as Cargo's status lines are; the
+    /// steps are counted as the unit says.
+    public convenience init<C: Clock>(total: Int?, label: String = "", message: String = "", unit: ProgressUnit = .Steps, target: ProgressTarget = ProgressTarget.standardError(), clock: C) {
         let group = ProgressGroup(target: target, clock: clock)
-        let cell = ProgressCell(ProgressState(label: label, message: message, total: total, started: .zero))
+        let cell = ProgressCell(ProgressState(label: label, message: message, total: total, unit: unit, started: .zero))
         group.state.withLock { $0.bars.append(cell) }
         self.init(group: group, cell: cell, alone: true)
     }
 
     /// A bar on the monotonic clock.
-    public convenience init(total: Int?, label: String = "", message: String = "", target: ProgressTarget = ProgressTarget.standardError()) {
-        self.init(total: total, label: label, message: message, target: target, clock: MonotonicClock())
+    public convenience init(total: Int?, label: String = "", message: String = "", unit: ProgressUnit = .Steps, target: ProgressTarget = ProgressTarget.standardError()) {
+        self.init(total: total, label: label, message: message, unit: unit, target: target, clock: MonotonicClock())
     }
 
     /// The steps done.
@@ -77,6 +78,9 @@ public final class ProgressBar {
 
     /// The steps there are; none where it is not known.
     public var total: Int? => cell.state.withLock { $0.total }
+
+    /// What it says before the bar.
+    public var label: String => cell.state.withLock { $0.label }
 
     /// What it says after the counts.
     public var message: String => cell.state.withLock { $0.message }
@@ -100,11 +104,42 @@ public final class ProgressBar {
         group.move(cell) { $0.total = total }
     }
 
+    /// What it says before the bar, when the work goes on to something else.
+    ///
+    /// ```sable
+    /// let bar = ProgressBar(total: 2, label: "Fetching", target: .hidden, clock: TestClock())
+    /// bar.advance()
+    /// bar.setLabel("Building")
+    /// assert(bar.line(width: 59) == "    Building [==========>         ] 1/2  0:00")
+    /// ```
+    public fn setLabel(_ label: String) {
+        group.move(cell) { $0.label = label }
+    }
+
     /// What it says after the counts: what is being done now. It is drawn on
     /// the bar's line whatever is in it, a line break or another control
     /// character as a space.
     public fn setMessage(_ message: String) {
         group.move(cell) { $0.message = message }
+    }
+
+    /// The bar drawn again as its time is now, if a tenth of a second has
+    /// passed since it was: its time and its spinner go on though nothing
+    /// was done. Called by the work, or by `withTicks` while it waits.
+    public fn tick() {
+        group.tick()
+    }
+
+    /// The body run, the bar drawn again as its time goes on until it ends
+    /// (`ProgressGroup.withTicks`): for a step that takes long.
+    ///
+    /// ```sable
+    /// let bar = ProgressBar(total: none, label: "Linking", target: .hidden)
+    /// let status = await bar.withTicks { 0 }
+    /// assert(status == 0)
+    /// ```
+    public fn withTicks<R, E: Error>(_ body: async () throws(E) -> R) async throws(E) -> R {
+        return try await group.withTicks(body)
     }
 
     /// A line printed above the bar, which is drawn again below it; nothing
@@ -114,9 +149,9 @@ public final class ProgressBar {
     }
 
     /// The bar erased while the body writes, then drawn again below what
-    /// it wrote (`ProgressGroup.suspend`).
-    public fn suspend<R>(_ body: () -> R) -> R {
-        return group.suspend(body)
+    /// it wrote (`ProgressGroup.suspend`). What the body throws, this does.
+    public fn suspend<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R {
+        return try group.suspend(body)
     }
 
     /// Its time stopped and it drawn as it stands, at once. Alone, it is

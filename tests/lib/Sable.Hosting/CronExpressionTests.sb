@@ -123,16 +123,24 @@ fn blanksBetweenFieldsMayBeAny() {
     ("* * * 13 *", "13 is out of range for the month: 1 to 12"),
     ("* * * * 8", "8 is out of range for the day of the week: 0 to 7"),
     ("*/0 * * * *", "a step of 0 in the minute"),
-    ("*/x * * * *", "'x' in the minute"),
-    ("-5 * * * *", "'' in the minute"),
-    ("5- * * * *", "'' in the minute"),
-    ("1,,2 * * * *", "'' in the minute"),
-    ("99999999999999999999 * * * *", "'99999999999999999999' in the minute"),
+    ("*/x * * * *", "'x' is not a step, which is a number from 1, in the minute"),
+    ("*/ * * * *", "'' is not a step, which is a number from 1, in the minute"),
+    ("-5 * * * *", "'-5' is a range without its start in the minute"),
+    ("5- * * * *", "'5-' is a range without its end in the minute"),
+    ("1,,2 * * * *", "an empty item in the minute"),
+    ("0 0 * * *,", "an empty item in the day of the week"),
+    ("a * * * *", "'a' is not a number from 0 to 59, in the minute"),
+    ("0 0 L * *", "'L' is not a number from 1 to 31, in the day of the month"),
+    ("99999999999999999999 * * * *", "'99999999999999999999' is not a number from 0 to 59, in the minute"),
     ("30-10 * * * *", "'30-10' goes backwards in the minute"),
-    ("* * * foo *", "'foo' in the month"),
+    ("0 0 * * 5-1", "'5-1' goes backwards in the day of the week"),
+    ("* * * foo *", "'foo' is not a number from 1 to 12, nor a name like 'feb', in the month"),
+    ("* * * * funday", "'funday' is not a number from 0 to 7, nor a name like 'mon', in the day of the week"),
     ("0 0 30 2 *", "no month it names has such a day"),
     ("0 0 31 4,6 *", "no month it names has such a day"),
-    ("@never", "it has 1 fields, not 5"),
+    ("5", "it has 1 field, not 5"),
+    ("@never", "'@never' is not one of @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly"),
+    ("@hourly *", "'@hourly *' is not one of @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly"),
 ])
 fn whatIsNotCronIsRefusedSayingWhy(_ cron: String, _ why: String) {
     expect(refused(cron) == why)
@@ -223,4 +231,50 @@ fn everyStepOfAWeekdayHasADay() throws {
             expect(try CronExpression.parse("0 0 * * \(first)/\(step)").next(after: .unixEpoch, in: .utc) != none, "\(first)/\(step)")
         }
     }
+}
+
+@test(arguments: [("5-0", "fri-sun"), ("5-0", "5-7"), ("1-0/2", "1-7/2"), ("sat-0", "6,0")])
+fn aRangeOfWeekdaysMayEndWithSundayZero(_ given: String, _ same: String) throws {
+    expect(try CronExpression.parse("0 0 * * \(given)") == CronExpression.parse("0 0 * * \(same)"))
+}
+
+// What comes before a moment is what came after those before it: a year's
+// times in zones whose clocks change, walked both ways.
+@test(arguments: ["30 2 * * *", "0,30 2 * * *", "*/30 2 * * *", "0 */7 * * *", "0 0 13 * 5", "15 3 29 3 *", "0 2,3 * 3,10 sun"])
+fn whatCameBeforeIsWhatCameAfter(_ cron: String) throws {
+    let expression = try CronExpression.parse(cron)
+    for zone in [prague(), try TimeZone.posix("EET-2EEST,M3.5.0/0,M10.5.0/0"), .utc] {
+        var moment = at("2026-01-01T00:00:00Z")
+        let end = at("2027-01-01T00:00:00Z")
+        var before: UtcDateTime? = none
+        while let next = expression.next(after: moment, in: zone), next < end {
+            if let last = before {
+                expect(expression.previous(before: next, in: zone) == last)
+                expect(expression.previous(before: next.adding(.nanoseconds(1)), in: zone) == next)
+            }
+
+            expect(expression.matches(next, in: zone) && expression.matches(next.adding(.seconds(59)), in: zone))
+            expect(expression.matches(next.adding(.seconds(60)), in: zone) == (expression.next(after: next, in: zone) == next.adding(.seconds(60))))
+            before = next
+            moment = next
+        }
+
+        require(before)
+    }
+}
+
+@test
+fn thereMayBeNothingBefore() throws {
+    let leap = try CronExpression.parse("0 0 29 2 *")
+    assertEqual(leap.previous(before: at("2104-02-29T00:00:00Z"), in: .utc), at("2096-02-29T00:00:00Z"))
+    assertEqual(try CronExpression.parse("* * * * *").previous(before: at("2026-05-01T10:20:00Z"), in: .utc), at("2026-05-01T10:19:00Z"))
+    assertEqual(try CronExpression.parse("* * 1 1 *").previous(before: at("2026-12-31T10:20:00Z"), in: .utc), at("2026-01-01T23:59:00Z"))
+}
+
+@test
+fn jobsAreKeptByTheirSchedule() throws {
+    var jobs: [CronExpression: String] = [:]
+    jobs[try CronExpression.parse("@daily")] = "report"
+    expect(jobs[try CronExpression.parse("0 0 * * *")] == "report" && jobs[try CronExpression.parse("0 0 */1 * *")] == "report")
+    expect(jobs[try CronExpression.parse("0 1 * * *")] == none)
 }

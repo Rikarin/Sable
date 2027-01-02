@@ -1110,3 +1110,232 @@ async fn anEntryOfManyTagsGoesWithAnyOfThem() throws {
     try await cache.removeByTag("t150")
     expect(try await HybridCache(distributed: shared).getOrCreate("k") { 2 } == 2)
 }
+
+// ---- Only read, one level, several at once (#5561) --------------------------------
+
+@test
+async fn aReadMakesNothing() throws {
+    let shared = Counting(MemoryDistributedCache())
+    let cache = HybridCache(distributed: shared)
+    expect(try await cache.get("k", as: Int.self) == none && cache.local.count == 0 && shared.writes.load() == 0)
+    expect(try await HybridCache().get("k", as: Int.self) == none)
+    try await HybridCache(distributed: shared).set("k", 7, tags: ["t"])
+    let before = shared.reads.load()
+    assertEqual(try await cache.get("k", as: Int.self), 7)
+    expect(shared.reads.load() == before + 2)
+    // From memory now.
+    assertEqual(try await cache.get("k", as: Int.self), 7)
+    expect(shared.reads.load() == before + 2 && cache.local.get("k")!.tags == ["t"])
+    expect(try await cache.get("k", as: String.self) == none)
+}
+
+@test(arguments: [true, false])
+async fn aReadHonorsARemovedTag(isShared: Bool) throws {
+    let shared = MemoryDistributedCache()
+    let cache = HybridCache(distributed: isShared ? shared : none)
+    try await cache.set("k", 7, tags: ["t", "u"])
+    try await cache.removeByTag("u")
+    expect(try await cache.get("k", as: Int.self) == none)
+    if isShared {
+        // Another process, which never heard of the tag.
+        expect(try await HybridCache(distributed: shared).get("k", as: Int.self) == none)
+    }
+}
+
+// What a read found is not kept where the key was changed as it was read.
+@test(arguments: [Change.KeyRemoved, .KeySet, .TagRemoved])
+async fn whatWasReadBeforeAChangeIsNotKept(change: Change) throws {
+    let shared = Gated(holdsReads: true)
+    try await HybridCache(distributed: shared.inner).set("k", 1, tags: ["t"])
+    let cache = HybridCache(distributed: shared)
+    let reading = Task.spawn { try! await cache.get("k", as: Int.self) }
+    _ = await shared.reached.value()
+    let changing = Task.spawn {
+        match change {
+            case .TagRemoved => try! await cache.removeByTag("t")
+            case .KeyRemoved => try! await cache.remove("k")
+            case .KeySet     => try! await cache.set("k", 2)
+        }
+    }
+
+    await Task.settle()
+    shared.gate.succeed(true)
+    _ = await reading.value
+    await changing.value
+    assertEqual(try await cache.get("k", as: Int.self), change == .KeySet ? 2 : none)
+}
+
+// Nor does who makes it wait for one that only reads.
+@test
+async fn aReadIsNotWaitedFor() throws {
+    let shared = Gated(holdsReads: true)
+    let cache = HybridCache(distributed: shared)
+    let reading = Task.spawn { try! await cache.get("k", as: Int.self) }
+    _ = await shared.reached.value()
+    let making = Task.spawn { try! await cache.getOrCreate("k") { 5 } }
+    await Task.settle()
+    shared.gate.succeed(true)
+    expect(await reading.value == none)
+    assertEqual(await making.value, 5)
+    assertEqual(try await cache.get("k", as: Int.self), 5)
+}
+
+@test
+async fn aReadOfADistributedCacheThatFailsThrows() throws {
+    let cache = HybridCache(distributed: Failing([.Read]))
+    do {
+        _ = try await cache.get("k", as: Int.self)
+        fail("nothing was thrown")
+    } catch {
+        expect(error is Down)
+    }
+
+    // What it did is over.
+    assertEqual(try await cache.getOrCreate("k") { 3 }, 3)
+    assertEqual(try await cache.get("k", as: Int.self), 3)
+}
+
+@test
+async fn aLevelAloneIsReadAndSet() throws {
+    let shared = Counting(MemoryDistributedCache())
+    let cache = HybridCache(distributed: shared)
+    try await cache.set("m", 1, tags: ["t"], levels: .Memory)
+    assertEqual(try await cache.getOrCreate("n", tags: ["t"], levels: .Memory) { 2 }, 2)
+    assertEqual(try await cache.getOrCreateWithOptions("o", levels: .Memory) { (3, CacheEntryOptions()) }, 3)
+    expect(shared.reads.load() == 0 && shared.writes.load() == 0 && cache.local.count == 3)
+    try await cache.removeByTag("t")
+    expect(try await cache.get("m", as: Int.self) == none && await cache.get("o", as: Int.self) == 3)
+
+    // The distributed cache alone: what memory had is gone.
+    for key in ["d", "e", "f"] {
+        try await cache.set(key, 0, levels: .Memory)
+    }
+
+    try await cache.set("d", 1, levels: .Distributed)
+    assertEqual(try await cache.getOrCreate("e", levels: .Distributed) { 2 }, 2)
+    assertEqual(try await cache.getOrCreateWithOptions("f", levels: .Distributed) { (3, CacheEntryOptions()) }, 3)
+    expect(!cache.local.contains("d") && !cache.local.contains("e") && !cache.local.contains("f"))
+    // Read there, and not made; still not in memory.
+    assertEqual(try await cache.getOrCreate("e", levels: .Distributed) { 9 }, 2)
+    expect(!cache.local.contains("e"))
+    assertEqual(try await HybridCache(distributed: shared).getOrCreate("d") { 9 }, 1)
+    // With no distributed cache there is none to keep it.
+    let alone = HybridCache()
+    try await alone.set("k", 1, levels: .Distributed)
+    expect(try await alone.get("k", as: Int.self) == none)
+}
+
+@test(arguments: [0, 1, 3, 200])
+async fn severalAreRemovedAtOnce(count: Int) throws {
+    let shared = MemoryDistributedCache()
+    let cache = HybridCache(distributed: shared)
+    try await cache.set("kept", 1, tags: ["other"])
+    var keys: String[] = []
+    for i in 0..<count {
+        keys.append("k\(i)")
+        try await cache.set("k\(i)", i, tags: ["t\(i)"])
+    }
+
+    try await cache.remove(keys)
+    expect(cache.local.keys() == ["kept"])
+    for key in keys {
+        expect(try await cache.get(key, as: Int.self) == none)
+    }
+
+    for i in 0..<count {
+        try await cache.set("k\(i)", i, tags: ["t\(i)"])
+    }
+
+    var tags = keys.map { "t" + $0.dropFirst().toString() }
+    tags.append("none")
+    try await cache.removeByTags(tags)
+    for key in keys {
+        expect(try await cache.get(key, as: Int.self) == none && await HybridCache(distributed: shared).get(key, as: Int.self) == none)
+    }
+
+    assertEqual(try await cache.get("kept", as: Int.self), 1)
+}
+
+// A distributed cache that removes none of the key "bad", nor knows its tag.
+@immutable
+final class Picky: DistributedCache {
+    let inner: MemoryDistributedCache = MemoryDistributedCache()
+
+    async fn get(_ key: String) throws -> U8[]? { return try await inner.get(key) }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        if key.hasSuffix("tag:bad") {
+            throw Down()
+        }
+
+        try await inner.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws { }
+
+    async fn remove(_ key: String) throws {
+        if key == "bad" {
+            throw Down()
+        }
+
+        try await inner.remove(key)
+    }
+}
+
+@test
+async fn theOthersAreRemovedThoughOneFails() throws {
+    let shared = Picky()
+    let cache = HybridCache(distributed: shared)
+    for key in ["a", "bad", "c"] {
+        try await cache.set(key, 1, tags: key == "bad" ? [] : [key])
+    }
+
+    await expectDown { try await cache.remove(["bad", "a"]) }
+    expect(shared.inner.entries.get("a") == none && shared.inner.entries.get("bad") != none && cache.local.keys() == ["c"])
+    await expectDown { try await cache.removeByTags(["bad", "c"]) }
+    expect(try await cache.get("c", as: Int.self) == none)
+}
+
+async fn expectDown(_ body: async () throws -> Void) {
+    do {
+        try await body()
+        fail("nothing was thrown")
+    } catch {
+        expect(error is Down)
+    }
+}
+
+@test
+async fn memoryIsAsItIsAskedToBe() throws {
+    let reader = MetricReader()
+    let meter = Meter("hybrid-cache-tests")
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    for cache in [HybridCache(capacity: 3, eviction: .Lru, name: "one", meter: meter), HybridCache(capacity: 3, eviction: .Lru, name: "two", meter: meter, clock: clock)] {
+        _ = try await cache.get("k", as: Int.self)
+        try await cache.set("k", 1)
+        _ = try await cache.get("k", as: Int.self)
+        expect(cache.local.eviction == .Lru && cache.local.capacity == 3)
+    }
+
+    let data = reader.collect().filter { $0.meter == "hybrid-cache-tests" && $0.name == "cache.requests" }
+    // A hit and a miss of each.
+    expect(data.reduce(0) { $0 + $1.points.count } == 4)
+    reader.shutdown()
+}
+
+@test(arguments: [true, false])
+async fn servicesCachesGoByTheirClock(isShared: Bool) throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    var services = ServiceCollection()
+    if isShared {
+        services.addDistributedMemoryCache(capacity: 1000, clock: clock)
+    }
+
+    services.addHybridCache(localOptions: CacheEntryOptions(expiresAfter: .seconds(1)), capacity: 10, eviction: .Lru, name: "prices", clock: clock)
+    let cache = try (try services.build()).resolve(HybridCache.self)
+    try await cache.set("k", 1)
+    await clock.advance(by: .minutes(4))
+    assertEqual(try await cache.get("k", as: Int.self), isShared ? 1 : none)
+    await clock.advance(by: .minutes(1))
+    expect(try await cache.get("k", as: Int.self) == none && cache.local.name == "prices")
+}

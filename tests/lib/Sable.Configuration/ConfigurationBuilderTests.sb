@@ -4,6 +4,8 @@ import Sable.Configuration
 import Sable.IO
 import Sable.Testing
 
+import ConfigurationSupport
+
 @test
 fn eachAddIsAProviderInOrder() {
     var builder = ConfigurationBuilder()
@@ -49,5 +51,122 @@ fn aFileAndADirectoryAreNamedByTextOrAPath() async throws {
 
         let configuration = try await builder.build()
         expect(configuration.value("a") == "1" && configuration.value("b") == "2")
+    }
+}
+
+// ---- Every value, and a configuration over another (#5577) ----------------------
+
+@test
+async fn aSectionsValuesAreByTheirKeysInIt() {
+    let configuration = await built([["A:B:2": "x", "A:B:10": "y", "a:C": "z", "D": "w", "A": "own"], ["A:c": "over"]])
+    assertEqual(configuration.values.keys, ["A", "A:B:2", "A:B:10", "A:c", "D"])
+    let values = configuration.section("a").values
+    assertEqual(values.keys, ["B:2", "B:10", "c"])
+    expect(values.value("C") == "over" && values.value("") == none)
+    expect(configuration.section("D").values.isEmpty && configuration.section("none").values.isEmpty)
+}
+
+@test
+async fn aConfigurationIsPutOverAnother() async throws {
+    let memory = MemoryConfigurationProvider(["Plugin:Zoom": "4", "Plugin:Tiles": "osm", "Other": "1"])
+    let inner = await builtWith(memory)
+    var builder = ConfigurationBuilder()
+    builder.add(inner.section("Plugin"))
+    builder.addValues(["tiles": "test"])
+    var outer: Configuration? = try await builder.build()
+    assertEqual(outer!.values.keys, ["tiles", "Zoom"])
+    assertEqual(outer!.debugView(), "tiles = test (memory)\nZoom = 4 (memory)\n")
+    memory.set("Plugin:Zoom", "5")
+    try await inner.reload()
+    expect(outer!.value("zoom") == "5" && outer!.version == 1)
+    // Nothing of it changed.
+    memory.set("Other", "2")
+    try await inner.reload()
+    expect(outer!.version == 1)
+    // It holds the other, and not the other it.
+    outer = none
+    memory.set("Plugin:Zoom", "6")
+    try await inner.reload()
+    expect(inner.version == 3)
+}
+
+@test
+async fn whatAnotherHidesIsHidden() async throws {
+    var inner = ConfigurationBuilder()
+    inner.add(Vault())
+    inner.addValues(["Secrets:Db": "hunter2", "Plain:Db": "main"])
+    let configuration = try await inner.build()
+    assertEqual(configuration.debugView(), "Api:Endpoint = [redacted] (vault)\nPlain:Db = main (memory)\nSecrets:Db = [redacted] (memory)\n")
+    for path in ["Api", "Secrets", "Plain"] {
+        var builder = ConfigurationBuilder()
+        builder.add(configuration.section(path))
+        let outer = try await builder.build()
+        let shown = path == "Api" ? "Endpoint = [redacted] (vault)\n" : path == "Plain" ? "Db = main (memory)\n" : "Db = [redacted] (memory)\n"
+        assertEqual(outer.debugView(), shown)
+        // Nor in an error of binding it.
+        let error = expectThrows { _ = try outer.section(path == "Api" ? "Endpoint" : "Db").bind(Int.self) }
+        assertEqual(error!.description().contains("[redacted]"), path != "Plain")
+        // Set over, it is another value.
+        builder.addValues(["Endpoint": "here", "Db": "here"])
+        assertEqual(try (await builder.build()).debugView(), "Db = here (memory)\nEndpoint = here (memory)\n")
+    }
+}
+
+// The values are the same hidden where a provider of the program's own gives
+// them, and no more once they are set to others.
+@test
+async fn valuesKnowWhatIsHiddenWhereverTheyGo() async throws {
+    var values = (await builtWith(Vault())).section("Api").values
+    values.set("Plain", "1")
+    let memory = Given(values)
+    assertEqual((await builtWith(memory)).debugView(), "Endpoint = [redacted] (vault)\nPlain = 1 (given)\n")
+    values.set("Endpoint", "shown")
+    assertEqual((await builtWith(Given(values))).debugView(), "Endpoint = shown (given)\nPlain = 1 (given)\n")
+    values.remove("endpoint")
+    assertEqual((await builtWith(Given(values))).debugView(), "Plain = 1 (given)\n")
+}
+
+struct Given: ConfigurationProvider {
+    let values: ConfigurationValues
+
+    init(_ values: ConfigurationValues) {
+        self.values = values
+    }
+
+    var name: String => "given"
+
+    fn load() async throws(ConfigurationError) -> ConfigurationValues => values
+}
+
+// One that changes as the other is built is not missed.
+@test
+async fn aChangeAsItIsBuiltIsTaken() async throws {
+    let memory = MemoryConfigurationProvider(["A": "1"])
+    let inner = await builtWith(memory)
+    var builder = ConfigurationBuilder()
+    builder.add(inner.section(""))
+    builder.add(Reloading(memory, inner))
+    assertEqual(try (await builder.build()).value("A"), "2")
+}
+
+// Changes the other as it is loaded, the first time.
+struct Reloading: ConfigurationProvider {
+    let memory: MemoryConfigurationProvider
+    let inner: Configuration
+
+    init(_ memory: MemoryConfigurationProvider, _ inner: Configuration) {
+        self.memory = memory
+        self.inner = inner
+    }
+
+    var name: String => "reloading"
+
+    fn load() async throws(ConfigurationError) -> ConfigurationValues {
+        if inner.version == 0 {
+            memory.set("A", "2")
+            try await inner.reload()
+        }
+
+        return ConfigurationValues()
     }
 }

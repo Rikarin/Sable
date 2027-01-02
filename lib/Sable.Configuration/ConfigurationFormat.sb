@@ -36,7 +36,9 @@ public enum ConfigurationFormat: Sendable {
     /// value bare (a `#` after white space begins a comment), in single
     /// quotes as it is, or in double quotes with `\n`, `\r`, `\t`, `\"` and
     /// `\\`; a backslash before any other character is itself, as in
-    /// `"\d+"`. After the closing quote there may only be a comment. A name's
+    /// `"\d+"`. A value in quotes may go over several lines, up to the
+    /// closing one, its line breaks each `\n`: a certificate, say. After the
+    /// closing quote there may only be a comment. A name's
     /// `__` is a path's ':', as an environment variable's is. Of a name that
     /// is there twice the last value is taken, as a shell that reads the
     /// file has it.
@@ -44,6 +46,8 @@ public enum ConfigurationFormat: Sendable {
     /// ```sable
     /// let values = try! ConfigurationFormat.DotEnv.parse("export PATTERN=\"\\d+\" # digits\nLEVEL=1\nLEVEL=2\n")
     /// assert(values.value("pattern") == "\\d+" && values.value("Level") == "2")
+    /// let key = try! ConfigurationFormat.DotEnv.parse("KEY='first\nsecond' # a comment\nLEVEL=1")
+    /// assert(key.value("key") == "first\nsecond" && key.value("level") == "1")
     /// ```
     DotEnv
 
@@ -311,14 +315,18 @@ fn flattenXml(_ element: XmlElement, _ path: String, _ values: inout Configurati
 // ---- .env ----------------------------------------------------------------
 
 fn parseDotEnv(_ text: String, _ values: inout ConfigurationValues) throws(SerializeError) {
-    for (i, raw) in text.lines().enumerated() {
-        var line = raw.trimmed()
+    let lines = text.lines().toArray()
+    var next = 0
+    while next < lines.count {
+        let i = next
+        next += 1
+        var line = lines[i].trimmedStart()
         if line.isEmpty || line.hasPrefix("#") {
             continue
         }
 
         if line.hasPrefix("export ") || line.hasPrefix("export\t") {
-            line = line.trimmingPrefix("export").trimmed()
+            line = line.trimmingPrefix("export").trimmedStart()
         }
 
         guard let (name, rest) = line.splitOnce("=") else {
@@ -332,9 +340,40 @@ fn parseDotEnv(_ text: String, _ values: inout ConfigurationValues) throws(Seria
 
         // White space after the '=' counts before a '#': 'KEY= # note' is
         // empty, 'KEY=#x' is "#x", as dotenv has them.
-        let spaced = rest.trimmedStart() != rest
-        values.set(key.replacing("__", with: ConfigurationPath.separator), try dotEnvValue(rest.trimmed(), i + 1, spaced: spaced))
+        var written = rest.trimmedStart()
+        let spaced = written != rest
+        if let quote = written.first, quote == '"' || quote == '\'' {
+            // The lines up to the one its quote is closed in.
+            var parts = [written]
+            var isClosed = closes(quote, written.dropFirst().toString())
+            while !isClosed && next < lines.count {
+                isClosed = closes(quote, lines[next])
+                parts.append(lines[next])
+                next += 1
+            }
+
+            written = parts.joined(separator: "\n")
+        }
+
+        values.set(key.replacing("__", with: ConfigurationPath.separator), try dotEnvValue(written.trimmed(), i + 1, spaced: spaced))
     }
+}
+
+// Whether the quote is closed in the line: in double quotes, by one that no
+// backslash is before. One at the line's end is before the line break.
+fn closes(_ quote: Char, _ line: String) -> Bool {
+    var isEscaped = false
+    for c in line {
+        if isEscaped {
+            isEscaped = false
+        } else if c == quote {
+            return true
+        } else if c == '\\' && quote == '"' {
+            isEscaped = true
+        }
+    }
+
+    return false
 }
 
 // The value written after the '=', its white space trimmed: 'spaced'

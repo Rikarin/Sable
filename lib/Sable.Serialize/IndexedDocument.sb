@@ -1,0 +1,155 @@
+module Sable.Serialize
+
+// Where a field was last found in a document: the map it was looked for in,
+// where the entry after the one found starts, and whether the map may have a
+// key twice (`IndexedDocument.find`).
+package struct KeySearch {
+    var map: Int = -1
+    var next: Int = 0
+    var repeats: Bool = false
+
+    package init() { }
+}
+
+// A document of a binary format as an index of its values, in the order they
+// are written: where each starts, and the value after it and all it holds. An
+// array's or a map's first child is the value after it, and a map's entries
+// are a key and its value, one after the other. The documents of CBOR and
+// MessagePack are both, and what goes down one is written here once.
+package protocol IndexedDocument: AnyObject {
+    // What a value may be, and which of them has children or is a name.
+    associatedtype Kind: Equatable
+    static var arrayKind: Kind { get }
+    static var mapKind: Kind { get }
+    static var textKind: Kind { get }
+
+    var afters: Int[] { get }
+    var search: KeySearch { get set }
+
+    fn kind(_ node: Int) -> Kind
+
+    // The elements of an array, or a map's entries.
+    fn count(_ node: Int) -> Int
+    fn string(_ node: Int) -> String
+
+    // Whether the node is the text, without making one.
+    fn isString(_ node: Int, _ text: String) -> Bool
+
+    // Whether two of the map's keys that are text may be the same.
+    fn mayRepeatKeys(_ map: Int) -> Bool
+
+    // The value of the map's last entry of that integer, whichever form it is
+    // written in, or -1.
+    fn find(_ number: Int, in map: Int) -> Int
+
+    // The integer's digits, or none for a value of any other kind.
+    fn integerName(_ node: Int) -> String?
+}
+
+extension IndexedDocument {
+    // Whether the map has one entry.
+    package fn hasOneEntry(_ node: Int) -> Bool {
+        return afters[node] > node + 1 && afters[afters[node + 1]] == afters[node]
+    }
+
+    // The value of the map's last entry of that key, or -1. The search starts
+    // after the entry found last and goes round, as a type reads its fields
+    // in the order they are written; only in a map that may have a key twice
+    // is every entry looked at.
+    package fn find(_ key: String, in map: Int) -> Int {
+        let end = afters[map]
+        if search.map != map {
+            search.map = map
+            search.next = map + 1
+            search.repeats = mayRepeatKeys(map)
+        }
+
+        let repeats = search.repeats
+        var child = repeats ? map + 1 : search.next
+        let from = child
+        var found = -1
+        var wrapped = from == map + 1
+        while true {
+            if child >= end {
+                if wrapped {
+                    return found
+                }
+
+                child = map + 1
+                wrapped = true
+            }
+
+            if wrapped && child == from && from != map + 1 {
+                return found
+            }
+
+            let value = afters[child]
+            let after = afters[value]
+            if isString(child, key) {
+                if !repeats {
+                    search.next = after
+                    return value
+                }
+
+                found = value
+            }
+
+            child = after
+        }
+    }
+
+    // The value of the map's last entry of an integer key with those digits,
+    // or -1.
+    package fn findInteger(named key: String, in map: Int) -> Int {
+        var found = -1
+        if key.isEmpty || key.utf8[0] != 0x2D && (key.utf8[0] < 0x30 || key.utf8[0] > 0x39) {
+            return found
+        }
+
+        var child = map + 1
+        while child < afters[map] {
+            let value = afters[child]
+            if integerName(child) == key {
+                found = value
+            }
+
+            child = afters[value]
+        }
+
+        return found
+    }
+
+    // The name that an integer key and a text key of the map both have, or
+    // none.
+    package fn sharedName(_ map: Int) -> String? {
+        var integers: [String: Bool] = [:]
+        var child = map + 1
+        while child < afters[map] {
+            if let name = integerName(child) {
+                integers[name] = true
+            }
+
+            child = afters[afters[child]]
+        }
+
+        child = map + 1
+        while child < afters[map] {
+            if kind(child) == Self.textKind {
+                let name = string(child)
+                if integers[name] != none {
+                    return name
+                }
+            }
+
+            child = afters[afters[child]]
+        }
+
+        return none
+    }
+
+    // A key as a member's name: text, or an integer's digits; none for a key
+    // of any other kind.
+    package fn name(_ node: Int) -> String? {
+        return kind(node) == Self.textKind ? string(node) : integerName(node)
+    }
+}

@@ -174,6 +174,12 @@ public final class XmlReader {
     var scopeUris: String[] = []
     var scopeCounts: Int[] = []
 
+    // Whether white space is kept where the reader is though the options
+    // leave it out (`xml:space`), and of each open element that says so, how
+    // many were open with it, negative where it was kept around it.
+    var keepsSpace: Bool = false
+    var spaceChanges: Int[] = []
+
     // How many the element the reader is at the end of declared, in scope
     // until it goes on.
     var endedScopes: Int = 0
@@ -1048,7 +1054,7 @@ public final class XmlReader {
     }
 
     // A character reference's character, after '&#'.
-    fn characterReference() throws(XmlError) -> Int {
+    fn characterReference() throws(XmlError) -> Char {
         at += 2
         let hex = peek(0) == 0x78
         if hex {
@@ -1085,11 +1091,11 @@ public final class XmlReader {
         }
 
         at += 1
-        if !xmlIsChar(value) {
+        guard xmlIsChar(value), let character = Char.fromCodePoint(value) else {
             throw fail("a reference to a character XML does not have")
         }
 
-        return value
+        return character
     }
 
     fn predefined(_ name: String) -> Int {
@@ -1145,7 +1151,7 @@ public final class XmlReader {
 
             if b == 0x26 {
                 if peek(1) == 0x23 {
-                    xmlAppend(try characterReference(), to: &buffer)
+                    (try characterReference()).encodeUtf8(into: &buffer)
                     white = false
                     continue
                 }
@@ -1215,7 +1221,7 @@ public final class XmlReader {
             try character(&buffer)
         }
 
-        if buffer.isEmpty || white && options.ignoresWhitespace {
+        if buffer.isEmpty || white && options.ignoresWhitespace && !keepsSpace {
             return false
         }
 
@@ -1559,8 +1565,30 @@ public final class XmlReader {
         openNamespaces.append("")
         try resolve(qualified, count)
         openNamespaces[openNamespaces.count - 1] = namespace
+        if options.ignoresWhitespace && count > 0 {
+            readSpace()
+        }
+
         isEmptyElement = empty
         pendingEnd = empty
+    }
+
+    // What the start tag says of the white space in the element (XML 1.0
+    // §2.10): any but the two values there are says nothing.
+    fn readSpace() {
+        for i in 0..<attributeNames.count {
+            if nameText[attributeNames[i]] != "xml:space" {
+                continue
+            }
+
+            let value = attributeValue(at: i)
+            if value == "preserve" || value == "default" {
+                spaceChanges.append(keepsSpace ? -openNames.count : openNames.count)
+                keepsSpace = value == "preserve"
+            }
+
+            return
+        }
     }
 
     // Whether the tag has an attribute of that name so far.
@@ -1861,7 +1889,7 @@ public final class XmlReader {
 
             if b == 0x26 {
                 if peek(1) == 0x23 {
-                    xmlAppend(try characterReference(), to: &into)
+                    (try characterReference()).encodeUtf8(into: &into)
                     continue
                 }
 
@@ -1946,6 +1974,11 @@ public final class XmlReader {
     }
 
     fn endElement() {
+        if let depth = spaceChanges.last, depth == openNames.count || depth == -openNames.count {
+            keepsSpace = depth < 0
+            spaceChanges.removeLast()
+        }
+
         let qualified = openNames.removeLast()
         let uri = openNamespaces.removeLast()
         mark(.EndElement, value: "")
@@ -2207,7 +2240,7 @@ public final class XmlReader {
 
             if b == 0x26 {
                 if peek(1) == 0x23 {
-                    xmlAppend(try characterReference(), to: &made)
+                    (try characterReference()).encodeUtf8(into: &made)
                     continue
                 }
 

@@ -13,16 +13,20 @@ final class ConfigurationNode: Sendable {
 
     // Whose value it is; none where there is none.
     let provider: (any ConfigurationProvider)?
+
+    // Whether it is hidden where it is from, another configuration.
+    let wasHidden: Bool
     let children: ConfigurationNode[]
 
     // A child's position by its key lowercased.
     let positions: [String: Int]
 
-    init(key: String, path: String, value: String?, provider: (any ConfigurationProvider)?, children: ConfigurationNode[]) {
+    init(key: String, path: String, value: String?, from origin: ConfigurationOrigin?, children: ConfigurationNode[]) {
         self.key = key
         self.path = path
         self.value = value
-        self.provider = provider
+        provider = origin?.provider
+        wasHidden = origin?.isHidden ?? false
         self.children = children
         var positions: [String: Int] = [:]
         for (i, child) in children.enumerated() {
@@ -59,7 +63,7 @@ final class ConfigurationNode: Sendable {
                 return false
             }
 
-            return (provider?.isSecret ?? true) || ConfigurationPath.isSecret(path) || ConnectionString.mayHoldSecret(value)
+            return wasHidden || (provider?.isSecret ?? true) || ConfigurationPath.isSecret(path) || ConnectionString.mayHoldSecret(value)
         }
     }
 
@@ -79,9 +83,20 @@ final class ConfigurationNode: Sendable {
         }
     }
 
+    // The values at it and under it, by their keys after so much of the path.
+    fn collect(after start: Int, _ values: inout ConfigurationValues) {
+        if let value = value {
+            values.set(path.slice(from: start, to: path.count), value, from: provider.map { ConfigurationOrigin { provider: $0, isHidden: isHidden } })
+        }
+
+        for child in children {
+            child.collect(after: start, &values)
+        }
+    }
+
     // The tree of the values: a path's every part a section. 'sources' has
     // where among the providers each value's is, by its key as the values
-    // have it.
+    // have it, which know it themselves where it is another configuration's.
     static fn tree(_ values: ConfigurationValues, _ sources: [String: Int], _ providers: (any ConfigurationProvider)[]) -> ConfigurationNode {
         let root = Draft("", "")
         for (folded, entry) in values.entries {
@@ -91,7 +106,7 @@ final class ConfigurationNode: Sendable {
             }
 
             node.value = entry.1
-            node.provider = sources[folded].map { providers[$0] }
+            node.origin = values.origins[folded] ?? sources[folded].map { ConfigurationOrigin { provider: providers[$0], isHidden: false } }
         }
 
         return root.frozen()
@@ -103,7 +118,7 @@ final class Draft {
     let key: String
     let path: String
     var value: String? = none
-    var provider: (any ConfigurationProvider)? = none
+    var origin: ConfigurationOrigin? = none
     var children: Draft[] = []
     var positions: [String: Int] = [:]
 
@@ -132,6 +147,6 @@ final class Draft {
             made.append(child.frozen())
         }
 
-        return ConfigurationNode(key: key, path: path, value: value, provider: provider, children: made)
+        return ConfigurationNode(key: key, path: path, value: value, from: origin, children: made)
     }
 }

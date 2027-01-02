@@ -139,8 +139,8 @@ fn aMetadataStatementIsReadAsTheToolGivesIt() throws {
     // A BLOB's entry: the statement in it, and the statuses reported.
     let entry = try MetadataStatement.parse(json: blobEntry.replacing("FIDO_CERTIFIED", with: "FIDO_CERTIFIED\"},{\"status\":\"REVOKED"))
     assertEqual(entry.description, "Blob Key")
-    assertEqual(entry.statusReports, ["FIDO_CERTIFIED", "REVOKED"])
-    expect(!entry.isTrusted && entry.untrustedStatus == "REVOKED")
+    assertEqual(entry.statusReports, [StatusReport("FIDO_CERTIFIED"), StatusReport("REVOKED")])
+    expect(!entry.isTrusted && entry.untrustedStatus() == StatusReport("REVOKED"))
     // A U2F authenticator's, of no AAGUID.
     expect(try MetadataStatement.parse(json: "{\"attestationTypes\":[]}").aaguid == none)
 }
@@ -234,7 +234,7 @@ fn aBlobNoNewerThanTheOneHeldIsRefused() throws {
     expect(metadata.statement(aaguid: metadataAaguid)!.isTrusted)
     // A newer one takes its place: what is reported since is what is found.
     _ = try service.add(9, status: "REVOKED", to: &metadata)
-    expect(metadata.statements.count == 1 && metadata.statement(aaguid: metadataAaguid)!.untrustedStatus == "REVOKED")
+    expect(metadata.statements.count == 1 && metadata.statement(aaguid: metadataAaguid)!.untrustedStatus()?.status == "REVOKED")
     // The old one served again, or one between, does not bring it back.
     for number in [7, 8, 9] {
         expectThrows(IdentityError.MetadataNotNewer(number: number, held: 9)) { _ = try service.add(number, to: &metadata) }
@@ -275,7 +275,7 @@ fn heldTo(_ metadata: AuthenticatorMetadata, _ format: String, _ data: U8[], _ e
 }
 
 fn statement(_ types: String[], _ roots: Certificate[], statuses: String[] = []) -> AuthenticatorMetadata {
-    return AuthenticatorMetadata([MetadataStatement(description: "Key", aaguid: metadataAaguid, attestationTypes: types, attestationRoots: roots, statusReports: statuses)])
+    return AuthenticatorMetadata([MetadataStatement(description: "Key", aaguid: metadataAaguid, attestationTypes: types, attestationRoots: roots, statusReports: statuses.map { StatusReport($0) })])
 }
 
 @test
@@ -492,13 +492,13 @@ fn anEntryThatCannotBeReadIsLeftOutAlone() throws {
     assertEqual(taken.statements.map { $0.description }, ["Blob Key"])
     assertEqual(taken.skipped, [
         SkippedMetadata(description: "Odd", reason: "an attestation root of the metadata statement is not a certificate", aaguid: U8[](repeating: 0xBB, count: 16)),
-        SkippedMetadata(description: "Revoked", reason: "the metadata statement's AAGUID 'c' is not one", aaguid: U8[](repeating: 0xCC, count: 16), statusReports: ["FIDO_CERTIFIED", "REVOKED"]),
-        SkippedMetadata(description: "", reason: "the entry has no metadata statement", attestationCertificateKeyIdentifiers: ["abcdef"], statusReports: ["ATTESTATION_KEY_COMPROMISE"]),
+        SkippedMetadata(description: "Revoked", reason: "the metadata statement's AAGUID 'c' is not one", aaguid: U8[](repeating: 0xCC, count: 16), statusReports: [StatusReport("FIDO_CERTIFIED"), StatusReport("REVOKED")]),
+        SkippedMetadata(description: "", reason: "the entry has no metadata statement", attestationCertificateKeyIdentifiers: ["abcdef"], statusReports: [StatusReport("ATTESTATION_KEY_COMPROMISE")]),
         SkippedMetadata(description: "", reason: "the entry has no metadata statement"),
     ])
-    assertEqual(metadata.skipped(aaguid: U8[](repeating: 0xBB, count: 16))?.untrustedStatus, none)
-    assertEqual(metadata.skipped(aaguid: U8[](repeating: 0xCC, count: 16))?.untrustedStatus, "REVOKED")
-    assertEqual(metadata.skipped(keyIdentifier: "ABCDEF")?.untrustedStatus, "ATTESTATION_KEY_COMPROMISE")
+    assertEqual(metadata.skipped(aaguid: U8[](repeating: 0xBB, count: 16))?.untrustedStatus(), none)
+    assertEqual(metadata.skipped(aaguid: U8[](repeating: 0xCC, count: 16))?.untrustedStatus()?.status, "REVOKED")
+    assertEqual(metadata.skipped(keyIdentifier: "ABCDEF")?.untrustedStatus()?.status, "ATTESTATION_KEY_COMPROMISE")
     expect(metadata.skipped(aaguid: metadataAaguid) == none && metadata.skipped(aaguid: U8[](repeating: 0, count: 16)) == none && metadata.skipped(keyIdentifier: "00") == none)
     // What is said by hand of a model is said in the BLOB's stead.
     metadata.add(MetadataStatement(description: "By hand", aaguid: U8[](repeating: 0xCC, count: 16), attestationTypes: [], attestationRoots: []))
@@ -546,7 +546,90 @@ fn whiteSpaceInARootsBase64IsTaken() throws {
 fn anEntryWithoutAStatementKeepsItsStatuses(_ status: String, _ isTrusted: Bool) throws {
     let json = "{\"aaguid\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"statusReports\":[{\"status\":\"\(status)\"}]}"
     let entry = try MetadataStatement.parse(json: json)
-    assertEqual(entry.statusReports, [status])
+    assertEqual(entry.statusReports, [StatusReport(status)])
     assertEqual(entry.isTrusted, isTrusted)
     assertEqual(entry.aaguid, U8[](repeating: 0xAA, count: 16))
+}
+
+// Every field of a report, as MDS3 names them; what cannot be read is none,
+// and the report counts all the same.
+@test
+fn aStatusReportsFieldsAreRead() throws {
+    let batch = authority("Batch").certificate
+    let reports = [
+        "{\"status\":\"FIDO_CERTIFIED\",\"effectiveDate\":\"2024-02-29\",\"authenticatorVersion\":3,\"url\":\"https://example.com/a\",\"certificateNumber\":\"FIDO2100\"}",
+        "{\"status\":\"ATTESTATION_KEY_COMPROMISE\",\"certificate\":\"\(Base64.encode(batch.der))\"}",
+        "{\"status\":\"ATTESTATION_KEY_COMPROMISE\",\"effectiveDate\":\"soon\",\"authenticatorVersion\":\"3\",\"certificate\":\"AAAA\",\"url\":7}",
+        "{\"effectiveDate\":\"2024-02-29\"}",
+    ]
+    let entry = try MetadataStatement.parse(json: "{\"metadataStatement\":{},\"statusReports\":[\(reports.joined(separator: ","))]}")
+    assertEqual(entry.statusReports, [
+        StatusReport("FIDO_CERTIFIED", effectiveDate: Date.of(year: 2024, month: 2, day: 29), authenticatorVersion: 3, url: "https://example.com/a"),
+        StatusReport("ATTESTATION_KEY_COMPROMISE", certificate: batch),
+        StatusReport("ATTESTATION_KEY_COMPROMISE"),
+    ])
+
+    // The one that says it of the whole model comes before.
+    assertEqual(entry.untrustedStatus(), StatusReport("ATTESTATION_KEY_COMPROMISE"))
+}
+
+/// A compromise of one batch's certificate refuses that batch's attestations,
+/// and an authority's those of every batch under it.
+@test
+fn aCompromisedCertificateRefusesItsOwnAttestationsAlone() throws {
+    let credential = EcdsaPrivateKey<P256>.generate()
+    let data = attestedData(p256Key(credential))
+    let root = authority("Attestation Root")
+    let first = EcdsaPrivateKey<P256>.generate()
+    let second = EcdsaPrivateKey<P256>.generate()
+    let leaf = issued("First", first, by: root, isBatch: true)
+    let other = issued("Second", second, by: root, isBatch: true)
+    let again = issued("First again", first, by: root, isBatch: true)
+    let entries = { (key: EcdsaPrivateKey<P256>, certificate: Certificate) in
+        [algorithm(-7), signature(key.sign(signedData(data)).der), chain([.Bytes(value: certificate.der)])]
+    }
+
+    let known = { (reports: StatusReport[]) in
+        AuthenticatorMetadata([MetadataStatement(description: "Key", aaguid: metadataAaguid, attestationTypes: ["basic_full", "basic_surrogate"], attestationRoots: [root.certificate], statusReports: reports)])
+    }
+
+    let refused = "the authenticator's metadata reports ATTESTATION_KEY_COMPROMISE of a certificate of its attestation"
+    let ofFirst = known([StatusReport("FIDO_CERTIFIED"), StatusReport("ATTESTATION_KEY_COMPROMISE", certificate: leaf)])
+    assertEqual(heldTo(ofFirst, "packed", data, entries(first, leaf)), refused)
+    assertEqual(heldTo(ofFirst, "packed", data, entries(first, again)), refused)
+    assertEqual(heldTo(ofFirst, "packed", data, entries(second, other)), "accepted")
+    assertEqual(heldTo(ofFirst, "packed", data, [algorithm(-7), signature(credential.sign(signedData(data)).der)]), "accepted")
+    let ofRoot = known([StatusReport("ATTESTATION_KEY_COMPROMISE", certificate: root.certificate)])
+    assertEqual(heldTo(ofRoot, "packed", data, entries(second, other)), refused)
+
+    // One that names none is of every authenticator, as is another status
+    // whatever it names.
+    assertEqual(heldTo(known([StatusReport("ATTESTATION_KEY_COMPROMISE")]), "packed", data, entries(second, other)), "the authenticator's metadata reports ATTESTATION_KEY_COMPROMISE")
+    assertEqual(heldTo(known([StatusReport("REVOKED", certificate: leaf)]), "packed", data, entries(second, other)), "the authenticator's metadata reports REVOKED")
+}
+
+/// Which statuses refuse an authenticator is the relying party's to say.
+@test
+fn theStatusesNotTrustedAreTheMetadatas() throws {
+    let credential = EcdsaPrivateKey<P256>.generate()
+    let data = attestedData(p256Key(credential))
+    let own = [algorithm(-7), signature(credential.sign(signedData(data)).der)]
+    var metadata = statement(["basic_surrogate"], [], statuses: ["UPDATE_AVAILABLE", "USER_KEY_PHYSICAL_COMPROMISE"])
+    assertEqual(heldTo(metadata, "packed", data, own), "the authenticator's metadata reports USER_KEY_PHYSICAL_COMPROMISE")
+    metadata.untrustedStatuses = ["REVOKED"]
+    assertEqual(heldTo(metadata, "packed", data, own), "accepted")
+    metadata.untrustedStatuses = ["UPDATE_AVAILABLE"]
+    assertEqual(heldTo(metadata, "packed", data, own), "the authenticator's metadata reports UPDATE_AVAILABLE")
+
+    // Of an authenticator that says no more than its model, and of one whose
+    // entry could not be read.
+    var party = site()
+    party.requiresAttestation = false
+    party.metadata = metadata
+    let unattested = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject("none", data))
+    assertEqual(rejection { _ = try party.verifyRegistration(unattested, challenge: [7], at: start) }, "the authenticator's metadata reports UPDATE_AVAILABLE")
+    var skipping = AuthenticatorMetadata()
+    _ = try MetadataService().add(1, status: "REVOKED", entries: blobEntry.replacing("\"attestationTypes\":", with: "\"attestationRootCertificates\":[1],\"attestationTypes\":"), to: &skipping)
+    skipping.untrustedStatuses = []
+    assertEqual(heldTo(skipping, "packed", data, own), "no metadata statement names the authenticator")
 }

@@ -254,3 +254,33 @@ fn aLimiterAskedWhetherItIsIdleMayAskAboutTheOthers() {
     assertEqual(limits.partitionCount, 0)
     SharedLimits.limits.withLock { $0 = none }
 }
+
+// #5877: one permit is what is asked for where only a token is given.
+@test
+fn aTokenAloneEndsTheWaitForOnePermit() async {
+    let clock = TestClock()
+    let limiters: (any RateLimiter)[] = [
+        ConcurrencyLimiter(permitLimit: 1, queueLimit: 1),
+        FixedWindowRateLimiter(permitLimit: 1, window: .seconds(1), queueLimit: 1, clock: clock),
+        SlidingWindowRateLimiter(permitLimit: 1, window: .seconds(1), segmentsPerWindow: 2, queueLimit: 1, clock: clock),
+        TokenBucketRateLimiter(tokenLimit: 1, tokensPerPeriod: 1, replenishmentPeriod: .seconds(1), queueLimit: 1, clock: clock),
+        ChainedRateLimiter([ConcurrencyLimiter(permitLimit: 1, queueLimit: 1)]),
+    ]
+    for limiter in limiters {
+        let source = CancellationTokenSource()
+        let held = try! await limiter.acquire(cancellation: source.token)
+        expect(held.isAcquired && limiter.statistics.availablePermits == 0)
+        let waiting = Task.spawn { (try? await limiter.acquire(cancellation: source.token)) == none }
+        await Task.settle()
+        source.cancel()
+        expect(await waiting.value && limiter.statistics.queuedPermits == 0)
+    }
+}
+
+@test
+fn aTokenAloneEndsTheWaitOfALimiterOfItsOwnType() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 1, queueLimit: 1)
+    let source = CancellationTokenSource()
+    source.cancel()
+    await expectThrows(CancellationError.self) { _ = try await limiter.acquire(cancellation: source.token) }
+}

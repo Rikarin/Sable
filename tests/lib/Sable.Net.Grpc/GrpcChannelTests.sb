@@ -8,6 +8,7 @@ module GrpcChannelTests
 import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.X509
+import Sable.DependencyInjection
 import Sable.IO
 import Sable.Net
 import Sable.Net.Grpc
@@ -1256,4 +1257,47 @@ fn aNewListIsTriedFromItsFirstAddress() async throws {
     channel.close()
     await b.stop()
     await c.stop()
+}
+
+// #4314: a container ends the channel it made, and with it the call that a
+// server that never answers keeps; not one it was given.
+@test(arguments: [true, false])
+fn aContainerClosesTheChannelItMade(_ made: Bool) async throws {
+    let silent = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let target = "ipv4:127.0.0.1:\(silent.port)"
+    var services = ServiceCollection()
+    if made {
+        services.addSingleton(GrpcChannel.self) { _scope in balanced(target) }
+    } else {
+        services.addSingleton(GrpcChannel.self, value: balanced(target))
+    }
+
+    let provider = try services.build()
+    let channel = try provider.resolve(GrpcChannel.self)
+    let hasFailed = Atomic(false)
+    let call = Task.spawn {
+        do {
+            _ = try await who(channel)
+        } catch {
+            hasFailed.store(true)
+        }
+    }
+
+    // Once its first bytes are here, the call is under way.
+    let connection = try await silent.accept()
+    var bytes = U8[](repeating: 0, count: 64)
+    expect(try await connection.read(into: &bytes) > 0)
+    await provider.disposeAsync()
+    if made {
+        await call.value
+        expect(hasFailed.load())
+    } else {
+        await Task.settle()
+        expect(!hasFailed.load())
+        channel.close()
+        await call.value
+    }
+
+    connection.close()
+    silent.close()
 }

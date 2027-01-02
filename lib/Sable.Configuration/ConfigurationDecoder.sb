@@ -43,15 +43,46 @@ public final class ConfigurationDecoder: Decoder {
     let at: String
     let excluded: String[]
 
+    // The keys read, where those that nothing reads are refused.
+    let scope: MemberScope?
+
+    // Whether a section's keys are a map's though each is a position: to go
+    // through those read, each of which is known by its key.
+    let isKeyed: Bool
+
     /// A decoder of what the section holds now.
     public init(_ section: ConfigurationSection) {
         self.init(section.node, path: section.path)
     }
 
-    init(_ node: ConfigurationNode?, path: String, excluded: String[] = []) {
+    init(_ node: ConfigurationNode?, path: String, excluded: String[] = [], scope: MemberScope? = none, isKeyed: Bool = false) {
         self.node = node
         self.at = path
         self.excluded = excluded
+        self.scope = scope
+        self.isKeyed = isKeyed
+    }
+
+    // The value of the type the section is, and, where they are refused, no
+    // key in it that nothing read.
+    static fn decode<T: Serializable>(_ type: T.Type, _ node: ConfigurationNode?, path: String, rejectUnknownMembers: Bool) throws(SerializeError) -> T {
+        let scope = MemberScope.root(rejectUnknownMembers: rejectUnknownMembers)
+        let value = try T.decode(from: ConfigurationDecoder(node, path: path, scope: scope))
+        try scope?.requireEveryMemberRead(of: ConfigurationDecoder(node, path: path, isKeyed: true))
+        return value
+    }
+
+    // The decoder of a section in it, which counts as read.
+    fn part(_ child: ConfigurationNode) -> ConfigurationDecoder {
+        return ConfigurationDecoder(child, path: child.path, scope: scope?.member(child.key), isKeyed: isKeyed)
+    }
+
+    public fn checkpoint() -> Int {
+        return scope?.checkpoint ?? 0
+    }
+
+    public fn rollBack(to checkpoint: Int) {
+        scope?.rollBack(to: checkpoint)
     }
 
     /// The key it reads: "Pool:Size"; "$" for the root.
@@ -89,6 +120,10 @@ public final class ConfigurationDecoder: Decoder {
 
             if node.children.isEmpty {
                 return .String
+            }
+
+            if isKeyed {
+                return .Map
             }
 
             for child in node.children {
@@ -253,7 +288,7 @@ public final class ConfigurationDecoder: Decoder {
     public fn decodeSequence() throws(SerializeError) -> ConfigurationDecoder[] {
         var all: ConfigurationDecoder[] = []
         for child in try sections("a sequence") {
-            all.append(ConfigurationDecoder(child, path: child.path))
+            all.append(part(child))
         }
 
         return all
@@ -268,7 +303,7 @@ public final class ConfigurationDecoder: Decoder {
         var all: DecodedMember<ConfigurationDecoder>[] = []
         for child in try sections("a section") {
             if !excludes(child.key) {
-                all.append(DecodedMember { key: child.key, value: ConfigurationDecoder(child, path: child.path) })
+                all.append(DecodedMember { key: child.key, value: part(child) })
             }
         }
 
@@ -282,8 +317,11 @@ public final class ConfigurationDecoder: Decoder {
 
     /// The key in it, however cased; a missing decoder where there is none.
     public fn field(_ key: String) -> ConfigurationDecoder {
-        let found = excludes(key) ? none : node?.child(key)
-        return ConfigurationDecoder(found, path: ConfigurationPath.combine(at, found?.key ?? key))
+        if !excludes(key), let found = node?.child(key) {
+            return part(found)
+        }
+
+        return ConfigurationDecoder(none, path: ConfigurationPath.combine(at, key))
     }
 
     public fn hasField(_ key: String) -> Bool {
@@ -307,7 +345,7 @@ public final class ConfigurationDecoder: Decoder {
             all.append(key)
         }
 
-        return ConfigurationDecoder(node, path: at, excluded: all)
+        return ConfigurationDecoder(node, path: at, excluded: all, scope: scope)
     }
 
     // ---- Unions ------------------------------------------------------------
@@ -324,6 +362,7 @@ public final class ConfigurationDecoder: Decoder {
             }
 
             if node.children.count == 1 {
+                _ = scope?.member(node.children[0].key)
                 return node.children[0].key
             }
         }
@@ -335,8 +374,7 @@ public final class ConfigurationDecoder: Decoder {
     public fn casePayload() -> ConfigurationDecoder {
         if let node = node {
             if node.children.count == 1 {
-                let only = node.children[0]
-                return ConfigurationDecoder(only, path: only.path)
+                return part(node.children[0])
             }
         }
 

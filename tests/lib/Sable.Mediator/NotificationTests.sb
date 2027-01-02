@@ -79,7 +79,7 @@ fn oneByOneTheFirstErrorStopsTheRest() async throws {
 }
 
 @test
-fn allAtOnceEveryHandlerRunsAndTheFirstErrorInTheirOrderIsThrown() async throws {
+fn allAtOnceEveryHandlerRunsAndTheirErrorsAreThrownInTheirOrder() async throws {
     let trace = Trace()
     var services = services(trace, publishing: .Concurrent)
     services.addNotificationHandler(Auditing.self)
@@ -88,13 +88,33 @@ fn allAtOnceEveryHandlerRunsAndTheFirstErrorInTheirOrderIsThrown() async throws 
     let provider = try services.build()
     try await provider.withAsyncScope { scope in
         let mediator = try scope.resolve(Mediator.self)
-        let error = await expectThrows(Refused.self) {
+        let error = await expectThrows(AggregateError.self) {
             try await mediator.publish(Shipped(order: 3))
         }
-        expect(error == .Once)
+        expect(error?.errors.map { $0 as? Refused } == [.Once, .Twice])
+
+        // So are they where the notification is an 'any Notification'.
+        let held: any Notification = Shipped(order: 3)
+        let again = await expectThrows(AggregateError.self) { try await mediator.publish(held) }
+        expect(again?.errors.count == 2)
     }
 
-    expect(trace.all.sorted() == ["a 3", "audit 3", "b 3"])
+    expect(trace.all.sorted() == ["a 3", "a 3", "audit 3", "audit 3", "b 3", "b 3"])
+}
+
+@test
+fn allAtOnceTheOneErrorThereIsIsThrownAsItIs() async throws {
+    let trace = Trace()
+    var services = services(trace, publishing: .Concurrent)
+    services.addNoting("a")
+    services.addNoting("b", failure: .Twice)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        await expectThrows(Refused.Twice) { try await mediator.publish(Shipped(order: 3)) }
+    }
+
+    expect(trace.all.sorted() == ["a 3", "b 3"])
 }
 
 @test
@@ -379,8 +399,9 @@ fn aStreamsHandlerOrBehaviorThatIsNotSendableIsNoSingleton() {
     }
 }
 
-// #5872: one that cannot be made counts as one that threw.
-fn publishWithOneNotMade(_ trace: Trace, _ publishing: PublishStrategy, boxed: Bool) async throws -> String {
+// #5872: one that cannot be made counts as one that threw. What was thrown,
+// each error of an AggregateError apart.
+fn publishWithOneNotMade(_ trace: Trace, _ publishing: PublishStrategy, boxed: Bool) async throws -> String[] {
     var services = services(trace, publishing: publishing)
     services.addNoting("a")
     services.addNotificationHandler(Noting.self) { _scope in
@@ -393,15 +414,18 @@ fn publishWithOneNotMade(_ trace: Trace, _ publishing: PublishStrategy, boxed: B
     return try await provider.withAsyncScope { scope in
         let mediator = try scope.resolve(Mediator.self)
         let held: any Notification = Shipped(order: 5)
-        let error = await expectThrows(ServiceError.self) {
+        do {
             if boxed {
                 try await mediator.publish(held)
             } else {
                 try await mediator.publish(Shipped(order: 5))
             }
+        } catch {
+            let errors = (error as? AggregateError)?.errors ?? [error]
+            return errors.map { $0.description() }
         }
 
-        return error?.description() ?? "none"
+        return []
     }
 }
 
@@ -409,7 +433,7 @@ fn publishWithOneNotMade(_ trace: Trace, _ publishing: PublishStrategy, boxed: B
 fn oneByOneAHandlerThatCannotBeMadeStopsTheRest(_ boxed: Bool) async throws {
     let trace = Trace()
     let said = try await publishWithOneNotMade(trace, .Sequential, boxed: boxed)
-    expect(said.contains("could not be made"), said)
+    expect(said.count == 1 && said[0].contains("could not be made"), "\(said)")
     expect(trace.all == ["a 5"])
 }
 
@@ -417,6 +441,6 @@ fn oneByOneAHandlerThatCannotBeMadeStopsTheRest(_ boxed: Bool) async throws {
 fn allAtOnceAHandlerThatCannotBeMadeStopsNoOther(_ boxed: Bool) async throws {
     let trace = Trace()
     let said = try await publishWithOneNotMade(trace, .Concurrent, boxed: boxed)
-    expect(said.contains("could not be made"), said)
+    expect(said.count == 2 && said[0].contains("could not be made") && said[1] == Refused.Twice.description(), "\(said)")
     expect(trace.all.sorted() == ["a 5", "audit 5", "b 5"])
 }

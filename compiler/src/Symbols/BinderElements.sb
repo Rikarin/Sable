@@ -238,7 +238,25 @@ extension Binder {
 
                 let savedOwner = ownerTypeParameters
                 ownerTypeParameters = open
-                let chosen = resolveOverload(candidates, indices, labels, node, through, use: use)
+                var chosen = resolveOverload(candidates, indices, labels, node, through, use: use)
+
+                // A range of literals that slices nothing may be what
+                // another subscript takes: a key of a '[Range<U8>: String]'.
+                var mismatch = chosen.flatMap { self.mismatchedRange(receiver, indices, $0) }
+                if let slicing = chosen, mismatch != none, candidates.count > 1 {
+                    let before = diagnosticBag.suppressedErrors
+                    diagnosticBag.suppress()
+                    let taking = resolveOverload(candidates.filter { $0 !== slicing }, indices, labels, node, through, use: use)
+                    diagnosticBag.unsuppress()
+                    diagnosticBag.suppressedErrors = before
+                    if let other = taking, !isGuess, mismatchedRange(receiver, indices, other) == none {
+                        chosen = other
+                        mismatch = none
+                    }
+
+                    isGuess = false
+                }
+
                 ownerTypeParameters = savedOwner
                 guard let resolved = chosen else {
                     var children = [receiver]
@@ -246,7 +264,8 @@ extension Binder {
                     return BoundError(node, children)
                 }
 
-                if mismatchedRange(syntax, receiver, indices, resolved) {
+                if let why = mismatch {
+                    error(.ERR_TypeMismatch, indices[0].syntax.span, why)
                     var children = [receiver]
                     children.append(contentsOf: bindUnbound(indices))
                     return BoundError(node, children)
@@ -448,29 +467,30 @@ extension Binder {
     /// takes any RangeExpression, of a collection with another: a range of
     /// Ints slicing a String, whose positions are String.Index. The range's
     /// bounds are the collection's positions as they are, so the two must be
-    /// the same type.
-    fn mismatchedRange(_ _syntax: ElementAccessExpressionSyntax, _ receiver: BoundExpression, _ indices: BoundExpression[], _ subscriptFunction: FunctionSymbol) -> Bool {
+    /// the same type. What is wrong with the two, or none where nothing is.
+    /// A subscript that takes one type of range, a dictionary's key among
+    /// them, does not slice, and took the range as it is.
+    fn mismatchedRange(_ receiver: BoundExpression, _ indices: BoundExpression[], _ subscriptFunction: FunctionSymbol) -> String? {
         guard indices.count == 1, let range = indices[0].type as? NamedTypeSymbol, range.typeArguments.count == 1, core.isAnyRange(range), subscriptFunction.parameters.count == 1 else {
-            return false
+            return none
         }
 
-        let index = indices[0]
         let bound = range.typeArguments[0]
-        if let named = subscriptFunction.parameters[0].type as? NamedTypeSymbol, core.isAnyRange(named) {
-            return false
+        let taken = subscriptFunction.parameters[0].type
+        if !(taken is OpaqueTypeSymbol || taken is ExistentialTypeSymbol || subscriptFunction.typeParameters.contains(where: { $0 === taken })) {
+            return none
         }
 
         guard let collection = core.collection, let associated = AssociatedTypes.all(collection).first(where: { $0.name == "Index" }), Conversions.satisfies(receiver.type, collection, conversions.equivalence) else {
-            return false
+            return none
         }
 
         let position = AssociatedTypes.member(receiver.type, associated)
         if position.isError || bound.isError || position is DependentMemberTypeSymbol || conversions.equivalence.areSame(position, bound) {
-            return false
+            return none
         }
 
-        error(.ERR_TypeMismatch, index.syntax.span, "a range of '\(bound.toDisplayString())' cannot slice '\(receiver.type.toDisplayString())', whose positions are '\(Binder.qualified(position))'")
-        return true
+        return "a range of '\(bound.toDisplayString())' cannot slice '\(receiver.type.toDisplayString())', whose positions are '\(Binder.qualified(position))'"
     }
 
     /// 'String.Index', not 'Index'.

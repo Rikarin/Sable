@@ -696,3 +696,127 @@ fn aTargetSaysItsRows() {
     expect(ProgressTarget(rows: { 0 }, write: { _ in }).rows == none)
     expect(ProgressTarget.hidden.rows == none && ProgressTarget.hidden.columns == 80)
 }
+
+// ---- Time that goes on, bytes and labels ---------------------------------------
+
+@test
+async fn aTickDrawsTheTimeThoughNothingMoves() {
+    let sink = Sink()
+    let clock = TestClock()
+    let bar = ProgressBar(total: none, label: "Linking", target: sink.target(), clock: clock)
+    bar.tick()
+    expect(sink.take() == "\r     Linking | 0  0:00\(escape)[J")
+    bar.tick()
+    expect(sink.take() == "")
+    await clock.advance(by: .seconds(1))
+    bar.tick()
+    expect(sink.take() == "\r     Linking - 0  0:01\(escape)[J")
+}
+
+@test
+async fn theBarsAreDrawnByTheClockWhileABodyRuns() async {
+    let sink = Sink()
+    let clock = TestClock()
+    let group = ProgressGroup(target: sink.target(), clock: clock)
+    let link = group.add(total: none, label: "Linking")
+    let bar = group.add(total: 2)
+    let answer = await bar.withTicks {
+        for shown in ["/ 0  0:00", "- 0  0:00"] {
+            try! await clock.waitForSleepers()
+            await clock.advance(by: .milliseconds(100))
+            // The drawing is another task's: it sleeps again once it is done.
+            try! await clock.waitForSleepers()
+            expect(sink.take().contains(shown))
+        }
+
+        return 42
+    }
+
+    expect(answer == 42 && clock.sleeperCount == 0)
+    expect(link.position == 0)
+    _ = sink.take()
+    await clock.advance(by: .seconds(1))
+    expect(sink.take() == "")
+}
+
+struct Broken: Error {
+    fn description() -> String => "broken"
+}
+
+@test
+async fn whatABodyThrowsIsThrown() async {
+    let sink = Sink()
+    let clock = TestClock()
+    let group = ProgressGroup(target: sink.target(), clock: clock)
+    let bar = group.add(total: 2)
+    bar.advance()
+    _ = sink.take()
+    do {
+        _ = try bar.suspend { () throws(Broken) -> Int in
+            throw Broken()
+        }
+
+        fail("nothing was thrown")
+    } catch {
+        expect(error.description() == "broken")
+    }
+
+    // Drawn again all the same.
+    expect(sink.take() == "\r\(escape)[J\r[==========>         ] 1/2  0:00\(escape)[J")
+    for drawn in [group, ProgressGroup(target: .hidden, clock: clock)] {
+        do {
+            _ = try await drawn.withTicks { () async throws(Broken) -> Int in
+                throw Broken()
+            }
+
+            fail("nothing was thrown")
+        } catch {
+            expect(error.description() == "broken")
+        }
+    }
+
+    expect(clock.sleeperCount == 0)
+}
+
+@test
+fn aLabelChanges() {
+    let sink = Sink()
+    let bar = ProgressBar(total: 2, label: "Fetching", target: sink.target(), clock: TestClock())
+    bar.setLabel("Building")
+    expect(bar.label == "Building")
+    expect(sink.take() == "\r    Building [>                   ] 0/2  0:00\(escape)[J")
+    bar.finish()
+    bar.setLabel("Done")
+    expect(bar.label == "Building")
+}
+
+@test(arguments: [
+    (0, 1023, "0 B/1023 B"),
+    (1024, 1536, "1 KiB/1.5 KiB"),
+    (734_003_200, 1_073_741_824, "700 MiB/1 GiB"),
+    (1_073_741_823, 10_737_418_240, "1023 MiB/10 GiB"),
+    (10_200, 1_048_575, "9.9 KiB/1023 KiB"),
+    (Int.max, Int.max, "7.9 EiB/7.9 EiB"),
+    (-5, 5, "-5 B/5 B"),
+])
+fn bytesAreCountedInTheirUnits(_ position: Int, _ total: Int, _ counts: String) {
+    let bar = ProgressBar(total: total, unit: .Bytes, target: Sink().target(), clock: TestClock())
+    bar.setPosition(position)
+    expect(bar.line(width: 59).hasSuffix("] \(counts)  0:00"), bar.line(width: 59))
+}
+
+@test
+async fn bytesHaveARateOnceASecondHasPassed() {
+    let clock = TestClock()
+    let bar = ProgressBar(total: 1_073_741_824, unit: .Bytes, target: Sink().target(), clock: clock)
+    await clock.advance(by: .seconds(10))
+    expect(!bar.line(width: 79).contains("/s"))
+    bar.advance(by: 125_829_120)
+    expect(bar.line(width: 79) == "[==>                 ] 120 MiB/1 GiB, 12 MiB/s  0:10, 1:15 left")
+    // The rate is the first to go.
+    expect(bar.line(width: 30) == "120 MiB/1 GiB  0:10, 1:15 left")
+    let unknown = ProgressBar(total: none, unit: .Bytes, target: Sink().target(), clock: clock)
+    unknown.advance(by: .max)
+    await clock.advance(by: .seconds(1))
+    expect(unknown.line(width: 79).hasSuffix("7.9 EiB, 7.9 EiB/s  0:01"), unknown.line(width: 79))
+}

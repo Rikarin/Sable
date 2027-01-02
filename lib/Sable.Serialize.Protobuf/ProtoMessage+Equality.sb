@@ -1,0 +1,203 @@
+module Sable.Serialize.Protobuf
+
+// Dynamic messages compared, copied and shown.
+
+/// Floats are equal as `==` has them, so that a NaN is equal to nothing and
+/// -0 to 0, as in the messages `@protobuf` generates; a map's entries
+/// whatever their order.
+///
+/// ```sable
+/// assert(ProtoValue.Signed(value: 1) == .Signed(value: 1) && ProtoValue.Signed(value: 1) != .Unsigned(value: 1))
+/// let one = ProtoMapEntry(key: .Text(value: "a"), value: .Bool(value: true))
+/// let two = ProtoMapEntry(key: .Text(value: "b"), value: .Bool(value: false))
+/// assert(ProtoValue.Map(entries: [one, two]) == .Map(entries: [two, one]))
+/// ```
+extension ProtoValue: Equatable {
+    public operator == (a: ProtoValue, b: ProtoValue) -> Bool {
+        return match (a, b) {
+            case (.Bool(let x), .Bool(let y))         => x == y
+            case (.Signed(let x), .Signed(let y))     => x == y
+            case (.Unsigned(let x), .Unsigned(let y)) => x == y
+            case (.Float(let x), .Float(let y))       => x == y
+            case (.Text(let x), .Text(let y))         => x == y
+            case (.Bytes(let x), .Bytes(let y))       => x == y
+            case (.Message(let x), .Message(let y))   => x == y
+            case (.List(let x), .List(let y))         => x == y
+            case (.Map(let x), .Map(let y))           => protoSameEntries(x, y)
+            case _                                    => false
+        }
+    }
+}
+
+// Whether the entries, each key once, are the same in some order.
+fn protoSameEntries(_ a: ProtoMapEntry[], _ b: ProtoMapEntry[]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+
+    // Most often in the order the other's are in; looked up from where one
+    // is not.
+    var known: ProtoKeyPlaces? = none
+    for i in 0..<a.count {
+        if known == none {
+            if a[i].key == b[i].key {
+                if a[i].value != b[i].value {
+                    return false
+                }
+
+                continue
+            }
+
+            known = ProtoKeyPlaces(b)
+        }
+
+        guard let place = known!.places[a[i].key.keyText], b[place] == a[i] else {
+            return false
+        }
+    }
+
+    return true
+}
+
+extension ProtoMapEntry: Equatable {
+    public operator == (a: ProtoMapEntry, b: ProtoMapEntry) -> Bool {
+        return a.key == b.key && a.value == b.value
+    }
+}
+
+/// Two messages of one type, by its full name, with the same fields set to
+/// equal values (`has`: a field without presence at its default, and a
+/// repeated one with no values, is not), and the same unknown fields.
+///
+/// ```sable
+/// let point = ProtoMessageDescriptor("geo.Point", fields: [ProtoField(number: 1, name: "x", type: .Int64)])
+/// let a = ProtoMessage(point)
+/// let b = ProtoMessage(point)
+/// b.set("x", .Signed(value: 0))
+/// assert(a == b)
+/// b.set("x", .Signed(value: 1))
+/// assert(a != b)
+/// ```
+extension ProtoMessage: Equatable {
+    public operator == (a: ProtoMessage, b: ProtoMessage) -> Bool {
+        if a.descriptor.fullName != b.descriptor.fullName || a.unknownFields != b.unknownFields {
+            return false
+        }
+
+        var set = 0
+        for index in 0..<a.slots.count {
+            guard let value = a.setValue(index) else {
+                continue
+            }
+
+            // The same place in the same descriptor; by its number in
+            // another of the name.
+            let number = a.descriptor.fields[index].number
+            guard let place = a.descriptor === b.descriptor ? index : b.descriptor.index(ofNumber: number), let other = b.setValue(place), value == other else {
+                return false
+            }
+
+            set += 1
+        }
+
+        for index in 0..<b.slots.count {
+            if b.setValue(index) != none {
+                set -= 1
+            }
+        }
+
+        return set == 0
+    }
+
+    // The field's value where `has` says it is set.
+    fn setValue(_ index: Int) -> ProtoValue? {
+        guard let value = slots[index] else {
+            return none
+        }
+
+        let field = descriptor.fields[index]
+        return field.hasPresence || !protoIsDefault(value, field) ? value : none
+    }
+
+    /// A message of its own with what this one has, the messages in it
+    /// copied too: a change of one is not seen in the other.
+    ///
+    /// ```sable
+    /// let point = ProtoMessageDescriptor("geo.Point", fields: [ProtoField(number: 1, name: "x", type: .Int64)])
+    /// let a = ProtoMessage(point)
+    /// let b = a.copy()
+    /// b.set("x", .Signed(value: 1))
+    /// assert(!a.has("x") && b.has("x"))
+    /// ```
+    public fn copy() -> ProtoMessage {
+        let made = ProtoMessage(descriptor, registry: registry)
+        for index in 0..<slots.count {
+            if let value = slots[index] {
+                made.slots[index] = value.copied()
+            }
+        }
+
+        made.unknownFields = unknownFields
+        return made
+    }
+}
+
+extension ProtoValue {
+    // The value with each message in it a copy.
+    fn copied() -> ProtoValue {
+        return match self {
+            case .Message(let message) => .Message(value: message.copy())
+            case .List(let items)      => .List(items: protoHoldsMessages(items.first) ? items.map { $0.copied() } : items)
+            case .Map(let entries)     => .Map(entries: protoHoldsMessages(entries.first?.value) ? entries.map { ProtoMapEntry(key: $0.key, value: $0.value.copied()) } : entries)
+            case _                     => self
+        }
+    }
+}
+
+// Whether the value is a message, as all of its list or map then are.
+fn protoHoldsMessages(_ value: ProtoValue?) -> Bool {
+    if let value = value, case .Message(_) = value {
+        return true
+    }
+
+    return false
+}
+
+/// The type's name and the fields that are set, an enum's value by its name:
+/// `geo.Point(x: 7, tags: ["a"])`. Not a form to read back, which
+/// `ProtoJson` has.
+extension ProtoMessage: Debug {
+    public fn debugDescription() -> String {
+        var parts: String[] = []
+        for index in 0..<slots.count {
+            if let value = setValue(index) {
+                let field = descriptor.fields[index]
+                parts.append("\(field.name): \(shown(value, field))")
+            }
+        }
+
+        if !unknownFields.isEmpty {
+            parts.append("unknownFields: \(unknownFields:?)")
+        }
+
+        return "\(descriptor.fullName)(\(parts.joined(separator: ", ")))"
+    }
+
+    fn shown(_ value: ProtoValue, _ field: ProtoField) -> String {
+        return match value {
+            case .Bool(let truth)      => "\(truth)"
+            case .Signed(let number)   => field.type == .Enum ? registry.enumeration(field.typeName)?.name(of: number) ?? "\(number)" : "\(number)"
+            case .Unsigned(let number) => "\(number)"
+            case .Float(let number)    => "\(number)"
+            case .Text(let text)       => "\(text:?)"
+            case .Bytes(let bytes)     => "\(bytes:?)"
+            case .Message(let message) => message.debugDescription()
+            case .List(let items)      => "[" + items.map({ shown($0, field) }).joined(separator: ", ") + "]"
+            case .Map(let entries) => {
+                // The entry's own fields say what its key and its value are.
+                let type = registry.message(field.typeName)!
+                return "[" + entries.map({ shown($0.key, type.fields[0]) + ": " + shown($0.value, type.fields[1]) }).joined(separator: ", ") + "]"
+            }
+        }
+    }
+}

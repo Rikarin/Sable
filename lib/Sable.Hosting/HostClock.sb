@@ -3,10 +3,18 @@ module Sable.Hosting
 import Sable.Concurrency
 import Sable.Time
 
-/// The time the host goes by — its timeouts, its jobs' schedules, its
-/// configuration's reloads — and the one place it does: any `Clock` of
+/// The time the host goes by, and the one place it does: any `Clock` of
 /// date and time, a `TestClock(at: UtcDateTime…)` in a test
 /// (`ApplicationBuilder.clock`). The system's, unless it is given another.
+///
+/// It is two clocks. What is due at a date, a cron job, goes by the date:
+/// `now()` and `sleep(until:)`. What lasts a length of time goes by the time
+/// that passes, whatever the date is set to meanwhile: `sleep(for:)` and
+/// `monotonic`. So do the host's timeouts, `HostContext.sleep(for:)`, a job
+/// of an interval, the watchdog, the health checks' period, the wait before
+/// a reload, and a web server's timeouts. The system's clock has the
+/// monotonic time for those; of any other clock they are its own, so that a
+/// test's `advance` passes the time of both.
 ///
 /// ```sable
 /// let clock = TestClock(at: UtcDateTime.unixEpoch)
@@ -17,15 +25,41 @@ import Sable.Time
 public struct HostClock: Clock {
     let reads: Reading
 
-    /// The clock's time.
+    /// The clock of lengths of time: for a service's own timeouts.
+    ///
+    /// ```sable
+    /// let clock = TestClock(at: UtcDateTime.unixEpoch)
+    /// let host = HostClock(clock)
+    /// let began = host.monotonic.now()
+    /// await clock.advance(by: .seconds(3))
+    /// assert(host.monotonic.now() - began == .seconds(3))
+    /// ```
+    public let monotonic: ElapsedClock
+
+    /// The clock's time, for dates and for lengths of time.
     public init<C: Clock>(_ clock: C) where C.Instant == UtcDateTime {
-        reads = Reading(now: { clock.now() }, sleep: { time in try await clock.sleep(until: time) })
+        self.init(clock, monotonic: clock)
     }
 
-    /// The system's date and time. A sleep is no longer than it was to be
-    /// though the clock be set back meanwhile, and wakes within a minute of
-    /// one set forward.
-    public static var system: HostClock => HostClock(SystemHostClock())
+    /// The first clock's dates, and the second's lengths of time: a date a
+    /// test sets while no time passes.
+    ///
+    /// ```sable
+    /// let dates = TestClock(at: UtcDateTime.unixEpoch)
+    /// let host = HostClock(dates, monotonic: TestClock())
+    /// let began = host.monotonic.now()
+    /// await dates.advance(by: .days(365))
+    /// assert(host.now().year == 1971 && host.monotonic.now() == began)
+    /// ```
+    public init<C: Clock, M: Clock>(_ clock: C, monotonic: M) where C.Instant == UtcDateTime {
+        reads = Reading(now: { clock.now() }, sleep: { time in try await clock.sleep(until: time) })
+        self.monotonic = ElapsedClock(monotonic)
+    }
+
+    /// The system's date and time, and its monotonic time. A sleep until a
+    /// date is no longer than it was to be though the clock be set back
+    /// meanwhile, and wakes within a minute of one set forward.
+    public static var system: HostClock => HostClock(SystemHostClock(), monotonic: MonotonicClock())
 
     public fn now() -> UtcDateTime {
         return reads.now()
@@ -37,6 +71,10 @@ public struct HostClock: Clock {
         } catch {
             throw CancellationError()
         }
+    }
+
+    public fn sleep(for duration: Duration) async throws(CancellationError) {
+        try await monotonic.sleep(for: duration)
     }
 }
 

@@ -8,7 +8,8 @@ module Sable.Serialize.Protobuf
 ///
 /// What it reads is what protobuf's own runtimes read: a field's last
 /// value wins, and a message's are merged; a repeated number packed or not;
-/// a map's key that comes again replaces the first. What it writes is
+/// a map's key that comes again replaces the first; a number that a closed
+/// enum does not name is an unknown field. What it writes is
 /// protobuf's canonical form: fields in the order of their numbers, numbers
 /// packed, and a field without presence left out when it is its default.
 ///
@@ -36,7 +37,8 @@ public final class ProtoMessage {
     // field's index: made as entries are read, and let go once it is set.
     var places: [Int: ProtoKeyPlaces] = [:]
 
-    /// The fields read that the descriptor has not, as they were.
+    /// The fields read that the descriptor has not, as they were, and the
+    /// values of closed enums that have no name.
     public var unknownFields: U8[] = []
 
     /// A message with no field set, its types looked up in the registry.
@@ -261,8 +263,15 @@ public final class ProtoMessage {
         }
 
         let field = descriptor.fields[index]
-        if field.type == .Enum && registry.enumeration(field.typeName) == none {
-            throw unknownType(field)
+        if field.type == .Enum {
+            guard let enumeration = registry.enumeration(field.typeName) else {
+                throw unknownType(field)
+            }
+
+            if enumeration.isClosed {
+                try mergeClosed(index, field, enumeration, tag, start, &reader)
+                return
+            }
         }
 
         if field.isRepeated {
@@ -291,7 +300,7 @@ public final class ProtoMessage {
             }
 
             if isMap(field) {
-                try mergeEntry(index, field, &reader)
+                try mergeEntry(index, field, start, &reader)
                 return
             }
 
@@ -308,6 +317,47 @@ public final class ProtoMessage {
         }
 
         set(index, try readValue(field, &reader, slots[index]?.message))
+    }
+
+    // A field of a closed enum: a number it does not name is an unknown
+    // field's, one of a packed field written as a field of its own.
+    fn mergeClosed(_ index: Int, _ field: ProtoField, _ enumeration: ProtoEnumDescriptor, _ tag: ProtoTag, _ start: Int, _ reader: inout ProtoReader) throws(ProtoError) {
+        if field.isRepeated && tag.wire == .LengthDelimited {
+            var packed = try reader.readPacked()
+            var items = takeItems(index)
+            defer {
+                if !items.isEmpty {
+                    slots[index] = .List(items: items)
+                }
+            }
+
+            while !packed.isAtEnd {
+                let number = try packed.readEnum()
+                if enumeration.contains(Int(number)) {
+                    items.append(.Signed(value: Int(number)))
+                } else {
+                    protoKeepEnum(field.number, number, in: &unknownFields)
+                }
+            }
+
+            return
+        }
+
+        if tag.wire != .Varint {
+            try keepUnknown(start, &reader)
+            return
+        }
+
+        let number = Int(try reader.readEnum())
+        if !enumeration.contains(number) {
+            unknownFields.append(contentsOf: reader.raw(from: start))
+        } else if field.isRepeated {
+            var items = takeItems(index)
+            items.append(.Signed(value: number))
+            slots[index] = .List(items: items)
+        } else {
+            set(index, .Signed(value: number))
+        }
     }
 
     // The repeated field's items, taken out of its slot so that one more is
@@ -341,11 +391,17 @@ public final class ProtoMessage {
         return try readScalar(field.type, &reader)
     }
 
-    fn mergeEntry(_ index: Int, _ field: ProtoField, _ reader: inout ProtoReader) throws(ProtoError) {
+    fn mergeEntry(_ index: Int, _ field: ProtoField, _ start: Int, _ reader: inout ProtoReader) throws(ProtoError) {
         let entryType = try messageType(field)
         let entry = ProtoMessage(entryType, registry: registry)
         var inner = try reader.readMessage()
         try entry.merge(from: &inner)
+        if entryType.fields[1].type == .Enum && protoHasVarint(entryType.fields[1].number, in: entry.unknownFields) {
+            // A value its closed enum does not name: the whole entry is.
+            unknownFields.append(contentsOf: reader.raw(from: start))
+            return
+        }
+
         let key = entry.value(entryType.fields[0].name)
         let value = entry.value(entryType.fields[1].name)
         var entries = slots[index]?.entries ?? []
@@ -464,7 +520,28 @@ public final class ProtoMessage {
     }
 }
 
+// Whether the fields, read before, have a varint of the number.
+fn protoHasVarint(_ field: Int, in bytes: U8[]) -> Bool {
+    if bytes.isEmpty {
+        return false
+    }
+
+    var reader = ProtoReader(bytes)
+    while let tag = try? reader.next() {
+        if tag.field == field && tag.wire == .Varint {
+            return true
+        }
+
+        if (try? reader.skip()) == none {
+            return false
+        }
+    }
+
+    return false
+}
+
 // A scalar's value of the type, its tag read already.
+
 fn readScalar(_ type: ProtoFieldType, _ reader: inout ProtoReader) throws(ProtoError) -> ProtoValue {
     return match type {
         case .Double   => .Float(value: try reader.readDouble())

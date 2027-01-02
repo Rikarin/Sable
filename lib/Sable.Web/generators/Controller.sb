@@ -196,6 +196,16 @@ fn controller(_ declaration: Declaration, _ output: inout Output) -> String? {
             body.appendLine("        action\(count).answersInvalid = false")
         }
 
+        let taken = routeValueCount(method.parameters.filter { source(of: $0, routeParameters(route), &output)?.0 == .Extract })
+        if !taken.isEmpty {
+            body.appendLine("        action\(count).routeValueCount = \(taken)")
+        }
+
+        let making = declaration.initializers.first.map({ initializer in routeValueCount(initializer.parameters) }) ?? ""
+        if !making.isEmpty {
+            body.appendLine("        action\(count).controllerRouteValueCount = \(making)")
+        }
+
         // Its own types are each read; of its controller's, which are those of
         // other actions too, one is.
         let shared = common ?? Settings()
@@ -711,6 +721,13 @@ struct Settings {
     }
 }
 
+// What of the route's values the parameters take by their order, written as a
+// sum; empty where none reads the request.
+fn routeValueCount(_ parameters: Parameter[]) -> String {
+    let taking = parameters.filter { $0.resolved.conforms(to: "FromRequest") }
+    return taking.map({ "\(grouped($0.type)).routeValueCount" }).joined(separator: " + ")
+}
+
 // How a request's controller is made: its initializer given the request's
 // services ("Name(store: try actionContext.service(Store.self))").
 fn making(_ declaration: Declaration, _ output: inout Output) -> String? {
@@ -735,8 +752,12 @@ fn making(_ declaration: Declaration, _ output: inout Output) -> String? {
     return "\(effects)\(name)(\(arguments.joined(separator: ", ")))"
 }
 
-// A type where a member follows it: '(any Clock)'.
+// A type where a member follows it: '(any Clock)', 'Optional<Body>'.
 fn grouped(_ type: String) -> String {
+    if type.hasSuffix("?") && !type.contains("->") {
+        return "Optional<\(unwrapped(type))>"
+    }
+
     return type.hasPrefix("any ") || type.contains("->") ? "(\(type))" : type
 }
 
@@ -918,7 +939,18 @@ fn invocation(_ declaration: Declaration, _ method: Member, _ routeNames: String
         body.appendLine("            actionContext.endBinding()")
     }
 
+    // An initializer that reads the request does so as the parameters are
+    // read: the route's values from the first again.
+    let isRead = declaration.initializers.first.map({ initializer in !routeValueCount(initializer.parameters).isEmpty }) ?? false
+    if isRead {
+        body.appendLine("            actionContext.beginBinding()")
+    }
+
     body.appendLine("            let made = \(made)")
+    if isRead {
+        body.appendLine("            actionContext.endBinding()")
+    }
+
     let effects = (method.isThrowing ? "try " : "") + (method.isAsync ? "await " : "")
     let call = "\(effects)made.\(method.name)(\(arguments.joined(separator: ", ")))"
     let returned = method.returned ?? TypeRef { kind: "tuple", name: "", moduleName: "", text: "Void" }

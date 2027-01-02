@@ -250,3 +250,99 @@ fn theErrorBlockOfAnInlinedClosuresCallGoes() throws(SilParseError) {
     expect(count(function, { $0 is PartialApplyInst || $0 is TryApplyInst }) == 0, SilPrinter.print(silModule))
     expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
 }
+
+/// What a closure of a function compiled once for every type is: its code
+/// reads the type it is used at from its context and hands both to the code
+/// that takes them, where the context is an 'Object' (#6829).
+let typed = """
+    sil_class Typed$context { value: $Int, type: $Metadata }
+
+    sil @typed$generic : $(Metadata, Object) -> Int inline(never) {
+    bb0(%0 : $Metadata, %1 : $Object):
+      %2 = unchecked_ref_cast %1 : $Typed$context
+      %3 = ref_element_addr %2, #value
+      %4 = load [trivial] %3
+      return %4
+    }
+
+    sil @typed : $(Object) -> Int {
+    bb0(%0 : $Object):
+      %1 = unchecked_ref_cast %0 : $Typed$context
+      %2 = ref_element_addr %1, #type
+      %3 = load [trivial] %2
+      %4 = function_ref @typed$generic : $(Metadata, Object) -> Int
+      %5 = apply %4(%3, %0) : $Int
+      return %5
+    }
+
+    sil @throwing$generic : $(Metadata, Object) throws(Int) -> Int inline(never) {
+    bb0(%0 : $Metadata, %1 : $Object):
+      %2 = unchecked_ref_cast %1 : $Typed$context
+      %3 = ref_element_addr %2, #value
+      %4 = load [trivial] %3
+      throw %4
+    }
+
+    sil @throwing : $(Object) throws(Int) -> Int {
+    bb0(%0 : $Object):
+      %1 = unchecked_ref_cast %0 : $Typed$context
+      %2 = ref_element_addr %1, #type
+      %3 = load [trivial] %2
+      %4 = function_ref @throwing$generic : $(Metadata, Object) throws(Int) -> Int
+      try_apply %4(%3, %0) : $Int, normal bb1, error bb2
+    bb1(%5 : $Int):
+      return %5
+    bb2(%6 : $Int):
+      throw %6
+    }
+
+    """
+
+/// The closure of 'code', made with its context and called where it is made, twice where it cannot throw.
+fn calledTyped(_ code: String, throwing: Bool) -> SilModule {
+    let signature = throwing ? "$(Object) throws(Int) -> Int" : "$(Object) -> Int"
+    let thick = throwing ? "$@thick () throws(Int) -> Int" : "$@thick () -> Int"
+    let calls = throwing ? """
+          try_apply %6() : $Int, normal bb1, error bb2
+        bb1(%7 : $Int):
+          destroy_value %6
+          return %7
+        bb2(%8 : $Int):
+          destroy_value %6
+          return %8
+
+        """ : """
+          %7 = apply %6() : $Int
+          %8 = apply %6() : $Int
+          destroy_value %6
+          %9 = builtin "add_Int"(%7, %8) : $Int
+          return %9
+
+        """
+    return passInput(typed + """
+        sil @f : $(Int) -> Int {
+        bb0(%0 : $Int):
+          %1 = alloc_ref $Typed$context
+          %2 = ref_element_addr %1, #value
+          store %0 to [init] %2
+          %3 = metadata $Int
+          %4 = ref_element_addr %1, #type
+          store %3 to [init] %4
+          %5 = function_ref @\(code) : \(signature)
+          %6 = partial_apply %5(%1) : \(thick)
+
+        """ + calls + "}\n")
+}
+
+@test
+fn aContextHandedOnByTheClosuresCodeIsAnObjectThere() {
+    for (code, throwing) in [("typed", false), ("throwing", true)] {
+        let silModule = calledTyped(code, throwing: throwing)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+        let function = require(silModule.find("f"))
+        InlineClosures().run(function)
+        expect(count(function, { $0 is PartialApplyInst }) == 0)
+        expect(count(function, { $0 is UpcastInst }) == (throwing ? 1 : 2))
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+}

@@ -105,15 +105,43 @@ public final class UserManager: Sendable {
     public fn create(userName: String, email: String? = none, password: String? = none) async throws(IdentityError) -> User {
         var user = User(userName: userName, email: email)
         user.lockoutEnabled = options.lockout.enabledForNewUsers
+        return try await create(user, password: password)
+    }
+
+    /// The user given, saved as a new one, in one step with the claims, roles,
+    /// phone number or id it has: its name and address checked, and the
+    /// password, if one is given, checked by the policy and hashed, as
+    /// `create(userName:email:password:)` does. Whatever else it says is
+    /// taken as it is, that its address is confirmed or that failures lock
+    /// it out as well: it is the application's user, and not what a page was
+    /// sent. Throws `UserAlreadyHasPassword` for a password given for a user
+    /// who has a hash, brought from another system say, and
+    /// `ConcurrencyFailure` for an id another user has.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// var ada = User(userName: "ada", email: "ada@example.com")
+    /// ada.roles = ["Admin"]
+    /// ada.claims = [Claim("department", "sales")]
+    /// ada = try! await users.create(ada, password: "correct horse")
+    /// let principal = (try! await users.signIn("ada", password: "correct horse")).principal!
+    /// assert(principal.isInRole("Admin") && principal.hasClaim("department", "sales"))
+    /// ```
+    public fn create(_ user: User, password: String? = none) async throws(IdentityError) -> User {
         try validate(user)
-        if let password = password {
+        var made = user
+        if let password {
+            if user.hasPassword {
+                throw .UserAlreadyHasPassword
+            }
+
             try await checkPolicy(password)
-            user.passwordHash = hasher.hash(password: password)
+            made.passwordHash = hasher.hash(password: password)
         }
 
-        try await checkNames(user)
-        try await store.create(user)
-        return user
+        try await checkNames(made)
+        try await store.create(made)
+        return made
     }
 
     /// The user, its name and address checked, saved over what the store
@@ -277,7 +305,8 @@ public final class UserManager: Sendable {
     /// `user.email`, never to the one typed into a page, though the user was
     /// found by it.
     /// A page that asks for an address and sends one says the same whether
-    /// or not there is such a user, or it says who has an account.
+    /// or not there is such a user, or it says who has an account. Good for
+    /// the options' `passwordResetLifetime`.
     public fn passwordResetToken(for user: User) -> String {
         return token(for: user, purpose: "ResetPassword")
     }
@@ -295,7 +324,7 @@ public final class UserManager: Sendable {
     /// assert(!users.verifyToken(token, for: reset, purpose: "ResetPassword"))
     /// ```
     public fn resetPassword(_ user: User, token: String, to password: String) async throws(IdentityError) -> User {
-        if !verifyToken(token, for: user, purpose: "ResetPassword") {
+        if !verifyToken(token, for: user, purpose: "ResetPassword", lifetime: options.passwordResetLifetime) {
             throw .InvalidToken
         }
 
@@ -400,12 +429,18 @@ public final class UserManager: Sendable {
 
     /// Whether the token is one of `token(for:purpose:)` of the user and the
     /// purpose, not expired, made since the user's security stamp last
-    /// changed. Compared in constant time.
-    public fn verifyToken(_ token: String, for user: User, purpose: String) -> Bool {
-        return verifyToken(token, for: user, purpose: purpose, lifetime: options.tokenLifetime)
-    }
-
-    fn verifyToken(_ token: String, for user: User, purpose: String, lifetime: Duration) -> Bool {
+    /// changed. It expires after the lifetime, counted from when it was made,
+    /// or the options' `tokenLifetime` where none is given: a purpose that
+    /// wants less says so where its token is checked. Compared in constant
+    /// time.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// let token = users.token(for: ada, purpose: "Approve")
+    /// assert(users.verifyToken(token, for: ada, purpose: "Approve", lifetime: .minutes(5)))
+    /// ```
+    public fn verifyToken(_ token: String, for user: User, purpose: String, lifetime: Duration? = none) -> Bool {
         var bytes: U8[] = []
         do {
             bytes = try Base64.decode(token, alphabet: .UrlSafe, padding: .Forbidden)
@@ -419,7 +454,7 @@ public final class UserManager: Sendable {
 
         let issued = Int(bytes.readU64(at: 0, endian: .Big) & 0x7FFF_FFFF_FFFF_FFFF)
         let age = now.secondsSinceEpoch - issued
-        if age < 0 || age > lifetime.totalSeconds {
+        if age < 0 || age > (lifetime ?? options.tokenLifetime).totalSeconds {
             return false
         }
 
@@ -470,7 +505,7 @@ public final class UserManager: Sendable {
     /// let admins = Policy.authenticated.requireClaim(.authenticationMethod, "mfa")
     /// let before = (try! await users.signIn("ada", password: "correct horse")).principal!
     /// assert(!admins.allows(before))
-    /// let methods = before.all(.authenticationMethod).map { $0.value }
+    /// let methods = before.values(.authenticationMethod)
     /// assert(methods == ["pwd"])
     /// let again = users.principal(for: ada, authenticationMethods: methods)
     /// assert(again.hasClaim(.authenticationMethod, "pwd"))

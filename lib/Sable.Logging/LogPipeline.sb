@@ -245,7 +245,7 @@ public final class LoggerConfiguration {
 
         let core = LogPipelineCore(
             root: minimum ?? LevelSwitch(minimumFixed), overrides: sorted, enrichers: enriching, filters: filters, destinations: made, policy: policy)
-        return LogPipeline(core, core.root, [])
+        return LogPipeline(core, core.root, [], ownsSinks: true)
     }
 }
 
@@ -416,7 +416,7 @@ final class LogPipelineCore: Sendable {
 /// minimum costs a load and a comparison; above it, the template is found
 /// in the cache, its values captured, and the event queued for each sink,
 /// none of them waited for. `flush()` waits until the sinks have what was
-/// logged before it; `close()` does, and stops their tasks. Neither waits
+/// logged before it; `shutdown()` does, and stops their tasks. Neither waits
 /// for ever: a sink that takes nothing is given up on after 30 seconds, or
 /// the `timeout` given.
 ///
@@ -425,7 +425,7 @@ final class LogPipelineCore: Sendable {
 /// Sable.Diagnostics `LogSink`, for a `Logger` or a `LoggerFactory` to
 /// write to.
 @immutable
-public final class LogPipeline: Sendable {
+public final class LogPipeline: AsyncDisposable, Sendable {
     let core: LogPipelineCore
 
     /// How it destructures what is given to it: Sable.Web.Logging's too.
@@ -433,10 +433,15 @@ public final class LogPipeline: Sendable {
     let gate: LevelSwitch
     let context: LogProperty[]
 
-    init(_ core: LogPipelineCore, _ gate: LevelSwitch, _ context: LogProperty[]) {
+    // Whether its sinks are its own, as `create` made them, and not those of
+    // the pipeline that `forContext` was asked.
+    let ownsSinks: Bool
+
+    init(_ core: LogPipelineCore, _ gate: LevelSwitch, _ context: LogProperty[], ownsSinks: Bool = false) {
         self.core = core
         self.gate = gate
         self.context = context
+        self.ownsSinks = ownsSinks
     }
 
     /// Whether an event of the level would be kept by the minimum level.
@@ -560,9 +565,10 @@ public final class LogPipeline: Sendable {
     /// `flush()`, from code that is not async: the calling thread blocks
     /// until it is done, as `Thread.blockOn` blocks it — so not on a thread
     /// that runs tasks, where async code awaits `flush()` instead.
-    public fn flushNow(timeout: Duration? = Duration.seconds(30)) {
+    @discardable
+    public fn flushNow(timeout: Duration? = Duration.seconds(30)) -> Bool {
         let pipeline = self
-        _ = Thread.blockOn { await pipeline.flush(timeout: timeout) }
+        return Thread.blockOn { await pipeline.flush(timeout: timeout) }
     }
 
     /// Flushes, and stops the sinks' tasks: what is logged after is
@@ -570,8 +576,17 @@ public final class LogPipeline: Sendable {
     /// up: its `emit` is canceled, what is left is counted as failed (it stays
     /// in a `DurableLogBuffer`), and `SelfLog` says so. With no timeout it
     /// waits for as long as it takes.
-    public fn close(timeout: Duration? = Duration.seconds(30)) async {
+    public fn shutdown(timeout: Duration? = Duration.seconds(30)) async {
         await core.close(within: timeout)
+    }
+
+    /// `shutdown()`, which a container that made the pipeline waits for as it
+    /// ends. One that `forContext` gave does nothing: the sinks are the other
+    /// pipeline's.
+    public async fn disposeAsync() {
+        if ownsSinks {
+            await shutdown()
+        }
     }
 
     /// The sinks' deliveries, this pipeline's and its sub-loggers': their

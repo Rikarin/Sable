@@ -611,6 +611,66 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         return removed
     }
 
+    /// The keys it holds that have not expired, in no order: each part's as
+    /// they were at some moment. They are not counted as reads.
+    ///
+    /// ```sable
+    /// let cache = MemoryCache<String, Int>()
+    /// cache.set("b", 2)
+    /// cache.set("a", 1)
+    /// assert(cache.keys().sorted() == ["a", "b"])
+    /// ```
+    public fn keys() -> Key[] {
+        let time = self.time()
+        var all: Key[] = []
+        for i in 0...mask {
+            all.append(contentsOf: withShard(i) { held in
+                held.nodes().filter { !CacheStore<Key, Value>.isExpired($0, time) }.map { CacheStore<Key, Value>.keyOf($0) }
+            })
+        }
+
+        return all
+    }
+
+    /// Takes out each entry the closure is true of: how many. It is asked of
+    /// those that have not expired, without a lock, so that it may use the
+    /// cache; an entry set anew while it is asked stays, and so does one that
+    /// is being made. What it throws ends it: those of some keys may be out.
+    ///
+    /// ```sable
+    /// let cache = MemoryCache<String, Int>()
+    /// cache.set("7:name", 1)
+    /// cache.set("7:cart", 2)
+    /// cache.set("8:name", 3)
+    /// assert(cache.removeAll(where: { key, _ in key.hasPrefix("7:") }) == 2 && cache.keys() == ["8:name"])
+    /// ```
+    @discardable
+    public fn removeAll(where shouldRemove: (Key, Value) throws -> Bool) rethrows -> Int {
+        let time = self.time()
+        var removed = 0
+        for i in 0...mask {
+            let held = withShard(i) { held in held.entries(time) }
+            var chosen: (Int, Int)[] = []
+            for entry in held where try shouldRemove(entry.key, entry.value) {
+                chosen.append((entry.node, entry.number))
+            }
+
+            if chosen.isEmpty {
+                continue
+            }
+
+            let (part, left) = withShard(i, all: true) { held in
+                let part = held.remove(chosen)
+                return (part, held.taken())
+            }
+
+            removed += part
+            tell(left)
+        }
+
+        return removed
+    }
+
     /// Lets go of every entry.
     public fn clear() {
         for i in 0...mask {

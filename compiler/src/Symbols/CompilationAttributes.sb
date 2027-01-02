@@ -215,9 +215,32 @@ extension Compilation {
         return at
     }
 
+    /// The type an attributed one is the whole of but for parentheses and
+    /// one '?': '(@Sendable (Int) -> Bool)?' of its '@Sendable (Int) ->
+    /// Bool', which is as much as '@Sendable ((Int) -> Bool)?' (#6822). The
+    /// type itself where nothing of the kind is around it.
+    static fn optionalAround(_ attributed: SyntaxNode) -> SyntaxNode {
+        var at = attributed
+        var isOptional = false
+        while let parent = Compilation.syntaxParent(at) {
+            if let element = TupleTypeElementSyntax.cast(parent), element.nameToken == none, element.modifierToken == none, let list = Compilation.syntaxParent(parent),
+                let tuple = TupleTypeSyntax.cast(list), tuple.elements.count == 1, Compilation.syntaxParent(list).flatMap({ FunctionTypeSyntax.cast($0) })?.parameters.node != list {
+                at = list
+            } else if !isOptional && at != attributed && OptionalTypeSyntax.cast(parent) != none {
+                at = parent
+                isOptional = true
+            } else {
+                break
+            }
+        }
+
+        return at
+    }
+
     /// What a declaration is, as an attribute's place: none for a node no
-    /// attribute is written on.
-    static fn attributeTargetOf(_ written: SyntaxNode?) -> (Int, String)? {
+    /// attribute is written on. That of '@Sendable' may be inside an
+    /// optional type ('isSendable').
+    static fn attributeTargetOf(_ written: SyntaxNode?, isSendable: Bool = false) -> (Int, String)? {
         guard let node = written else {
             return none
         }
@@ -315,7 +338,7 @@ extension Compilation {
         }
 
         if AttributedTypeSyntax.cast(node) != none {
-            if let parent = Compilation.syntaxParent(node) {
+            if let parent = Compilation.syntaxParent(isSendable ? Compilation.optionalAround(node) : node) {
                 // 'f(_ k: @escaping () -> Int)': the parameter's, written on its type.
                 if ParameterSyntax.cast(parent) != none {
                     return (AttributeTargets.parameter, "a parameter")
@@ -509,7 +532,7 @@ extension Compilation {
             }
 
             let parent = Compilation.syntaxParent(attribute.node)
-            guard let (target, noun) = Compilation.attributeTargetOf(parent) else {
+            guard let (target, noun) = Compilation.attributeTargetOf(parent, isSendable: name == "Sendable") else {
                 continue
             }
 
@@ -629,6 +652,11 @@ extension Compilation {
             }
         }
 
+        // '(@Sendable () -> Void)?'.
+        if let inside = Compilation.sendableAttribute(parameter.type), !attributes.contains(where: { $0.node == inside.node }) {
+            attributes.append(inside)
+        }
+
         return attributes
     }
 
@@ -642,7 +670,7 @@ extension Compilation {
             return parameter
         }
 
-        if AttributedTypeSyntax.cast(parent) != none, let up = Compilation.syntaxParent(parent) {
+        if AttributedTypeSyntax.cast(parent) != none, let up = Compilation.syntaxParent(Compilation.optionalAround(parent)) {
             return ParameterSyntax.cast(up)
         }
 
@@ -709,7 +737,7 @@ extension Compilation {
     /// run in a task (SYNTAX.md §19), so that the union may be Sendable; on a
     /// payload of any other type it says nothing.
     fn checkSendablePayload(_ attribute: AttributeSyntax) {
-        guard let written = Compilation.syntaxParent(attribute.node), let field = Compilation.syntaxParent(written) else {
+        guard let written = Compilation.syntaxParent(attribute.node), let field = Compilation.syntaxParent(Compilation.optionalAround(written)) else {
             return
         }
 
@@ -745,7 +773,7 @@ extension Compilation {
     /// accessors that say 'field' may give a closure nobody has looked into,
     /// and a property of any other type holds no closure.
     fn checkSendableProperty(_ attribute: AttributeSyntax) {
-        guard let written = Compilation.syntaxParent(attribute.node), let annotation = Compilation.syntaxParent(written),
+        guard let written = Compilation.syntaxParent(attribute.node), let annotation = Compilation.syntaxParent(Compilation.optionalAround(written)),
             let declarator = Compilation.syntaxParent(annotation), let declaration = Compilation.syntaxParent(declarator),
             let field = getDeclaredSymbol(declaration) as? FieldSymbol else {
             return
@@ -768,14 +796,34 @@ extension Compilation {
         }
     }
 
-    /// Whether a type is written '@Sendable (Int) -> Bool': of a union case's
-    /// payload or a stored property, a closure checked where it is stored.
+    /// Whether a type is written '@Sendable (Int) -> Bool', or as an optional
+    /// of it: of a union case's payload or a stored property, a closure
+    /// checked where it is stored.
     static fn isWrittenSendable(_ type: TypeSyntax?) -> Bool {
-        guard let written = type, let attributed = AttributedTypeSyntax.cast(written.node) else {
-            return false
-        }
+        return type.flatMap({ Compilation.sendableAttribute($0) }) != none
+    }
 
-        return attributed.attributes.contains(where: { Compilation.attributeName($0) == "Sendable" })
+    /// The '@Sendable' a type is written with, '@Sendable (Int) -> Bool',
+    /// '@Sendable ((Int) -> Bool)?' or '(@Sendable (Int) -> Bool)?'.
+    static fn sendableAttribute(_ type: TypeSyntax) -> AttributeSyntax? {
+        var at = type
+        var isOptional = false
+        while true {
+            if let attributed = AttributedTypeSyntax.cast(at.node) {
+                if let found = attributed.attributes.first(where: { Compilation.attributeName($0) == "Sendable" }) {
+                    return found
+                }
+
+                at = attributed.type
+            } else if let optional = OptionalTypeSyntax.cast(at.node), !isOptional {
+                at = optional.elementType
+                isOptional = true
+            } else if let tuple = TupleTypeSyntax.cast(at.node), tuple.elements.count == 1, tuple.elements[0].nameToken == none, tuple.elements[0].modifierToken == none {
+                at = tuple.elements[0].type
+            } else {
+                return none
+            }
+        }
     }
 
     /// The names a function with an '@autoclosure' parameter is called by:

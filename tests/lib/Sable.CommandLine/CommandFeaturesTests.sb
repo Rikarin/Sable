@@ -6,6 +6,7 @@ module CommandFeaturesTests
 import Sable.CommandLine
 import Sable.IO
 import Sable.Testing
+import Sable.Text
 
 struct Failed: Error {
     fn description() -> String {
@@ -222,4 +223,247 @@ async fn helpWrittenOutEndsItsLine(_ text: String) {
 
     let ended = expectExit(0) { _ = fmt.parseOrExit(["-h"], environment: [:]) }
     expect(ended?.output == "usage: fmt [paths...]\n")
+}
+
+// ---- Declarations that contradict each other ---------------------------------
+
+struct Mistake {
+    let says: String
+    let make: (ArgumentParser) -> ArgumentParser
+}
+
+@test
+fn aMistakeInTheDeclarationsIsSaid() {
+    for mistake in [
+        Mistake { says: "'<b>' is required, after '<a>', which may be left out", make: { t in t.argument("a", isRequired: false).argument("b") } },
+        Mistake { says: "'<b>' is required, after '<a>', which may be left out", make: { t in t.argument("a", defaultValue: "x").argument("b") } },
+        Mistake { says: "'a' is the name of both '--a' and '<a>'", make: { t in t.option("a").argument("a") } },
+        Mistake { says: "'a' is the name of both '<a>' and '--a'", make: { t in t.argument("a").flag("a") } },
+        Mistake { says: "'--a' is declared twice", make: { t in t.option("a").flag("a") } },
+        Mistake { says: "'<a>' is declared twice", make: { t in t.argument("a").argument("a") } },
+        Mistake { says: "'a' is the name of both '<a>' and what follows '--'", make: { t in t.argument("a").passThrough("a") } },
+        Mistake { says: "'a' is the name of both what follows '--' and '--a'", make: { t in t.passThrough("a").option("a") } },
+        Mistake { says: "'a' is the name of both what it does not know and '<a>'", make: { t in t.keepingUnknown("a").argument("a") } },
+        Mistake { says: "'-x' is both '--a' and '--b'", make: { t in t.option("a", short: 'x').option("b", short: 'x') } },
+        Mistake { says: "'--c' is both '--a' and '--b'", make: { t in t.option("a", aliases: ["c"]).option("b", aliases: ["c"]) } },
+        Mistake { says: "'--no-wrap' is both '--wrap' and '--no-wrap'", make: { t in t.flag("wrap", isInvertible: true).flag("no-wrap") } },
+        Mistake { says: "'<a>' is an argument by position, and 'go' a subcommand: it takes the one or the other", make: { t in t.argument("a").subcommand(ArgumentParser("go")) } },
+        Mistake { says: "'<a>' is an argument by position, and 'go' a subcommand: it takes the one or the other", make: { t in t.subcommand(ArgumentParser("go")).argument("a") } },
+        Mistake { says: "the subcommand 'go' is declared twice", make: { t in t.subcommand(ArgumentParser("go")).subcommand(ArgumentParser("go")) } },
+        Mistake { says: "'g' is both the subcommand 'go' and 'get'", make: { t in t.subcommand(ArgumentParser("go").aliases(["g"])).subcommand(ArgumentParser("get").aliases(["g"])) } },
+        Mistake { says: "the default 'z' of '--a' is not one of its choices, x, y", make: { t in t.option("a", choices: ["x", "y"], defaultValue: "z") } },
+        Mistake { says: "the default 'z' of '--a' is not one of its choices, x, y", make: { t in t.option("a", choices: ["x", "y"], defaultValue: "x,z", delimiters: ",") } },
+        Mistake { says: "the implicit value 'z' of '--a' is not one of its choices, x, y", make: { t in t.option("a", choices: ["x", "y"], implicitValue: "z") } },
+        Mistake { says: "has no subcommand 'go' to be its default", make: { t in t.defaultSubcommand("go") } },
+        Mistake { says: "one of the options is required, or none goes with the others: two calls of 'excluding'", make: { t in t.flag("a").flag("b").excluding(["a"], with: ["b"], isRequired: true) } },
+    ] {
+        expectPanic(mistake.says) { _ = mistake.make(ArgumentParser("t")) }
+    }
+}
+
+@test
+fn whatDoesNotContradictIsTaken() throws {
+    // A subcommand's option hides its parent's, an argument after an array
+    // that may be empty takes the last value, and an alias is no value's name.
+    let parser = ArgumentParser("t").option("a", short: 'x')
+        .subcommand(ArgumentParser("go").option("a", short: 'x').option("root", aliases: ["site"]).argument("from", isRequired: false, repeats: true).argument("site"))
+    let parsed = try parser.parse(["go", "-x", "1", "--site", "r", "s"])
+    expect(parsed.value("a") == "1" && parsed.value("root") == "r" && parsed.value("site") == "s")
+}
+
+// ---- No subcommand, and a default one ----------------------------------------
+
+fn git() -> ArgumentParser {
+    return ArgumentParser("git").flag("quiet", short: 'q').option("dir", short: 'C')
+        .subcommand(ArgumentParser("commit").option("message", short: 'm').flag("all", short: 'a').action { parsed in parsed.flag("quiet") ? 11 : 10 })
+        .subcommand(ArgumentParser("show").argument("what", isRequired: false).passThrough("paths").action { _ in 20 })
+        .subcommand(ArgumentParser("remote").subcommand(ArgumentParser("list")).subcommand(ArgumentParser("add").argument("name")).defaultSubcommand("list"))
+        .action { _ in 5 }
+}
+
+@test
+async fn aCommandMayNeedNoSubcommand() throws {
+    let optional = git().subcommandOptional()
+    expect(try optional.parse(["-q"]).command == ["git"])
+    expect(optional.usage() == "Usage: git [options] [<command>]")
+    expect(await optional.run([], environment: [:]) == 5)
+    expect(await optional.run(["commit"], environment: [:]) == 10)
+    expectThrows(ArgumentParseError.UnknownCommand(command: "comit", suggestion: "commit")) { _ = try optional.parse(["comit"]) }
+    expectThrows(ArgumentParseError.MissingCommand(command: "git")) { _ = try optional.subcommandOptional(false).parse([]) }
+}
+
+@test(arguments: [
+    ([], ["git", "commit"]),
+    (["-q"], ["git", "commit"]),
+    (["-m", "First"], ["git", "commit"]),
+    (["-qam", "First"], ["git", "commit"]),
+    (["--all", "-C", "x"], ["git", "commit"]),
+    (["show", "x"], ["git", "show"]),
+    (["remote"], ["git", "remote", "list"]),
+])
+fn theDefaultSubcommandIsMeantWhereNoneIsNamed(_ arguments: String[], _ command: String[]) throws {
+    expect(try git().defaultSubcommand("commit").parse(arguments).command == command)
+}
+
+@test
+async fn aDefaultSubcommandsMistakesAndHelp() {
+    let parser = git().defaultSubcommand("commit")
+    // It takes no argument by position: an unknown word is a command's name.
+    expectThrows(ArgumentParseError.UnknownCommand(command: "comit", suggestion: "commit")) { _ = try parser.parse(["comit"]) }
+    expectThrows(ArgumentParseError.UnknownOption(option: "--al", suggestion: none)) { _ = try parser.parse(["--al"]) }
+    expect(parser.help().contains("  commit           [default]\n"))
+    expect(parser.help().contains("git [options] [<command>]"))
+    expect(await parser.run(["-q"], environment: [:]) == 11)
+    let bash = parser.completionScript(for: .Bash)
+    expect(bash.contains("'git') words='commit show remote --message -m --all -a --quiet -q --dir -C --help -h' ;;"))
+}
+
+@test
+fn aDefaultSubcommandTakesArgumentsByPosition() throws {
+    let parser = git().defaultSubcommand("show")
+    let named = try parser.parse(["-q", "HEAD"])
+    expect(named.command == ["git", "show"] && named.value("what") == "HEAD" && named.flag("quiet"))
+    let negative = try parser.parse(["-5"])
+    expect(negative.value("what") == "-5")
+    let separated = try parser.parse(["--", "commit"])
+    expect(separated.command == ["git", "show"] && separated.values("paths") == ["commit"])
+    expect(try parser.parse(["commit"]).command == ["git", "commit"])
+    let nested = ArgumentParser("top").subcommand(git().defaultSubcommand("show")).defaultSubcommand("git")
+    expect(try nested.parse(["HEAD"]).command == ["top", "git", "show"])
+    expect(try nested.parse(["commit", "-a"]).command == ["top", "git", "commit"])
+}
+
+// ---- What goes together ------------------------------------------------------
+
+fn export() -> ArgumentParser {
+    return ArgumentParser("export")
+        .flag("json").flag("csv").excluding(["json", "csv"])
+        .option("key").option("cert").requiring("key", oneOf: ["cert"])
+        .option("file", environment: "EXPORT_FILE").option("url").excluding(["file", "url"], isRequired: true)
+        .flag("list", help: "Lists").alone("list", with: ["json"])
+}
+
+@test
+fn oneOfSomeOptionsIsNeeded() throws {
+    expectThrows(ArgumentParseError.MissingOneOf(options: ["--file", "--url"])) { _ = try export().parse(["--json"]) }
+    expectThrows(ArgumentParseError.OptionConflict(option: "--url", other: "--file")) { _ = try export().parse(["--file", "a", "--url", "b"]) }
+    expect(try export().parse(["--url", "b"]).value("url") == "b")
+    // The environment is enough for the need, and is no conflict.
+    expect(try export().parse([], environment: ["EXPORT_FILE": "a"]).value("file") == "a")
+    expect(try export().parse(["--url", "b"], environment: ["EXPORT_FILE": "a"]).value("url") == "b")
+    let three = ArgumentParser("t").flag("a").flag("b").argument("c", isRequired: false).excluding(["a", "b", "c"], isRequired: true)
+    expect(three.usage() == "Usage: t [options] (--a | --b | <c>)")
+    expect(expectThrows(ArgumentParseError.self) { _ = try three.parse([]) }?.description() == "one of '--a', '--b', '<c>' is required")
+    expect(try three.parse(["x"]).value("c") == "x")
+}
+
+@test
+fn theHelpSaysWhatGoesTogether() {
+    let help = export().help()
+    expect(help.contains("Usage: export [options] (--file <file> | --url <url>)\n"))
+    expect(help.contains("--json         [not with: --csv]\n"))
+    expect(help.contains("--key <key>    [with: --cert]\n"))
+    expect(help.contains("--list         Lists [alone, or with: --json]\n"))
+    let apart = ArgumentParser("t").option("runs").flag("list").flag("old", isHidden: true).flag("fix").excluding(["runs"], with: ["list", "old"]).alone("fix").help()
+    expect(apart.contains("--runs <runs>  [not with: --list]\n") && apart.contains("--list         [not with: --runs]\n") && apart.contains("--fix          [alone]\n"))
+}
+
+@test
+fn aParentsOptionsGoTogetherBeforeASubcommandToo() throws {
+    let tool = ArgumentParser("tool").flag("json").flag("csv").excluding(["json", "csv"]).option("file").option("url").excluding(["file", "url"], isRequired: true)
+        .subcommand(ArgumentParser("go")).subcommand(ArgumentParser("own").flag("csv").option("url"))
+    expectThrows(ArgumentParseError.OptionConflict(option: "--csv", other: "--json")) { _ = try tool.parse(["--json", "--url", "u", "go", "--csv"]) }
+    expectThrows(ArgumentParseError.MissingOneOf(options: ["--file", "--url"])) { _ = try tool.parse(["go"]) }
+    expect(ArgumentParser("x").subcommand(tool).help().contains("tool"))
+    // A subcommand's own options of the names are not the parent's.
+    expect(try tool.parse(["--json", "own", "--csv"]).flag("csv"))
+}
+
+// ---- Help in a width ---------------------------------------------------------
+
+fn wide() -> ArgumentParser {
+    return ArgumentParser("commit", about: "Records what was changed since the last time, with a message that says what and why.")
+        .option("message", short: 'm', help: "What was changed,\nand why it was, in a sentence that is as long as it has to be", valueName: "text", isRequired: true)
+        .option("author", help: "日本語の説明はことばのあいだに空白がないので文字のあいだで折り返される", isRequired: true)
+        .option("level", choices: ["low", "medium", "high"], defaultValue: "low", isRequired: true)
+        .argument("paths", help: "What to record", repeats: true)
+}
+
+@test
+fn aNewlineInAHelpTextIsIndented() {
+    let help = ArgumentParser("commit").option("message", short: 'm', help: "line one\nline two\n\nline four").help()
+    expect(help.contains("""
+          -m, --message <message>  line one
+                                   line two
+
+                                   line four
+        """))
+}
+
+@test(arguments: [60, 50, 40])
+fn helpIsNoWiderThanItsWidth(_ width: Int) {
+    for support in [ColorSupport.None, .Basic] {
+        for line in wide().help(for: support, width: width).replacing("\u{1B}[1;4m", with: "").replacing("\u{1B}[1m", with: "").replacing("\u{1B}[0m", with: "").split(separator: '\n') {
+            expect(line.columnWidth() <= width, "\(line)")
+        }
+    }
+}
+
+@test
+fn helpIsWrappedBetweenWords() {
+    assertEqual(wide().help(width: 60), """
+        Records what was changed since the last time, with a message
+        that says what and why.
+
+        Usage: commit [options] --message <text> --author <author>
+                      <paths>...
+
+        Arguments:
+          <paths>                What to record
+
+        Options:
+          -m, --message <text>   What was changed,
+                                 and why it was, in a sentence that
+                                 is as long as it has to be
+              --author <author>  日本語の説明はことばのあいだに空白
+                                 がないので文字のあいだで折り返され
+                                 る
+              --level <level>    [possible values: low, medium,
+                                 high] [default: low]
+          -h, --help             Show this help
+
+        """)
+    // Too narrow for two columns: the help goes under the names.
+    assertEqual(wide().help(width: 40), """
+        Records what was changed since the last
+        time, with a message that says what and
+        why.
+
+        Usage: commit [options] --message <text>
+                      --author <author>
+                      <paths>...
+
+        Arguments:
+          <paths>
+                  What to record
+
+        Options:
+          -m, --message <text>
+                  What was changed,
+                  and why it was, in a sentence
+                  that is as long as it has to
+                  be
+              --author <author>
+                  日本語の説明はことばのあいだに
+                  空白がないので文字のあいだで折
+                  り返される
+              --level <level>
+                  [possible values: low, medium,
+                  high] [default: low]
+          -h, --help
+                  Show this help
+
+        """)
+    // No width, no wrapping.
+    expect(wide().help().contains("in a sentence that is as long as it has to be\n"))
 }

@@ -5,6 +5,7 @@ module XPathTests
 // document, nodes and values asked directly. Run with
 //     tools/stdlib-coverage.sh Sable.Serialize.Xml
 
+import Sable.Collections
 import Sable.Serialize.Xml
 import Sable.Testing
 
@@ -137,8 +138,8 @@ fn nodesSayWhatTheyAre() {
     ], kinds.joined(separator: "\n"))
     let price = all[2]
     expect(price.parent!.element!.name == "item" && price.children.isEmpty && price.element == none)
-    expect(all[4].parent!.isSame(as: all[1]) && !all[4].isSame(as: all[1]))
-    expect(all[9].parent!.isSame(as: all[6]))
+    expect(all[4].parent! == all[1] && all[4] != all[1])
+    expect(all[9].parent! == all[6])
     let namespace = try! document.select("/shop/namespace::p")[0]
     expect(namespace.kind == .Namespace && namespace.name == "p" && namespace.localName == "p" && namespace.value == "urn:p")
     expect(namespace.namespace == "" && namespace.parent!.element!.name == "shop")
@@ -283,7 +284,7 @@ fn everyAttributeSelectedMayBeRemovedInTurn() throws {
     var seen: String[] = []
     for node in try document.select("//@*") {
         seen.append("\(node.name)=\(node.value)")
-        _ = node.parent!.element!.removeAttribute(node.name)
+        node.parent!.element!.removeAttribute(node.name)
     }
 
     assertEqual(seen, ["z=0", "x=1", "y=2", "w=3"])
@@ -323,8 +324,8 @@ fn movingOnFromANodeOfAChangedTreeIsSafe(_ path: String) throws {
         { document.root.remove(at: 0) },
         // An element deeper than it was, and one out of its tree.
         {
-            _ = d.removeFromParent()
-            _ = c.removeFromParent()
+            d.removeFromParent()
+            c.removeFromParent()
             let far = XmlElement("e")
             let farther = XmlElement("f")
             document.root.append(far)
@@ -332,7 +333,7 @@ fn movingOnFromANodeOfAChangedTreeIsSafe(_ path: String) throws {
             farther.append(c)
         },
         { document.root.removeAll() },
-        { _ = document.root.removeAttribute("x") },
+        { document.root.removeAttribute("x") },
     ]
 
     let compiled = try XPath(path)
@@ -491,4 +492,160 @@ fn theTextFunctionsFindOneInAnother(_ text: String, _ pattern: String, _ starts:
 fn aRepeatedIdIsTheFirstElements(_ text: String, _ path: String, _ expected: String) throws {
     let found = try Xml.parse(text).select(path)
     assertEqual(found.map({ $0.element!.attribute("n") ?? $0.name }).joined(separator: " "), expected)
+}
+
+// ---- Two sets compared (§3.4) ------------------------------------------
+
+fn anyPair<T>(_ left: T[], _ right: T[], _ compares: (T, T) -> Bool) -> Bool {
+    for one in left {
+        for other in right {
+            if compares(one, other) {
+                return true
+            }
+        }
+    }
+
+    return false
+}
+
+fn numberOf(_ text: String) -> F64 {
+    return (try? F64.parse(text)) ?? F64.nan
+}
+
+// Each operator of two sets is true where it is of one node of each, asked
+// pair by pair: numbers that are none, and empty sets, among them.
+@test
+fn twoSetsCompareAsTheirNodesDoInPairs() throws {
+    let sets = [[], ["1"], ["2"], ["x"], ["1", "1"], ["1", "3"], ["2", "x"], ["x", "y"], ["3", "2", "1"], ["1.0"], ["-0", "0"], ["", "1"]]
+    for left in sets {
+        for right in sets {
+            let root = XmlElement("r")
+            for (name, values) in [("l", left), ("r", right)] {
+                for value in values {
+                    root.append(XmlElement(name, text: value))
+                }
+            }
+
+            let numbers = left.map { numberOf($0) }
+            let others = right.map { numberOf($0) }
+            let wanted = [
+                ("=", anyPair(left, right, { $0 == $1 })),
+                ("!=", anyPair(left, right, { $0 != $1 })),
+                ("<", anyPair(numbers, others, { $0 < $1 })),
+                ("<=", anyPair(numbers, others, { $0 <= $1 })),
+                (">", anyPair(numbers, others, { $0 > $1 })),
+                (">=", anyPair(numbers, others, { $0 >= $1 })),
+            ]
+
+            for (name, expected) in wanted {
+                expect(try root.evaluate("l \(name) r").boolean == expected, "\(left) \(name) \(right)")
+            }
+        }
+    }
+}
+
+// Each node's text is made once, whatever set it is compared with.
+@test(arguments: ["=", "!=", "<", "<=", ">", ">="])
+fn twoSetsCompareInLinearWork(_ name: String) throws {
+    let xpath = try XPath("/r/l \(name) /r/m")
+    let made = { (n: Int) in
+        let root = XmlElement("r")
+        for i in 0..<n {
+            // No pair is as asked but of `!=`, which is so of all but one.
+            let isLess = name == ">" || name == ">="
+            root.append(XmlElement("l", text: name == "!=" ? "1" : isLess ? "-\(i + 1)" : "\(i + 1)"))
+            root.append(XmlElement("m", text: name == "!=" ? "1" : isLess ? "\(i + 1)" : "-\(i + 1)"))
+        }
+
+        let node = XPathNode(root)
+        expect(try! !xpath.evaluate(on: node).boolean)
+        return allocations(during: { _ = try! xpath.evaluate(on: node) })
+    }
+
+    let few = made(100)
+    let many = made(400)
+    expect(many < few * 5, "\(few) for 100, \(many) for 400")
+}
+
+// ---- The three contexts, and the first element (#5221) -------------------
+
+@test
+fn everyMethodTakesANodeAnElementAndADocument() throws {
+    let document = try Xml.parse("<r><i n='1'/>t<i n='2'/></r>")
+    let root = document.root
+    let xpath = try XPath("//node()[. = 't' or @n = $n]")
+    let variables = ["n": XPathValue.Text("2")]
+    for nodes in [try xpath.select(on: document, variables: variables), try xpath.select(on: root, variables: variables), try xpath.select(on: XPathNode(root), variables: variables)] {
+        assertEqual(nodes.map({ $0.kind }), [.Element, .Text, .Element])
+    }
+
+    for elements in [try xpath.selectElements(on: document, variables: variables), try xpath.selectElements(on: root, variables: variables), try xpath.selectElements(on: XPathNode(root), variables: variables)] {
+        expect(elements.count == 2 && elements[0] === root && elements[1] === root.elements[1])
+    }
+
+    for first in [try xpath.firstElement(on: document, variables: variables), try xpath.firstElement(on: root, variables: variables), try xpath.firstElement(on: XPathNode(root), variables: variables)] {
+        expect(first === root)
+    }
+}
+
+// The first element is the first of those selected, however the path finds
+// them.
+@test(arguments: [
+    "//b", "//b[2]", "//b[@k = 7]", "//b[position() = 3]", "//b[last()]", "(//b)[3]", "/r/b", "/r/b[12]", "/r/b[@k > 9][2]", "r/b[last()]", "b",
+    "r/c/b", "r/c/../b", "/r/c//b", "//c/b", "/r/b[3]/following-sibling::b", "/r/b[3]/following::b[1]", "/r/b[3]/preceding-sibling::b", "//c/ancestor::*",
+    "//z", "/r/z/b", "/r/b[99]", "//text()", "//@k", "//c | //b", "/", "/r", "r/*", "descendant-or-self::b", "r/node()", "//b[.//b]", "//b[c]", "//c[b[2]]",
+    "//b[count(c)]", "//b['x']", "//b[true()][2]", "//c[1]/b[1]", "//b[string-length(@k)]", "//b[$n]", "//b[not(@k = 1)]",
+])
+fn theFirstElementIsTheFirstSelected(_ path: String) throws {
+    let root = XmlElement("r")
+    for i in 1...20 {
+        root.append(XmlElement("b", attributes: [XmlAttribute("k", "\(i)")], children: i == 2 ? [.Element(XmlElement("c"))] : []))
+    }
+
+    root.append(text: "t")
+    root.insert(.Element(XmlElement("c", children: [.Element(XmlElement("b", attributes: [XmlAttribute("k", "7")])), .Element(XmlElement("b"))])), at: 4)
+    let document = XmlDocument(root: root)
+    let xpath = try XPath(path)
+    let variables = ["n": XPathValue.Number(2)]
+    let all = try xpath.selectElements(on: document, variables: variables)
+    expect(try xpath.firstElement(on: document, variables: variables) === all.first)
+
+    // A step with predicates written out is the same as it is abbreviated.
+    let long = try XPath(path.replacing("//", with: "/descendant-or-self::node()/self::node()/"))
+    let asWritten = try long.selectElements(on: document, variables: variables)
+    expect(all.map({ XPathNode($0) }) == asWritten.map({ XPathNode($0) }))
+}
+
+// No more of the tree is walked than to the first.
+@test(arguments: ["//b", "/r/b", "//b[@k = 3]", "/r/b[3]"])
+fn theFirstElementIsFoundWithoutTheRest(_ path: String) throws {
+    let xpath = try XPath(path)
+    let made = { (n: Int) in
+        let root = XmlElement("r")
+        for i in 0..<n {
+            root.append(XmlElement("b", attributes: [XmlAttribute("k", "\(i)")]))
+        }
+
+        let node = XPathNode(root)
+        return allocations(during: { _ = try! xpath.firstElement(on: node) })
+    }
+
+    assertEqual(made(2000), made(50))
+}
+
+// Nodes are equal by which they are, and a Set has each once.
+@test
+fn nodesAreKeptInASet() throws {
+    let document = try Xml.parse("<r xmlns:p='urn:p'><a k='1'>t</a><a k='1'>t</a></r>")
+    let all = try document.select("/ | //node() | //@* | /r/namespace::*")
+    var seen = Set(all)
+    expect(seen.count == all.count)
+    for node in try document.root.select("/descendant-or-self::node() | //a/@k") {
+        expect(!seen.insert(node))
+    }
+
+    let other = try Xml.parse("<r xmlns:p='urn:p'><a k='1'>t</a><a k='1'>t</a></r>")
+    expect(!seen.contains(XPathNode(other)) && !seen.contains(XPathNode(other.root)))
+    assertEqual(XPathNode(document.root).namespaces.map({ $0.name }).sorted(), ["p", "xml"])
+    expect(XPathNode(document).namespaces.isEmpty)
 }

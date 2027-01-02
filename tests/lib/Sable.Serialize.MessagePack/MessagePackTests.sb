@@ -218,9 +218,9 @@ fn extensionsTakeTheirFixedFormsWhereTheyFit(_ count: Int, _ head: String) throw
 fn timestampsTakeTheShortestOfTheirThreeForms(_ seconds: Int, _ nanoseconds: Int, _ text: String) throws {
     let moment = UtcDateTime.fromUnix(seconds, nanosecond: nanoseconds)!
     let encoder = MessagePackEncoder()
-    try encoder.encodeTimestamp(moment)
+    try encoder.encodeDateTime(moment)
     assertEqual(hex(try encoder.bytes()), text)
-    expect(try MessagePackDecoder.parse(try encoder.bytes()).decodeTimestamp() == moment)
+    expect(try MessagePackDecoder.parse(try encoder.bytes()).decodeDateTime() == moment)
 }
 
 @test
@@ -229,16 +229,53 @@ fn aTimestampIsAUtcDateTimeOfAnyType() throws {
     let decoder = try MessagePackDecoder.parse(try MessagePack.encode(MessagePackExtension(moment)))
     expect(decoder.kind == .String)
     expect(try UtcDateTime.decode(from: decoder) == moment)
-    expectThrows(saying: "$: the extension of type 5 is not a timestamp") { _ = try MessagePackDecoder.parse([0xD4, 5, 0]).decodeTimestamp() }
+    expectThrows(saying: "$: the extension of type 5 is not a timestamp") { _ = try MessagePackDecoder.parse([0xD4, 5, 0]).decodeDateTime() }
 }
 
 let notTimestamps: U8[][] = [
-    [0xC7, 12, 0xFF, 0, 0, 0, 0, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
     [0xC7, 12, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0], [0xD5, 0xFF, 0, 0], [0xD6, 5, 0, 0, 0, 0],
 ]
 
-// A year RFC 3339 does not write, nanoseconds over a second's, a length
-// that is no timestamp's, and another type.
+@derive(Serializable, Equatable, Debug)
+struct Visit {
+    var at: UtcDateTime
+    var left: UtcDateTime?
+    var others: UtcDateTime[]
+    var named: [String: UtcDateTime]
+}
+
+// As the specification's example, and as others write their date type.
+@test
+fn aUtcDateTimeIsWrittenAsATimestamp() throws {
+    let moment = UtcDateTime.fromUnix(1)
+    assertEqual(hex(try MessagePack.encode(moment)), "d6ff00000001")
+    let visit = Visit(at: moment, left: none, others: [moment, .fromUnix(-62167219201), .fromUnix(253402300800)], named: ["a": moment])
+    let bytes = try MessagePack.encode(visit)
+    assertEqual(
+        hex(bytes),
+        "84a26174d6ff00000001a46c656674c0a66f746865727393d6ff00000001c70cff00000000fffffff1868b83ffc70cff000000000000003afff44180a56e616d656481a161d6ff00000001",
+    )
+    expect(try MessagePack.decode(Visit.self, from: bytes) == visit)
+}
+
+@test
+fn aUtcDateTimeIsReadFromTheStringOfOne() throws {
+    let text = try MessagePack.encode(["at": "1970-01-01T00:00:01Z"])
+    expect(try MessagePack.decode([String: UtcDateTime].self, from: text)["at"] == .fromUnix(1))
+    expectThrows(saying: "$: 'soon' is not an ISO 8601 date and time") { _ = try MessagePack.decode(UtcDateTime.self, from: try MessagePack.encode("soon")) }
+    expectThrows(saying: "$: expected a string, found an integer") { _ = try MessagePack.decode(UtcDateTime.self, from: [1]) }
+}
+
+// As a string a timestamp is RFC 3339's, which has no other years.
+@test
+fn aTimestampOfAFarYearIsNoString() throws {
+    let bytes = try MessagePack.encode(UtcDateTime.fromUnix(253402300800))
+    expectThrows(saying: "$: the timestamp is not in the years 0 to 9999") { _ = try MessagePack.decode(String.self, from: bytes) }
+}
+
+// Nanoseconds over a second's, a length that is no timestamp's, and another
+// type.
+
 @test(arguments: notTimestamps)
 fn whatIsNoTimestampIsRefused(_ bytes: U8[]) {
     expect((try? MessagePack.decode(UtcDateTime.self, from: bytes)) == none)
@@ -581,4 +618,36 @@ fn anF32IsOneOfItsRange() throws {
     expect(try MessagePack.decode(F32.self, from: try MessagePack.encode(0.1)) == 0.1)
     expectThrows(saying: "$: 1e+39 is out of range") { _ = try MessagePack.decode(F32.self, from: try MessagePack.encode(1e39)) }
     expectThrows(saying: "$: expected a number, found a string") { _ = try MessagePack.decode(F32.self, from: try MessagePack.encode("1")) }
+}
+
+@test
+fn aValueAnswersForItsKindAlone() throws {
+    let map = try MessagePackValue.parse(try Hex.decode("8301f9ffc3a16163"))
+    expect(map[1]?.int == -7 && map[-1]?.bool == true && map["a"]?.int == 99)
+    expect(map[11] == none && map[0] == none && map["1"] == none)
+    expect(MessagePackValue.Array(items: [.Null, .Integer(value: 4)])[1]?.int == 4 && MessagePackValue.Array(items: [])[0] == none)
+    expect(MessagePackValue.Text(value: "a")[0] == none)
+
+    expect(MessagePackValue.Bytes(value: [1]).data == [1] && MessagePackValue.Text(value: "a").data == none)
+    expect(MessagePackValue.Unsigned(value: .max).uint == .max && MessagePackValue.Unsigned(value: .max).int == none)
+    expect(MessagePackValue.Integer(value: 3).uint == 3 && MessagePackValue.Integer(value: -1).uint == none)
+    expect(MessagePackValue.Float(value: 1.0).uint == none)
+}
+
+@test
+fn aValueIsAKey() throws {
+    let keys: MessagePackValue[] = [
+        .Integer(value: 1), .Integer(value: -1), .Unsigned(value: .max), .Text(value: "1"), .Bytes(value: [1]), .Null, .Bool(value: true),
+        .Float(value: 1.5), .Extension(value: MessagePackExtension(type: 1, data: [1])), .Array(items: [.Null]),
+        .Map(entries: [MessagePackEntry { key: .Integer(value: 1), value: .Null }]),
+    ]
+    var places: [MessagePackValue: Int] = [:]
+    for (i, key) in keys.enumerated() {
+        places[key] = i
+    }
+
+    expect(places.count == keys.count)
+    for (i, key) in keys.enumerated() {
+        expect(places[try MessagePackValue.parse(try key.bytes())] == i)
+    }
 }

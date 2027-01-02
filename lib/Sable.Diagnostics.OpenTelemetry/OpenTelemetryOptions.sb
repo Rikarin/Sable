@@ -148,6 +148,13 @@ public struct OpenTelemetryOptions: Sendable {
     /// (OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE).
     public var temporality: MetricTemporality = .Cumulative
 
+    /// The buckets of the histograms made from then on that have none of
+    /// their own, as they are made or by a view: none for OpenTelemetry's
+    /// default bounds, `.exponential` for what
+    /// OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION calls
+    /// base2_exponential_bucket_histogram.
+    public var histogramBuckets: HistogramBuckets? = none
+
     /// What is made of the metrics before they are sent.
     public var views: MetricView[] = []
 
@@ -198,11 +205,23 @@ public struct OpenTelemetryOptions: Sendable {
         self.resource = resource
     }
 
-    /// A view of the instrument (a name, or a prefix ending in '*'): its
-    /// metric renamed, its attributes cut to those named, its buckets these,
-    /// or it dropped.
-    public mutating fn view(_ instrument: String, name: String? = none, attributeKeys: String[]? = none, buckets: HistogramBuckets? = none, drop: Bool = false) {
-        views.append(MetricView(instrument, name: name, attributeKeys: attributeKeys, buckets: buckets, drop: drop))
+    /// A view of the instruments (`MetricView`) after those there are: their
+    /// metrics renamed, described so, their attributes cut to those named,
+    /// their buckets these, or they dropped.
+    ///
+    /// ```sable
+    /// var options = OpenTelemetryOptions(resource: Resource([]))
+    /// options.view("*", meter: "Sable.Runtime", drop: true)
+    /// options.view("*", kind: .Histogram, unit: "s", buckets: .exponential)
+    /// assert(options.views.count == 2)
+    /// ```
+    public mutating fn view(
+        _ instrument: String, meter: String? = none, kind: InstrumentKind? = none, unit: String? = none, name: String? = none, description: String? = none,
+        attributeKeys: String[]? = none, buckets: HistogramBuckets? = none, drop: Bool = false
+    ) {
+        views.append(MetricView(
+            instrument, meter: meter, kind: kind, unit: unit, name: name, description: description, attributeKeys: attributeKeys, buckets: buckets, drop: drop,
+        ))
     }
 
     /// The options OpenTelemetry's environment variables set, the process's
@@ -243,8 +262,17 @@ public struct OpenTelemetryOptions: Sendable {
         options.tracesOtlp = .read("TRACES", &env)
         options.metricsOtlp = .read("METRICS", &env)
         options.logsOtlp = .read("LOGS", &env)
-        options.temporality = env.value(general + "METRICS_TEMPORALITY_PREFERENCE", "is no preference there is: one is cumulative or delta") { MetricTemporality.parse($0) }
+        options.temporality = env.value(general + "METRICS_TEMPORALITY_PREFERENCE", "is no preference there is: one is cumulative, delta or lowmemory") { MetricTemporality.parse($0) }
             ?? options.temporality
+        options.histogramBuckets = env.value(
+            general + "METRICS_DEFAULT_HISTOGRAM_AGGREGATION", "is no aggregation there is: one is explicit_bucket_histogram or base2_exponential_bucket_histogram",
+        ) { text in
+            return match text.lowercased() {
+                case "explicit_bucket_histogram"          => .standard
+                case "base2_exponential_bucket_histogram" => .exponential
+                default                                   => none
+            }
+        }
 
         let samplerName = (env.text("OTEL_TRACES_SAMPLER") ?? "").lowercased()
         let argument = env.text("OTEL_TRACES_SAMPLER_ARG")

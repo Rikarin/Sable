@@ -2,6 +2,13 @@ module Sable.Serialize.Xml
 
 import Sable.Serialize
 
+// How many elements are around one whose end is kept, and of how many bytes
+// it is at least: any other is stepped over by reading it, which is done as
+// often as there are such elements around a byte, and so a bounded number of
+// times. An ordinary document has none.
+const xmlDeepElement = 8
+const xmlSmallElement = 256
+
 // The document every XmlDecoder of it reads: its UTF-8 bytes, checked
 // once by an XmlReader, so that an element, an attribute or text is found
 // where it lies by stepping over what is before it, with no tree of the
@@ -16,6 +23,11 @@ final class XmlSource {
 
     // The elements whose xsi:nil is true, by where each starts, in order.
     var nils: Int[] = []
+
+    // Of the elements nested deep that are not small, where each starts and
+    // where it ends, in order of their starts: what stepping over one of them
+    // would read once for each element around it (#5314).
+    var ends: (start: Int, end: Int)[] = []
 
     // For each depth: the element whose children were last looked for
     // there, and where those children start.
@@ -46,8 +58,24 @@ final class XmlSource {
     static fn checked(_ reader: XmlReader, _ options: XmlOptions) throws(XmlError) -> XmlSource {
         var root = -1
         var nils: Int[] = []
+        var ends: (start: Int, end: Int)[] = []
+        // Of each open element nested deep, which of `ends` it is.
+        var open: Int[] = []
         while let kind = try reader.next() {
-            if kind == .StartElement {
+            if kind == .EndElement && !open.isEmpty {
+                let which = open.removeLast()
+                if reader.at - ends[which].start < xmlSmallElement {
+                    // So are those in it, and it is the last there is.
+                    ends.removeLast()
+                } else {
+                    ends[which].end = reader.at
+                }
+            } else if kind == .StartElement {
+                if reader.depth >= xmlDeepElement {
+                    open.append(ends.count)
+                    ends.append((start: reader.nodeStart, end: -1))
+                }
+
                 if root < 0 {
                     root = reader.nodeStart
                 }
@@ -72,6 +100,7 @@ final class XmlSource {
         let source = XmlSource(reader.takeBytes())
         source.root = root
         source.nils = nils
+        source.ends = ends
         return source
     }
 
@@ -144,6 +173,10 @@ final class XmlSource {
 
     // Past the element at 'i', its end tag and all.
     fn elementEnd(_ i: Int) -> Int {
+        if let known = knownEnd(i) {
+            return known
+        }
+
         let end = tagEnd(i)
         if isEmptyTag(end) {
             return end + 1
@@ -171,6 +204,22 @@ final class XmlSource {
 
             at = close + 1
         }
+    }
+
+    // Where the element at 'i' ends, if that was kept.
+    fn knownEnd(_ i: Int) -> Int? {
+        var low = 0
+        var high = ends.count
+        while low < high {
+            let middle = (low + high) / 2
+            if ends[middle].start < i {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < ends.count && ends[low].start == i ? ends[low].end : none
     }
 
     // The first element from 'i' on, among an element's content, or -1 at
@@ -578,7 +627,7 @@ final class XmlSource {
                         }
                     }
 
-                    xmlAppend(code, to: &scratch)
+                    Char.fromCodePoint(code)!.encodeUtf8(into: &scratch)
                 } else {
                     let first = bytes[at + 1]
                     let second = bytes[at + 2]

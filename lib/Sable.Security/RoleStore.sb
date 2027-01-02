@@ -1,18 +1,20 @@
 module Sable.Security
 
 import Sable.Concurrency
+import Sable.Serialize
 import Sable.Text
 
 /// A role users are put in: ASP.NET Core Identity's `IdentityRole`. Its
 /// name is what a user's `roles` and a principal's role claims say; its
-/// claims are added to the principal of each user in it.
+/// claims are added to the principal of each user in it. A store may keep it
+/// serialized, all it has with it.
 ///
 /// ```sable
 /// var admin = Role(name: "Admin")
 /// admin.claims.append(Claim("permission", "users.delete"))
 /// assert(admin.normalizedName == "ADMIN" && !admin.id.isEmpty)
 /// ```
-@derive(Debug)
+@derive(Equatable, Debug, Serializable)
 public struct Role: Sendable {
     /// What the store knows it by.
     public let id: String
@@ -83,6 +85,17 @@ public protocol RoleStore: Sendable {
 
     /// The role of the normalized name.
     async fn findByName(_ normalized: String) throws(IdentityError) -> Role?
+
+    /// Every role, in the order of their names: what an administrator's page
+    /// lists.
+    ///
+    /// ```sable
+    /// let roles: any RoleStore = MemoryRoleStore()
+    /// try! await roles.create(Role(name: "Writer"))
+    /// try! await roles.create(Role(name: "admin"))
+    /// assert(try! await roles.roles().map { $0.name } == ["admin", "Writer"])
+    /// ```
+    async fn roles() throws(IdentityError) -> Role[]
 }
 
 /// A `RoleStore` in the process's memory.
@@ -99,18 +112,18 @@ public protocol RoleStore: Sendable {
 /// ```
 @immutable
 public final class MemoryRoleStore: RoleStore {
-    let roles: Mutex<Role[]>
+    let held: Mutex<Role[]>
 
     /// An empty store.
     public init() {
-        roles = Mutex([])
+        held = Mutex([])
     }
 
     /// Its roles, in the order they were made.
-    public var all: Role[] => roles.withLock { $0 }
+    public var all: Role[] => held.withLock { $0 }
 
     public async fn create(_ role: Role) throws(IdentityError) {
-        try roles.withLock { (all: inout Role[]) throws(IdentityError) in
+        try held.withLock { (all: inout Role[]) throws(IdentityError) in
             for other in all {
                 if other.id == role.id {
                     throw .ConcurrencyFailure
@@ -123,7 +136,7 @@ public final class MemoryRoleStore: RoleStore {
     }
 
     public async fn update(_ role: Role, expectedStamp: String) throws(IdentityError) {
-        try roles.withLock { (all: inout Role[]) throws(IdentityError) in
+        try held.withLock { (all: inout Role[]) throws(IdentityError) in
             let at = try MemoryRoleStore.index(of: role.id, expectedStamp, in: all)
             try MemoryRoleStore.check(role, among: all)
             all[at] = role
@@ -131,22 +144,26 @@ public final class MemoryRoleStore: RoleStore {
     }
 
     public async fn delete(id: String, expectedStamp: String) throws(IdentityError) {
-        try roles.withLock { (all: inout Role[]) throws(IdentityError) in
+        try held.withLock { (all: inout Role[]) throws(IdentityError) in
             let at = try MemoryRoleStore.index(of: id, expectedStamp, in: all)
             all.remove(at: at)
         }
     }
 
     public async fn findById(_ id: String) throws(IdentityError) -> Role? {
-        return roles.withLock { (all: inout Role[]) in
+        return held.withLock { (all: inout Role[]) in
             all.first { $0.id == id }
         }
     }
 
     public async fn findByName(_ normalized: String) throws(IdentityError) -> Role? {
-        return roles.withLock { (all: inout Role[]) in
+        return held.withLock { (all: inout Role[]) in
             all.first { $0.normalizedName == normalized }
         }
+    }
+
+    public async fn roles() throws(IdentityError) -> Role[] {
+        return all.sorted(by: { $0.normalizedName < $1.normalizedName })
     }
 
     // Where the role of the id is; throws if it is not there, or not of the

@@ -42,6 +42,13 @@ extension ArgumentParser {
             }
 
             let level = levels.last!
+            if !level.commands.isEmpty, let meant = level.defaultCommand, ArgumentParser.isMeant(meant, by: token, separated: separated, in: levels) {
+                // Read again, as if the default subcommand's name stood here.
+                ArgumentParser.enter(meant, &levels, &parsed)
+                i -= 1
+                continue
+            }
+
             match token {
                 case .Separator => {
                     separated = true
@@ -63,16 +70,13 @@ extension ArgumentParser {
                             }))
                         }
 
-                        levels.append(command)
-                        var path = parsed.command
-                        path.append(command.name)
-                        parsed = ParsedArguments(command: path, from: parsed)
+                        ArgumentParser.enter(command, &levels, &parsed)
                     } else {
                         trailing = try ArgumentParser.place(text, in: level, at: &position, into: &parsed)
                     }
                 }
                 case .Switch(let dashes, let name, let value) => {
-                    if let rest = ArgumentParser.trailingNext(level, position), isForeign(dashes, name, levels) {
+                    if let rest = ArgumentParser.trailingNext(level, position), ArgumentParser.isForeign(dashes, name, levels) {
                         // A trailing argument first takes an option that is
                         // not the command's as its first text.
                         trailing = rest
@@ -88,13 +92,17 @@ extension ArgumentParser {
                         parsed.add(kept, token.text)
                     } else if token.isNegativeNumber && ArgumentParser.find(short: name.first!, in: levels) == none {
                         trailing = try ArgumentParser.place(token.text, in: level, at: &position, into: &parsed)
-                    } else if let kept = level.keptName, isUnknown(short: name.first!, levels) {
+                    } else if let kept = level.keptName, ArgumentParser.isUnknown(short: name.first!, levels) {
                         parsed.add(kept, token.text)
                     } else {
                         try readShort(name, value, levels, tokens, &i, &parsed)
                     }
                 }
             }
+        }
+
+        while let meant = levels.last!.defaultCommand {
+            ArgumentParser.enter(meant, &levels, &parsed)
         }
 
         let last = levels.last!
@@ -110,15 +118,25 @@ extension ArgumentParser {
             parsed.arguments.append(positional.name)
         }
 
-        if !last.commands.isEmpty {
+        if !last.commands.isEmpty && last.needsSubcommand {
             throw .MissingCommand(command: parsed.command.joined(separator: " "))
         }
 
-        try last.checkRules(parsed)
+        // Each command's rules, of its own options.
+        for k in 0..<levels.count {
+            try ArgumentParser.checkRules(at: k, of: levels, parsed)
+        }
+
         // The innermost command's first; a parent's that one of its options
         // hides cannot be given here, and is neither read nor needed.
         for taken in ArgumentParser.taken(by: levels) {
             try ArgumentParser.complete(taken.option, environment, &parsed)
+        }
+
+        for group in ArgumentParser.neededGroups(of: levels) {
+            if !group.contains(where: { parsed.contains($0.name) }) {
+                throw .MissingOneOf(options: group.map { $0.text })
+            }
         }
 
         last.share(&parsed)
@@ -135,16 +153,67 @@ extension ArgumentParser {
         return parsed
     }
 
-    // That what was given goes together, as the command's rules say: before
-    // the environment and the defaults are read, and before what is missing
-    // is said, which the other of the two may be why.
-    fn checkRules(_ parsed: ParsedArguments) throws(ArgumentParseError) {
-        if rules.isEmpty {
+    // The subcommand reached, after the levels before it.
+    static fn enter(_ command: ArgumentParser, _ levels: inout ArgumentParser[], _ parsed: inout ParsedArguments) {
+        levels.append(command)
+        var path = parsed.command
+        path.append(command.name)
+        parsed = ParsedArguments(command: path, from: parsed)
+    }
+
+    // Whether what is written, where a subcommand is to be named, is for the
+    // one that is meant where none is: nothing the commands reached take, and
+    // something that one does.
+    static fn isMeant(_ command: ArgumentParser, by token: ArgumentToken, separated: Bool, in levels: ArgumentParser[]) -> Bool {
+        let level = levels.last!
+        match token {
+            case .Separator => return level.passedName == none && level.keptName == none
+            case .Value(let text) => {
+                let isKept = separated && (level.passedName != none || level.keptName != none)
+                return !isKept && level.command(named: text) == none && command.takes(text)
+            }
+            case .Switch(let dashes, let name, _) => {
+                if !isForeign(dashes, name, levels) {
+                    return false
+                }
+
+                return command.takesSwitch(token, dashes, name, in: levels)
+            }
+        }
+    }
+
+    // Whether an argument by position is one the command takes: its own,
+    // the name of a subcommand, or its default subcommand's.
+    fn takes(_ text: String) -> Bool {
+        return !positionals.isEmpty || keptName != none || command(named: text) != none || (defaultCommand?.takes(text) ?? false)
+    }
+
+    // Whether a switch the levels do not take is one that the command, after
+    // them, does.
+    fn takesSwitch(_ token: ArgumentToken, _ dashes: String, _ name: String, in levels: ArgumentParser[]) -> Bool {
+        var below = levels
+        below.append(self)
+        if keptName != none || (positionals.first?.trailing ?? false) || token.isNegativeNumber && takes(token.text) || !ArgumentParser.isForeign(dashes, name, below) {
+            return true
+        }
+
+        return defaultCommand?.takesSwitch(token, dashes, name, in: below) ?? false
+    }
+
+    // That what was given goes together, as the rules of one of the levels
+    // say: before the environment and the defaults are read, and before what
+    // is missing is said, which the other of the two may be why.
+    static fn checkRules(at k: Int, of levels: ArgumentParser[], _ parsed: ParsedArguments) throws(ArgumentParseError) {
+        let level = levels[k]
+        if level.rules.isEmpty {
             return
         }
 
         // What was given, in its order, then the arguments, each once: its
-        // name, and how it is said.
+        // name, and how it is said. What has the name of an option of a
+        // command under it is that one's.
+        let nearer = levels.dropFirst(k + 1).flatMap { $0.options }
+        let options = level.options.filter { !isNamed($0.name, among: nearer) }
         var given: (name: String, text: String)[] = []
         for option in parsed.occurrences(options.map { $0.name }) {
             if !given.contains(where: { $0.name == option.name }) {
@@ -152,24 +221,24 @@ extension ArgumentParser {
             }
         }
 
-        for positional in positionals {
+        for positional in level.positionals {
             if let text = parsed.values(positional.name).first {
                 given.append((name: positional.name, text: text))
             }
         }
 
-        if let passed = passedName, parsed.contains(passed) {
+        if let passed = level.passedName, parsed.contains(passed) {
             given.append((name: passed, text: "--"))
         }
 
-        for rule in rules {
+        for rule in level.rules {
             match rule {
                 case .Alone(let name, let others) => {
                     if let one = given.first(where: { $0.name == name }), let other = given.first(where: { $0.name != name && !others.contains($0.name) }) {
                         throw .OptionConflict(option: one.text, other: other.text)
                     }
                 }
-                case .OneOf(let names) => {
+                case .OneOf(let names, _) => {
                     let both = given.filter { names.contains($0.name) }
                     if both.count > 1 {
                         throw .OptionConflict(option: both[1].text, other: both[0].text)
@@ -182,13 +251,20 @@ extension ArgumentParser {
                 }
                 case .Needs(let name, let others) => {
                     if let one = given.first(where: { $0.name == name }), !given.contains(where: { others.contains($0.name) }) {
-                        throw .OptionNeedsOther(option: one.text, others: others.map { other in
-                            options.contains(where: { $0.name == other }) ? "--" + other : "<" + other + ">"
-                        })
+                        throw .OptionNeedsOther(option: one.text, others: others.map { level.written($0) })
                     }
                 }
             }
         }
+    }
+
+    // What a rule names, as it is written: `--name`, `<name>` or `--`.
+    fn written(_ name: String) -> String {
+        if options.contains(where: { $0.name == name }) {
+            return "--" + name
+        }
+
+        return name == passedName ? "--" : "<\(name)>"
     }
 
     // `--name` or `--name=value`.
@@ -196,7 +272,7 @@ extension ArgumentParser {
         let level = levels.last!
         let isDeclared = ArgumentParser.find(long: name, in: levels) != none
         if name == "help" && !isDeclared {
-            throw .HelpRequested(text: ArgumentParser.help(of: levels, colors: helpColors))
+            throw .HelpRequested(text: ArgumentParser.help(of: levels, colors: helpColors, width: helpWidth))
         }
 
         if name == "version" && !isDeclared, let version = ArgumentParser.version(in: levels) {
@@ -295,7 +371,7 @@ extension ArgumentParser {
             k += 1
             guard let option = ArgumentParser.find(short: letter, in: levels) else {
                 if letter == 'h' {
-                    throw .HelpRequested(text: ArgumentParser.help(of: levels, colors: helpColors))
+                    throw .HelpRequested(text: ArgumentParser.help(of: levels, colors: helpColors, width: helpWidth))
                 }
 
                 if let version = ArgumentParser.version(in: levels), version.given.short == letter {
@@ -350,19 +426,30 @@ extension ArgumentParser {
     }
 
     // Whether a switch is none of the commands' options, nor `--help`,
-    // `-h` or the version's.
-    fn isForeign(_ dashes: String, _ name: String, _ levels: ArgumentParser[]) -> Bool {
+    // `-h` or the version's: of flags bundled, one of them.
+    static fn isForeign(_ dashes: String, _ name: String, _ levels: ArgumentParser[]) -> Bool {
         if dashes == "--" {
-            return name != "help" && !(name == "version" && ArgumentParser.version(in: levels) != none) && ArgumentParser.find(long: name, in: levels) == none
+            let isInverted = name.hasPrefix("no-") && (ArgumentParser.find(long: name.slice(from: 3, to: name.count), in: levels)?.isInvertible ?? false)
+            return name != "help" && !(name == "version" && ArgumentParser.version(in: levels) != none) && ArgumentParser.find(long: name, in: levels) == none && !isInverted
         }
 
-        return name.isEmpty || isUnknown(short: name.first!, levels)
+        for letter in name {
+            guard let option = ArgumentParser.find(short: letter, in: levels) else {
+                return isUnknown(short: letter, levels)
+            }
+
+            if !option.isFlag {
+                return false
+            }
+        }
+
+        return name.isEmpty
     }
 
     // Whether a short switch's first letter is no option's, nor `-h`'s or
     // the version's, which a command that keeps what it does not know keeps
     // whole.
-    fn isUnknown(short letter: Char, _ levels: ArgumentParser[]) -> Bool {
+    static fn isUnknown(short letter: Char, _ levels: ArgumentParser[]) -> Bool {
         return letter != 'h' && ArgumentParser.find(short: letter, in: levels) == none && ArgumentParser.version(in: levels)?.given.short != letter
     }
 

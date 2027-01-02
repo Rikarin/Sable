@@ -2476,7 +2476,11 @@ hand, until the compiler does it: the file exports `sable_app_main`, which
 `tools/android/native_activity.c` runs (`tools/android/hello.sb` is one),
 built for the ABI the device says it runs and against its API level's
 platform (an app built against a preview platform installs on that preview
-alone); its status is the app's. A JNI entry (`JNI_OnLoad`,
+alone); its status is the app's. An app's system ends it for a system call
+its filter does not let through, which it does not do to a program started
+from a shell, as `sable run` and `sable test` start theirs: what the runtime
+may call on an old Android only an app shows, and that app makes a folder and
+a file and reads what they are. A JNI entry (`JNI_OnLoad`,
 `Java_<class>_<method>`) is for an app that has Java of its own and calls
 into Sable, the same library with more exports.
 
@@ -4819,6 +4823,9 @@ prebuilt and never written (`tools/release/package.sh`), so a first build
 on a fresh machine compiles only the program, and the modules it reaches
 that Sable.Core does not, each once for all that come after: with Sable.IO
 five modules, 16 seconds in a dev build and 12 in a release one at `-j 2`.
+What is wrong in the program is said before any module is compiled for it.
+Each module is kept as soon as it is made, so a build that is stopped leaves
+the next one less to do.
 (All of the modules are 1.2 GB for the two profiles, 0.4 compressed; those
 five 60 and 21 MB, Sable.Core 19 and 6.) The release
 profile's is `-O3` with ThinLTO, which is what a package's release build is

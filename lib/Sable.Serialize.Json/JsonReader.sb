@@ -92,6 +92,11 @@ public struct JsonReader {
     var dropped: Int = 0
     var droppedTo: Position = Position(offset: 0, line: 1, column: 1)
 
+    // The last byte whose place was asked for, and that: one after it is
+    // counted on from there.
+    var placedAt: Int = 0
+    var placed: Position = Position(offset: 0, line: 1, column: 1)
+
     // Whether the bytes are a document's, which a byte order mark may begin,
     // and not a part of one; and where the mark ends, in the bytes there are.
     var isWhole: Bool = true
@@ -162,10 +167,26 @@ public struct JsonReader {
     /// Whether every byte has been read, and the document was whole.
     public var isAtEnd: Bool => isFinal && nesting == 0 && at == bytes.count && (wants == jsonWantsNothing || options.allowMultipleValues)
 
-    /// Where the token last read starts. Worked out when asked, by counting
-    /// the lines there are before it; like the token's value, it is let go by
-    /// `append`.
-    public var position: Position => position(tokenStart)
+    /// Where the token last read starts: its line and column, counted on from
+    /// the token asked about before, so that asking about each goes through
+    /// the text once; what never asks counts nothing. Like the token's value,
+    /// it is let go by `append`.
+    ///
+    /// ```sable
+    /// var reader = JsonReader("[1,\n 2]")
+    /// var places: String[] = []
+    /// while try! reader.next() != none {
+    ///     let place = reader.position()
+    ///     places.append("\(place.line):\(place.column)")
+    /// }
+    /// assert(places == ["1:1", "1:2", "2:2", "2:3"])
+    /// ```
+    public mutating fn position() -> Position {
+        let start = tokenStart
+        placed = position(start)
+        placedAt = start
+        return placed
+    }
 
     // Where the value of the last token is, a key's the one that follows it:
     // `$.items[3].name`. Worked out when asked, by reading what is read again;
@@ -220,7 +241,14 @@ public struct JsonReader {
     fn position(_ end: Int) -> Position {
         var line = droppedTo.line
         var column = droppedTo.column
-        for i in (end < markEnd ? end : markEnd)..<end {
+        var first = end < markEnd ? end : markEnd
+        if placedAt > first && placedAt <= end {
+            line = placed.line
+            column = placed.column
+            first = placedAt
+        }
+
+        for i in first..<end {
             let byte = bytes[i]
             if (byte & 0xC0) == 0x80 {
                 continue
@@ -234,6 +262,13 @@ public struct JsonReader {
         }
 
         return Position(offset: droppedTo.offset + end, line: line, column: column)
+    }
+
+    // Has the places counted from the same byte once those before 'from' are
+    // let go, or from the first one kept, where it is among them.
+    mutating fn movePlace(_ from: Int, _ first: Position) {
+        droppedTo = first
+        placedAt = placedAt > from ? placedAt - from : 0
     }
 
     // ---- Bytes as they come --------------------------------------------------
@@ -267,12 +302,14 @@ public struct JsonReader {
         let isBegun = (last == .BeginObject || last == .BeginArray) && valueEnd > valueStart
         let from = isBegun ? valueStart : at
         if from > 0 {
-            droppedTo = position(from)
+            let first = position(from)
+            movePlace(from, first)
             markEnd = 0
             dropped += from
             scanned = scanned > from ? scanned - from : 0
             for i in 0..<ahead.count {
                 ahead[i].at -= from
+                ahead[i].movePlace(from, first)
                 ahead[i].scanned = ahead[i].scanned > from ? ahead[i].scanned - from : 0
             }
         }
@@ -1029,7 +1066,7 @@ public struct JsonReader {
         while i < valueEnd {
             let digit = Int(bytes[i]) - 0x30
             if digit < 0 || digit > 9 {
-                throw .InvalidNumber(at: position, reason: "not an integer")
+                throw .InvalidNumber(at: position(tokenStart), reason: "not an integer")
             }
 
             value = value &* 10 &+ digit
@@ -1055,11 +1092,11 @@ public struct JsonReader {
 
         for byte in rawValue {
             if byte == 0x2E || byte == 0x65 || byte == 0x45 {
-                throw .InvalidNumber(at: position, reason: "not an integer")
+                throw .InvalidNumber(at: position(tokenStart), reason: "not an integer")
             }
         }
 
-        throw .InvalidNumber(at: position, reason: "out of range")
+        throw .InvalidNumber(at: position(tokenStart), reason: "out of range")
     }
 
     /// The value of a number, rounded to the nearest F64; one past them all
@@ -1068,7 +1105,7 @@ public struct JsonReader {
         try expect(.Number, "a number")
         let value = jsonFloat(bytes, valueStart, valueEnd)
         if !value.isFinite {
-            throw .InvalidNumber(at: position, reason: "out of range")
+            throw .InvalidNumber(at: position(tokenStart), reason: "out of range")
         }
 
         return value

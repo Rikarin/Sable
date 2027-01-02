@@ -5,6 +5,7 @@ module PipelineTests
 // buffer, and the bridge from Sable.Diagnostics' loggers.
 
 import Sable.Concurrency
+import Sable.DependencyInjection
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Logging
@@ -463,7 +464,7 @@ fn aBatchThatFailsEveryTryIsCountedAsFailed() async {
     await clock.advance(by: batching.backoff)
     _ = await flushed.value
     expect(log.deliveries[0].failed == 1 && log.deliveries[0].emitted == 0)
-    await log.close()
+    await log.shutdown()
 }
 
 // A sink whose first batch waits at a gate, its task held there.
@@ -512,7 +513,7 @@ fn eventsBeyondTheQueueAreDroppedAndCounted() async {
     expect(sink.events.map { $0.message } == ["first", "0", "1", "2"])
     // Said once, not for each.
     expect(said.withLock { $0.count } == 1)
-    await log.close()
+    await log.shutdown()
 }
 
 // Memory is bounded by the queue, not by how many events are logged: with
@@ -544,7 +545,7 @@ fn whatIsKeptIsBoundedByTheQueue() async {
     sink.gate.send(true)
     await log.flush()
     expect(sink.events.count == 1 + batching.maxQueueSize)
-    await log.close()
+    await log.shutdown()
 }
 
 @test
@@ -560,7 +561,7 @@ fn aPeriodShipsWhatWaits() async {
     await clock.advance(by: .seconds(2))
     await Task.settle()
     expect(sink.messages == ["a", "b"], "\(sink.messages)")
-    await log.close()
+    await log.shutdown()
 }
 
 @test
@@ -599,7 +600,7 @@ fn aQueueSmallerThanABatchIsSentOnceItIsFull(_ limit: Int) async {
     }
 
     expect(log.deliveries[0].dropped == 0)
-    await log.close()
+    await log.shutdown()
 }
 
 @test
@@ -607,7 +608,7 @@ fn closingShipsWhatIsLeftAndDropsWhatFollows() async {
     let sink = InMemoryEventSink()
     let log = LoggerConfiguration().writeTo(sink).create()
     log.info("before")
-    await log.close()
+    await log.shutdown()
     log.info("after")
     expect(sink.messages == ["before"])
     expect(!(await log.flush()))
@@ -625,7 +626,7 @@ fn theDurableBufferKeepsWhatTheSinkMissedAcrossARestart() async {
     first.info("one {N}", 1)
     first.info("two {N}", 2)
     await first.flush()
-    await first.close()
+    await first.shutdown()
     expect(down.events.isEmpty)
     expect(!DurableLogBuffer("buffer", files: files).pending().isEmpty)
     expect(first.deliveries[0].failed == 0)
@@ -634,7 +635,7 @@ fn theDurableBufferKeepsWhatTheSinkMissedAcrossARestart() async {
     let second = LoggerConfiguration().sleeping(on: clock).writeTo(up, batching: batching, durable: DurableLogBuffer("buffer", files: files)).create()
     second.info("three")
     await second.flush()
-    await second.close()
+    await second.shutdown()
     expect(up.events.map { $0.message } == ["one 1", "two 2", "three"], "\(up.events.map { $0.message })")
     expect(DurableLogBuffer("buffer", files: files).pending().isEmpty)
 }
@@ -668,7 +669,7 @@ fn theDurableBufferOnDiskOutlivesItsProcess() async throws {
     let log = LoggerConfiguration().writeTo(up, batching: batching, durable: DurableLogBuffer(directory)).create()
     log.info("three")
     await log.flush()
-    await log.close()
+    await log.shutdown()
     expect(up.events.map { $0.message } == ["one 1", "two 2", "three"], "\(up.events.map { $0.message })")
     expect(DurableLogBuffer(directory).pending().isEmpty)
 }
@@ -764,7 +765,7 @@ fn aBufferFileThatCannotBeReadStaysAndIsTriedAgain() async {
     expect(DurableLogBuffer("b", files: files).pending().count == 1)
     log.info("two")
     await log.flush()
-    await log.close()
+    await log.shutdown()
     SelfLog.disable()
     expect(sink.messages == ["one", "two"], "\(sink.messages)")
     expect(DurableLogBuffer("b", files: files).pending().isEmpty)
@@ -785,7 +786,7 @@ fn aBufferFileThatCannotBeReadIsTriedAgainAtTheNextPeriod() async {
     await clock.advance(by: .seconds(2))
     await Task.settle()
     expect(sink.messages == ["one"], "\(sink.messages)")
-    await log.close()
+    await log.shutdown()
 }
 
 @test
@@ -844,8 +845,8 @@ fn theStaticLogIsSilentUntilSet() async {
     let sink = InMemoryEventSink()
     Log.set(LoggerConfiguration().writeTo(sink).create())
     Log.logger.info("somewhere")
-    await Log.closeAndFlush()
-    await Log.closeAndFlush()
+    await Log.shutdown()
+    await Log.shutdown()
     expect(sink.messages == ["somewhere"])
 }
 
@@ -982,7 +983,7 @@ fn aSubLoggersOverridesAreItsOwn() {
 @test
 fn aSubLoggerThatIsClosedDoesNotFlush() async {
     let log = LoggerConfiguration().writeTo(subLogger: { $0.writeTo(InMemoryEventSink()) }).create()
-    await log.close()
+    await log.shutdown()
     expect(!(await log.flush()))
 }
 
@@ -1144,7 +1145,7 @@ fn aFullBufferDropsItsOldestBatches() async {
     expect(buffer.pending().count == 3 && log.deliveries[0].dropped == 2)
     log.write(LogEvent(level: .Info, template: "m5", timestamp: .fromUnix(0)))
     await log.flush()
-    await log.close()
+    await log.shutdown()
     SelfLog.disable()
     expect(sink.events.map { $0.message } == ["m3", "m4", "m5"], "\(sink.events.map { $0.message })")
     expect(log.deliveries[0].dropped == 3 && log.deliveries[0].emitted == 3)
@@ -1329,7 +1330,7 @@ fn aFlushAndACloseEndThoughASinkTakesNothing() async {
     expect(!(await flushed.value))
     // The other sink had its events all the same.
     expect(kept.messages == ["one", "two"], "\(kept.messages)")
-    let closing = Task.spawn { await log.close(timeout: .seconds(5)) }
+    let closing = Task.spawn { await log.shutdown(timeout: .seconds(5)) }
     try! await clock.waitForSleepers()
     await clock.advance(by: .seconds(5))
     await closing.value
@@ -1349,7 +1350,7 @@ fn aCloseDoesNotWaitForASinkThatIsDeaf() async {
     log.info("one")
     _ = await sink.entered.receive()
     log.info("two")
-    let closing = Task.spawn { await log.close() }
+    let closing = Task.spawn { await log.shutdown() }
     try! await clock.waitForSleepers()
     await clock.advance(by: .seconds(30))
     try! await clock.waitForSleepers()
@@ -1368,7 +1369,7 @@ fn whatACloseGivesUpStaysInTheBuffer() async {
     log.info("one")
     _ = await sink.entered.receive()
     log.info("two")
-    let closing = Task.spawn { await log.close() }
+    let closing = Task.spawn { await log.shutdown() }
     try! await clock.waitForSleepers()
     await clock.advance(by: .seconds(30))
     await closing.value
@@ -1440,7 +1441,7 @@ fn aPeriodOfNoTimeIsNone(_ period: Duration) async {
     }
 
     expect(sink.messages == ["a"] && clock.waits.load() == 0)
-    await log.close(timeout: none)
+    await log.shutdown(timeout: none)
 }
 
 // Why an event is dropped is said for each of the two reasons, the first time
@@ -1460,7 +1461,7 @@ fn whyAnEventIsDroppedIsSaid() async {
         }
 
         sink.gate.send(true)
-        await log.close()
+        await log.shutdown()
         log.info("late")
         log.info("later")
     }
@@ -1527,7 +1528,7 @@ fn aSubLoggerWaitsOnTheClockAboveIt() async {
     await inner.advance(by: .hours(1))
     await Task.settle()
     expect(apart.events.count == 1)
-    await log.close()
+    await log.shutdown()
 }
 
 // A record's trace is the one its fields say, not the one it is written in;
@@ -1581,9 +1582,49 @@ fn anEventLoggedDuringACloseIsSentOrCounted() async {
         }
 
         _ = await begun.receive()
-        await log.close(timeout: none)
+        await log.shutdown(timeout: none)
         await logging.value
         let delivery = log.deliveries[0]
         expect(delivery.emitted + delivery.dropped == 500 && sink.events.count == delivery.emitted, "\(delivery.emitted) and \(delivery.dropped)")
     }
+}
+
+// #4314: a container ends the pipeline it made, and not one it was given.
+@test(arguments: [true, false])
+fn aContainerClosesThePipelineItMade(_ made: Bool) async throws {
+    let sink = InMemoryEventSink()
+    var services = ServiceCollection()
+    if made {
+        services.addSingleton(LogPipeline.self) { _scope in LoggerConfiguration().writeTo(sink).create() }
+    } else {
+        services.addSingleton(LogPipeline.self, value: LoggerConfiguration().writeTo(sink).create())
+    }
+
+    let provider = try services.build()
+    let log = try provider.resolve(LogPipeline.self)
+    log.info("kept")
+    await provider.disposeAsync()
+    if made {
+        // What was logged is given to the sink before the provider is gone.
+        expect(sink.events.count == 1)
+    }
+
+    log.info("late")
+    await log.flush()
+    expect(sink.events.count == (made ? 1 : 2))
+    await log.shutdown()
+}
+
+// The sinks of what forContext gives are the other pipeline's, which goes on.
+@test
+fn aScopeThatMadeASubLoggerLeavesItsPipelineOpen() async throws {
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().writeTo(sink).create()
+    var services = ServiceCollection()
+    services.addScoped(LogPipeline.self) { _scope in log.forContext("Orders").forContext("User", "ada") }
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in try scope.resolve(LogPipeline.self).info("placed") }
+    log.info("after")
+    await log.shutdown()
+    expect(sink.events.count == 2)
 }

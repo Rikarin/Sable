@@ -10,6 +10,9 @@ module UserManagerTests
 import Sable.Concurrency
 import Sable.Crypto
 import Sable.Security
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -560,6 +563,10 @@ final class PlainUserStore: UserStore {
     async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
         return []
     }
+
+    async fn users(after id: String?, limit: Int) throws(IdentityError) -> User[] {
+        return []
+    }
 }
 
 @test(arguments: [true, false])
@@ -743,8 +750,7 @@ async fn anAddressOfOneMailboxIsTaken(_ address: String) throws {
 @test(arguments: ["", " ", "+15555550100\r\nBcc:eve", "+1555\u{0}", "+1555\u{2028}1"])
 async fn aPhoneNumberThatCouldAddToAMessageIsRefused(_ number: String) throws {
     let outbox = MemoryCodeSender()
-    var options = IdentityOptions()
-    options.smsSender = outbox
+    let options = IdentityOptions(smsSender: outbox)
     let users = manager(TestClock(at: start), options: options)
     var ada = try await users.create(userName: "ada")
     let invalid = IdentityError.InvalidPhoneNumber(phoneNumber: number)
@@ -798,4 +804,300 @@ async fn aCheckThatHashesAgainGivesTheUserToChange() throws {
     _ = try await users.updateSecurityStamp(checked)
     // The copy of before is out of date.
     await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.updateSecurityStamp(ada) }
+}
+
+/// Each of the options is what it is told as they are made, the others their
+/// defaults.
+@test
+async fn theOptionsAreGivenAsTheyAreMade() throws {
+    let defaults = IdentityOptions()
+    expect(defaults.maximumCodeTries == 5 && defaults.codeTryWindow == .minutes(15))
+    expect(defaults.maximumPasswordTries == 5 && defaults.passwordTryWindow == .minutes(15))
+    expect(defaults.emailSender == none && defaults.smsSender == none && defaults.passwordResetLifetime == none)
+    let email = MemoryCodeSender()
+    let sms = MemoryCodeSender()
+    let uses = MemorySingleUseStore()
+    let options = IdentityOptions(
+        maximumCodeTries: 2, codeTryWindow: .minutes(1), maximumPasswordTries: 3, passwordTryWindow: .minutes(4), singleUses: uses,
+        emailSender: email, smsSender: sms
+    )
+    expect(options.maximumCodeTries == 2 && options.codeTryWindow == .minutes(1))
+    expect(options.maximumPasswordTries == 3 && options.passwordTryWindow == .minutes(4))
+    expect(try await options.singleUses.take("key", of: "ada", until: start.adding(.minutes(1)), at: start))
+    expect(try await uses.isTaken("key", at: start))
+    try await options.emailSender!.send("1", to: "ada@example.com", purpose: .TwoFactorSignIn)
+    try await options.smsSender!.send("2", to: "+15555550100", purpose: .TwoFactorSignIn)
+    expect(email.last(to: "ada@example.com")?.code == "1" && sms.last(to: "+15555550100")?.code == "2")
+
+    // Options made apart remember apart.
+    expect(!(try await defaults.singleUses.isTaken("key", at: start)))
+    _ = try await defaults.singleUses.take("other", of: "ada", until: start.adding(.minutes(1)), at: start)
+    expect(!(try await IdentityOptions().singleUses.isTaken("other", at: start)))
+}
+
+// ---- Kept as text --------------------------------------------------------------------------
+
+// A user of everything a user has.
+fn fullUser() -> User {
+    var user = User(id: "u1", userName: "José \"ada\"", email: "ada@example.com")
+    user.emailConfirmed = true
+    user.phoneNumber = "+15555550100"
+    user.phoneNumberConfirmed = true
+    user.passwordHash = PasswordHasher.pbkdf2Sha256(iterations: 100).hash(password: "correct horse")
+    user.twoFactorEnabled = true
+    user.authenticatorKey = "JBSWY3DPEHPK3PXP"
+    user.authenticatorTimeStep = 57_000_000
+    user.recoveryCodes = ["$pbkdf2-sha256$1", "$pbkdf2-sha256$2"]
+    user.lockoutEnabled = false
+    user.lockoutEnd = start.adding(.nanoseconds(1))
+    user.accessFailedCount = 3
+    user.claims = [Claim(.birthdate, "1815-12-10"), Claim("level", "7", valueType: .integer, issuer: "https://a", originalIssuer: "https://b", properties: ["k": "v"])]
+    user.roles = ["Admin", "Writer"]
+    let keys: (U8[], UtcDateTime?)[] = [([0, 1, 255], start), ([2], none)]
+    for (id, used) in keys {
+        user.passkeys.append(Passkey {
+            credentialId: id,
+            publicKey: [0xA5, 1, 2],
+            algorithm: -7,
+            signCount: 9,
+            aaguid: U8[](repeating: 0xAA, count: 16),
+            transports: ["internal", "hybrid"],
+            isBackupEligible: true,
+            isBackedUp: used != none,
+            isUserVerified: true,
+            attestationFormat: "packed",
+            createdAt: start,
+            lastUsedAt: used,
+            name: used == none ? none : "Phone",
+        })
+    }
+
+    return user
+}
+
+/// What a store writes of a user is read again the same.
+@test
+fn aUserOrARoleKeptAsTextIsReadAgainTheSame() throws {
+    let user = fullUser()
+    let text = try Json.encode(user)
+    expect(try Json.decode(User.self, from: text) == user)
+    expect(text.contains("\"credentialId\":\"AAH/\""), text)
+    expect(try Cbor.decode(User.self, from: Cbor.encode(user)) == user)
+    let bare = User(userName: "bob")
+    expect(try Json.decode(User.self, from: Json.encode(bare)) == bare)
+    var role = Role(name: "Admin")
+    role.claims = [Claim("permission", "users.delete")]
+    role.formerNames = ["ROOT"]
+    role.isBeingDeleted = true
+    expect(try Json.decode(Role.self, from: Json.encode(role)) == role)
+}
+
+/// A text that lost a field is refused, and not read as a user held to less:
+/// one of no second factor, or of a code not yet used.
+@test
+fn aTextOfAUserThatLostAFieldIsRefused() throws {
+    let value = try JsonValue.parse(Json.encode(fullUser()))
+    let mayLack = ["email", "phoneNumber", "passwordHash", "authenticatorKey", "lockoutEnd"]
+    for name in value.keys {
+        let kept = JsonValue.Object(members: value.members!.filter { $0.key != name }).text()
+        let read = try? Json.decode(User.self, from: kept)
+        expect((read != none) == mayLack.contains(name), name)
+        if let read {
+            // What is left is a user who can do no more by it.
+            expect(read.twoFactorEnabled && (name != "passwordHash" || !read.hasPassword), name)
+        }
+    }
+
+    let role = try JsonValue.parse(Json.encode(Role(name: "r")))
+    for name in role.keys {
+        let kept = JsonValue.Object(members: role.members!.filter { $0.key != name }).text()
+        expect((try? Json.decode(Role.self, from: kept)) == none, name)
+    }
+}
+
+// ---- What a store looks users up by --------------------------------------------------------
+
+fn passkey(_ id: U8[]) -> Passkey {
+    let made = fullUser().passkeys[0]
+    return Passkey {
+        credentialId: id,
+        publicKey: made.publicKey,
+        algorithm: made.algorithm,
+        signCount: made.signCount,
+        aaguid: made.aaguid,
+        transports: made.transports,
+        isBackupEligible: made.isBackupEligible,
+        isBackedUp: made.isBackedUp,
+        isUserVerified: made.isUserVerified,
+        attestationFormat: made.attestationFormat,
+        createdAt: made.createdAt,
+        lastUsedAt: none,
+        name: none,
+    }
+}
+
+/// What a user was looked up by is no longer theirs once changed, and what it
+/// is changed to is; the others keep theirs, and the users their order.
+@test
+async fn aUserChangedIsFoundByWhatIsNowTheirs() throws {
+    let store = MemoryUserStore()
+    for i in 0..<5 {
+        var user = User(id: "u\(i)", userName: "user\(i)", email: "user\(i)@example.com")
+        user.passkeys = [passkey([U8(i)])]
+        try await store.create(user)
+    }
+
+    var third = try await store.findById("u2")!
+    third.userName = "Three"
+    third.email = "three@example.com"
+    third.passkeys = [passkey([2]), passkey([77])]
+    try await store.update(third, expectedStamp: third.concurrencyStamp)
+    expect((try await store.findByName("USER2")) == none && (try await store.findByEmail("USER2@EXAMPLE.COM")) == none)
+    expect(try await store.findByName("THREE") == third && try await store.findByEmail("THREE@EXAMPLE.COM") == third)
+    expect(try await store.findByPasskey([2]) == third && try await store.findByPasskey([77]) == third)
+    third.email = none
+    third.passkeys = [passkey([77])]
+    try await store.update(third, expectedStamp: third.concurrencyStamp)
+    expect((try await store.findByEmail("THREE@EXAMPLE.COM")) == none && (try await store.findByPasskey([2])) == none)
+    assertEqual(store.all.map { $0.id }, ["u0", "u1", "u2", "u3", "u4"])
+
+    // What one gave up another may have; what one has, none other may.
+    var fourth = try await store.findById("u3")!
+    fourth.userName = "user2"
+    fourth.passkeys = [passkey([2])]
+    try await store.update(fourth, expectedStamp: fourth.concurrencyStamp)
+    var taking = fourth
+    taking.passkeys = [passkey([2]), passkey([77])]
+    await expectThrows(IdentityError.DuplicatePasskey) { try await store.update(taking, expectedStamp: taking.concurrencyStamp) }
+    taking = fourth
+    taking.userName = "THREE"
+    await expectThrows(IdentityError.DuplicateUserName(userName: "THREE")) { try await store.update(taking, expectedStamp: taking.concurrencyStamp) }
+    expect(try await store.findByName("USER2") == fourth)
+    try await store.delete(id: "u3")
+    expect((try await store.findById("u3")) == none && (try await store.findByName("USER2")) == none && (try await store.findByPasskey([2])) == none)
+    try await store.delete(id: "u3")
+    expect(store.count == 4)
+}
+
+/// The first user of an address several have is the one made first, whenever
+/// they came by it.
+@test
+async fn theFirstOfAnAddressManyHaveIsFound() throws {
+    let store = MemoryUserStore(uniqueEmails: false)
+    for (id, email) in [("a", "x@example.com"), ("b", "y@example.com"), ("c", "y@example.com")] {
+        try await store.create(User(id: id, userName: id, email: email))
+    }
+
+    expect(try await store.findByEmail("Y@EXAMPLE.COM")?.id == "b")
+    var first = try await store.findById("a")!
+    first.email = "y@example.com"
+    try await store.update(first, expectedStamp: first.concurrencyStamp)
+    expect(try await store.findByEmail("Y@EXAMPLE.COM")?.id == "a")
+    try await store.delete(id: "a")
+    expect(try await store.findByEmail("Y@EXAMPLE.COM")?.id == "b")
+    try await store.delete(id: "b")
+    try await store.delete(id: "c")
+    expect((try await store.findByEmail("Y@EXAMPLE.COM")) == none)
+}
+
+/// Users deleted leave the others found as before, in their order.
+@test
+async fn aStoreOfManyDeletedKeepsTheOthers() throws {
+    let store = MemoryUserStore()
+    for i in 0..<200 {
+        try await store.create(User(id: "u\(i)", userName: "user\(i)", email: "user\(i)@example.com"))
+    }
+
+    for i in 0..<200 {
+        if i % 9 != 0 {
+            try await store.delete(id: "u\(i)")
+        }
+    }
+
+    assertEqual(store.all.map { $0.id }, (0..<200).filter { $0 % 9 == 0 }.map { "u\($0)" })
+    for i in 0..<200 {
+        let found = try await store.findByName("USER\(i)")
+        expect((found?.id == "u\(i)") == (i % 9 == 0) && found == (try await store.findByEmail("USER\(i)@EXAMPLE.COM")) && found == (try await store.findById("u\(i)")))
+    }
+
+    try await store.create(User(id: "u1", userName: "user1"))
+    expect(store.count == 24 && store.all.last?.id == "u1")
+}
+
+/// A page after page of users has each of them once, whoever comes and goes.
+@test
+async fn aStoresUsersAreReadAPageAtATime() throws {
+    let store = MemoryUserStore()
+    expect((try await store.users(after: none, limit: 10)).isEmpty)
+    for id in ["d", "b", "a", "e", "c"] {
+        try await store.create(User(id: id, userName: id))
+    }
+
+    assertEqual(try await store.users(after: none, limit: 2).map { $0.id }, ["a", "b"])
+    try await store.delete(id: "b")
+    try await store.create(User(id: "a1", userName: "a1"))
+    assertEqual(try await store.users(after: "b", limit: 2).map { $0.id }, ["c", "d"])
+    assertEqual(try await store.users(after: "d", limit: 2).map { $0.id }, ["e"])
+    assertEqual(try await store.users(after: "e", limit: 2).count, 0)
+    for limit in [0, -1] {
+        assertEqual(try await store.users(after: none, limit: limit).count, 0)
+    }
+
+    assertEqual(try await store.users(after: none, limit: .max).map { $0.id }, ["a", "a1", "c", "d", "e"])
+}
+
+/// A user made with all they have is saved so at once, held to what any
+/// other is.
+@test
+async fn aUserIsMadeWithAllTheyHave() throws {
+    let users = manager(TestClock(at: start))
+    var given = User(id: "u1", userName: "ada", email: "ada@example.com")
+    given.emailConfirmed = true
+    given.phoneNumber = "+15555550100"
+    given.roles = ["Admin"]
+    given.claims = [Claim("department", "sales")]
+    given.lockoutEnabled = false
+    let ada = try await users.create(given, password: "correct horse")
+    given.passwordHash = ada.passwordHash
+    expect(ada == given && ada.hasPassword)
+    expect(try await users.findById("u1") == ada && (try await users.signIn("ada", password: "correct horse")).succeeded)
+
+    // Of a hash brought along, which no password is given over.
+    var moved = User(userName: "bob")
+    moved.passwordHash = ada.passwordHash
+    await expectThrows(IdentityError.UserAlreadyHasPassword) { _ = try await users.create(moved, password: "battery staple") }
+    _ = try await users.create(moved)
+    expect((try await users.signIn("bob", password: "correct horse")).succeeded)
+    await expectThrows(IdentityError.InvalidUserName(userName: "")) { _ = try await users.create(User(userName: "")) }
+    await expectThrows(IdentityError.PasswordTooShort(minimum: 8)) { _ = try await users.create(User(userName: "eve"), password: "short") }
+    await expectThrows(IdentityError.DuplicateUserName(userName: "ADA")) { _ = try await users.create(User(userName: "ADA")) }
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.create(User(id: "u1", userName: "eve")) }
+    expect((try await users.findByName("eve")) == none)
+}
+
+/// A token is good for as long as its purpose says, and one that resets a
+/// password for as long as the options do.
+@test
+async fn aTokensLifetimeIsItsPurposes() throws {
+    let clock = TestClock(at: start)
+    let options = IdentityOptions(tokenLifetime: .hours(1), passwordResetLifetime: .minutes(10))
+    let users = manager(clock, options: options)
+    let ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    let token = users.token(for: ada, purpose: "Approve")
+    let reset = users.passwordResetToken(for: ada)
+    let confirm = users.emailConfirmationToken(for: ada)
+    await clock.advance(by: .minutes(10))
+    expect(users.verifyToken(token, for: ada, purpose: "Approve", lifetime: .minutes(10)))
+    await clock.advance(by: .seconds(1))
+    expect(!users.verifyToken(token, for: ada, purpose: "Approve", lifetime: .minutes(10)) && users.verifyToken(token, for: ada, purpose: "Approve"))
+    await expectThrows(IdentityError.InvalidToken) { _ = try await users.resetPassword(ada, token: reset, to: "battery staple") }
+    let again = users.passwordResetToken(for: ada)
+    let confirmed = try await users.confirmEmail(ada, token: confirm)
+    expect(confirmed.emailConfirmed)
+    await clock.advance(by: .minutes(10))
+    expect((try await users.resetPassword(confirmed, token: again, to: "battery staple")).hasPassword)
+    await clock.advance(by: .hours(1))
+    expect(!users.verifyToken(token, for: confirmed, purpose: "Approve"))
+    expect(!users.verifyToken(users.token(for: ada, purpose: "Approve"), for: ada, purpose: "Delete", lifetime: .days(1)))
+    expect(users.verifyToken(token, for: confirmed, purpose: "Approve", lifetime: .days(1)))
 }

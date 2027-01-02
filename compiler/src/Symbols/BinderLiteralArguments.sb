@@ -4,6 +4,10 @@ module Compiler.Symbols
 // requirement names, 'where S.Element == K': S is the 'K[]' or the dictionary
 // the requirement asks for, whatever the literal would be alone, so
 // 'Set<K>([.A, .B])' types its elements by the set's (#1404).
+//
+// And a range or a generic type's call made of literals, '3..<9' for an
+// 'R: BoundedRange' where R.Bound == U8: a 'Range<U8>', as it is where that is
+// what the parameter takes (#6824).
 
 import Compiler.Syntax
 import Sable.Collections
@@ -147,5 +151,82 @@ extension Binder {
         }
 
         return AssociatedTypes.member(type, literal.associated).equals(element) ? type : none
+    }
+
+    // -----------------------------------------------------------------------
+    // Literals typed by another associated type
+    // -----------------------------------------------------------------------
+
+    /// Whether a requirement of the function may type an argument that is
+    /// made of literals ('typeByRequirements').
+    fn mayTypeByRequirements(_ function: FunctionSymbol, _ arguments: BoundExpression[]) -> Bool {
+        return function.sameTypeRequirements.contains(where: { $0.left is DependentMemberTypeSymbol || $0.right is DependentMemberTypeSymbol })
+            && arguments.contains(where: { argument in
+                !((argument.type as? NamedTypeSymbol)?.typeArguments.isEmpty ?? true)
+                    && (Binder.isLiteral(argument) || (ExpressionSyntax.cast(argument.syntax).map { self.takesParameterType($0) } ?? false))
+            })
+    }
+
+    /// Types again the arguments whose type a requirement is not met by: of
+    /// 'fn low<R: BoundedRange>(_ r: R) where R.Bound == U8', 'low(3..<9)'
+    /// has made R a 'Range<Int>', whose Bound is no U8. It is the
+    /// 'Range<U8>' the requirement asks for, where the argument as written
+    /// can be one. Nothing that meets its requirements is changed.
+    fn typeByRequirements(
+        _ function: FunctionSymbol,
+        _ arguments: BoundExpression[],
+        _ slots: Int[],
+        _ outer: TypeSubstitution,
+        _ inferrable: TypeParameterSymbol[],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) {
+        for requirement in function.sameTypeRequirements {
+            for (named, asked) in [(requirement.left, requirement.right), (requirement.right, requirement.left)] {
+                guard let member = named as? DependentMemberTypeSymbol, let parameter = member.baseType as? TypeParameterSymbol, let made = map[parameter] as? NamedTypeSymbol,
+                    !made.typeArguments.isEmpty else {
+                    continue
+                }
+
+                let known = Binder.combine(outer, TypeSubstitution(map))
+                let wanted = known.apply(asked)
+                let has = known.apply(member)
+                if Binder.mentionsUnsettled(wanted, inferrable, map) || TypeSubstitution.containsError(wanted) || TypeSubstitution.containsError(has) || conversions.equivalence.areSame(has, wanted) {
+                    continue
+                }
+
+                // What the type's own parameters must be for its member to
+                // be that; those it does not mention stay.
+                let definition = made.originalDefinition
+                let own = definition.typeParameters
+                var arguing: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+                if !TypeSubstitution.unify(AssociatedTypes.member(definition, member.associated), wanted, own, &arguing) {
+                    continue
+                }
+
+                let type = definition.construct(own.enumerated().map { (i, each) in arguing[each] ?? made.typeArguments[i] })
+                if TypeSubstitution.containsError(type) || type.equals(made) {
+                    continue
+                }
+
+                // Each argument that is a value of the parameter has to be
+                // one of the type now.
+                var fits = false
+                for i in 0..<arguments.count {
+                    guard let taking = Binder.parameterFor(function, slots, i), TypeSubstitution.mentions(taking.type, parameter) else {
+                        continue
+                    }
+
+                    fits = Binder.unwrapped(Binder.elementPassed(taking)) === parameter
+                        && (classifyByContext(arguments[i], type) ?? conversions.classify(arguments[i].type, type, Binder.isLiteral(arguments[i]))) != none
+                    if !fits {
+                        break
+                    }
+                }
+
+                if fits {
+                    map[parameter] = type
+                }
+            }
+        }
     }
 }

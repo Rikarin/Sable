@@ -68,16 +68,17 @@ public struct Span: Sendable {
         }
     }
 
-    /// An event at this moment.
-    public fn addEvent(_ name: String, _ attributes: KeyValue[] = []) {
+    /// An event, at this moment unless given the time it was at, in
+    /// nanoseconds since 1970.
+    public fn addEvent(_ name: String, _ attributes: KeyValue[] = [], time: Int? = none) {
         if let state = state {
-            state.add(SpanEvent(name: name, time: Runtime.wallClockNanoseconds(), attributes: uniqueKeys(attributes)), none)
+            state.add(SpanEvent(name: name, time: time ?? Runtime.wallClockNanoseconds(), attributes: uniqueKeys(attributes)), none)
         }
     }
 
     /// A link to another span, made once the span has begun: OpenTelemetry's
     /// AddLink. A link known at the start is better given to `startSpan`,
-    /// where a sampler could see it.
+    /// where a sampler may look at it.
     public fn addLink(_ link: SpanLink) {
         if let state = state {
             let limits = state.limits
@@ -211,11 +212,14 @@ public struct Span: Sendable {
         return try await body()
     }
 
-    /// Ended now, and given to the listeners; ending it again does nothing.
-    /// `withSpan` ends the span it starts.
-    public fn end() {
+    /// Ended now, or at the time given, in nanoseconds since 1970, and given to
+    /// the listeners; ending it again does nothing. `withSpan` ends the span it
+    /// starts. Of a span given either time, the duration is the end less the
+    /// start, and its end no earlier than its start; of any other, what the
+    /// monotonic clock measured.
+    public fn end(at time: Int? = none) {
         if let state = state {
-            state.end()
+            state.end(at: time)
         }
     }
 }
@@ -263,20 +267,22 @@ final class SpanState {
     let kind: SpanKind
     let tracer: Tracer
     let startTime: Int
-    let started: Int
+
+    // By the monotonic clock: none where the start was given.
+    let started: Int?
     let listeners: (any SpanListener)[]
     let data: Mutex<SpanData>
 
     init(
         name: String, context: SpanContext, parentSpanId: SpanId?, kind: SpanKind, tracer: Tracer, attributes: KeyValue[], links: SpanLink[],
-        listeners: (any SpanListener)[]
+        listeners: (any SpanListener)[], startTime: Int?
     ) {
         self.context = context
         self.parentSpanId = parentSpanId
         self.kind = kind
         self.tracer = tracer
-        self.startTime = Runtime.wallClockNanoseconds()
-        self.started = Runtime.monotonicNanoseconds()
+        self.startTime = startTime ?? Runtime.wallClockNanoseconds()
+        self.started = startTime == none ? Runtime.monotonicNanoseconds() : none
         self.listeners = listeners
         let limits = SpanLimits.loosest(listeners)
         var kept = limits.kept(attributes, limits.attributeCount)
@@ -327,8 +333,13 @@ final class SpanState {
         }
     }
 
-    fn end() {
-        let ended = Runtime.monotonicNanoseconds()
+    fn end(at time: Int?) {
+        let duration = if let started = started, time == none {
+            Runtime.monotonicNanoseconds() - started
+        } else {
+            ((time ?? Runtime.wallClockNanoseconds()) - startTime).max(0)
+        }
+
         let finished: SpanData? = data.withLock { held in
             if held.ended {
                 return none
@@ -342,7 +353,6 @@ final class SpanState {
             return
         }
 
-        let duration = ended - started
         let record = SpanRecord {
             name: done.name, context: context, parentSpanId: parentSpanId, kind: kind, tracer: tracer.name, tracerVersion: tracer.version,
             startTime: startTime, endTime: startTime + duration, attributes: done.attributes, events: done.events, status: done.status,

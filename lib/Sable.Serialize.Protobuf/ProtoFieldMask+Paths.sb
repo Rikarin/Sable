@@ -1,0 +1,202 @@
+module Sable.Serialize.Protobuf
+
+// What a FieldMask's paths are for: whether a field is among them, two masks
+// put together, and the fields they name copied. A path names a field and
+// all that is under it.
+
+extension ProtoFieldMask {
+    /// The mask of the paths: fields by their names in the `.proto` file, one
+    /// in another after a dot.
+    public init(_ paths: String[]) {
+        self.init()
+        self.paths = paths
+    }
+
+    /// Whether the mask has the path, or one it is under.
+    ///
+    /// ```sable
+    /// let mask = ProtoFieldMask(["user.address", "name"])
+    /// assert(mask.contains("user.address.city") && mask.contains("name"))
+    /// assert(!mask.contains("user") && !mask.contains("names"))
+    /// ```
+    public fn contains(_ path: String) -> Bool {
+        let bytes = path.utf8
+        return paths.contains(where: { protoPathCovers($0.utf8, bytes) })
+    }
+
+    /// The paths either mask has: each once, in order, without those under
+    /// another.
+    ///
+    /// ```sable
+    /// let mask = ProtoFieldMask(["b.c", "a"]).union(ProtoFieldMask(["b", "a"]))
+    /// assert(mask.paths == ["a", "b"])
+    /// ```
+    public fn union(_ other: ProtoFieldMask) -> ProtoFieldMask {
+        var all = paths
+        all.append(contentsOf: other.paths)
+        return ProtoFieldMask(protoNormalPaths(all))
+    }
+
+    /// The paths both masks have, or that one has and the other has what they
+    /// are under: each once, in order.
+    ///
+    /// ```sable
+    /// let mask = ProtoFieldMask(["a", "b.c"]).intersection(ProtoFieldMask(["a.x", "b", "d"]))
+    /// assert(mask.paths == ["a.x", "b.c"])
+    /// ```
+    public fn intersection(_ other: ProtoFieldMask) -> ProtoFieldMask {
+        let mine = protoNormalPaths(paths)
+        let others = protoNormalPaths(other.paths)
+        var both: String[] = []
+        var i = 0
+        var j = 0
+        while i < mine.count && j < others.count {
+            if protoPathCovers(mine[i].utf8, others[j].utf8) {
+                both.append(others[j])
+                j += 1
+            } else if protoPathCovers(others[j].utf8, mine[i].utf8) {
+                both.append(mine[i])
+                i += 1
+            } else if protoPathOrder(mine[i], others[j]) < 0 {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+
+        return ProtoFieldMask(both)
+    }
+
+    /// The fields the mask names copied from one message to another, as a
+    /// partial update does: each is in the target what it is in the source, a
+    /// list, a map or a message whole, and one that is not set in the source
+    /// is not set in the target either. All else the target has stays.
+    ///
+    /// A path that names no field of the message, or goes on past one that is
+    /// not a single message, is a `ProtoError.Mask`, and the target is then as
+    /// it was.
+    ///
+    /// ```sable
+    /// var target = ProtoTimestamp(seconds: 1, nanos: 2)
+    /// try! ProtoFieldMask(["nanos"]).merge(from: ProtoTimestamp(seconds: 5), into: &target)
+    /// assert(target == ProtoTimestamp(seconds: 1))
+    /// ```
+    public fn merge<M: ProtoCodable>(from source: M, into target: inout M) throws(ProtoError) {
+        let type = M.protoDescriptor
+        let registry = M.protoRegistry
+        // The steps of all are found before anything is changed. One under
+        // another is copied with it, and its steps are looked at all the same.
+        var all: Int[][] = []
+        for path in paths {
+            all.append(try protoMaskSteps(path, type, registry))
+        }
+
+        let from = try ProtoMessage.parse(source.serializedBytes(), as: type, registry: registry)
+        let into = try ProtoMessage.parse(target.serializedBytes(), as: type, registry: registry)
+        for steps in all {
+            protoCopyField(steps, from, into)
+        }
+
+        target = try M.parse(into.serialize())
+    }
+}
+
+// Whether the path is the other, or one the other is under.
+fn protoPathCovers(_ path: Utf8View, _ other: Utf8View) -> Bool {
+    if path.count > other.count || path.count < other.count && other[path.count] != 0x2E {
+        return false
+    }
+
+    for i in 0..<path.count {
+        if path[i] != other[i] {
+            return false
+        }
+    }
+
+    return true
+}
+
+// Less than zero where the first path is before the second: a dot is before
+// all else, so that what is under a path follows it at once.
+fn protoPathOrder(_ a: String, _ b: String) -> Int {
+    let x = a.utf8
+    let y = b.utf8
+    for i in 0..<(x.count < y.count ? x.count : y.count) {
+        if x[i] != y[i] {
+            return x[i] == 0x2E ? -1 : y[i] == 0x2E ? 1 : Int(x[i]) - Int(y[i])
+        }
+    }
+
+    return x.count - y.count
+}
+
+// The paths in order, each once, without those under another.
+fn protoNormalPaths(_ paths: String[]) -> String[] {
+    var ordered = paths
+    ordered.sort(by: { protoPathOrder($0, $1) < 0 })
+    var kept: String[] = []
+    for path in ordered {
+        if let last = kept.last, protoPathCovers(last.utf8, path.utf8) {
+            continue
+        }
+
+        kept.append(path)
+    }
+
+    return kept
+}
+
+// The path as the places of its fields, each in the message of the one
+// before.
+fn protoMaskSteps(_ path: String, _ type: ProtoMessageDescriptor, _ registry: ProtoRegistry) throws(ProtoError) -> Int[] {
+    var steps: Int[] = []
+    var within = type
+    for name in path.split(separator: '.') {
+        if let last = steps.last {
+            let field = within.fields[last]
+            if field.isRepeated || field.type != .Message && field.type != .Group {
+                throw .Mask(path: path, reason: "'\(field.name)' of \(within.fullName) is not a message, and has no fields")
+            }
+
+            guard let found = registry.message(field.typeName) else {
+                throw .UnknownType(name: protoBareName(field.typeName), field: "\(within.fullName).\(field.name)")
+            }
+
+            within = found
+        }
+
+        guard let index = within.index(ofName: name) else {
+            throw .Mask(path: path, reason: "\(within.fullName) has no field '\(name)'")
+        }
+
+        steps.append(index)
+    }
+
+    return steps
+}
+
+// The field the steps lead to copied, what it is in made in the target where
+// it has it not and there is something to put there.
+fn protoCopyField(_ steps: Int[], _ source: ProtoMessage, _ target: ProtoMessage) {
+    var from: ProtoMessage? = source
+    var into = target
+    for step in steps[0..<steps.count - 1] {
+        from = from?.slots[step]?.message
+        if let held = into.slots[step]?.message {
+            into = held
+        } else if let message = from {
+            let made = ProtoMessage(message.descriptor, registry: message.registry)
+            into.set(step, .Message(value: made))
+            into = made
+        } else {
+            return
+        }
+    }
+
+    let last = steps[steps.count - 1]
+    if let value = from?.slots[last] {
+        into.set(last, value)
+    } else {
+        into.clear(into.descriptor.fields[last].name)
+    }
+}

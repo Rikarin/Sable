@@ -55,6 +55,31 @@ public struct RelyingParty: Sendable {
     /// (`UserManager.signIn(passkey:)`).
     public var userVerification: UserVerification = .Preferred
 
+    /// Whether an authenticator must keep the credential itself, so that it
+    /// finds it with no user named: what signing in by
+    /// `UserManager.passkeyRequestOptions()` of no user needs, which wants
+    /// `.Required` of each passkey registered.
+    ///
+    /// ```sable
+    /// var site = RelyingParty(id: "example.org", name: "Example")
+    /// site.residentKey = .Required
+    /// site.attachment = .Platform
+    /// site.hints = [.ClientDevice]
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: IdentityOptions(relyingParty: site))
+    /// let json = users.passkeyCreationOptions(for: try! await users.create(userName: "ada")).json
+    /// assert(json.contains("\"residentKey\":\"required\",\"requireResidentKey\":true") && json.contains("\"hints\":[\"client-device\"]"))
+    /// ```
+    public var residentKey: ResidentKey = .Preferred
+
+    /// Where the authenticator a passkey is registered with must be; none,
+    /// for anywhere.
+    public var attachment: AuthenticatorAttachment? = none
+
+    /// Which authenticators the browser is to offer first, the likeliest
+    /// first: a hint to what it shows, which no one is held to. Said in the
+    /// options of both ceremonies, and left out where there are none.
+    public var hints: PasskeyHint[] = []
+
     /// The origins of the pages that may frame a ceremony's: a partner's
     /// whose page has the sign-in in it. A browser names the top page's
     /// (`topOrigin`), and a ceremony under any other is refused.
@@ -84,7 +109,11 @@ public struct RelyingParty: Sendable {
     /// "attca" for a certificate's, "basic_surrogate" for the credential's
     /// own, "anonca" for Apple's), whose certificates chain to one of its
     /// roots without including one (but for a lone certificate that is one
-    /// of them), and of no status that says it is not to be trusted.
+    /// of them), and of no status that says it is not to be trusted
+    /// (`AuthenticatorMetadata.untrustedStatuses`). An
+    /// `ATTESTATION_KEY_COMPROMISE` that names a certificate refuses only an
+    /// attestation whose chain has that certificate's key, from its own to
+    /// the root.
     public var metadata: AuthenticatorMetadata? = none
 
     /// Whether a passkey of no attestation ("none") is refused where
@@ -338,9 +367,11 @@ public struct RelyingParty: Sendable {
                 }
 
                 // What it says it is may be made up, but is not taken where
-                // even that is not to be trusted.
-                if let status = known.statement(aaguid: credential.aaguid)?.untrustedStatus ?? known.skipped(aaguid: credential.aaguid)?.untrustedStatus {
-                    throw rejected("the authenticator's metadata reports \(status)")
+                // even that is not to be trusted. Which certificate would
+                // attest it, it does not say.
+                let reports = known.statement(aaguid: credential.aaguid)?.statusReports ?? known.skipped(aaguid: credential.aaguid)?.statusReports ?? []
+                if let report = MetadataStatement.untrustedModel(reports, known.untrustedStatuses) {
+                    throw rejected("the authenticator's metadata reports \(report.status)")
                 }
 
                 return
@@ -362,15 +393,15 @@ public struct RelyingParty: Sendable {
             guard let statement = identifier.map({ known.statement(keyIdentifier: $0) }) ?? known.statement(aaguid: credential.aaguid) else {
                 // One that could not be read may have been reported.
                 let skipped = identifier.map({ known.skipped(keyIdentifier: $0) }) ?? known.skipped(aaguid: credential.aaguid)
-                if let status = skipped?.untrustedStatus {
-                    throw rejected("the authenticator's metadata reports \(status)")
+                if let report = skipped?.untrustedStatus(among: known.untrustedStatuses) {
+                    throw rejected("the authenticator's metadata reports \(report.status)")
                 }
 
                 throw rejected("no metadata statement names the authenticator")
             }
 
-            if let status = statement.untrustedStatus {
-                throw rejected("the authenticator's metadata reports \(status)")
+            if let report = MetadataStatement.untrustedModel(statement.statusReports, known.untrustedStatuses) {
+                throw rejected("the authenticator's metadata reports \(report.status)")
             }
 
             if !attested.kind.allowed(by: statement) {
@@ -378,7 +409,12 @@ public struct RelyingParty: Sendable {
             }
 
             if attested.kind != .Own {
-                try checkMetadataChain(attested.certificates, TrustStore(statement.attestationRoots), time)
+                // The root is of the chain too: an authority's key may be
+                // what was compromised.
+                let path = try checkMetadataChain(attested.certificates, TrustStore(statement.attestationRoots), time)
+                if let report = MetadataStatement.untrustedCertificate(statement.statusReports, known.untrustedStatuses, path) {
+                    throw rejected("the authenticator's metadata reports \(report.status) of a certificate of its attestation")
+                }
             }
 
             return
@@ -400,20 +436,21 @@ public struct RelyingParty: Sendable {
             throw rejected("the credential's attestation is its own")
         }
 
-        try checkChain(attested.certificates, roots, time)
+        _ = try checkChain(attested.certificates, roots, time)
     }
 
     // A chain held to a metadata statement's roots: a lone certificate that
     // is one of them, in its time, or else certificates none of which is a
-    // root (one of the roots, or of itself) that chain to one of them.
-    fn checkMetadataChain(_ certificates: Certificate[], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) {
+    // root (one of the roots, or of itself) that chain to one of them. Gives
+    // the chain, its root with it.
+    fn checkMetadataChain(_ certificates: Certificate[], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) -> Certificate[] {
         let leaf = certificates[0]
         if certificates.count == 1 && roots.contains(leaf) {
             if time < leaf.notBefore || time > leaf.notAfter {
                 throw rejected("the attestation certificate is not of this time")
             }
 
-            return
+            return certificates
         }
 
         for certificate in certificates {
@@ -422,7 +459,7 @@ public struct RelyingParty: Sendable {
             }
         }
 
-        try checkChain(certificates, roots, time)
+        return try checkChain(certificates, roots, time)
     }
 
     // §8.2: a signature of the signed data by the credential's own key (self
@@ -741,10 +778,11 @@ public struct RelyingParty: Sendable {
         return certificates
     }
 
-    // The leaf and the rest chain to one of the roots.
-    fn checkChain(_ certificates: Certificate[], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) {
+    // The leaf and the rest chain to one of the roots: the chain, from the
+    // leaf to the root.
+    fn checkChain(_ certificates: Certificate[], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) -> Certificate[] {
         do {
-            _ = try CertificateVerifier(roots: roots).verify(certificates[0], intermediates: certificates[1...], purpose: none, at: time)
+            return try CertificateVerifier(roots: roots).verify(certificates[0], intermediates: certificates[1...], purpose: none, at: time)
         } catch {
             throw rejected("the attestation certificate does not chain to a root trusted: \(error.description())")
         }
@@ -773,6 +811,77 @@ public enum UserVerification: Sendable {
         case .Required    => "required"
         case .Preferred   => "preferred"
         case .Discouraged => "discouraged"
+    }
+}
+
+/// Whether an authenticator must keep a credential itself, one it can find
+/// with no user named (a discoverable credential), as WebAuthn's
+/// `ResidentKeyRequirement` has it.
+@derive(Equatable, Debug)
+public enum ResidentKey: Sendable {
+    /// Kept by the authenticator, or the registration fails.
+    Required
+
+    /// Kept where the authenticator can.
+    Preferred
+
+    /// Better not: a security key keeps only so many.
+    Discouraged
+
+    /// The name WebAuthn's JSON gives it.
+    ///
+    /// ```sable
+    /// assert(ResidentKey.Required.name == "required")
+    /// ```
+    public var name: String => match self {
+        case .Required    => "required"
+        case .Preferred   => "preferred"
+        case .Discouraged => "discouraged"
+    }
+}
+
+/// Where an authenticator is, as WebAuthn's `AuthenticatorAttachment` has it.
+@derive(Equatable, Debug)
+public enum AuthenticatorAttachment: Sendable {
+    /// Of the device the page is on: Windows Hello, Touch ID.
+    Platform
+
+    /// One that goes from device to device: a security key, a phone.
+    CrossPlatform
+
+    /// The name WebAuthn's JSON gives it.
+    ///
+    /// ```sable
+    /// assert(AuthenticatorAttachment.CrossPlatform.name == "cross-platform")
+    /// ```
+    public var name: String => match self {
+        case .Platform      => "platform"
+        case .CrossPlatform => "cross-platform"
+    }
+}
+
+/// Which kind of authenticator a browser is to offer first, as WebAuthn
+/// Level 3's `PublicKeyCredentialHint` has it.
+@derive(Equatable, Debug)
+public enum PasskeyHint: Sendable {
+    /// A security key: an enterprise's that gives its staff one, say.
+    SecurityKey
+
+    /// The device the page is on.
+    ClientDevice
+
+    /// Another device with a camera and a screen: a phone.
+    Hybrid
+
+    /// The name WebAuthn's JSON gives it.
+    ///
+    /// ```sable
+    /// assert(PasskeyHint.SecurityKey.name == "security-key")
+    /// ```
+    public var name: String => match self {
+        case .SecurityKey  => "security-key"
+        case .ClientDevice => "client-device"
+        case .Hybrid       => "hybrid"
     }
 }
 

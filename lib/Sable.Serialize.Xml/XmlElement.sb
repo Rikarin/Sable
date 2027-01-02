@@ -78,6 +78,24 @@ public final class XmlElement {
     // looked for there: where `index` looks first. It may be elsewhere now.
     var place: Int = 0
 
+    // The line and column, 0 where they are not known: of half a word each,
+    // as every element of a tree has them.
+    var atLine: U32 = 0
+    var atColumn: U32 = 0
+
+    /// The line its start tag was read at, and the column, both from 1 and
+    /// the column in characters; 0 for an element that was not read, or not
+    /// with `XmlOptions.keepsPlaces`. A copy has those of the original.
+    ///
+    /// ```sable
+    /// let root = try! Xml.parse("<a>\n  <b/>\n</a>", options: XmlOptions(keepsPlaces: true)).root
+    /// let b = root.element("b")!
+    /// assert(b.line == 2 && b.column == 3)
+    /// assert(XmlElement("c").line == 0)
+    /// ```
+    public var line: Int => Int(atLine)
+    public var column: Int => Int(atColumn)
+
     /// An element of that name, in that namespace, with those attributes
     /// and children. With no namespace given it is in the one its attributes
     /// declare for its prefix, or in none ("").
@@ -112,6 +130,17 @@ public final class XmlElement {
         self.namespace = namespace ?? xmlDeclared(xmlPrefix(name), in: attributes)
         self.attributes = attributes
         children = [.Text(text)]
+    }
+
+    // An element of the other's name, namespace and attributes, with no child.
+    init(startOf other: XmlElement) {
+        self.written = other.written
+        self.localName = other.localName
+        self.prefix = other.prefix
+        self.namespace = other.namespace
+        self.attributes = other.attributes
+        self.atLine = other.atLine
+        self.atColumn = other.atColumn
     }
 
     // The element a reader is at, its name in the parts it was read in.
@@ -202,18 +231,25 @@ public final class XmlElement {
         }
     }
 
-    /// Takes away the attribute of that name; whether it had one.
-    public fn removeAttribute(_ name: String) -> Bool {
-        var kept: XmlAttribute[] = []
-        for attribute in attributes {
-            if attribute.name != name {
-                kept.append(attribute)
-            }
+    /// Takes away the attribute of that name as written, or of that local
+    /// name in that namespace; whether it had one.
+    ///
+    /// ```sable
+    /// let a = try! Xml.parse("<a xmlns:p='urn:p' p:x='1' x='2'/>").root
+    /// a.removeAttribute("x", namespace: "urn:p")
+    /// assert(a.attribute("p:x") == none && a.attribute("x") == "2")
+    /// assert(!a.removeAttribute("y"))
+    /// ```
+    @discardable
+    public fn removeAttribute(_ name: String, namespace: String? = none) -> Bool {
+        let before = attributes.count
+        if let namespace = namespace {
+            attributes.removeAll(where: { $0.localName == name && $0.namespace == namespace })
+        } else {
+            attributes.removeAll(where: { $0.name == name })
         }
 
-        let removed = kept.count < attributes.count
-        attributes = kept
-        return removed
+        return attributes.count < before
     }
 
     // ---- Children --------------------------------------------------------
@@ -298,6 +334,31 @@ public final class XmlElement {
         return node
     }
 
+    /// Puts the node in the place of the child at that index, and gives that
+    /// one back. An element that is already in a tree is moved, as by
+    /// `insert`.
+    ///
+    /// ```sable
+    /// let list = try! Xml.parse("<list><a/><b/></list>").root
+    /// list.replace(at: 0, with: .Element(XmlElement("c")))
+    /// assert(try! Xml.print(list) == "<list><c/><b/></list>")
+    /// let b = list.element("b")!
+    /// b.parent!.insert(.Comment("before b"), at: b.index!)
+    /// assert(try! Xml.print(list) == "<list><c/><!--before b--><b/></list>")
+    /// ```
+    @discardable
+    public fn replace(at index: Int, with node: XmlNode) -> XmlNode {
+        if let element = node.element, let old = children[index].element, old === element {
+            return node
+        }
+
+        // Put there first: an element that cannot be is then a mistake
+        // before anything is taken away.
+        let count = children.count
+        insert(node, at: index)
+        return remove(at: children.count > count ? index + 1 : node.element!.index! + 1)
+    }
+
     /// Takes every child away.
     public fn removeAll() {
         for child in children {
@@ -317,6 +378,7 @@ public final class XmlElement {
     /// assert(document.root.element("b")!.removeFromParent())
     /// assert(try! Xml.print(document) == "<a><c/></a>")
     /// ```
+    @discardable
     public fn removeFromParent() -> Bool {
         if let parent = parent {
             parent.remove(at: index!)
@@ -329,6 +391,108 @@ public final class XmlElement {
         }
 
         return false
+    }
+
+    // ---- Copies and comparison -------------------------------------------
+
+    /// A copy of the element and of all that is in it, in no tree. Its
+    /// namespaces are those of the element's names; a prefix that only an
+    /// element around it declares, and only text uses, is not declared in
+    /// the copy.
+    ///
+    /// ```sable
+    /// let table = try! Xml.parse("<t><row n='1'><c>x</c></row></t>").root
+    /// let other = table.elements[0].copy()
+    /// other.setAttribute("n", "2")
+    /// table.append(other)
+    /// assert(try! Xml.print(table) == "<t><row n=\"1\"><c>x</c></row><row n=\"2\"><c>x</c></row></t>")
+    /// ```
+    public fn copy() -> XmlElement {
+        let top = XmlElement(startOf: self)
+        // The elements being copied, each with its copy and the index of its
+        // next child: a tree of any depth takes no stack.
+        var open: (XmlNode[], XmlElement, Int)[] = []
+        var (nodes, into, index) = (children, top, 0)
+        while true {
+            if index == nodes.count {
+                guard let outer = open.popLast() else {
+                    return top
+                }
+
+                (nodes, into, index) = outer
+                continue
+            }
+
+            let node = nodes[index]
+            index += 1
+            guard let element = node.element else {
+                into.children.append(node)
+                continue
+            }
+
+            let made = XmlElement(startOf: element)
+            into.adopt(.Element(made))
+            if !element.children.isEmpty {
+                open.append((nodes, into, index))
+                (nodes, into, index) = (element.children, made, 0)
+            }
+        }
+    }
+
+    /// Whether the two say the same: names of the same local name and
+    /// namespace, the same attributes in any order, and the same children in
+    /// order. What only the writing differs in does not count: the prefixes
+    /// and the declarations of namespaces, and whether text is in CDATA
+    /// sections or in several pieces. Comments and processing instructions
+    /// do.
+    ///
+    /// ```sable
+    /// let one = try! Xml.parse("<a xmlns='urn:a' x='1' y='2'>t</a>").root
+    /// let other = try! Xml.parse("<p:a y='2' x='1' xmlns:p='urn:a'><![CDATA[t]]></p:a>").root
+    /// assert(one.isEqual(to: other))
+    /// other.setAttribute("x", "3")
+    /// assert(!one.isEqual(to: other))
+    /// ```
+    public fn isEqual(to other: XmlElement) -> Bool {
+        var pairs = [(self, other)]
+        while let (one, two) = pairs.popLast() {
+            if one === two {
+                continue
+            }
+
+            if one.localName != two.localName || one.namespace != two.namespace || !xmlSameAttributes(one.attributes, two.attributes) {
+                return false
+            }
+
+            var (i, j) = (0, 0)
+            while true {
+                let text = xmlTakeText(one.children, &i)
+                if text != xmlTakeText(two.children, &j) {
+                    return false
+                }
+
+                if i == one.children.count || j == two.children.count {
+                    if i < one.children.count || j < two.children.count {
+                        return false
+                    }
+
+                    break
+                }
+
+                match (one.children[i], two.children[j]) {
+                    case (.Element(let a), .Element(let b))                                                                  => pairs.append((a, b))
+                    case (.Comment(let a), .Comment(let b)) where a == b                                                     => { }
+                    case (.EntityReference(let a), .EntityReference(let b)) where a == b                                     => { }
+                    case (.ProcessingInstruction(let a, let c), .ProcessingInstruction(let b, let d)) where a == b && c == d => { }
+                    default                                                                                                  => return false
+                }
+
+                i += 1
+                j += 1
+            }
+        }
+
+        return true
     }
 
     // ---- Walking the tree ------------------------------------------------
@@ -707,6 +871,36 @@ struct XmlTreeWalk {
 
         return node
     }
+}
+
+// The text there, of however many pieces; the index is then after it.
+fn xmlTakeText(_ nodes: XmlNode[], _ index: inout Int) -> String {
+    var text = ""
+    while index < nodes.count {
+        match nodes[index] {
+            case .Text(let piece), .CData(let piece) => text = text.isEmpty ? piece : text + piece
+            default                                  => break
+        }
+
+        index += 1
+    }
+
+    return text
+}
+
+// Whether the two have the same attributes, in any order, those that declare
+// a namespace left out. An element has one of a name at most.
+fn xmlSameAttributes(_ one: XmlAttribute[], _ other: XmlAttribute[]) -> Bool {
+    var rest = other.filter { !$0.isNamespaceDeclaration }
+    for attribute in one where !attribute.isNamespaceDeclaration {
+        guard let at = rest.firstIndex(where: { $0.localName == attribute.localName && $0.namespace == attribute.namespace && $0.value == attribute.value }) else {
+            return false
+        }
+
+        rest.remove(at: at)
+    }
+
+    return rest.isEmpty
 }
 
 // The namespace the attributes declare for the prefix, or "".

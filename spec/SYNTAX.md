@@ -1098,7 +1098,8 @@ lines need no separator. Union and enum cases are separated as fields are.
   struct may be Sendable, and what is read from it may be captured by a task
   or passed on as `@Sendable`. A class's `let` may be one too, and a `lazy`
   property or one with observers; not one whose own `get` or `set` says
-  `field`, which may give any closure.
+  `field`, which may give any closure. One that may be left out is
+  `(@Sendable (Int) -> Int)?`.
 
 ```sable whole
 struct Work: Sendable {
@@ -3249,6 +3250,11 @@ each of its own converted, as `let xs: (any Any)[] = [1, "a"]` does: `f([1, "a"]
 of an `(any Any)[:]`. Where another overload takes the literal as it is, that one
 is called.
 
+Where the numbers a range or a generic type's value is made of would not meet
+what the function's `where` asks of an associated type, they take the type it
+asks for: of `fn low<R: BoundedRange>(_ r: R) where R.Bound == U8`, `low(3..<9)`
+passes a `Range<U8>`. An overload that takes the value as it is comes first.
+
 A tuple literal passed for a tuple parameter has its numbers take the types of
 the parameter's elements, as `let p: (F32, F32) = (0, 1)` does: `remap(x, from:
 (0, 1), to: (4, 0))` of `(T, T)`s, where the other arguments decide T.
@@ -3257,7 +3263,9 @@ A leading dot is for the overload whose parameter's type has a member of that
 name, a built-in one's too: `grid[.All]` is the subscript of a union with an
 `All`, not one of an Int. A type parameter of the code around has the members
 its constraints give, and no other: where a `T: Named` is wanted, `.named(1)` is
-`T.named(1)`, and so it is of an associated type, `T.Item`. Of two members of extensions of one type that fit
+`T.named(1)`, and so it is of an associated type, `T.Item`. `.make(1)` where a
+`Meters` is wanted has the overloads `Meters.make(1)` has, those of the protocols'
+extensions among them. Of two members of extensions of one type that fit
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
 
@@ -3474,6 +3482,9 @@ values, a `ClosedRange`'s offsets from its lower bound, since the position past
 `overlaps`, `clamped(to:)` and `isSubrange(of:)`. A `for` over a range, written
 in place or held, counts, as one over `stride(from:to:by:)` or
 `stride(from:through:by:)` does; `(0..<n).step(by: k)` is a stride.
+
+A range in `[ ]` slices a collection, by its positions, or is what a subscript of
+the type takes: `d[0..<3]` of a `[Range<Int>: String]` is the value of that key.
 
 There is no unbounded range (Swift's `xs[...]`, Rust's `xs[..]`): `..` already
 marks an inline capacity in a type (`T[..]`), and the whole of a collection is

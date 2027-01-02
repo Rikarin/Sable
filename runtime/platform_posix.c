@@ -4,7 +4,9 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
-#if !defined(__ANDROID__)
+#if defined(__ANDROID__)
+#include <android/api-level.h>
+#else
 #include <execinfo.h>
 #endif
 #include <unwind.h>
@@ -68,6 +70,28 @@ extern char **environ;
 
 // A destructor: run as the program exits, after main returns or exit is called.
 #define SABLE_AT_EXIT(name) __attribute__((destructor)) static void name(void)
+
+#if defined(__ANDROID__)
+// Whether the device is of this API level or later. An app is ended (SIGSYS),
+// and not told ENOSYS, for a system call the filter of its Android does not
+// let through, so one that came later is asked for only where this says it is
+// there. The filter lets through what that Android's own C library calls, less
+// what changes who a process is, and a list beside it
+// (SECCOMP_WHITELIST_COMMON.TXT of bionic). Of the calls the runtime makes by
+// number, those of every level it is built for are futex, gettid, tgkill,
+// perf_event_open, memfd_create and renameat2. A device that does not say
+// its level has none of the others.
+static bool android_has_level(int level) {
+    static int known;
+    int device = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (device == 0) {
+        device = android_get_device_api_level();
+        __atomic_store_n(&known, device, __ATOMIC_RELAXED);
+    }
+
+    return device >= level;
+}
+#endif
 
 // ---- Traps -------------------------------------------------------------------
 
@@ -731,8 +755,28 @@ static int told_count;
 static uintptr_t told_state;
 #define TOLD_ANSWERING (UINTPTR_MAX - 1)
 #define TOLD_ANSWERED UINTPTR_MAX
-// How often a thread is looked at, a millisecond apart, before it is let be.
-#define TELL_TRIES 200
+// How long a thread is waited for, in nanoseconds, before it is let be.
+#define TELL_LIMIT 200000000
+
+// The wait between two looks at what a thread answers, 'began' when the first
+// was: most answer in a few microseconds, which others are let run in
+// meanwhile; one that has not by then may not be running, and is looked at
+// less and less often, a millisecond apart at the most. False once its time
+// is over.
+static bool tell_wait(int64_t began) {
+    int64_t waited = sable_time_monotonic() - began;
+    if (waited >= TELL_LIMIT) {
+        return false;
+    }
+
+    if (waited < 100000) {
+        thread_yield();
+    } else {
+        sable_time_sleep(waited / 2 < 1000000 ? waited / 2 : 1000000);
+    }
+
+    return true;
+}
 
 static uintptr_t own_thread(void) {
 #if defined(__APPLE__)
@@ -790,12 +834,11 @@ static bool in_one_function(const void *a, const void *b) {
 // The thread is the one asked from now on, to be sent the signal; false while
 // one that was let be is still at its answer, which has the only place for one.
 static bool ask_thread(uintptr_t thread) {
-    for (int tries = 0; __atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERING; tries++) {
-        if (tries == TELL_TRIES) {
+    int64_t began = sable_time_monotonic();
+    while (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERING) {
+        if (!tell_wait(began)) {
             return false;
         }
-
-        sable_time_sleep(1000000);
     }
 
     __atomic_store_n(&told_state, thread, __ATOMIC_RELEASE);
@@ -814,7 +857,8 @@ static void ask_no_thread(void) {
 // follows those by itself. (A frame is an address after a call: name_frame
 // looks a byte back.)
 static void tell_thread(void (*told)(void **frames, int count, bool waits, uintptr_t thread), bool waits, uintptr_t thread) {
-    for (int tries = 0; tries < TELL_TRIES; tries++) {
+    int64_t began = sable_time_monotonic();
+    do {
         if (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERED) {
             void **frames = told_frames + 2;
             int count = told_count > 2 ? told_count - 2 : 0;
@@ -839,9 +883,7 @@ static void tell_thread(void (*told)(void **frames, int count, bool waits, uintp
 
             break;
         }
-
-        sable_time_sleep(1000000);
-    }
+    } while (tell_wait(began));
 
     ask_no_thread();
 }
@@ -2287,6 +2329,11 @@ static void word_wake(int32_t *word) {
 // Linux 4.14's, for a process that has said it will use it: said the first
 // time it is refused.
 static bool process_barrier(void) {
+#if defined(__ANDROID__)
+    if (!android_has_level(29)) {
+        return false;
+    }
+#endif
     int saved = errno;
     bool done = syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0
         || (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0

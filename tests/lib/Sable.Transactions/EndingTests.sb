@@ -1,0 +1,228 @@
+module EndingTests
+
+// What a transaction does as it ends (Sable.Transactions, #6005): the work
+// given to onEnd, and the time of one made by hand, on a TestClock. Run with
+//     tools/stdlib-coverage.sh Sable.Transactions
+
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+import Sable.Transactions
+
+import TransactionSupport
+
+// Notes how the transaction ended, under the name.
+fn note(_ name: String, _ journal: Journal, in transaction: Transaction) throws {
+    try transaction.onEnd { status in journal.add("\(name):\(status:?)") }
+}
+
+@test
+fn workGivenToOnEndRunsOnceEveryResourceIsToldAndBeforeTheScopeReturns() async throws {
+    let journal = Journal()
+    try await Transaction.scope {
+        let transaction = require(Transaction.current)
+        try note("first", journal, in: transaction)
+        try transaction.enlist(Recorder("a", journal))
+        try transaction.onEnd { _status in
+            await Task.yield()
+            journal.add("current:\(Transaction.current != none)")
+        }
+
+        try note("last", journal, in: transaction)
+        assertEqual(journal.text, "")
+    }
+
+    assertEqual(journal.text, "a:prepare a:commit first:TransactionStatus.Committed current:false last:TransactionStatus.Committed")
+}
+
+@test
+fn workGivenToOnEndIsToldOfARollbackOnceAndOfDoubt() async throws {
+    let journal = Journal()
+    await expectThrows(Failure("no")) {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(Recorder("a", journal))
+            try note("thrown", journal, in: transaction)
+            throw Failure("no")
+        }
+    }
+
+    assertEqual(journal.text, "a:rollback thrown:TransactionStatus.Aborted")
+
+    let refused = Journal()
+    await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(Recorder("a", refused, vote: .Throws))
+            try note("refused", refused, in: transaction)
+        }
+    }
+
+    assertEqual(refused.text, "a:prepare a:rollback refused:TransactionStatus.Aborted")
+
+    let doubt = Journal()
+    await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(OnePhase("a", doubt, ending: .InDoubt), durability: .Durable)
+            try note("doubt", doubt, in: transaction)
+        }
+    }
+
+    assertEqual(doubt.text, "a:singlePhase doubt:TransactionStatus.InDoubt")
+}
+
+@test
+fn aTransactionThatHasEndedTakesNoWorkForItsEnd() async throws {
+    let journal = Journal()
+    let committed = Transaction()
+    try committed.onEnd { _status in
+        // It has ended: no more is taken, and asking it to end waits for
+        // nothing.
+        expect((try? note("late", journal, in: committed)) == none)
+        await committed.rollback()
+        expect((try? await committed.commit()) == none && committed.status == .Committed)
+        journal.add("ended")
+    }
+
+    try await committed.commit()
+    assertEqual(journal.text, "ended")
+    expectThrows(saying: "the transaction has ended") { try note("late", journal, in: committed) }
+
+    let undone = Transaction()
+    await undone.rollback(cause: Failure("no"))
+    expectThrows(saying: "the transaction was rolled back: no") { try note("late", journal, in: undone) }
+    assertEqual(journal.text, "ended")
+}
+
+// The scope's timeout rolls back in a task of its own, whose work the scope
+// waits for, though its own task goes on.
+@test
+fn aScopeWaitsForTheWorkOfItsTimeoutsEnd() async throws {
+    let clock = TestClock()
+    let reached = Channel<Void>()
+    let gate = Promise<Bool, Never>()
+    let journal = Journal()
+    let scope = Task.spawn {
+        do {
+            try await Transaction.scope(timeout: .seconds(1), clock: clock) {
+                try require(Transaction.current).onEnd { status in
+                    await reached.send(())
+                    _ = await gate.value()
+                    journal.add("\(status:?) \(Task.isCanceled)")
+                }
+
+                try await clock.sleep(for: .seconds(2))
+            }
+        } catch {
+            journal.add("thrown")
+        }
+    }
+
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(1))
+    _ = await reached.receive()
+    await clock.advance(by: .seconds(1))
+    await Task.settle()
+    assertEqual(journal.text, "")
+    gate.succeed(true)
+    await scope.value
+    assertEqual(journal.text, "TransactionStatus.Aborted false thrown")
+}
+
+@test
+fn aTransactionMadeByHandIsRolledBackAtItsTimeout() async throws {
+    let clock = TestClock()
+    let journal = Journal()
+    let transaction = Transaction(isolation: .Snapshot, timeout: .seconds(30), clock: clock)
+    assertEqual(transaction.isolationLevel, .Snapshot)
+    try transaction.enlist(Recorder("a", journal))
+    try note("end", journal, in: transaction)
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(29))
+    try await transaction.run { journal.add("work") }
+    await clock.advance(by: .seconds(1))
+    await Task.settle()
+    assertEqual(journal.text, "work a:rollback end:TransactionStatus.Aborted")
+    let error = await expectThrows(TransactionError.self) { try await transaction.commit() }
+    assertEqual((error?.cause as? TimeoutError)?.duration, .seconds(30))
+    await expectThrows(TransactionError.self) { try await transaction.run { journal.add("late") } }
+    assertEqual(clock.sleeperCount, 0)
+}
+
+// One its maker forgets ends by its timeout, and is let go of then.
+@test
+fn aForgottenTransactionIsRolledBackAtItsTimeout() async throws {
+    let clock = TestClock()
+    let journal = Journal()
+    fn forget() throws {
+        try Transaction(timeout: .seconds(5), clock: clock).enlist(Recorder("a", journal))
+        try Transaction().enlist(Recorder("b", journal))
+    }
+
+    try forget()
+    try await clock.waitForSleepers(1)
+    assertEqual(journal.text, "")
+    await clock.advance(by: .seconds(5))
+    await Task.settle()
+    assertEqual(journal.text, "a:rollback")
+}
+
+@test
+fn aTransactionMadeByHandThatEndsInTimeLeavesNoTimer() async throws {
+    let clock = TestClock()
+    let journal = Journal()
+    let committed = Transaction(timeout: .seconds(30), clock: clock)
+    let undone = Transaction(timeout: .seconds(30), clock: clock)
+    try await clock.waitForSleepers(2)
+    try committed.enlist(Recorder("a", journal))
+    try await committed.commit()
+    await undone.rollback()
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+    await clock.advance(by: .minutes(1))
+    assertEqual(journal.text, "a:prepare a:commit")
+    assertEqual(committed.status, .Committed)
+}
+
+@test
+fn aTransactionMadeWithNoTimeHasRolledBack() async {
+    for transaction in [Transaction(timeout: .zero), Transaction(timeout: .seconds(-1), clock: TestClock())] {
+        assertEqual(transaction.status, .Aborted)
+        let error = await expectThrows(TransactionError.self) { try await transaction.commit() }
+        expect(error?.cause is TimeoutError)
+    }
+}
+
+@test
+fn aResourceThatPreparesPastTheTimeOfAHandMadeTransactionIsNotWaitedFor() async throws {
+    let clock = TestClock()
+    let journal = Journal()
+    let transaction = Transaction(timeout: .seconds(30), clock: clock)
+    try transaction.enlist(Recorder("a", journal))
+    try transaction.enlist(Slow(clock))
+    let committing = Task.spawn { (try? await transaction.commit()) != none }
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(30))
+    expect(!(await committing.value))
+    assertEqual(journal.text, "a:prepare a:rollback")
+}
+
+// A resource that takes a minute to prepare, unless it is canceled.
+@immutable
+final class Slow: TransactionResource {
+    let clock: TestClock<Instant>
+
+    init(_ clock: TestClock<Instant>) {
+        self.clock = clock
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        try await clock.sleep(for: .minutes(1))
+        return .Prepared
+    }
+
+    fn commit() async { }
+
+    fn rollback() async { }
+}

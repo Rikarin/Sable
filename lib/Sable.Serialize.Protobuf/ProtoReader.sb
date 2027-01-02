@@ -362,3 +362,55 @@ public fn protoRemovingField(_ field: Int, from bytes: U8[]) -> U8[] {
 
     return kept
 }
+
+/// Adds to a message's unknown fields an enum's number that is none of its
+/// values: one of a packed field of a closed enum, as a field of its own.
+///
+/// ```sable
+/// var unknown: U8[] = []
+/// protoKeepEnum(3, 300, in: &unknown)
+/// assert(unknown == [0x18, 0xAC, 0x02])
+/// ```
+public fn protoKeepEnum(_ field: Int, _ number: I32, in unknownFields: inout U8[]) {
+    var writer = ProtoWriter()
+    writer.writeEnum(field, number)
+    unknownFields.append(contentsOf: writer.bytes)
+}
+
+/// A message's unknown fields without those of a closed enum's field whose
+/// numbers it names, packed or not: what an extension's property writes over.
+/// The numbers that are none of its values stay.
+///
+/// ```sable
+/// // Field 1 = 1, field 1 = 9, field 1 packed = [2, 9].
+/// let kept = protoRemovingEnum(1, from: [0x08, 0x01, 0x08, 0x09, 0x0A, 0x02, 0x02, 0x09], where: { $0 < 3 })
+/// assert(kept == [0x08, 0x09, 0x08, 0x09])
+/// ```
+public fn protoRemovingEnum(_ field: Int, from bytes: U8[], where isNamed: (I32) -> Bool) -> U8[] {
+    var kept = protoRemovingField(field, from: bytes)
+    var reader = ProtoReader(bytes)
+    do {
+        while let tag = try reader.next() {
+            if tag.field == field && tag.wire == .Varint {
+                let number = try reader.readEnum()
+                if !isNamed(number) {
+                    protoKeepEnum(field, number, in: &kept)
+                }
+            } else if tag.field == field && tag.wire == .LengthDelimited {
+                var packed = try reader.readPacked()
+                while !packed.isAtEnd {
+                    let number = try packed.readEnum()
+                    if !isNamed(number) {
+                        protoKeepEnum(field, number, in: &kept)
+                    }
+                }
+            } else {
+                try reader.skip()
+            }
+        }
+    } catch {
+        // What follows a malformed field is among those kept.
+    }
+
+    return kept
+}

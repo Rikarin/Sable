@@ -44,22 +44,26 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
     public let name: String
     let check: @Sendable async (T) throws -> Void
     let steps: OptionsStep<T>[]
+    let rejectUnknownMembers: Bool
     let values: Watch<T>
     let latest: Mutex<OptionsVerdict>
 
-    init(_ section: ConfigurationSection, _ name: String, _ steps: OptionsStep<T>[], _ check: @escaping @Sendable async (T) throws -> Void, _ value: T, at version: Int) {
+    init(_ section: ConfigurationSection, _ name: String, _ steps: OptionsStep<T>[], _ rejectUnknownMembers: Bool, _ check: @escaping @Sendable async (T) throws -> Void, _ value: T, at version: Int) {
         self.section = section
         self.name = name
         self.steps = steps
+        self.rejectUnknownMembers = rejectUnknownMembers
         self.check = check
         values = Watch(value)
         latest = Mutex(OptionsVerdict { version: version, refusal: none })
     }
 
     /// Options bound from the section now, and again at each change of its
-    /// configuration. What binding throws, this throws.
-    public static fn bind(_ type: T.Type, from section: ConfigurationSection, named name: String = "") async throws -> OptionsMonitor<T> {
-        return try await .bind(type, from: section, named: name, validate: { _options in })
+    /// configuration. What binding throws, this throws. Where unknown
+    /// members are refused, a key in the section that no field reads is an
+    /// error (`ConfigurationSection.bind`).
+    public static fn bind(_ type: T.Type, from section: ConfigurationSection, named name: String = "", rejectUnknownMembers: Bool = false) async throws -> OptionsMonitor<T> {
+        return try await .bind(type, from: section, named: name, rejectUnknownMembers: rejectUnknownMembers, validate: { _options in })
     }
 
     /// Options bound from the section, which the validator's rules must
@@ -84,9 +88,9 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
     ///     assert(error.description().contains("between 1 and 65535"))
     /// }
     /// ```
-    public static fn bind<V: Validator<T> & Sendable>(_ type: T.Type, from section: ConfigurationSection, named name: String = "", validator: V) async throws -> OptionsMonitor<T> {
+    public static fn bind<V: Validator<T> & Sendable>(_ type: T.Type, from section: ConfigurationSection, named name: String = "", rejectUnknownMembers: Bool = false, validator: V) async throws -> OptionsMonitor<T> {
         let label = section.path
-        return try await .bind(type, from: section, named: name, validate: { options in
+        return try await .bind(type, from: section, named: name, rejectUnknownMembers: rejectUnknownMembers, validate: { options in
             _ = try await validatedOptions(options, named: label, by: validator)
         })
     }
@@ -110,12 +114,12 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
     /// let server = try! await OptionsMonitor.bind(Server.self, from: configuration.section("Server"), steps: steps, validate: { _server in })
     /// assert(server.value.port == 8080)
     /// ```
-    public static fn bind(_ type: T.Type, from section: ConfigurationSection, named name: String = "", steps: OptionsStep<T>[] = [], validate: @escaping @Sendable async (T) throws -> Void) async throws -> OptionsMonitor<T> {
+    public static fn bind(_ type: T.Type, from section: ConfigurationSection, named name: String = "", steps: OptionsStep<T>[] = [], rejectUnknownMembers: Bool = false, validate: @escaping @Sendable async (T) throws -> Void) async throws -> OptionsMonitor<T> {
         // Before the section is read: a change after it is another version.
         let version = section.configuration.version
-        let value = try OptionsStep.apply(steps, to: try section.bind(type), named: name)
+        let value = try OptionsStep.apply(steps, to: try section.bind(type, rejectUnknownMembers: rejectUnknownMembers), named: name)
         try await validate(value)
-        let monitor = OptionsMonitor(section, name, steps, validate, value, at: version)
+        let monitor = OptionsMonitor(section, name, steps, rejectUnknownMembers, validate, value, at: version)
         section.configuration.listen(ConfigurationListener(tell: [weak monitor] {
             guard let monitor = monitor else {
                 return false
@@ -152,7 +156,7 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
         let version = section.configuration.version
         var bound: T? = none
         do {
-            bound = try OptionsStep.apply(steps, to: try section.bind(T.self), named: name)
+            bound = try OptionsStep.apply(steps, to: try section.bind(T.self, rejectUnknownMembers: rejectUnknownMembers), named: name)
         } catch {
             settle(none, refusal: error.description(), at: version)
             return

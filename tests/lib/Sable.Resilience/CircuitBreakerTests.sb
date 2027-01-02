@@ -236,7 +236,7 @@ fn aTryThatEndsAfterItWasClosedByHandChangesNothing(_ how: Int) async {
     await gate.send(how)
     _ = await probe.value
     assertEqual(control.state, .Closed)
-    assertEqual(events.text, "CircuitBreaker.OnCircuitOpened 10s, CircuitBreaker.OnCircuitHalfOpened")
+    assertEqual(events.text, "CircuitBreaker.OnCircuitOpened 10s, CircuitBreaker.OnCircuitHalfOpened, CircuitBreaker.OnCircuitClosed")
     _ = await fail(pipeline)
     assertEqual(control.state, .Open)
 }
@@ -353,4 +353,47 @@ fn aBreakSetBelowZeroTraps() {
 @test(traps: "a failure ratio of 2")
 fn aFailureRatioAboveOneTraps() {
     _ = CircuitBreakerOptions<Int>(failureRatio: 2.0)
+}
+
+// #5974: dashboards pair what opened and what closed.
+@test
+fn whatAControlDoesIsReportedOnceForEachBreakerItChanges() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = await opened(clock, events, control)
+    let others = EventLog()
+    let other = breaker(clock, others, control)
+    control.close()
+    control.close()
+    assertEqual(events.text, "CircuitBreaker.OnCircuitOpened 10s, CircuitBreaker.OnCircuitClosed")
+    assertEqual(others.text, "")
+
+    control.isolate()
+    control.isolate()
+    let byHand = events.all.last!
+    expect(byHand.name == "OnCircuitOpened" && byHand.duration == none && byHand.pipeline == "cb")
+    assertEqual(others.text, "CircuitBreaker.OnCircuitOpened")
+    control.close()
+    assertEqual(events.text, "CircuitBreaker.OnCircuitOpened 10s, CircuitBreaker.OnCircuitClosed, CircuitBreaker.OnCircuitOpened, CircuitBreaker.OnCircuitClosed")
+    assertEqual(others.text, "CircuitBreaker.OnCircuitOpened, CircuitBreaker.OnCircuitClosed")
+    expect(await succeed(pipeline).isSuccess && (await succeed(other)).isSuccess)
+}
+
+// A listener may ask the control, which is told outside every lock.
+@test
+fn aListenerMayAskTheControlWhatItDid() {
+    let control = CircuitBreakerControl()
+    let states = Mutex<CircuitState[]>([])
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: TestClock())
+        .addCircuitBreaker(CircuitBreakerOptions(control: control))
+        .onEvent { _event in
+            let state = control.state
+            states.withLock { $0.append(state) }
+        }
+        .build()
+
+    control.isolate()
+    control.close()
+    expect(states.withLock { $0 } == [.Isolated, .Closed] && pipeline.name == "")
 }

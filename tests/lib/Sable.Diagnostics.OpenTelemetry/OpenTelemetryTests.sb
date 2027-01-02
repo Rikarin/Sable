@@ -7,6 +7,7 @@ module OpenTelemetryTests
 
 import OtelSupport
 import Sable.Concurrency
+import Sable.DependencyInjection
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
 import Sable.Net.Http
@@ -307,4 +308,120 @@ fn anExporterShutDownEndsItsPeriodicTasks() async {
     await task.value
     expect(collector.requests.count == 1 && exporter.exported == 1 && clock.nextDeadline == none)
     await exporter.exportPeriodically(every: .seconds(60), clock: clock).value
+}
+
+// #4314: a container ends the telemetry it made, and not what it was given.
+@test(arguments: [true, false])
+fn aContainerShutsDownTheTelemetryItMade(_ made: Bool) async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var services = ServiceCollection()
+    if made {
+        services.addSingleton(OpenTelemetry.self) { _scope in OpenTelemetry(options(fake)) }
+    } else {
+        services.addSingleton(OpenTelemetry.self, value: OpenTelemetry(options(fake)))
+    }
+
+    let provider = try services.build()
+    let otel = try provider.resolve(OpenTelemetry.self)
+    LoggerFactory(sinks: [otel.logSink]).logger("orders").info("placed")
+    await provider.disposeAsync()
+    expect(fake.requests.contains { $0.url.path == "/v1/logs" } == made)
+    await otel.shutdown()
+    expect(fake.requests.contains { $0.url.path == "/v1/logs" })
+}
+
+@test(arguments: [true, false])
+fn aContainerShutsDownTheExporterItMade(_ made: Bool) async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var services = ServiceCollection()
+    if made {
+        services.addSingleton(OtlpExporter.self) { _scope in OtlpExporter(pipeline: fake) }
+    } else {
+        services.addSingleton(OtlpExporter.self, value: OtlpExporter(pipeline: fake))
+    }
+
+    let provider = try services.build()
+    let exporter = try provider.resolve(OtlpExporter.self)
+    await provider.disposeAsync()
+    expect(await exporter.flush(timeout: none) != made)
+    await exporter.shutdown()
+}
+
+@test
+fn aViewsBucketsAreForTheMeterAndTheUnitItNames() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var bucketed = options(fake)
+    bucketed.view("*", kind: .Counter, buckets: .Explicit(boundaries: [1.0]))
+    bucketed.view("chosen.?", meter: "chosen-a", buckets: .Explicit(boundaries: [2.0]))
+    bucketed.view("chosen.*", unit: "s", buckets: .Explicit(boundaries: [3.0]))
+    let otel = OpenTelemetry(bucketed)
+    Meter("chosen-a").histogram("chosen.1", unit: "s").record(1.0)
+    Meter("chosen-b").histogram("chosen.2", unit: "s").record(1.0)
+    Meter("chosen-b").histogram("chosen.3", unit: "ms").record(1.0)
+    var bounds: [String: Int] = [:]
+    for metric in otel.metricReader!.collect() where metric.name.hasPrefix("chosen.") {
+        if case .Histogram(let h) = metric.points[0].value {
+            bounds[metric.name] = h.boundaries.count == 1 ? Int(h.boundaries[0]) : h.boundaries.count
+        }
+    }
+
+    expect(bounds == ["chosen.1": 2, "chosen.2": 3, "chosen.3": 15])
+    await otel.shutdown()
+}
+
+@test(arguments: [("explicit_bucket_histogram", 15), ("BASE2_exponential_bucket_histogram", 0), ("", 15)])
+fn aHistogramOfNoBucketsHasThoseOfTheDefaultAggregation(_ aggregation: String, _ bounds: Int) async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var set = OpenTelemetryOptions.fromEnvironment(["OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION": aggregation])
+    set.exporter = OtlpExporter(resource: Resource([]), pipeline: fake)
+    set.view("aggregated.viewed", buckets: .Explicit(boundaries: [1.0]))
+    let otel = OpenTelemetry(set)
+    let meter = Meter("aggregated" + aggregation)
+    meter.histogram("aggregated.plain").record(1.0)
+    meter.histogram("aggregated.own", buckets: .Explicit(boundaries: [1.0, 2.0])).record(1.0)
+    meter.histogram("aggregated.viewed").record(1.0)
+    var counts: [String: Int] = [:]
+    for metric in otel.metricReader!.collect() where metric.meter == "aggregated" + aggregation {
+        counts[metric.name] = match metric.points[0].value {
+            case .Histogram(let h)        => h.boundaries.count
+            case .ExponentialHistogram(_) => 0
+            default                       => -1
+        }
+    }
+
+    expect(counts == ["aggregated.plain": bounds, "aggregated.own": 2, "aggregated.viewed": 1])
+    await otel.shutdown()
+}
+
+// A collector that does not answer until the gate is opened.
+@test
+fn aFlushSaysWhetherEverythingWasSentInTime() async throws {
+    let gate = Channel<Void>(capacity: 1)
+    let collector = FakeHttpHandler()
+    collector.respond(always: true) { _ in
+        _ = await gate.receive()
+        return HttpResponse(.ok)
+    }
+
+    let clock = TestClock()
+    var set = options(collector)
+    set.exporter = OtlpExporter(resource: Resource([]), timeout: .seconds(600), pipeline: collector, clock: clock)
+    set.metrics = false
+    let otel = OpenTelemetry(set)
+    expect(await otel.flush())
+    otel.logSink.write(LogRecord(level: .Info, name: "", message: "m", fields: []))
+    let flushing = Task.spawn { await otel.flush(timeout: .seconds(2)) }
+    // The request's own timeout, and the flush's.
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(2))
+    expect(!(await flushing.value))
+    gate.close()
+    expect(await otel.flush(timeout: none))
+    expect(otel.exporter!.exported == 1)
+    await otel.shutdown()
+    expect(!(await otel.flush()))
 }

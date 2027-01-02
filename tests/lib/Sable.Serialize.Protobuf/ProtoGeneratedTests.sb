@@ -1351,3 +1351,153 @@ fn readingAndWritingJsonMakesNoStringForItsPaths() throws {
     expect(made < 1100)
     expect(written == json && writtenAgain == json)
 }
+
+// Closed enums, and an open one in the same message.
+@protobuf(source: """
+    edition = "2023";
+    package test.closed;
+
+    enum Shade { option features.enum_type = CLOSED; DARK = 3; DIM = 4; DUSK = -1; CONTAINS = 9; }
+    enum Free { FREE_NONE = 0; FREE_ONE = 1; }
+
+    message Paint {
+      Shade one = 1;
+      repeated Shade some = 2;
+      repeated Shade apart = 3 [features.repeated_field_encoding = EXPANDED];
+      map<int32, Shade> by = 4;
+      oneof pick { Shade chosen = 5; string note = 6; }
+      Free free = 7;
+      repeated Free frees = 8;
+      map<int32, Free> free_by = 9;
+      extensions 100 to 200;
+    }
+
+    extend Paint {
+      Shade coat = 100;
+      repeated Shade coats = 101;
+      repeated Shade coats_apart = 102 [features.repeated_field_encoding = EXPANDED];
+    }
+    """)
+enum Closed { }
+
+// A number that a closed enum does not name goes to the unknown fields, as
+// protobuf has it, and the same way in a generated message and a dynamic one;
+// an open enum keeps it.
+@test(arguments: [
+    // One field: as if it were not there, and what was read before it stays.
+    ([0x08 as U8, 0x03], "3", [] as U8[]),
+    ([0x08, 0x07], "", [0x08, 0x07]),
+    ([0x08, 0x04, 0x08, 0x07], "4", [0x08, 0x07]),
+    ([0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01], "-1", []),
+    // Repeated, packed and not, in either field: that element alone.
+    ([0x12, 0x04, 0x03, 0x07, 0x04, 0x08], "[3, 4]", [0x10, 0x07, 0x10, 0x08]),
+    ([0x10, 0x07, 0x10, 0x04], "[4]", [0x10, 0x07]),
+    ([0x1A, 0x03, 0x05, 0x03, 0x06], "a[3]", [0x18, 0x05, 0x18, 0x06]),
+    ([0x18, 0x05, 0x18, 0x03], "a[3]", [0x18, 0x05]),
+    // A map's entry: whole, its key with it, and no value has the first's.
+    ([0x22, 0x04, 0x08, 0x01, 0x10, 0x04], "{1: 4}", []),
+    ([0x22, 0x04, 0x08, 0x01, 0x10, 0x07], "", [0x22, 0x04, 0x08, 0x01, 0x10, 0x07]),
+    ([0x22, 0x02, 0x08, 0x01], "{1: 3}", []),
+    ([0x22, 0x04, 0x10, 0x07, 0x10, 0x03], "", [0x22, 0x04, 0x10, 0x07, 0x10, 0x03]),
+    // A oneof: what was set before stays.
+    ([0x28, 0x04], "chosen 4", []),
+    ([0x32, 0x01, 0x61, 0x28, 0x07], "note a", [0x28, 0x07]),
+    // The open enum.
+    ([0x38, 0x07], "free 7", []),
+    ([0x42, 0x02, 0x01, 0x07], "frees [1, 7]", []),
+    ([0x4A, 0x04, 0x08, 0x01, 0x10, 0x07], "free by {1: 7}", []),
+])
+fn aNumberAClosedEnumDoesNotNameIsUnknown(_ bytes: U8[], _ read: String, _ unknown: U8[]) throws {
+    let made = try Closed.Paint.parse(bytes)
+    var parts: String[] = []
+    if let one = made.one {
+        parts.append("\(one.rawValue)")
+    }
+
+    if !made.some.isEmpty {
+        parts.append("\(made.some.map({ $0.rawValue }))")
+    }
+
+    if !made.apart.isEmpty {
+        parts.append("a\(made.apart.map({ $0.rawValue }))")
+    }
+
+    for (key, value) in made.by {
+        parts.append("{\(key): \(value.rawValue)}")
+    }
+
+    match made.pick {
+        case .Chosen(let value)? => { parts.append("chosen \(value.rawValue)") }
+        case .Note(let value)?   => { parts.append("note \(value)") }
+        case none                => { }
+    }
+
+    if let free = made.free {
+        parts.append("free \(free.rawValue)")
+    }
+
+    if !made.frees.isEmpty {
+        parts.append("frees \(made.frees.map({ $0.rawValue }))")
+    }
+
+    for (key, value) in made.freeBy {
+        parts.append("free by {\(key): \(value.rawValue)}")
+    }
+
+    expect(parts.joined(" ") == read)
+    expect(made.unknownFields == unknown)
+    let dynamic = try ProtoMessage.parse(bytes, as: Closed.Paint.protoDescriptor, registry: Closed.protoRegistry())
+    expect(dynamic.unknownFields == unknown)
+    expect(dynamic.serialize() == made.serializedBytes())
+    expect(made.serializedSize() == made.serializedBytes().count)
+}
+
+@test
+fn aClosedEnumsFieldOfAnotherWireTypeIsUnknownAndACutOneAnError() {
+    for bytes in [[0x0D as U8, 1, 0, 0, 0], [0x15, 1, 0, 0, 0]] {
+        expect((try? Closed.Paint.parse(bytes))?.unknownFields == bytes)
+        expect((try? ProtoMessage.parse(bytes, as: Closed.Paint.protoDescriptor, registry: Closed.protoRegistry()))?.unknownFields == bytes)
+    }
+
+    // What a packed field has before its end is kept.
+    let message = ProtoMessage(Closed.Paint.protoDescriptor, registry: Closed.protoRegistry())
+    var reader = ProtoReader([0x12, 0x03, 0x03, 0x07, 0x80])
+    do {
+        try message.merge(from: &reader)
+        recordFailure("a cut value was read")
+    } catch {
+        expect(error == .Truncated(offset: 4))
+    }
+
+    expect(message.value("some").items.count == 1 && message.unknownFields == [0x10, 0x07])
+}
+
+@test
+fn aClosedEnumSaysWhichNumbersItNames() {
+    expect([-2 as I32, -1, 0, 2, 3, 4, 5, 9, 10].map({ Closed.Shade.contains($0) }) == [false, true, false, false, true, true, false, true, false])
+    expect(Closed.Shade.contains_.rawValue == 9)
+    expect(Closed.Shade.protoDescriptor.isClosed && Closed.Shade.protoDescriptor.contains(-1) && !Closed.Shade.protoDescriptor.contains(0))
+    expect(!Closed.Free.protoDescriptor.isClosed)
+    // Of many values, which are looked up.
+    let many = ProtoEnumDescriptor("demo.Many", values: (1...20).map({ ProtoEnumValue(name: "V\($0)", number: $0) }).toArray(), isClosed: true)
+    expect(many.contains(20) && !many.contains(21))
+}
+
+// An extension is read from the unknown fields, where the numbers it does not
+// name stay when it is set.
+@test
+fn anExtensionOfAClosedEnumLeavesTheNumbersItDoesNotName() throws {
+    var paint = try Closed.Paint.parse([
+        0xA0, 0x06, 0x03, 0xA0, 0x06, 0x07, // coat: 3, then 7
+        0xAA, 0x06, 0x03, 0x04, 0x07, 0x03, // coats: 4, 7, 3
+        0xB0, 0x06, 0x07, 0xB0, 0x06, 0x04, // coats_apart: 7, then 4
+    ])
+    expect(paint.coat == .dark && paint.coats == [.dim, .dark] && paint.coatsApart == [.dim])
+    paint.coat = .dim
+    paint.coats = [.dusk]
+    paint.coatsApart = []
+    expect(paint.coat == .dim && paint.coats == [.dusk] && paint.coatsApart.isEmpty)
+    var left = protoRemovingEnum(100, from: paint.unknownFields, where: { Closed.Shade.contains($0) })
+    left = protoRemovingEnum(101, from: left, where: { Closed.Shade.contains($0) })
+    expect(left == [0xB0, 0x06, 0x07, 0xA0, 0x06, 0x07, 0xA8, 0x06, 0x07])
+}

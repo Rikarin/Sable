@@ -23,10 +23,12 @@ struct ProtoToken {
     var bytes: U8[] = []
 }
 
-/// The tokens of the text, comments left out; a problem if it has one.
-fn tokenize(_ text: String) -> (ProtoToken[], String?) {
+/// The tokens of the text, and its comments, by the tokens they are of; a
+/// problem if it has one.
+fn tokenize(_ text: String) -> (ProtoToken[], ProtoComments, String?) {
     let bytes = text.utf8Bytes()
     var tokens: ProtoToken[] = []
+    var comments = ProtoComments()
     // Past a byte order mark, as an editor may save one.
     var i = text.hasPrefix("\u{FEFF}") ? 3 : 0
     var line = 1
@@ -46,14 +48,18 @@ fn tokenize(_ text: String) -> (ProtoToken[], String?) {
         }
 
         if b == 0x2F && i + 1 < bytes.count && bytes[i + 1] == 0x2F {
+            let start = i
             while i < bytes.count && bytes[i] != 10 {
                 i += 1
             }
 
+            comments.add(line: bytes[start..<i], at: line, after: tokens.last?.line ?? 0)
             continue
         }
 
         if b == 0x2F && i + 1 < bytes.count && bytes[i + 1] == 0x2A {
+            let start = i
+            let first = line
             i += 2
             while i + 1 < bytes.count && !(bytes[i] == 0x2A && bytes[i + 1] == 0x2F) {
                 if bytes[i] == 10 {
@@ -64,11 +70,16 @@ fn tokenize(_ text: String) -> (ProtoToken[], String?) {
             }
 
             if i + 1 >= bytes.count {
-                return (tokens, "\(line): a comment is not ended")
+                return (tokens, comments, "\(line): a comment is not ended")
             }
 
             i += 2
+            comments.add(block: bytes[start..<i], from: first, to: line)
             continue
+        }
+
+        if !comments.waiting.isEmpty {
+            comments.settle(after: tokens.count - 1, tokens.last?.line ?? 0, before: line, isLast: b == 0x7D)
         }
 
         if isLetter(b) || b == 0x5F {
@@ -104,12 +115,12 @@ fn tokenize(_ text: String) -> (ProtoToken[], String?) {
             var value: U8[] = []
             while i < bytes.count && bytes[i] != quote {
                 if bytes[i] == 10 {
-                    return (tokens, "\(line): a string is not ended on its line")
+                    return (tokens, comments, "\(line): a string is not ended on its line")
                 }
 
                 if bytes[i] == 0x5C && i + 1 < bytes.count {
                     if let wrong = unescape(bytes, &i, &value) {
-                        return (tokens, "\(line): \(wrong)")
+                        return (tokens, comments, "\(line): \(wrong)")
                     }
 
                     continue
@@ -120,7 +131,7 @@ fn tokenize(_ text: String) -> (ProtoToken[], String?) {
             }
 
             if i >= bytes.count {
-                return (tokens, "\(line): a string is not ended")
+                return (tokens, comments, "\(line): a string is not ended")
             }
 
             i += 1
@@ -148,8 +159,12 @@ fn tokenize(_ text: String) -> (ProtoToken[], String?) {
         tokens.append(ProtoToken(kind: "symbol", text: .fromUtf8Lossy(bytes[start..<i]), line: line))
     }
 
+    if !comments.waiting.isEmpty {
+        comments.settle(after: tokens.count - 1, tokens.last?.line ?? 0, before: line, isLast: true)
+    }
+
     tokens.append(ProtoToken(kind: "end", text: "", line: line))
-    return (tokens, none)
+    return (tokens, comments, none)
 }
 
 /// The escape at `i`, a backslash and what follows it, as the bytes it
@@ -330,6 +345,12 @@ struct ProtoFieldSyntax {
     /// the message it is in.
     var boxed: Bool = false
 
+    /// Its comments, and the name the generated code has for its value: the
+    /// property's, or where that is deprecated, which every use of it would be
+    /// warned of, another's.
+    var doc: String[] = []
+    var stored: String = ""
+
     /// The same of a member of a oneof: its case is an indirect one.
     var isIndirect: Bool = false
 
@@ -338,6 +359,10 @@ struct ProtoFieldSyntax {
     var kind: String = "scalar"
     var fullType: String = ""
     var sableType: String = ""
+
+    /// Whether its type, or its map's values', is a closed enum: a number
+    /// that names none of its values is an unknown field's.
+    var isClosed: Bool = false
 
     /// Where the message or the enum is in `ProtoTypes.all`.
     var typeIndex: Int = -1
@@ -380,6 +405,9 @@ struct ProtoEnumValueSyntax {
 
     /// The static property of the generated type that is it.
     var property: String = ""
+
+    /// Its comments.
+    var doc: String[] = []
 }
 
 struct ProtoEnumSyntax {
@@ -406,6 +434,9 @@ struct ProtoEnumSyntax {
 
     /// The options it gives.
     var given: ProtoGiven = ProtoGiven()
+
+    /// Its comments.
+    var doc: String[] = []
 }
 
 struct ProtoOneofSyntax {
@@ -418,6 +449,9 @@ struct ProtoOneofSyntax {
     /// The property of the generated message that is it, and its union.
     var property: String = ""
     var sable: String = ""
+
+    /// Its comments.
+    var doc: String[] = []
 }
 
 struct ProtoMessageSyntax {
@@ -448,6 +482,9 @@ struct ProtoMessageSyntax {
 
     /// The options it gives.
     var given: ProtoGiven = ProtoGiven()
+
+    /// Its comments.
+    var doc: String[] = []
 }
 
 /// A field `extend` adds to a message, and where it is declared.
@@ -548,6 +585,9 @@ struct ProtoGiven {
         return none
     }
 
+    /// Whether it says `deprecated = true`.
+    var isDeprecated: Bool => flag("deprecated") == true
+
     /// The option's value: none where it is not given.
     fn flag(_ name: String) -> Bool? {
         for (given, value) in flags {
@@ -599,6 +639,9 @@ struct ProtoMethodSyntax {
     /// Its function of the generated client and protocol.
     var function: String = ""
 
+    /// Its comments.
+    var doc: String[] = []
+
     /// The options it gives.
     var given: ProtoGiven = ProtoGiven()
 }
@@ -612,6 +655,9 @@ struct ProtoServiceSyntax {
     var server: String = ""
     var methods: ProtoMethodSyntax[] = []
     var line: Int = 0
+
+    /// Its comments.
+    var doc: String[] = []
 
     /// The options it gives.
     var given: ProtoGiven = ProtoGiven()
@@ -671,6 +717,7 @@ struct ProtoFileSyntax {
 /// Reads a file's tokens into what it declares.
 struct ProtoParser {
     let tokens: ProtoToken[]
+    let comments: ProtoComments
     var at: Int = 0
     var problem: String? = none
     var file: ProtoFileSyntax
@@ -685,11 +732,15 @@ struct ProtoParser {
     /// number it: 1 of `local`, 2 of `export`, 0 of neither.
     var visibility: Int = 0
 
+    /// Where that is among the tokens, or -1.
+    var visibilityAt: Int = -1
+
     /// The line of the option's name read last.
     var nameLine: Int = 0
 
-    init(_ tokens: ProtoToken[], path: String) {
+    init(_ tokens: ProtoToken[], _ comments: ProtoComments, path: String) {
         self.tokens = tokens
+        self.comments = comments
         file = ProtoFileSyntax(path: path)
     }
 
@@ -767,6 +818,7 @@ struct ProtoParser {
 
         if isAt("export") || isAt("local") {
             visibility = isAt("export") ? 2 : 1
+            visibilityAt = at
             at += 1
             return true
         }
@@ -1204,8 +1256,23 @@ struct ProtoParser {
 
     mutating fn parseMessage(_ scope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
         let line = current.line
+        let start = declarationStart()
         let name = ident()
-        return parseMessageBody(name, line, scope, outer)
+        // Past its '{'.
+        let end = at
+        var message = parseMessageBody(name, line, scope, outer)
+        message.doc = comments.of(start, end)
+        return message
+    }
+
+    /// Where the type begins whose keyword is just read: there, or at the
+    /// `export` or `local` before it.
+    mutating fn declarationStart() -> Int {
+        defer {
+            visibilityAt = -1
+        }
+
+        return visibilityAt >= 0 ? visibilityAt : at - 1
     }
 
     mutating fn parseMessageBody(_ name: String, _ line: Int, _ scope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
@@ -1248,8 +1315,10 @@ struct ProtoParser {
                 message.enums.append(inner)
             } else if take("oneof") {
                 let line = current.line
+                let start = at - 1
                 let oneof = ident()
                 var own = ProtoOptions(place: "a oneof", features: features)
+                let end = at
                 expect("{")
                 while !take("}") && problem == none {
                     if take("option") {
@@ -1261,13 +1330,15 @@ struct ProtoParser {
                         continue
                     }
 
+                    let first = at
                     var field = isAt("group") ? parseGroup("", &message, features) : parseField("", features)
+                    field.doc = comments.of(first, at - 1)
                     field.oneof = oneof
                     field.presence = "explicit"
                     message.fields.append(field)
                 }
 
-                message.oneofs.append(ProtoOneofSyntax(name: oneof, line: line, given: own.given))
+                message.oneofs.append(ProtoOneofSyntax(name: oneof, line: line, given: own.given, doc: comments.of(start, end)))
             } else if take("reserved") {
                 parseReserved(&message.reserved, 536870911)
             } else if take("extensions") {
@@ -1276,6 +1347,7 @@ struct ProtoParser {
                 parseExtend(message.fullName, message.name, features, &message.messages)
             } else if isAt("map") && isNext("<") {
                 let line = current.line
+                let start = at
                 expect("map")
                 expect("<")
                 let key = ident()
@@ -1286,13 +1358,16 @@ struct ProtoParser {
                 field.keyType = key
                 field.valueType = value
                 field.messagesBefore = message.messages.count
+                field.doc = comments.of(start, at - 1)
                 field.delimited = false
                 message.fields.append(field)
             } else if takeVisibility() {
                 continue
             } else {
+                let start = at
                 let label = parseLabel()
-                let field = isAt("group") ? parseGroup(label, &message, features) : parseField(label, features)
+                var field = isAt("group") ? parseGroup(label, &message, features) : parseField(label, features)
+                field.doc = comments.of(start, at - 1)
                 message.fields.append(field)
             }
         }
@@ -1390,6 +1465,7 @@ struct ProtoParser {
             }
 
             let line = current.line
+            let start = at
             let label = parseLabel()
             var field: ProtoFieldSyntax
             if isAt("group") {
@@ -1401,6 +1477,7 @@ struct ProtoParser {
                 field = parseField(label, features)
             }
 
+            field.doc = comments.of(start, at - 1)
             if label == "required" {
                 fail("an extension is not 'required'", at: line)
             }
@@ -1586,8 +1663,10 @@ struct ProtoParser {
 
     mutating fn parseEnum(_ scope: String, _ outer: ProtoFeatures) -> ProtoEnumSyntax {
         let line = current.line
+        let start = declarationStart()
         let name = ident()
         var enumeration = ProtoEnumSyntax(name: name, fullName: qualified(scope, name))
+        enumeration.doc = comments.of(start, at)
         enumeration.line = line
         enumeration.visibility = visibility
         visibility = 0
@@ -1612,12 +1691,13 @@ struct ProtoParser {
                 parseReserved(&enumeration.reserved, 2147483647)
             } else {
                 let valueLine = current.line
+                let first = at
                 let value = ident()
                 expect("=")
                 let number = integer()
                 let given = bracketOptions("an enum's value")
                 expect(";")
-                enumeration.values.append(ProtoEnumValueSyntax(name: value, number: number, line: valueLine, given: given))
+                enumeration.values.append(ProtoEnumValueSyntax(name: value, number: number, line: valueLine, given: given, doc: comments.of(first, at - 1)))
             }
         }
 
@@ -1630,8 +1710,10 @@ struct ProtoParser {
 
     mutating fn parseService() {
         let line = current.line
+        let start = at - 1
         let name = ident()
         var service = ProtoServiceSyntax(name: name, fullName: qualified(file.protoPackage, name))
+        service.doc = comments.of(start, at)
         service.line = line
         var options = ProtoOptions(place: "a service", features: features)
         expect("{")
@@ -1651,6 +1733,7 @@ struct ProtoParser {
             }
 
             let methodLine = current.line
+            let first = at
             expect("rpc")
             let method = ident()
             expect("(")
@@ -1663,6 +1746,7 @@ struct ProtoParser {
             let output = typeName()
             expect(")")
             var own = ProtoOptions(place: "a method", features: features)
+            let end = at
             let hasOptions = take("{")
             if hasOptions {
                 while !take("}") && problem == none {
@@ -1680,6 +1764,7 @@ struct ProtoParser {
             syntax.line = methodLine
             syntax.given = own.given
             syntax.hasOptions = hasOptions
+            syntax.doc = comments.of(first, end)
             service.methods.append(syntax)
         }
 

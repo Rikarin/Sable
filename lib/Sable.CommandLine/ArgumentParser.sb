@@ -15,6 +15,12 @@ import Sable.IO
 /// `-h` give the help text, `--version` the version, and a mistake an
 /// error that suggests what was meant (`ArgumentParseError`).
 ///
+/// A mistake in what is declared is the program's own, and stops it with a
+/// message that names the command and both declarations: one name, alias or
+/// letter given twice in a command (a subcommand's may hide its parent's),
+/// arguments by position beside subcommands, an argument that is required
+/// after one that may be left out, a default that is none of the choices.
+///
 /// ```sable
 /// let parser = ArgumentParser("ssg", about: "Builds a static site.")
 ///     .option("output", short: 'o', help: "Where the site is written", valueName: "dir", defaultValue: "out")
@@ -45,13 +51,19 @@ public struct ArgumentParser {
     var positionals: PositionalSpec[]
     var rules: OptionRule[]
     var commands: ArgumentParser[]
+    var needsSubcommand: Bool
+
+    // The name of the subcommand that is meant where none is named.
+    var defaultName: String?
     var aliasNames: String[]
     var isHiddenCommand: Bool
     var act: (async (ParsedArguments) throws -> Int)?
 
     // What the help `--help` gives shows of styles: none, unless a
-    // program's run asks for its standard output's.
+    // program's run asks for its standard output's; and the columns it is
+    // wrapped to, if any.
     var helpColors: ColorSupport
+    var helpWidth: Int?
 
     /// A command that takes nothing yet.
     public init(_ name: String, about: String = "") {
@@ -68,10 +80,21 @@ public struct ArgumentParser {
         positionals = []
         rules = []
         commands = []
+        needsSubcommand = true
+        defaultName = none
         aliasNames = []
         isHiddenCommand = false
         act = none
         helpColors = .None
+        helpWidth = none
+    }
+
+    // The same parser, its help as the terminal shows it: for what writes it.
+    fn styledForConsole() -> ArgumentParser {
+        var styled = self
+        styled.helpColors = Console.colorSupport
+        styled.helpWidth = Console.size?.columns
+        return styled
     }
 
     /// With `--version`, which gives the text, and the short name for it
@@ -129,6 +152,7 @@ public struct ArgumentParser {
     /// assert(!(try! parser.parse(["main.sb"]).contains("arguments")))
     /// ```
     public fn passThrough(_ name: String) -> ArgumentParser {
+        checkKey(name, "what follows '--'")
         var parser = self
         parser.passedName = name
         return parser
@@ -152,6 +176,7 @@ public struct ArgumentParser {
     /// assert(parsed.values("arguments") == ["--target", "wasm", "-g", "main.sb", "--", "-v"])
     /// ```
     public fn keepingUnknown(_ name: String) -> ArgumentParser {
+        checkKey(name, "what it does not know")
         var parser = self
         parser.keptName = name
         return parser
@@ -193,7 +218,7 @@ public struct ArgumentParser {
     /// not. One not given is read from the environment variable, if it
     /// names one that is set, and is otherwise the default; with neither,
     /// `isRequired` makes it an error. With `choices`, a value must be one
-    /// of them. With an `implicitValue`, the value is optional and is
+    /// of them, the default too. With an `implicitValue`, the value is optional and is
     /// given only joined to the option (`-O2`, `--opt-level=2`): the option
     /// alone (`-O`) is that value, and what follows it is not its value, as
     /// clap's `default_missing_value` with `require_equals`; one that
@@ -246,8 +271,18 @@ public struct ArgumentParser {
         aliases: String[] = [],
         isHidden: Bool = false
     ) -> ArgumentParser {
-        var parser = self
-        parser.options.append(OptionSpec(
+        if !choices.isEmpty {
+            let defaults = defaultValue.map { delimiters.isEmpty ? [$0] : ArgumentParser.pieces(of: $0, at: delimiters) } ?? []
+            for value in defaults {
+                precondition(choices.contains(value), "ArgumentParser '\(self.name)': the default '\(value)' of '--\(name)' is not one of its choices, \(choices.joined(separator: ", "))")
+            }
+
+            if let value = implicitValue {
+                precondition(choices.contains(value), "ArgumentParser '\(self.name)': the implicit value '\(value)' of '--\(name)' is not one of its choices, \(choices.joined(separator: ", "))")
+            }
+        }
+
+        return self.taking(OptionSpec(
             name: name,
             short: short,
             help: help,
@@ -266,7 +301,6 @@ public struct ArgumentParser {
             isHidden: isHidden,
             isInvertible: false
         ))
-        return parser
     }
 
     /// With a flag, which takes no value: `--name`, or `-s` with a short
@@ -293,8 +327,7 @@ public struct ArgumentParser {
     /// assert(wrapping.help().contains("--[no-]wrap"))
     /// ```
     public fn flag(_ name: String, short: Char? = none, help: String = "", environment: String? = none, aliases: String[] = [], isHidden: Bool = false, isInvertible: Bool = false) -> ArgumentParser {
-        var parser = self
-        parser.options.append(OptionSpec(
+        return self.taking(OptionSpec(
             name: name,
             short: short,
             help: help,
@@ -313,14 +346,54 @@ public struct ArgumentParser {
             isHidden: isHidden,
             isInvertible: isInvertible
         ))
+    }
+
+    // With the option, whose names and letter no other has.
+    fn taking(_ option: OptionSpec) -> ArgumentParser {
+        checkKey(option.name, "'--\(option.name)'")
+        for other in options {
+            if let letter = option.short, other.short == letter {
+                preconditionFailure("ArgumentParser '\(name)': '-\(letter)' is both '--\(other.name)' and '--\(option.name)'")
+            }
+
+            for written in option.longNames {
+                if other.longNames.contains(written) {
+                    preconditionFailure("ArgumentParser '\(name)': '--\(written)' is both '--\(other.name)' and '--\(option.name)'")
+                }
+            }
+        }
+
+        var parser = self
+        parser.options.append(option)
         return parser
+    }
+
+    // That no value is kept under the name yet, for what is declared now: it
+    // would be mixed with those of another.
+    fn checkKey(_ key: String, _ declared: String) {
+        var holder: String? = none
+        if options.contains(where: { $0.name == key }) {
+            holder = "'--\(key)'"
+        } else if positionals.contains(where: { $0.name == key }) {
+            holder = "'<\(key)>'"
+        } else if key == passedName {
+            holder = "what follows '--'"
+        } else if key == keptName {
+            holder = "what it does not know"
+        }
+
+        if let holder = holder {
+            preconditionFailure(holder == declared ? "ArgumentParser '\(name)': \(declared) is declared twice" : "ArgumentParser '\(name)': '\(key)' is the name of both \(holder) and \(declared)")
+        }
     }
 
     /// With an argument by position, after those it has: one value, or,
     /// when it `repeats`, every value left but the last ones, which the
     /// arguments after it take, one each: they are required, and neither
     /// repeat nor are trailing (`cp <from>... <to>`). One that is not
-    /// `isRequired` may be missing, and is then its default, if it has one.
+    /// `isRequired` may be missing, and is then its default, if it has one;
+    /// those after it may be missing too. A command with subcommands takes
+    /// none.
     /// One that is `trailing` takes, once those before it are given, every
     /// argument after them as it was written, options and `--` too, as clap's
     /// `trailing_var_arg`: what a command hands on to a program it runs.
@@ -337,6 +410,15 @@ public struct ArgumentParser {
     /// assert(parsed.values("arguments") == ["--check", "-v", "--", "x"])
     /// ```
     public fn argument(_ name: String, help: String = "", defaultValue: String? = none, isRequired: Bool = true, repeats: Bool = false, trailing: Bool = false) -> ArgumentParser {
+        checkKey(name, "'<\(name)>'")
+        if let command = commands.first {
+            preconditionFailure("ArgumentParser '\(self.name)': '<\(name)>' is an argument by position, and '\(command.name)' a subcommand: it takes the one or the other")
+        }
+
+        if isRequired && defaultValue == none, let before = positionals.first(where: { !$0.isRequired && !$0.repeats }) {
+            preconditionFailure("ArgumentParser '\(self.name)': '<\(name)>' is required, after '<\(before.name)>', which may be left out")
+        }
+
         if let before = positionals.first(where: { $0.repeats }) {
             precondition(!repeats && !trailing, "'<\(name)>' cannot repeat after '<\(before.name)>', which takes every value")
             precondition(isRequired && defaultValue == none, "'<\(name)>' cannot be left out after '<\(before.name)>', which takes every value")
@@ -354,7 +436,7 @@ public struct ArgumentParser {
     /// (`ArgumentParseError.OptionConflict`). Only what is given on the
     /// command line counts, not a default or the environment, and a parent's
     /// options go with it, as `--verbose` does. Clap's `exclusive`. Each name
-    /// is one the command has already.
+    /// is one the command has already. Its help says `[alone]`.
     ///
     /// ```sable
     /// let parser = ArgumentParser("lint").argument("paths", isRequired: false, repeats: true).option("target")
@@ -373,7 +455,14 @@ public struct ArgumentParser {
     /// rather than the one that is read first holding. One given twice is
     /// not two. With `with`, none of the first goes beside any of those, and
     /// they go with each other: what says how to run, beside `--list`.
+    /// Only what is given on the command line counts as given, not a
+    /// default or the environment. Their help says `[not with: --bin]`.
     /// Clap's `conflicts_with`.
+    ///
+    /// With `isRequired`, one of them is needed, and here one that its
+    /// environment variable or a default gives is enough; the usage writes
+    /// them `(--file <file> | --url <url>)`, and with none it is
+    /// `ArgumentParseError.MissingOneOf`. Clap's required `ArgGroup`.
     ///
     /// ```sable
     /// let parser = ArgumentParser("new").argument("name").flag("lib").flag("bin").excluding(["lib", "bin"])
@@ -386,12 +475,24 @@ public struct ArgumentParser {
     /// let running = ArgumentParser("fuzz").option("runs").option("seeds").flag("list").excluding(["runs", "seeds"], with: ["list"])
     /// assert(try! running.parse(["--runs", "9", "--seeds", "s"]).value("runs") == "9")
     /// assert((try? running.parse(["--list", "--runs", "9"])) == none)
+    ///
+    /// let reading = ArgumentParser("read").option("file").option("url").excluding(["file", "url"], isRequired: true)
+    /// assert(reading.usage() == "Usage: read [options] (--file <file> | --url <url>)")
+    /// do {
+    ///     _ = try reading.parse([])
+    /// } catch {
+    ///     assert(error.description() == "one of '--file' and '--url' is required")
+    /// }
     /// ```
-    public fn excluding(_ names: String[], with others: String[] = []) -> ArgumentParser => self.ruled(others.isEmpty ? .OneOf(names: names) : .Apart(names: names, others: others))
+    public fn excluding(_ names: String[], with others: String[] = [], isRequired: Bool = false) -> ArgumentParser {
+        precondition(!isRequired || others.isEmpty, "ArgumentParser '\(name)': one of the options is required, or none goes with the others: two calls of 'excluding'")
+        return self.ruled(others.isEmpty ? .OneOf(names: names, isRequired: isRequired) : .Apart(names: names, others: others))
+    }
 
     /// With an option that says something of another, and is an error
     /// without any of those named (`ArgumentParseError.OptionNeedsOther`):
-    /// clap's `requires`.
+    /// clap's `requires`. Only what is given on the command line counts, of
+    /// either. Its help says `[with: --coverage]`.
     ///
     /// ```sable
     /// let parser = ArgumentParser("test").flag("coverage").option("lcov").requiring("lcov", oneOf: ["coverage"])
@@ -414,7 +515,8 @@ public struct ArgumentParser {
     }
 
     /// With a subcommand, which the first argument by position names. A
-    /// command with subcommands needs one, and takes no arguments by
+    /// command with subcommands needs one, unless `subcommandOptional` or
+    /// `defaultSubcommand` says otherwise, and takes no arguments by
     /// position of its own.
     ///
     /// ```sable
@@ -426,10 +528,65 @@ public struct ArgumentParser {
     /// assert(parsed.flag("quiet") && parsed.value("message") == "First")
     /// ```
     public fn subcommand(_ command: ArgumentParser) -> ArgumentParser {
+        if let positional = positionals.first {
+            preconditionFailure("ArgumentParser '\(name)': '<\(positional.name)>' is an argument by position, and '\(command.name)' a subcommand: it takes the one or the other")
+        }
+
+        for written in [[command.name], command.aliasNames].flatMap({ $0 }) {
+            if let other = self.command(named: written) {
+                preconditionFailure("ArgumentParser '\(name)': " + (other.name == command.name ? "the subcommand '\(written)' is declared twice" : "'\(written)' is both the subcommand '\(other.name)' and '\(command.name)'"))
+            }
+        }
+
         var parser = self
         parser.commands.append(command)
         return parser
     }
+
+    /// With no need of a subcommand: given none, it is the command itself
+    /// that is given, and `run` does its own action. Clap's
+    /// `subcommand_required(false)`.
+    ///
+    /// ```sable
+    /// let git = ArgumentParser("git").subcommand(ArgumentParser("commit")).subcommandOptional().action { _ in 7 }
+    /// assert(try! git.parse([]).subcommand == none)
+    /// assert(git.usage() == "Usage: git [options] [<command>]")
+    /// assert(await git.run([]) == 7)
+    /// ```
+    public fn subcommandOptional(_ isOptional: Bool = true) -> ArgumentParser {
+        var parser = self
+        parser.needsSubcommand = !isOptional
+        return parser
+    }
+
+    /// With the subcommand that is meant where none is named, one the
+    /// command has already: what is written is read as if its name stood
+    /// before the first argument that is not the command's own, an option of
+    /// the subcommand's or, where that takes them, an argument by position.
+    /// swift-argument-parser's `defaultSubcommand`.
+    ///
+    /// ```sable
+    /// let site = ArgumentParser("site").flag("quiet", short: 'q')
+    ///     .subcommand(ArgumentParser("build").option("output", short: 'o').argument("source", isRequired: false))
+    ///     .subcommand(ArgumentParser("clean"))
+    ///     .defaultSubcommand("build")
+    /// assert(try! site.parse([]).command == ["site", "build"])
+    /// let parsed = try! site.parse(["-q", "-o", "public", "blog"])
+    /// assert(parsed.subcommand == "build" && parsed.value("output") == "public" && parsed.value("source") == "blog")
+    /// assert(try! site.parse(["clean"]).subcommand == "clean")
+    /// ```
+    public fn defaultSubcommand(_ name: String) -> ArgumentParser {
+        guard let command = command(named: name) else {
+            preconditionFailure("ArgumentParser '\(self.name)' has no subcommand '\(name)' to be its default")
+        }
+
+        var parser = self
+        parser.defaultName = command.name
+        return parser
+    }
+
+    // The subcommand that is meant where none is named.
+    var defaultCommand: ArgumentParser? => defaultName == none ? none : command(named: defaultName!)
 
     /// With other names it is given by as a subcommand: the parsed
     /// arguments' `command` has its own name.
@@ -490,15 +647,15 @@ public struct ArgumentParser {
     /// of the command given done: the status it gives, or 1, written to
     /// the standard error, where it throws. With `--help` or `--version`,
     /// what they give is written to the standard output, the help in the
-    /// styles it shows (`Console.colorSupport`), and 0 given; with a
+    /// styles it shows (`Console.colorSupport`) and wrapped to the
+    /// terminal's columns (`Console.size`), and 0 given; with a
     /// mistake, the error and the usage of the command it was made in
     /// written to the standard error and 2 given. An `ArgumentParseError`
     /// the action throws, as `ParsedArguments.value(_:as:)` does for what
     /// cannot be read, is such a mistake. A command given that has no
     /// action, nor a parent with one, writes its help and gives 0.
     public fn run(_ arguments: String[] = Environment.arguments(), environment: [String: String] = Environment.variables()) async -> Int {
-        var styled = self
-        styled.helpColors = Console.colorSupport
+        let styled = styledForConsole()
         var levels = [styled]
         var parsed: ParsedArguments? = none
         do {
@@ -528,7 +685,7 @@ public struct ArgumentParser {
             k -= 1
         }
 
-        ArgumentParser.report(.HelpRequested(text: ArgumentParser.help(of: levels, colors: styled.helpColors)), in: levels)
+        ArgumentParser.report(.HelpRequested(text: ArgumentParser.help(of: levels, colors: styled.helpColors, width: styled.helpWidth)), in: levels)
         return 0
     }
 
@@ -562,8 +719,7 @@ public struct ArgumentParser {
     /// assert(parsed.value("site") == "blog")
     /// ```
     public fn parseOrExit(_ arguments: String[] = Environment.arguments(), environment: [String: String] = Environment.variables()) -> ParsedArguments {
-        var styled = self
-        styled.helpColors = Console.colorSupport
+        let styled = styledForConsole()
         var levels = [styled]
         do {
             return try styled.read(arguments, environment, reached: &levels)
@@ -623,6 +779,20 @@ struct OptionSpec {
     let aliases: String[]
     let isHidden: Bool
     let isInvertible: Bool
+
+    // Each long name it is given by, each one's `no-name` too where it has
+    // that.
+    var longNames: String[] {
+        get {
+            var names = [name]
+            names.append(contentsOf: aliases)
+            if isInvertible {
+                names.append(contentsOf: names.map { "no-" + $0 })
+            }
+
+            return names
+        }
+    }
 }
 
 // Which of a command's options go together, by their names.
@@ -630,8 +800,8 @@ union OptionRule {
     // Nothing but the others beside the one.
     Alone(name: String, others: String[])
 
-    // One of them at most.
-    OneOf(names: String[])
+    // One of them at most, or just one.
+    OneOf(names: String[], isRequired: Bool)
 
     // None of the first with any of the others.
     Apart(names: String[], others: String[])
@@ -641,7 +811,7 @@ union OptionRule {
 
     var names: String[] => match self {
         case .Alone(let name, let others), .Needs(let name, let others) => [[name], others].flatMap { $0 }
-        case .OneOf(let names)                                          => names
+        case .OneOf(let names, _)                                       => names
         case .Apart(let names, let others)                              => [names, others].flatMap { $0 }
     }
 }

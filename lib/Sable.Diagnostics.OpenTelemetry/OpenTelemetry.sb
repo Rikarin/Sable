@@ -35,7 +35,7 @@ import Sable.Time
 /// assert(paths.contains("/v1/traces") && paths.contains("/v1/logs"))
 /// ```
 @immutable
-public final class OpenTelemetry {
+public final class OpenTelemetry: AsyncDisposable {
     /// The SDK's version, as 'telemetry.sdk.version' says it.
     public static var version: String => "0.1.0"
 
@@ -176,7 +176,7 @@ public final class OpenTelemetry {
             Tracing.setIdGenerator(ids)
         }
 
-        Metrics.setViews(options.views.map { BucketView($0.instrument, $0.buckets) })
+        Metrics.setViews(options.views.map { BucketView($0.pattern, $0.buckets) }, standard: options.histogramBuckets)
 
         var tasks: Task<Void>[] = []
         if options.traces {
@@ -234,18 +234,26 @@ public final class OpenTelemetry {
     public var propagator: any TextMapPropagator => options.propagator
 
     /// Everything so far sent now: the spans queued, the metrics as they
-    /// are, the log records held. It waits for the timeout at most, or with
-    /// none for as long as it takes.
-    public fn flush(timeout: Duration? = Duration.seconds(30)) async {
+    /// are, the log records held; whether all of it was sent, or given up on,
+    /// within the timeout, or with none however long it takes.
+    @discardable
+    public fn flush(timeout: Duration? = Duration.seconds(30)) async -> Bool {
         spanProcessor?.flush()
         if let reader = metricReader, let exporter = metricsExporter {
             reader.export(to: exporter)
         }
 
-        await withTaskGroup(of: Void.self) { group in
+        return await withTaskGroup(of: Bool.self) { group in
             for exporter in exporters() {
-                group.spawn { await exporter.forceFlush(timeout: timeout) }
+                group.spawn { await exporter.flush(timeout: timeout) }
             }
+
+            var all = true
+            for await sent in group {
+                all = sent && all
+            }
+
+            return all
         }
     }
 
@@ -288,6 +296,11 @@ public final class OpenTelemetry {
                 Tracing.setIdGenerator(none)
             }
         }
+    }
+
+    /// `shutdown()`, which a container that made it waits for as it ends.
+    public async fn disposeAsync() {
+        await shutdown()
     }
 }
 

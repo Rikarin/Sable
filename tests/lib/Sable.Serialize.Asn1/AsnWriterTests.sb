@@ -442,3 +442,67 @@ fn aSetOutOfOrderIsSortedAfterOthers() throws {
 
     expect(try unordered.bytes() == ordered.bytes())
 }
+
+@test
+fn anEnumeratedOfAnySizeIsWritten() throws {
+    let wide = try Hex.decode("0a09010203040506070809")
+    var reader = AsnReader(wide, rules: .Der)
+    let writer = AsnWriter(rules: .Der)
+    try writer.writeEnumeratedBytes(try reader.readEnumeratedBytes())
+    assertEqual(try writer.bytes(), wide)
+    for bytes in [[], [0, 1], [0xFF, 0x80]] as U8[][] {
+        expectThrows(AsnError.Invalid(reason: "an integer's bytes are as few as hold it")) { try writer.writeEnumeratedBytes(bytes) }
+    }
+
+    assertEqual(writer.count, wide.count)
+}
+
+@test
+fn aWriterSaysHowManyBytesItHasWritten() throws {
+    let writer = AsnWriter(rules: .Der)
+    writer.reserveCapacity(64)
+    expect(writer.count == 0)
+    try writer.beginSequence()
+    try writer.writeInt(1)
+    expect(writer.count == 5)
+    try writer.endSequence()
+    expect(writer.count == 5 && (try writer.bytes()).count == 5)
+    writer.reset()
+    expect(writer.count == 0)
+}
+
+// What a type has no character for is not written, nor counted among the
+// values of what is open.
+@test
+fn aStringThatIsRefusedLeavesNothing() throws {
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSetOf()
+    try writer.writeString("b", .Printable)
+    expectThrows(AsnError.Invalid(reason: "'a*' has characters no PrintableString may hold")) { try writer.writeString("a*", .Printable) }
+    expectThrows(AsnError.self) { try writer.writeString("ř", .Ia5) }
+    try writer.writeString("a", .Printable)
+    try writer.endSetOf()
+    assertEqual(Hex.encode(try writer.bytes()), "3106130161130162")
+}
+
+// A thousand of each, into the one array the writer grows.
+@test
+fn aValueIsWrittenWithNoArrayOfItsOwn() throws {
+    let when = UtcDateTime.fromUnix(1700000000).to(UtcOffset.utc)
+    fn allocationsOf(_ write: (AsnWriter) throws -> Void) -> Int {
+        let writer = AsnWriter(rules: .Der, capacity: 32768)
+        return allocations(during: {
+            for _ in 0..<1000 {
+                try! write(writer)
+            }
+        })
+    }
+
+    for kind in [.Utf8, .Ia5, .Printable] as AsnStringKind[] {
+        expect(allocationsOf({ (writer) in try writer.writeString("host-0123456789-abcdef", kind) }) < 10)
+    }
+
+    expect(allocationsOf({ (writer) in try writer.writeUtcTime(when) }) < 10)
+    expect(allocationsOf({ (writer) in try writer.writeGeneralizedTime(when) }) < 10)
+    expect(allocationsOf({ (writer) in try writer.writeReal(1.5) }) < 10)
+}

@@ -246,8 +246,11 @@ static void trace_run(void *argument) {
             // together, and so for how long each stands.
             trace_round = now / 1000;
             each_thread_frames(sample_told);
+            // Due an interval after this one was, however long it took: at
+            // once where that is over, and no more than one is made up for.
+            next = (next == 0 ? now : next) + interval;
             now = sable_time_monotonic();
-            next = now + interval;
+            next = next > now ? next : now;
         }
 
         sable_time_sleep(next - now < 50000000 ? next - now : 50000000);

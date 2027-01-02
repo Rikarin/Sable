@@ -281,7 +281,7 @@ final class Counting: SpanListener {
         self.decision = decision
     }
 
-    fn sample(_ tracer: Tracer, _ name: String, _ kind: SpanKind, traceId: TraceId, parent: SpanContext?) -> SamplingDecision {
+    fn sample(_ tracer: Tracer, _ span: SpanStarting) -> SamplingDecision {
         return decision
     }
 
@@ -949,4 +949,28 @@ fn spansAreGroupedByTheirKindAndContext() {
     expect(instruments[.Gauge] == 1 && instruments[.Counter] == none)
     let decisions: [SamplingDecision: Int] = [.Drop: 1]
     expect(decisions[.Drop] == 1 && decisions[.RecordOnly] == none)
+}
+
+@test
+fn aSpanOfWorkThatIsOverHasTheTimesItIsGiven() {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let tracer = Tracer("queue")
+    let waited = tracer.startSpan("wait", parent: .Root, startTime: 1_000)
+    waited.addEvent("looked at", [KeyValue("n", 1)], time: 1_200)
+    waited.end(at: 1_500)
+    waited.end(at: 9_000)
+    // No earlier than its start.
+    tracer.startSpan("backwards", parent: .Root, startTime: 1_000).end(at: 400)
+    // Either time alone: the other is now, by the wall clock.
+    tracer.startSpan("began", parent: .Root, startTime: 1_000).end()
+    tracer.startSpan("ended", parent: .Root).end(at: 1_000)
+    listening.cancel()
+    let spans = exporter.spans
+    expect(spans.map { $0.name } == ["wait", "backwards", "began", "ended"])
+    expect(spans[0].startTime == 1_000 && spans[0].endTime == 1_500 && spans[0].duration == 500)
+    expect(spans[0].events == [SpanEvent(name: "looked at", time: 1_200, attributes: [KeyValue("n", 1)])])
+    expect(spans[1].startTime == 1_000 && spans[1].endTime == 1_000 && spans[1].duration == 0)
+    expect(spans[2].startTime == 1_000 && spans[2].duration == spans[2].endTime - 1_000 && spans[2].duration > 1_000_000_000)
+    expect(spans[3].endTime == spans[3].startTime && spans[3].duration == 0)
 }

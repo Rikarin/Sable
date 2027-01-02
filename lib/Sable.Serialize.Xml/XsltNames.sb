@@ -1,0 +1,272 @@
+module Sable.Serialize.Xml
+
+import Sable.Collections
+
+// The instructions of a body still to be checked, and how many variables
+// were in scope before it; and the variable it is the value of, if any, which
+// is in scope after it.
+struct XsltNamesFrame {
+    let body: XsltInstruction[]
+    let mark: Int
+    var index: Int = 0
+    var declares: String? = none
+}
+
+// Checks that each template, variable and attribute set a stylesheet names is
+// one it has, once all of its modules are read: a name written wrong is an
+// error of XslTransform.init, and not of the first document whose nodes come
+// to it. What is in forwards-compatible mode (§2.5) is left to where it is
+// run.
+final class XsltNames {
+    let sheet: XsltStylesheet
+
+    // The local variables in scope, innermost last, and how often each name is
+    // among them.
+    var names: String[] = []
+    var visible: [String: Int] = [:]
+
+    // The bodies being checked, each in the one before it: a stylesheet of any
+    // depth takes no stack.
+    var open: XsltNamesFrame[] = []
+
+    init(_ sheet: XsltStylesheet) {
+        self.sheet = sheet
+    }
+
+    fn check(_ templates: XsltTemplate[]) throws(XsltError) {
+        try checkSets()
+        for name in sheet.globalOrder {
+            try check([sheet.globals[name]!.instruction])
+        }
+
+        for template in templates {
+            if let matching = template.pattern {
+                try check(matching, "xsl:template")
+            }
+
+            try check(template.body)
+        }
+
+        for definitions in sheet.keys.values {
+            for key in definitions {
+                try check(key.pattern, "xsl:key")
+                if sheet.patternSites[key.pattern.alternatives[0].id]?.forwards != true {
+                    try check(key.use, "xsl:key")
+                }
+            }
+        }
+    }
+
+    // ---- Attribute sets --------------------------------------------------
+
+    fn checkSets() throws(XsltError) {
+        // Whether a set is looked through, or is one being looked through.
+        var isDone: [String: Bool] = [:]
+        for name in sheet.attributeSets.keys.sorted() {
+            var rest: XsltSetStep[] = [.Read(name)]
+            while let step = rest.popLast() {
+                match step {
+                    case .Read(let name) => {
+                        if let done = isDone[name] {
+                            if done {
+                                continue
+                            }
+
+                            throw XsltError("xsl:attribute-set: the attribute set \(name) uses itself")
+                        }
+
+                        guard let set = sheet.attributeSets[name] else {
+                            throw XsltError("xsl:attribute-set: no attribute set \(name)")
+                        }
+
+                        if set.forwards {
+                            isDone[name] = true
+                            continue
+                        }
+
+                        isDone[name] = false
+                        rest.append(.End(name))
+                        for uses in set.uses {
+                            for used in uses {
+                                rest.append(.Read(used))
+                            }
+                        }
+                    }
+                    case .End(let name) => isDone[name] = true
+                    case .Attributes(_) => { }
+                }
+            }
+
+            for attributes in sheet.attributeSets[name]!.attributes {
+                try check(attributes)
+            }
+        }
+    }
+
+    // ---- Instructions ----------------------------------------------------
+
+    // The body, in which no local variable is in scope but its own.
+    fn check(_ body: XsltInstruction[]) throws(XsltError) {
+        enter(body)
+        while !open.isEmpty {
+            let last = open.count - 1
+            let index = open[last].index
+            if index < open[last].body.count {
+                open[last].index = index + 1
+                try check(open[last].body[index])
+            } else {
+                leave()
+            }
+        }
+    }
+
+    fn enter(_ body: XsltInstruction[], declares: String? = none) {
+        open.append(XsltNamesFrame(body: body, mark: names.count, declares: declares))
+    }
+
+    fn leave() {
+        let frame = open.removeLast()
+        while names.count > frame.mark {
+            visible[names.removeLast(), default: 1] -= 1
+        }
+
+        if let name = frame.declares {
+            names.append(name)
+            visible[name, default: 0] += 1
+        }
+    }
+
+    // What the instruction itself names; what it holds is checked next.
+    fn check(_ at: XsltInstruction) throws(XsltError) {
+        if !at.forwards {
+            try checkNames(at)
+        }
+
+        // What an xsl:with-param says is of the scope it is in, and declares
+        // nothing there.
+        match at.kind {
+            case .Variable, .Param              => enter(at.children, declares: at.uri)
+            case .CallTemplate, .ApplyTemplates => enter(at.params)
+            default                             => enter(at.children)
+        }
+    }
+
+    fn checkNames(_ at: XsltInstruction) throws(XsltError) {
+        if at.kind == .CallTemplate && sheet.named[at.text] == none {
+            throw XsltError("\(at.at): no template is named \(at.text)")
+        }
+
+        for name in at.attributeSets {
+            if sheet.attributeSets[name] == none {
+                throw XsltError("\(at.at): no attribute set \(name)")
+            }
+        }
+
+        if let select = at.select {
+            try check(select, at.at)
+        }
+
+        try check(at.name, at.at)
+        try check(at.namespace, at.at)
+        for attribute in at.attributes {
+            try check(attribute.value, at.at)
+        }
+
+        for sort in at.sorts {
+            try check(sort.select, at.at)
+            try check(sort.lang, at.at)
+            try check(sort.dataType, at.at)
+            try check(sort.order, at.at)
+            try check(sort.caseOrder, at.at)
+        }
+
+        if let number = at.number {
+            try check(number, at.at)
+        }
+    }
+
+    fn check(_ number: XsltNumbering, _ at: String) throws(XsltError) {
+        if let count = number.count {
+            try check(count, at)
+        }
+
+        if let from = number.from {
+            try check(from, at)
+        }
+
+        if let value = number.value {
+            try check(value, at)
+        }
+
+        try check(number.format, at)
+        try check(number.lang, at)
+        try check(number.groupingSeparator, at)
+        try check(number.groupingSize, at)
+        try check(number.letterValue, at)
+    }
+
+    // ---- Expressions -----------------------------------------------------
+
+    fn check(_ avt: XsltAvt?, _ at: String) throws(XsltError) {
+        guard let avt = avt else {
+            return
+        }
+
+        for part in avt.parts {
+            if case .Expression(let expression) = part {
+                try check(expression, at)
+            }
+        }
+    }
+
+    // Only a pattern that evaluates an expression can name a variable, and
+    // has a site that says whether it is in forwards-compatible mode.
+    fn check(_ pattern: XsltPattern, _ at: String) throws(XsltError) {
+        for each in pattern.alternatives {
+            if let site = sheet.patternSites[each.id], !site.forwards {
+                try check(each.path, at)
+            }
+        }
+    }
+
+    fn check(_ all: XPathExpression[], _ at: String) throws(XsltError) {
+        for each in all {
+            try check(each, at)
+        }
+    }
+
+    fn check(_ first: XPathExpression, _ rest: XPathOperand[], _ at: String) throws(XsltError) {
+        try check(first, at)
+        for operand in rest {
+            try check(operand.expression, at)
+        }
+    }
+
+    fn check(_ expression: XPathExpression, _ at: String) throws(XsltError) {
+        match expression {
+            case .Literal(_), .Number(_) => { }
+            case .Variable(let name, let written, _) => {
+                if (visible[name] ?? 0) == 0 && sheet.globals[name] == none {
+                    throw XsltError("\(at): no variable $\(written)")
+                }
+            }
+            case .Function(_, let arguments, _)                                                               => try check(arguments, at)
+            case .Or(let all), .And(let all)                                                                  => try check(all, at)
+            case .Negate(let inner)                                                                           => try check(inner, at)
+            case .Compare(let first, let rest), .Arithmetic(let first, let rest), .Union(let first, let rest) => try check(first, rest, at)
+            case .Path(let start, _, let steps, _) => {
+                if let start = start {
+                    try check(start, at)
+                }
+
+                for step in steps {
+                    try check(step.predicates, at)
+                }
+            }
+            case .Filter(let primary, let predicates, _) => {
+                try check(primary, at)
+                try check(predicates, at)
+            }
+        }
+    }
+}

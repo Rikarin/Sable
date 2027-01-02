@@ -78,6 +78,11 @@ static void metadata_of(const struct stat *info, FileMetadata *metadata) {
 // and statx does, on a file system that keeps it. Less than zero where the
 // kernel, or what a sandbox lets through, has no statx.
 static int statx_metadata(int fd, const char *name, int flags, FileMetadata *metadata) {
+#if defined(__ANDROID__)
+    if (!android_has_level(30)) {
+        return -1;
+    }
+#endif
     struct statx info;
     if (syscall(SYS_statx, fd, name, flags, STATX_BASIC_STATS | STATX_BTIME, &info) != 0) {
         return errno == ENOSYS || errno == EPERM ? -1 : 0;

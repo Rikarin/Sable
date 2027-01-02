@@ -32,7 +32,7 @@ import Sable.Time
 /// export never waits: what finds its queue full is dropped, and counted
 /// (`dropped`). Log records are held until there are `maxLogBatchSize` of
 /// them, or for so long at most with `exportPeriodically`, which
-/// `OpenTelemetry` calls and an exporter used alone needs. `forceFlush` waits for what is queued to be sent, and
+/// `OpenTelemetry` calls and an exporter used alone needs. `flush(timeout:)` waits for what is queued to be sent, and
 /// `shutdown` for that and the task's end, each for so long at most.
 ///
 /// A program whose main returns without `shutdown` ends all the same: what is
@@ -54,7 +54,7 @@ import Sable.Time
 /// assert(exporter.exported == 1 && exporter.dropped == 0)
 /// ```
 @immutable
-public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
+public final class OtlpExporter: SpanExporter, MetricExporter, LogSink, AsyncDisposable {
     /// Where the collector listens, its paths under it: the protocol's
     /// default (http://localhost:4318, or :4317 for gRPC) unless given.
     public let endpoint: String
@@ -147,13 +147,13 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         self.maxLogBatchSize = maxLogBatchSize < 1 ? 1 : maxLogBatchSize
         self.logLimits = logLimits
         start = Runtime.wallClockNanoseconds()
-        deltas = MetricDeltas(start: start)
+        deltas = MetricDeltas(temporality, start: start)
         let queues = (0..<3).map { _ in Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize) }.toArray()
         let counts = OtlpCounts()
         let client = HttpClient(RetryHandler(pipeline, within: timeout, clock: clock, random: random, policy: retry), timeout: timeout, clock: clock)
         let calls = OtlpGrpcCalls(
             grpc ? [self.tracesEndpoint, self.metricsEndpoint, self.logsEndpoint] : [], pipeline,
-            GrpcCallOptions(timeout: timeout, metadata: headers, compressed: compression == .Gzip), timeout, grpcRetry,
+            GrpcCallOptions(timeout: timeout, metadata: OtlpExporter.identified(headers), compressed: compression == .Gzip), timeout, grpcRetry,
             clock: ElapsedClock(clock), random: random
         )
         let ended = Oneshot<Bool>()
@@ -357,11 +357,11 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     public fn export(_ metrics: MetricData[]) {
         var data = MetricPoints.merged(MetricView.apply(views, to: metrics))
-        var from = start
-        if temporality == .Delta {
+        var since: Int? = none
+        if temporality != .Cumulative {
             let changed = deltas.deltas(data)
             data = changed.0
-            from = changed.1
+            since = changed.1
         }
 
         var points = 0
@@ -370,7 +370,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
 
         if points > 0 {
-            enqueue(1, Otlp.metrics(data, resource: resource, start: from, temporality: temporality), points)
+            enqueue(1, Otlp.metrics(data, resource: resource, start: start, since: since, temporality: temporality), points)
         }
     }
 
@@ -417,8 +417,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     }
 
     /// The log records held for a batch queued now, not waiting for it to
-    /// fill. What is queued is sent as soon as it can be; `forceFlush` waits
-    /// for it.
+    /// fill: a `LogSink`'s and a `SpanExporter`'s `flush`, which waits for
+    /// nothing. What is queued is sent as soon as it can be;
+    /// `flush(timeout:)` waits for it.
     public fn flush() {
         sendLogs(pendingLogs.withLock { pending in
             let all = pending
@@ -432,7 +433,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// which it is still being sent. No timeout waits for as long as it
     /// takes: each request's own.
     @discardable
-    public fn forceFlush(timeout: Duration? = Duration.seconds(30)) async -> Bool {
+    public fn flush(timeout: Duration?) async -> Bool {
         flush()
         guard let limit = timeout else {
             return await OtlpExporter.flushed(queues)
@@ -518,7 +519,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// let clock = TestClock()
     /// let exporter = OtlpExporter(pipeline: FakeHttpHandler(), clock: clock)
     /// await exporter.shutdown(timeout: .seconds(5))
-    /// assert(!(await exporter.forceFlush()))
+    /// assert(!(await exporter.flush(timeout: none)))
     /// ```
     public fn shutdown(timeout: Duration? = Duration.seconds(30)) async {
         // Waited for, so that what one of them has taken to send is queued.
@@ -546,6 +547,12 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         if let connections = pipeline as? HttpClientHandler {
             connections.closeConnections()
         }
+    }
+
+    /// `shutdown()`, which a container that made the exporter waits for as it
+    /// ends.
+    public async fn disposeAsync() {
+        await shutdown()
     }
 
     fn sendLogs(_ records: LogRecord[]) {
@@ -580,12 +587,24 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         return endpoint.hasSuffix("/") ? endpoint.slice(from: 0, to: endpoint.count - 1) : endpoint
     }
 
+    // The headers with the 'User-Agent' OTLP asks an exporter for, unless
+    // they have one.
+    static fn identified(_ headers: HttpHeaders) -> HttpHeaders {
+        if headers.contains("User-Agent") {
+            return headers
+        }
+
+        var all = headers
+        all.set("User-Agent", "OTel-OTLP-Exporter-Sable/" + OpenTelemetry.version)
+        return all
+    }
+
     // The request sent, and what came of it.
     static fn deliver(
         _ client: HttpClient, _ url: String, _ body: U8[], _ items: Int, _ headers: HttpHeaders, _ compression: OtlpCompression,
         _ exportProtocol: OtlpProtocol
     ) async -> OtlpAnswer {
-        var fields = headers
+        var fields = OtlpExporter.identified(headers)
         var bytes = body
         if compression == .Gzip {
             bytes = Gzip.compress(body)

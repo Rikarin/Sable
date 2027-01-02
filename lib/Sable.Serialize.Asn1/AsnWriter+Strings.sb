@@ -50,8 +50,33 @@ extension AsnWriter {
 
     /// Text, whose characters must be ones the type has.
     public fn writeString(_ value: String, _ kind: AsnStringKind = .Utf8, tag: AsnTag? = none) throws(AsnError) {
-        let contents = try encodeText(value, kind)
-        try string(contents, tag ?? kind.tag, kind.number)
+        let isWide = kind == .Bmp || kind == .Universal
+        let isIri = kind == .OidIri || kind == .RelativeOidIri
+        if isWide || isIri || (rules == .Cer && value.utf8Count > cerPiece) {
+            let contents = try encodeText(value, kind)
+            try string(contents, tag ?? kind.tag, kind.number)
+            return
+        }
+
+        // The text's own bytes, looked at where they are written and taken
+        // back if the type has not one of them.
+        let own = tag ?? kind.tag
+        try checkOwn(own, kind.number)
+        let start = written.count
+        own.append(to: &written, constructed: false)
+        AsnLength.append(&written, value.utf8Count)
+        let contents = written.count
+        written.append(utf8: value)
+        if kind != .Utf8 {
+            for i in contents..<written.count {
+                if !isCharacter(written[i], kind) {
+                    written.removeLast(written.count - start)
+                    throw noText(value, kind)
+                }
+            }
+        }
+
+        item(at: start)
     }
 
     /// Text already in the type's bytes, which are not looked at.
@@ -82,56 +107,59 @@ extension AsnWriter {
             throw .Invalid(reason: "a UTCTime has no year \(utc.year), only \(twoDigitYearMaximum - 99) to \(twoDigitYearMaximum)")
         }
 
-        var text = AsnTimeWriter()
-        text.number(utc.year % 100, 2)
-        text.date(utc.date)
-        text.time(utc.time)
-        text.bytes.append(0x5A)
-        try primitive(tag, 23, text.bytes)
+        let contents = try open(tag, 23)
+        appendDigits(&written, utc.year % 100, 2)
+        appendDate(&written, utc.date)
+        appendTime(&written, utc.time)
+        written.append(0x5A)
+        close(contents)
     }
 
     /// A GeneralizedTime, which is in UTC: with the fraction of its second,
     /// unless that is left out.
     public fn writeGeneralizedTime(_ value: OffsetDateTime, tag: AsnTag = .generalizedTime, omitFraction: Bool = false) throws(AsnError) {
         let utc = value.to(UtcOffset.utc)
-        var text = AsnTimeWriter()
-        try text.year(utc.year)
-        text.date(utc.date)
-        text.time(utc.time)
+        try checkYear(utc.year)
+        let contents = try open(tag, 24)
+        appendDigits(&written, utc.year, 4)
+        appendDate(&written, utc.date)
+        appendTime(&written, utc.time)
         if utc.nanosecond > 0 && !omitFraction {
-            text.bytes.append(0x2E)
-            text.number(utc.nanosecond, 9)
-            while text.bytes[text.bytes.count - 1] == 0x30 {
-                text.bytes.removeLast()
+            written.append(0x2E)
+            appendDigits(&written, utc.nanosecond, 9)
+            while written[written.count - 1] == 0x30 {
+                written.removeLast()
             }
         }
 
-        text.bytes.append(0x5A)
-        try primitive(tag, 24, text.bytes)
+        written.append(0x5A)
+        close(contents)
     }
 
     /// A DATE.
     public fn writeDate(_ value: Date, tag: AsnTag = .date) throws(AsnError) {
-        var text = AsnTimeWriter()
-        try text.year(value.year)
-        text.date(value)
-        try primitive(tag, 31, text.bytes)
+        try checkYear(value.year)
+        let contents = try open(tag, 31)
+        appendDigits(&written, value.year, 4)
+        appendDate(&written, value)
+        close(contents)
     }
 
     /// A TIME-OF-DAY, to the second.
     public fn writeTimeOfDay(_ value: TimeOfDay, tag: AsnTag = .timeOfDay) throws(AsnError) {
-        var text = AsnTimeWriter()
-        text.time(value)
-        try primitive(tag, 32, text.bytes)
+        let contents = try open(tag, 32)
+        appendTime(&written, value)
+        close(contents)
     }
 
     /// A DATE-TIME, to the second.
     public fn writeDateTime(_ value: LocalDateTime, tag: AsnTag = .dateTime) throws(AsnError) {
-        var text = AsnTimeWriter()
-        try text.year(value.year)
-        text.date(value.date)
-        text.time(value.time)
-        try primitive(tag, 33, text.bytes)
+        try checkYear(value.year)
+        let contents = try open(tag, 33)
+        appendDigits(&written, value.year, 4)
+        appendDate(&written, value.date)
+        appendTime(&written, value.time)
+        close(contents)
     }
 
     /// A DURATION that ISO 8601 writes so, `P1Y2M`: by CER and DER without
@@ -170,41 +198,33 @@ extension AsnWriter {
     }
 }
 
-// The text of a time.
-struct AsnTimeWriter {
-    var bytes: U8[] = []
-
-    init() { }
-
-    // The number in so many digits.
-    mutating fn number(_ value: Int, _ count: Int) {
-        var scale = 1
-        for _ in 1..<count {
-            scale *= 10
-        }
-
-        while scale > 0 {
-            bytes.append(0x30 + U8(value / scale % 10))
-            scale /= 10
-        }
+// Adds the number in so many digits.
+fn appendDigits(_ bytes: inout U8[], _ value: Int, _ count: Int) {
+    var scale = 1
+    for _ in 1..<count {
+        scale *= 10
     }
 
-    mutating fn year(_ year: Int) throws(AsnError) {
-        if year < 0 || year > 9999 {
-            throw .Invalid(reason: "a time has four digits for a year, and \(year) does not fit them")
-        }
-
-        number(year, 4)
+    while scale > 0 {
+        bytes.append(0x30 + U8(value / scale % 10))
+        scale /= 10
     }
+}
 
-    mutating fn date(_ date: Date) {
-        number(date.month, 2)
-        number(date.day, 2)
+// Asked before any of a time is written.
+fn checkYear(_ year: Int) throws(AsnError) {
+    if year < 0 || year > 9999 {
+        throw .Invalid(reason: "a time has four digits for a year, and \(year) does not fit them")
     }
+}
 
-    mutating fn time(_ time: TimeOfDay) {
-        number(time.hour, 2)
-        number(time.minute, 2)
-        number(time.second, 2)
-    }
+fn appendDate(_ bytes: inout U8[], _ date: Date) {
+    appendDigits(&bytes, date.month, 2)
+    appendDigits(&bytes, date.day, 2)
+}
+
+fn appendTime(_ bytes: inout U8[], _ time: TimeOfDay) {
+    appendDigits(&bytes, time.hour, 2)
+    appendDigits(&bytes, time.minute, 2)
+    appendDigits(&bytes, time.second, 2)
 }

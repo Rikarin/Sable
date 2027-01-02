@@ -5,7 +5,8 @@ import Sable.Time
 /// When, as cron writes it: five fields — minute, hour, day of the month,
 /// month, day of the week — each `*`, a number, a range `1-5`, either with a
 /// step `/2` (`5/15` is from 5 on, to the field's last), or a list of them; months and weekdays by
-/// their first three letters too, in any case, and Sunday both 0 and 7. Or
+/// their first three letters too, in any case, and Sunday both 0 and 7, so
+/// that a range may end with it: `5-7`, `5-0` and `fri-sun` are one. Or
 /// one of `@yearly` (`@annually`), `@monthly`, `@weekly`, `@daily`
 /// (`@midnight`) and `@hourly`.
 ///
@@ -37,7 +38,7 @@ public struct CronExpression: Sendable {
 
     /// The expression the text writes.
     public static fn parse(_ text: String) throws(CronError) -> CronExpression {
-        let plain = CronExpression.expanded(text.trimmed())
+        let plain = try CronExpression.expanded(text)
         var fields: String[] = []
         for part in plain.split(where: { $0 == ' ' || $0 == '\t' }) {
             if !part.isEmpty {
@@ -46,7 +47,7 @@ public struct CronExpression: Sendable {
         }
 
         if fields.count != 5 {
-            throw CronError(text, "it has \(fields.count) fields, not 5")
+            throw CronError(text, "it has \(fields.count) field\(fields.count == 1 ? "" : "s"), not 5")
         }
 
         let minutes = try CronField(text: text, name: "minute", least: 0, most: 59, names: []).parse(fields[0])
@@ -86,17 +87,30 @@ public struct CronExpression: Sendable {
         return expression
     }
 
-    static fn expanded(_ text: String) -> String {
-        return match text.lowercased() {
-            case "@yearly"   => "0 0 1 1 *"
-            case "@annually" => "0 0 1 1 *"
-            case "@monthly"  => "0 0 1 * *"
-            case "@weekly"   => "0 0 * * 0"
-            case "@daily"    => "0 0 * * *"
-            case "@midnight" => "0 0 * * *"
-            case "@hourly"   => "0 * * * *"
-            case _           => text
+    // The names of whole expressions, and what each is.
+    static let shorthands: (name: String, fields: String)[] = [
+        (name: "@yearly", fields: "0 0 1 1 *"),
+        (name: "@annually", fields: "0 0 1 1 *"),
+        (name: "@monthly", fields: "0 0 1 * *"),
+        (name: "@weekly", fields: "0 0 * * 0"),
+        (name: "@daily", fields: "0 0 * * *"),
+        (name: "@midnight", fields: "0 0 * * *"),
+        (name: "@hourly", fields: "0 * * * *"),
+    ]
+
+    static fn expanded(_ text: String) throws(CronError) -> String {
+        let plain = text.trimmed()
+        if !plain.hasPrefix("@") {
+            return plain
         }
+
+        let lower = plain.lowercased()
+        if let known = CronExpression.shorthands.first(where: { $0.name == lower }) {
+            return known.fields
+        }
+
+        let names = CronExpression.shorthands.map { $0.name }
+        throw CronError(text, "'\(plain)' is not one of \(names.dropLast(1).joined(separator: ", ")) and \(names.last!)")
     }
 
     /// The first moment after this one it matches on the zone's clocks;
@@ -162,6 +176,76 @@ public struct CronExpression: Sendable {
         return none
     }
 
+    /// The last moment before this one it matches on the zone's clocks;
+    /// none if there is none in fifty years. What `next` gives one after
+    /// another, this gives the other way: whether a run was missed while a
+    /// program was down.
+    ///
+    /// ```sable
+    /// let nightly = try! CronExpression.parse("30 2 * * *")
+    /// let started = UtcDateTime.of(year: 2026, month: 3, day: 8, hour: 9, minute: 0, second: 0)!
+    /// let lastRun = UtcDateTime.of(year: 2026, month: 3, day: 7, hour: 2, minute: 30, second: 0)!
+    /// let due = nightly.previous(before: started, in: .utc)!
+    /// assert(due.toString() == "2026-03-08T02:30:00Z" && due > lastRun)
+    /// ```
+    public fn previous(before moment: UtcDateTime, in zone: TimeZone) -> UtcDateTime? {
+        // The next time after a moment is before this one up to the last
+        // that is, and not from there on. So that moment is found by halving,
+        // in as long a stretch as has one.
+        let end = moment.secondsSinceEpoch
+        let most = 50 * 366 * 86400
+        var without = 0
+        var with = 60
+        while !isNext(after: end - with, before: moment, in: zone) {
+            if with >= most {
+                return none
+            }
+
+            without = with
+            with = with * 2 < most ? with * 2 : most
+        }
+
+        while with - without > 1 {
+            let half = without + (with - without) / 2
+            if isNext(after: end - half, before: moment, in: zone) {
+                with = half
+            } else {
+                without = half
+            }
+        }
+
+        return next(after: .fromUnix(end - with), in: zone)
+    }
+
+    // Whether the next time after so many seconds is before the moment.
+    fn isNext(after seconds: Int, before moment: UtcDateTime, in zone: TimeZone) -> Bool {
+        guard let time = next(after: .fromUnix(seconds), in: zone) else {
+            return false
+        }
+
+        return time < moment
+    }
+
+    /// Whether it comes in the minute of the moment, as the zone's clocks
+    /// show it, by the rules of `next`: a time fixed in minute and hour comes
+    /// once in an hour shown twice, and as the clocks have gone on if they
+    /// skip it.
+    ///
+    /// ```sable
+    /// let mornings = try! CronExpression.parse("30 8 * * mon-fri")
+    /// let monday = UtcDateTime.of(year: 2026, month: 11, day: 23, hour: 8, minute: 30, second: 12)!
+    /// assert(mornings.matches(monday, in: .utc) && !mornings.matches(monday.adding(.minutes(1)), in: .utc))
+    /// ```
+    public fn matches(_ moment: UtcDateTime, in zone: TimeZone) -> Bool {
+        let seconds = moment.secondsSinceEpoch
+        let start = seconds - CronExpression.modulo(seconds + zone.offset(at: moment).totalSeconds, 60)
+        guard let time = next(after: .fromUnix(start - 1), in: zone) else {
+            return false
+        }
+
+        return time.secondsSinceEpoch < start + 60
+    }
+
     static fn floorToMinute(_ seconds: Int) -> Int {
         return seconds - CronExpression.modulo(seconds, 60)
     }
@@ -189,7 +273,7 @@ public struct CronExpression: Sendable {
                 continue
             }
 
-            if matches(date) {
+            if isDue(on: date) {
                 if let time = nextTime(from: second) {
                     return day * 86400 + time
                 }
@@ -202,7 +286,7 @@ public struct CronExpression: Sendable {
         return none
     }
 
-    fn matches(_ date: Date) -> Bool {
+    fn isDue(on date: Date) -> Bool {
         let day = (days & (1 << date.day)) != 0
         let weekday = (weekdays & (1 << date.weekday.numberFromSunday)) != 0
         return anyDay || anyWeekday ? day && weekday : day || weekday
@@ -231,11 +315,23 @@ public struct CronExpression: Sendable {
     }
 }
 
-extension CronExpression: Equatable {
+extension CronExpression: Hashable {
     /// Whether they match the same times.
     public operator == (a: CronExpression, b: CronExpression) -> Bool {
         return a.minutes == b.minutes && a.hours == b.hours && a.days == b.days && a.months == b.months
             && a.weekdays == b.weekdays && a.anyDay == b.anyDay && a.anyWeekday == b.anyWeekday && a.followsClock == b.followsClock
+    }
+
+    /// Hashes what `==` compares, and so not its text.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(minutes)
+        hasher.combine(hours)
+        hasher.combine(days)
+        hasher.combine(months)
+        hasher.combine(weekdays)
+        hasher.combine(anyDay)
+        hasher.combine(anyWeekday)
+        hasher.combine(followsClock)
     }
 }
 
@@ -258,12 +354,21 @@ struct CronField {
     }
 
     fn parseItem(_ item: String) throws(CronError) -> Int {
+        if item.isEmpty {
+            throw CronError(text, "an empty item in the \(name)")
+        }
+
         var range = item
         var step = 1
         var stepped = false
         if let slash = item.firstIndex(of: '/') {
             range = item[..<slash].toString()
-            step = try number(item[item.index(after: slash)...].toString())
+            let word = item[item.index(after: slash)...].toString()
+            guard let given = CronField.number(word) else {
+                throw CronError(text, "'\(word)' is not a step, which is a number from 1, in the \(name)")
+            }
+
+            step = given
             stepped = true
             if step < 1 {
                 throw CronError(text, "a step of 0 in the \(name)")
@@ -276,11 +381,16 @@ struct CronField {
             // Sunday once.
             end = most == 7 ? 6 : most
         } else if let dash = range.firstIndex(of: '-') {
-            first = try value(range[..<dash].toString())
-            let word = range[range.index(after: dash)...].toString()
-            end = try value(word)
-            // The week's end: sat-sun.
-            if end < first && word.lowercased() == "sun" {
+            let from = range[..<dash].toString()
+            let to = range[range.index(after: dash)...].toString()
+            if from.isEmpty || to.isEmpty {
+                throw CronError(text, "'\(range)' is a range without its \(from.isEmpty ? "start" : "end") in the \(name)")
+            }
+
+            first = try value(from)
+            end = try value(to)
+            // The week's end: sat-sun, 6-0.
+            if most == 7 && end == 0 && first > 0 {
                 end = 7
             }
 
@@ -318,7 +428,11 @@ struct CronField {
             i += 1
         }
 
-        let given = try number(word)
+        guard let given = CronField.number(word) else {
+            let named = names.isEmpty ? "" : ", nor a name like '\(names[1])'"
+            throw CronError(text, "'\(word)' is not a number from \(least) to \(most)\(named), in the \(name)")
+        }
+
         if given < least || given > most {
             throw CronError(text, "\(given) is out of range for the \(name): \(least) to \(most)")
         }
@@ -327,20 +441,11 @@ struct CronField {
     }
 
     // Digits alone, and few.
-    fn number(_ word: String) throws(CronError) -> Int {
-        var digits = !word.isEmpty && word.count <= 4
-        for c in word {
-            if c < '0' || c > '9' {
-                digits = false
-            }
+    static fn number(_ word: String) -> Int? {
+        if word.isEmpty || word.count > 4 || word.contains(where: { $0 < '0' || $0 > '9' }) {
+            return none
         }
 
-        if digits {
-            if let value = try? Int.parse(word) {
-                return value
-            }
-        }
-
-        throw CronError(text, "'\(word)' in the \(name)")
+        return try? .parse(word)
     }
 }

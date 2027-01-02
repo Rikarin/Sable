@@ -17,7 +17,27 @@ extension ServiceCollection {
     /// assert(cache.distributed != none)
     /// ```
     public mutating fn addDistributedMemoryCache(capacity: Int? = none) {
-        addSingleton((any DistributedCache).self) { _services in MemoryDistributedCache(capacity: capacity) }
+        addDistributedMemoryCache(capacity: capacity, clock: MonotonicClock())
+    }
+
+    /// The same, by the clock's time: a test's `TestClock` expires entries
+    /// when it says.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    /// import Sable.Time
+    ///
+    /// let clock = TestClock(at: UtcDateTime.unixEpoch)
+    /// var services = ServiceCollection()
+    /// services.addDistributedMemoryCache(clock: clock)
+    /// services.addHybridCache(clock: clock)
+    /// let cache = try! (try! services.build()).resolve(HybridCache.self)
+    /// try! await cache.set("k", 1, options: CacheEntryOptions(expiresAfter: .seconds(60)))
+    /// await clock.advance(by: .seconds(60))
+    /// assert(try! await cache.get("k", as: Int.self) == none)
+    /// ```
+    public mutating fn addDistributedMemoryCache<C: Clock>(capacity: Int? = none, clock: C) {
+        addSingleton((any DistributedCache).self) { _services in MemoryDistributedCache(capacity: capacity, clock: clock) }
     }
 
     /// A HybridCache, over the program's `any DistributedCache` if it has
@@ -36,10 +56,40 @@ extension ServiceCollection {
     /// let cache = try! (try! services.build()).resolve(HybridCache.self)
     /// assert((try! await cache.getOrCreate("k") { 1 }) == 1 && lines.records.isEmpty)
     /// ```
-    public mutating fn addHybridCache(entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)), localOptions: CacheEntryOptions? = none, capacity: Int? = none, onFailure: @Sendable ((any Error) -> Void)? = none) {
+    public mutating fn addHybridCache(
+        entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)),
+        localOptions: CacheEntryOptions? = none,
+        capacity: Int? = none,
+        eviction: CacheEviction = .WTinyLfu,
+        name: String = "",
+        meter: Meter? = none,
+        onFailure: @Sendable ((any Error) -> Void)? = none
+    ) {
+        addHybridCache(made: { distributed, logger in
+            HybridCache(distributed: distributed, entryOptions: entryOptions, localOptions: localOptions, capacity: capacity, eviction: eviction, name: name, meter: meter, onFailure: onFailure, logger: logger)
+        })
+    }
+
+    /// The same, on the clock, which is the date's: a test's `TestClock(at:)`
+    /// of a `UtcDateTime` expires entries when it says.
+    public mutating fn addHybridCache<C: Clock>(
+        entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)),
+        localOptions: CacheEntryOptions? = none,
+        capacity: Int? = none,
+        eviction: CacheEviction = .WTinyLfu,
+        name: String = "",
+        meter: Meter? = none,
+        clock: C,
+        onFailure: @Sendable ((any Error) -> Void)? = none
+    ) where C.Instant == UtcDateTime {
+        addHybridCache(made: { distributed, logger in
+            HybridCache(distributed: distributed, entryOptions: entryOptions, localOptions: localOptions, capacity: capacity, eviction: eviction, name: name, meter: meter, clock: clock, onFailure: onFailure, logger: logger)
+        })
+    }
+
+    mutating fn addHybridCache(made make: @escaping @Sendable ((any DistributedCache)?, Logger?) -> HybridCache) {
         add(.of(HybridCache.self, .Singleton, from: [ServiceDependency((any DistributedCache).self, kind: .Optional), ServiceDependency(LoggerFactory.self, kind: .Optional)]) { services in
-            let logger = try services.find(LoggerFactory.self)?.logger("Sable.Caching.HybridCache")
-            return HybridCache(distributed: try services.find((any DistributedCache).self), entryOptions: entryOptions, localOptions: localOptions, capacity: capacity, onFailure: onFailure, logger: logger)
+            make(try services.find((any DistributedCache).self), try services.find(LoggerFactory.self)?.logger("Sable.Caching.HybridCache"))
         })
     }
 }

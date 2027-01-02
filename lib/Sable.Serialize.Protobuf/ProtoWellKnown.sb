@@ -1,6 +1,7 @@
 module Sable.Serialize.Protobuf
 
 import Sable.Text
+import Sable.Time
 
 // The well-known types of google/protobuf/*.proto, as protoc describes them:
 // every ProtoRegistry has them, and ProtoJson writes and reads each in the
@@ -59,30 +60,6 @@ fn protoHasSpecialJson(_ fullName: String) -> Bool {
 let protoFirstSecond: Int = -62135596800
 let protoLastSecond: Int = 253402300799
 
-// The days since 1970-01-01 of a date of the proleptic Gregorian calendar
-// (Howard Hinnant's days_from_civil).
-fn protoDays(_ year: Int, _ month: Int, _ day: Int) -> Int {
-    let y = month <= 2 ? year - 1 : year
-    let era = (y >= 0 ? y : y - 399) / 400
-    let yoe = y - era * 400
-    let doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-    return era * 146097 + doe - 719468
-}
-
-// The date of the days since 1970-01-01: year, month, day.
-fn protoDate(_ days: Int) -> (Int, Int, Int) {
-    let z = days + 719468
-    let era = (z >= 0 ? z : z - 146096) / 146097
-    let doe = z - era * 146097
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    let mp = (5 * doy + 2) / 153
-    let day = doy - (153 * mp + 2) / 5 + 1
-    let month = mp < 10 ? mp + 3 : mp - 9
-    return (month <= 2 ? yoe + era * 400 + 1 : yoe + era * 400, month, day)
-}
-
 // The number in that many digits, zeros first.
 fn protoAppendDigits(_ bytes: inout U8[], _ value: Int, _ count: Int) {
     var power = 1
@@ -119,119 +96,46 @@ fn protoTimestampText(_ seconds: Int, _ nanos: Int) -> String? {
         return none
     }
 
-    let days = seconds >= 0 ? seconds / 86400 : (seconds - 86399) / 86400
-    let rest = seconds - days * 86400
-    let (year, month, day) = protoDate(days)
+    let time = UtcDateTime.fromUnix(seconds)
+    let date = time.date
     var bytes = U8[](capacity: 30)
-    protoAppendDigits(&bytes, year, 4)
+    protoAppendDigits(&bytes, date.year, 4)
     bytes.append(0x2D)
-    protoAppendDigits(&bytes, month, 2)
+    protoAppendDigits(&bytes, date.month, 2)
     bytes.append(0x2D)
-    protoAppendDigits(&bytes, day, 2)
+    protoAppendDigits(&bytes, date.day, 2)
     bytes.append(0x54)
-    protoAppendDigits(&bytes, rest / 3600, 2)
+    protoAppendDigits(&bytes, time.hour, 2)
     bytes.append(0x3A)
-    protoAppendDigits(&bytes, rest / 60 % 60, 2)
+    protoAppendDigits(&bytes, time.minute, 2)
     bytes.append(0x3A)
-    protoAppendDigits(&bytes, rest % 60, 2)
+    protoAppendDigits(&bytes, time.second, 2)
     protoAppendFraction(&bytes, nanos)
     bytes.append(0x5A)
     return .fromUtf8Lossy(bytes)
 }
 
-// The seconds and nanoseconds of RFC 3339 text: "Z" or an offset.
+// The seconds and nanoseconds of RFC 3339 text: "Z" or an offset. Of what
+// RFC 3339 takes, protobuf's JSON takes no small 't' or 'z' and no space
+// for the 'T', no leap second, and no more than nine digits of a fraction.
 fn protoParseTimestamp(_ text: String) -> (Int, Int)? {
-    var bytes: U8[] = []
-    bytes.append(utf8: text)
-    if bytes.count < 20 || bytes[4] != 0x2D || bytes[7] != 0x2D || bytes[10] != 0x54 || bytes[13] != 0x3A || bytes[16] != 0x3A {
+    let bytes = text.utf8
+    let count = bytes.count
+    // "2026-11-17T09:05:03Z" at least, and with nine digits and an offset
+    // at most.
+    if count < 20 || count > 35 || bytes[10] != 0x54 || bytes[17] == 0x36 || bytes[count - 1] == 0x7A || bytes[count - 1] == 0x5A && count > 30 {
         return none
     }
 
-    guard let year = protoNumber(bytes, 0, 4), let month = protoNumber(bytes, 5, 2), let day = protoNumber(bytes, 8, 2) else {
+    guard let time = (try? OffsetDateTime.parseRfc3339(text))?.instant else {
         return none
     }
 
-    guard let hour = protoNumber(bytes, 11, 2), let minute = protoNumber(bytes, 14, 2), let second = protoNumber(bytes, 17, 2) else {
+    if time.secondsSinceEpoch < protoFirstSecond || time.secondsSinceEpoch > protoLastSecond {
         return none
     }
 
-    if month < 1 || month > 12 || day < 1 || day > protoDaysIn(year, month) || hour > 23 || minute > 59 || second > 59 {
-        return none
-    }
-
-    var at = 19
-    var nanos = 0
-    if bytes[at] == 0x2E {
-        at += 1
-        var digits = 0
-        while at < bytes.count && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
-            if digits == 9 {
-                return none
-            }
-
-            nanos = nanos * 10 + Int(bytes[at] - 0x30)
-            digits += 1
-            at += 1
-        }
-
-        if digits == 0 {
-            return none
-        }
-
-        while digits < 9 {
-            nanos *= 10
-            digits += 1
-        }
-    }
-
-    var offset = 0
-    if at + 1 == bytes.count && bytes[at] == 0x5A {
-        offset = 0
-    } else if at + 6 == bytes.count && (bytes[at] == 0x2B || bytes[at] == 0x2D) && bytes[at + 3] == 0x3A {
-        guard let hours = protoNumber(bytes, at + 1, 2), let minutes = protoNumber(bytes, at + 4, 2) else {
-            return none
-        }
-
-        if hours > 23 || minutes > 59 {
-            return none
-        }
-
-        offset = (hours * 60 + minutes) * 60
-        if bytes[at] == 0x2D {
-            offset = -offset
-        }
-    } else {
-        return none
-    }
-
-    let seconds = protoDays(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
-    if seconds < protoFirstSecond || seconds > protoLastSecond {
-        return none
-    }
-
-    return (seconds, nanos)
-}
-
-fn protoDaysIn(_ year: Int, _ month: Int) -> Int {
-    if month == 2 {
-        return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 29 : 28
-    }
-
-    return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31
-}
-
-// The decimal number of that many ASCII digits from 'at'.
-fn protoNumber(_ bytes: U8[], _ at: Int, _ count: Int) -> Int? {
-    var value = 0
-    for i in at..<at + count {
-        if i >= bytes.count || bytes[i] < 0x30 || bytes[i] > 0x39 {
-            return none
-        }
-
-        value = value * 10 + Int(bytes[i] - 0x30)
-    }
-
-    return value
+    return (time.secondsSinceEpoch, time.nanosecond)
 }
 
 // ---- Durations -------------------------------------------------------------------

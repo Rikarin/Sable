@@ -307,8 +307,6 @@ def generate(package: pathlib.Path, sable: list[str]) -> str:
     subprocess.run([*sable, "check"], cwd=package, check=True)
     generated = package / "target" / "generated" / "otlpproto" / "protobuf"
     text = HEADER + "\n" + body(generated / "OtlpProtoGen_OtlpProto.protobuf.sb") + "\n" + body(generated / "OtlpProtoGen_OtlpProto.grpc.sb")
-    # The library names no type its context gives (S3340).
-    text = text.replace("varintSize(U64.truncating(", "varintSize(.truncating(")
     made = package / OUT.name
     write(made, text)
     subprocess.run([*sable, "fmt", str(made)], cwd=package, check=True, stdout=subprocess.DEVNULL)

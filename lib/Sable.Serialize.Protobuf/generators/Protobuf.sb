@@ -703,6 +703,13 @@ struct Scalar {
 
     /// The statement that writes `v` without its tag, packed.
     var raw: String
+
+    /// A variable of the type, zero; with no type where that is the
+    /// literal's own (S3340).
+    fn variable(_ name: String) -> String {
+        let isOwn = ["Int", "F64", "Bool", "String"].contains(element: sable)
+        return "var \(name)\(isOwn ? "" : ": " + sable) = \(zero)"
+    }
 }
 
 let scalars: Scalar[] = [
@@ -1624,22 +1631,28 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ given: ProtoTypes, _ used: ProtoUs
     t.appendLine("        static let registry: ProtoRegistry = make()")
     t.appendLine()
     t.appendLine("        static fn make() -> ProtoRegistry {")
-    t.appendLine("            var messages: ProtoMessageDescriptor[] = []")
-    t.appendLine("            var enums: ProtoEnumDescriptor[] = []")
+    let registered = ProtoText()
     for file in files {
         if !file.isGenerated {
             continue
         }
 
         for message in file.messages {
-            writeRegistrations(t, message, types.root)
+            writeRegistrations(registered, message, types.root)
         }
 
         for enumeration in file.enums {
-            t.appendLine("            enums.append(\(types.root).\(enumeration.sablePath).protoDescriptor)")
+            registered.appendLine("            enums.append(\(types.root).\(enumeration.sablePath).protoDescriptor)")
         }
     }
 
+    // What nothing is added to is a `let`, as the lint wants it (S3303).
+    let added = registered.build()
+    for (name, type) in [("messages", "ProtoMessageDescriptor"), ("enums", "ProtoEnumDescriptor")] {
+        t.appendLine("            \(added.contains("            \(name).append(") ? "var" : "let") \(name): \(type)[] = []")
+    }
+
+    t.bytes.append(utf8: added)
     if others.isEmpty {
         t.appendLine("            return ProtoRegistry(messages: messages, enums: enums)")
     } else {
@@ -2062,8 +2075,7 @@ fn writeSize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acces
                 if member.oneof == field.oneof {
                     let memberTag = member.delimited ? 2 * tagSize(member.number) : tagSize(member.number)
                     let size = valueSize(member, "v")
-                    let isFixed = size.utf8Count == 1
-                    t.appendLine("\(i)            case .\(member.caseName)(\(isFixed ? "_" : "let v")) => { size += \(memberTag) + \(size) }")
+                    t.appendLine("\(i)            case .\(member.caseName)(\(isOneSize(size) ? "_" : "let v")) => { size += \(memberTag) + \(size) }")
                 }
             }
 
@@ -2074,8 +2086,19 @@ fn writeSize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acces
             keyField.type = field.keyType
             keyField.keyType = ""
             keyField.kind = "scalar"
-            t.appendLine("\(i)    for (k, v) in \(name) {")
-            t.appendLine("\(i)        size += \(tag) + ProtoWriter.lengthDelimitedSize(1 + \(valueSize(keyField, "k")) + 1 + \(valueSize(field, "v")))")
+            let keySize = valueSize(keyField, "k")
+            let size = valueSize(field, "v")
+            let entry = "\(tag) + ProtoWriter.lengthDelimitedSize(1 + \(keySize) + 1 + \(size))"
+            if isOneSize(keySize) && isOneSize(size) {
+                t.appendLine("\(i)    size += \(name).count * (\(entry))")
+            } else {
+                t.appendLine("\(i)    for (\(isOneSize(keySize) ? "_" : "k"), \(isOneSize(size) ? "_" : "v")) in \(name) {")
+                t.appendLine("\(i)        size += \(entry)")
+                t.appendLine("\(i)    }")
+            }
+        } else if isPacked(field), let each = try? Int.parse(valueSize(field, "v")) {
+            t.appendLine("\(i)    if !\(name).isEmpty {")
+            t.appendLine("\(i)        size += \(tag) + ProtoWriter.lengthDelimitedSize(\(sizeOfAll(name, each)))")
             t.appendLine("\(i)    }")
         } else if isPacked(field) {
             t.appendLine("\(i)    if !\(name).isEmpty {")
@@ -2087,7 +2110,15 @@ fn writeSize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acces
             t.appendLine("\(i)        size += \(tag) + ProtoWriter.lengthDelimitedSize(length)")
             t.appendLine("\(i)    }")
         } else if field.label == "repeated" {
-            t.appendLine("\(i)    for v in \(name) {")
+            if let each = try? Int.parse(valueSize(field, "v")) {
+                t.appendLine("\(i)    size += \(sizeOfAll(name, tag + each))")
+            } else {
+                t.appendLine("\(i)    for v in \(name) {")
+                t.appendLine("\(i)        size += \(tag) + \(valueSize(field, "v"))")
+                t.appendLine("\(i)    }")
+            }
+        } else if hasPresence(field), isOneSize(valueSize(field, "v")) {
+            t.appendLine("\(i)    if \(name) != none {")
             t.appendLine("\(i)        size += \(tag) + \(valueSize(field, "v"))")
             t.appendLine("\(i)    }")
         } else if hasPresence(field) {
@@ -2104,6 +2135,17 @@ fn writeSize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acces
     t.appendLine()
     t.appendLine("\(i)    return size")
     t.appendLine("\(i)}")
+}
+
+/// Whether every value of `valueSize`'s expression has the one size that it
+/// is then, so that no value is looked at: an unused name is a lint warning.
+fn isOneSize(_ size: String) -> Bool {
+    return (try? Int.parse(size)) != none
+}
+
+/// The size of as many values as the property has, each of the one size.
+fn sizeOfAll(_ name: String, _ each: Int) -> String {
+    return each == 1 ? "\(name).count" : "\(name).count * \(each)"
 }
 
 /// The condition under which a proto3 field without presence is written.
@@ -2264,9 +2306,9 @@ fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ acce
             let key = scalar(field.keyType)!
             t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .LengthDelimited {")
             t.appendLine("\(j)    var entry = try reader.readMessage()")
-            t.appendLine("\(j)    var k\(key.sable == "String" ? "" : ": \(key.sable)") = \(key.zero)")
+            t.appendLine("\(j)    \(key.variable("k"))")
             if let s = scalar(field.valueType) {
-                t.appendLine("\(j)    var v: \(s.sable) = \(s.zero)")
+                t.appendLine("\(j)    \(s.variable("v"))")
             } else {
                 t.appendLine("\(j)    var v = \(field.sableType)()")
             }

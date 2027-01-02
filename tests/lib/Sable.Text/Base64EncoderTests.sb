@@ -100,3 +100,73 @@ fn chunksAreEncodedIntoAnyBufferWriter() {
     encoder.finish(into: &writer)
     expect(writer.bytes.toString() == "TWFuTQ==")
 }
+
+// Every encoder and decoder writes at the end of one buffer.
+fn writeEach<W: BufferWriter>(into buffer: inout W) throws(DecodeError) {
+    let bytes = "Hi!".utf8Bytes()
+    Base64.encode(bytes, into: &buffer)
+    Base32.encode(bytes, into: &buffer)
+    Hex.encode(bytes, into: &buffer)
+    Ascii85.encode(bytes, into: &buffer)
+    var encoder = Base64Encoder()
+    encoder.encode(bytes[..<2], into: &buffer)
+    encoder.finish(into: &buffer)
+    var legacy = CodePageEncoder(.Windows1252)
+    expect(legacy.encode('é', into: &buffer) && legacy.encode("à€", into: &buffer))
+    legacy.finish(into: &buffer)
+    try Base64.decode(bytes: "SGkh".utf8Bytes(), into: &buffer)
+    try Base32.decode(bytes: "JBUSC===".utf8Bytes(), into: &buffer)
+    try Hex.decode(bytes: "486921".utf8Bytes(), into: &buffer)
+    try Ascii85.decode(bytes: "8804~>".utf8Bytes(), into: &buffer)
+    var decoder = Base64Decoder()
+    try decoder.decode(bytes: "SGkhSGkh".utf8Bytes(), into: &buffer)
+    try decoder.finish(into: &buffer)
+}
+
+@test
+fn eachWritesAtTheEndOfTheSameBuffer() throws {
+    let hi = "Hi!".utf8Bytes()
+    let ascii85 = Ascii85.encode(hi)
+    var expected = "*SGkhJBUSC===486921\(ascii85)SGk=".utf8Bytes()
+    expected.append(contentsOf: [0xE9, 0xE0, 0x80])
+    for _ in 0..<6 {
+        expected.append(contentsOf: hi)
+    }
+
+    var buffer = ByteBuffer()
+    buffer.writeU8(0x2A)
+    try writeEach(into: &buffer)
+    assertEqual(buffer.bytes, expected)
+    var writer = Collected(bytes: [0x2A])
+    try writeEach(into: &writer)
+    assertEqual(writer.bytes, expected)
+}
+
+// However far a decoder came before what is wrong, what it wrote is not kept.
+// Ascii85 keeps the groups before the wrong one: Ascii85Tests has that.
+@test
+fn aTextThatIsWrongLeavesTheBufferAsItWas() {
+    var buffer = ByteBuffer()
+    buffer.write(bytes: [1, 2])
+    let bytes = sample(300)
+    for (text, decode) in [
+        (Base64.encode(bytes), { (digits, buffer) throws(DecodeError) in try Base64.decode(bytes: digits, into: &buffer) }),
+        (Base32.encode(bytes), { (digits, buffer) throws(DecodeError) in try Base32.decode(bytes: digits, into: &buffer) }),
+        (Hex.encode(bytes), { (digits, buffer) throws(DecodeError) in try Hex.decode(bytes: digits, into: &buffer) }),
+    ] as (String, (U8[], inout ByteBuffer) throws(DecodeError) -> Void)[] {
+        var digits = text.utf8Bytes()
+        for at in [0, 40, 250, digits.count - 3] {
+            let right = digits[at]
+            digits[at] = 0x7F
+            let error = expectThrows(DecodeError.self) { try decode(digits, &buffer) }
+            expect(error == .InvalidCharacter(at: at, byte: 0x7F))
+            expect(buffer.bytes == [1, 2])
+            digits[at] = right
+        }
+
+        try! decode(digits, &buffer)
+        expect(buffer.bytes[2...].elementsEqual(bytes))
+        buffer.removeAll()
+        buffer.write(bytes: [1, 2])
+    }
+}

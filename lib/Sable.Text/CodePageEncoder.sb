@@ -9,14 +9,14 @@ module Sable.Text
 ///
 /// ```sable
 /// var encoder = CodePageEncoder(.Iso2022Jp)
-/// var bytes: U8[] = []
+/// var buffer = ByteBuffer()
 /// for scalar in "a日" {
-///     assert(encoder.encode(scalar, into: &bytes))
+///     assert(encoder.encode(scalar, into: &buffer))
 /// }
 ///
-/// encoder.finish(into: &bytes)
-/// assert(bytes == [0x61, 0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
-/// assert(!encoder.encode('😀', into: &bytes))
+/// encoder.finish(into: &buffer)
+/// assert(buffer.bytes == [0x61, 0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
+/// assert(!encoder.encode('😀', into: &buffer))
 /// ```
 public struct CodePageEncoder {
     /// The code page it writes.
@@ -71,33 +71,50 @@ public struct CodePageEncoder {
         self.state = isoAscii
     }
 
-    /// Adds the bytes of the scalar to the bytes; false when the code page
-    /// has none for it, which adds none but perhaps an ISO-2022-JP escape
-    /// back to ASCII. U+000E, U+000F and U+001B have none in ISO-2022-JP,
-    /// whose escapes they would make.
-    public mutating fn encode(_ scalar: Char, into bytes: inout U8[]) -> Bool {
+    /// Writes the bytes of the scalar at the end of the buffer, a ByteBuffer
+    /// or any other BufferWriter; false when the code page has none for it,
+    /// which writes none but perhaps an ISO-2022-JP escape back to ASCII.
+    /// U+000E, U+000F and U+001B have none in ISO-2022-JP, whose escapes they
+    /// would make.
+    public mutating fn encode<W: BufferWriter>(_ scalar: Char, into buffer: inout W) -> Bool {
+        var bytes: U8[] = []
+        let isEncoded = append(scalar, to: &bytes)
+        buffer.write(bytes: bytes)
+        return isEncoded
+    }
+
+    /// The bytes of the scalar added to an array, as `encode` writes them.
+    mutating fn append(_ scalar: Char, to bytes: inout U8[]) -> Bool {
         let runner = self.scalarRunner
         return runner(&self, scalar.codePoint, &bytes)
     }
 
-    /// Adds the bytes of the text to the bytes, as `encode` of each scalar
-    /// would: each scalar the code page has none for as the replacement,
+    /// Writes the bytes of the text at the end of the buffer, as `encode` of
+    /// each scalar would: each scalar the code page has none for as the replacement,
     /// which must be ASCII, or, with none, stops there and is false, the
-    /// bytes of the scalars before it added. What `codePageBytes` and an
-    /// EncodingWriter write with: a string read whole rather than a scalar
-    /// at a time, ASCII copied as it is.
+    /// bytes of the scalars before it written. The string is read whole
+    /// rather than a scalar at a time, ASCII copied as it is.
     ///
     /// ```sable
     /// var encoder = CodePageEncoder(.EucKr)
-    /// var bytes: U8[] = []
-    /// assert(encoder.encode("한글 ok", into: &bytes))
-    /// assert(bytes == [0xC7, 0xD1, 0xB1, 0xDB, 0x20, 0x6F, 0x6B])
-    /// bytes = []
-    /// assert(encoder.encode("a😀b", into: &bytes, replacement: 0x3F))
-    /// assert(bytes == [0x61, 0x3F, 0x62])
-    /// assert(!encoder.encode("😀", into: &bytes))
+    /// var buffer = ByteBuffer()
+    /// assert(encoder.encode("한글 ok", into: &buffer))
+    /// assert(buffer.bytes == [0xC7, 0xD1, 0xB1, 0xDB, 0x20, 0x6F, 0x6B])
+    /// buffer.removeAll()
+    /// assert(encoder.encode("a😀b", into: &buffer, replacement: 0x3F))
+    /// assert(buffer.bytes == [0x61, 0x3F, 0x62])
+    /// assert(!encoder.encode("😀", into: &buffer))
     /// ```
-    public mutating fn encode(_ text: String, into bytes: inout U8[], replacement: U8? = none) -> Bool {
+    public mutating fn encode<W: BufferWriter>(_ text: String, into buffer: inout W, replacement: U8? = none) -> Bool {
+        var bytes: U8[] = []
+        let isEncoded = append(text, to: &bytes, replacement: replacement)
+        buffer.write(bytes: bytes)
+        return isEncoded
+    }
+
+    /// The bytes of the text added to an array, as `encode` writes them: what
+    /// `codePageBytes` and an EncodingWriter write with.
+    package mutating fn append(_ text: String, to bytes: inout U8[], replacement: U8? = none) -> Bool {
         var substitute = -1
         if let byte = replacement {
             precondition(byte < 0x80, "a code page's replacement must be ASCII")
@@ -126,9 +143,17 @@ public struct CodePageEncoder {
         return none
     }
 
-    /// Adds what ends the text to the bytes: ISO-2022-JP's escape back to
-    /// ASCII if it is not there; nothing in any other code page.
-    public mutating fn finish(into bytes: inout U8[]) {
+    /// Writes what ends the text at the end of the buffer: ISO-2022-JP's
+    /// escape back to ASCII if it is not there; nothing in any other code
+    /// page.
+    public mutating fn finish<W: BufferWriter>(into buffer: inout W) {
+        var bytes: U8[] = []
+        appendEnd(to: &bytes)
+        buffer.write(bytes: bytes)
+    }
+
+    /// What ends the text added to an array, as `finish` writes it.
+    package mutating fn appendEnd(to bytes: inout U8[]) {
         if state != isoAscii {
             state = isoAscii
             escape(0x28, 0x42, &bytes)

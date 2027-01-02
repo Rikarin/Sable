@@ -488,7 +488,8 @@ static bool open_stream(const ProcessSpec *spec, int which, HANDLE *stream, Plat
         *stream = opened;
         return true;
     case STDIO_FILE: {
-        PlatformFile file = file_open(spec->files[which], which == 0 ? FILE_READ : FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, 0, &error->file);
+        int mode = which == 0 ? FILE_READ : spec->appends[which] ? FILE_APPEND | FILE_CREATE : FILE_WRITE | FILE_CREATE | FILE_TRUNCATE;
+        PlatformFile file = file_open(spec->files[which], mode, 0, &error->file);
         if (file < 0) {
             return process_failed(error, PROCESS_ERROR_FILE, which);
         }
@@ -856,7 +857,8 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     for (int i = 0; i < 3 && started; i++) {
         // Output and errors to one file: one opening of it, and one
         // position, so that neither writes over the other.
-        if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && strcmp(spec->files[1], spec->files[2]) == 0) {
+        if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && spec->appends[1] == spec->appends[2]
+            && strcmp(spec->files[1], spec->files[2]) == 0) {
             started = DuplicateHandle(GetCurrentProcess(), streams[1], GetCurrentProcess(), &streams[2], 0, TRUE, DUPLICATE_SAME_ACCESS)
                       || process_failed(error, PROCESS_ERROR_OTHER, (int64_t)GetLastError());
         } else {

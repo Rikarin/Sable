@@ -4946,7 +4946,10 @@ place.
   as a socket is, so a task reading or writing one suspends (§6.7); Windows'
   are overlapped named pipes whose events the thread pool hears. Both of a
   child's outputs are read at once by `output`, so neither fills. A write to
-  a child that has stopped reading throws, and raises no SIGPIPE here.
+  a child that has stopped reading throws, and raises no SIGPIPE here. A
+  stream's file is opened as Sable.IO opens one, and refused with the error
+  it gives; `Stdio.AppendedFile` is opened to append (O_APPEND,
+  FILE_APPEND_DATA), so that what several write to it is all kept.
 - **Ending.** A thread per child waits for it without reaping it, then reaps
   it under the child's lock, the lock a signal is sent under: a signal never
   goes to an identifier that may be another process's. A child is reaped

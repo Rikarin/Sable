@@ -669,7 +669,7 @@ static bool open_stream(const ProcessSpec *spec, int which, int *stream, Platfor
     case STDIO_NULL:
     case STDIO_FILE: {
         bool null = spec->stdio[which] == STDIO_NULL;
-        int mode = null ? FILE_READ | FILE_WRITE : which == 0 ? FILE_READ : FILE_WRITE | FILE_CREATE | FILE_TRUNCATE;
+        int mode = null ? FILE_READ | FILE_WRITE : which == 0 ? FILE_READ : spec->appends[which] ? FILE_APPEND | FILE_CREATE : FILE_WRITE | FILE_CREATE | FILE_TRUNCATE;
         int file = file_open(null ? "/dev/null" : spec->files[which], mode, 0666, &error->file);
         if (file < 0) {
             return process_failed(error, PROCESS_ERROR_FILE, which);
@@ -800,7 +800,8 @@ static bool process_start(const ProcessSpec *asked, PlatformProcess *process, Pl
         // position, so that neither writes over the other.
         if (spec->stdio[i] != STDIO_FILE) {
             continue;
-        } else if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && strcmp(spec->files[1], spec->files[2]) == 0) {
+        } else if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && spec->appends[1] == spec->appends[2]
+            && strcmp(spec->files[1], spec->files[2]) == 0) {
             streams[2] = fcntl(streams[1], F_DUPFD_CLOEXEC, 3);
             started = streams[2] >= 0 || process_failed(error, PROCESS_ERROR_OTHER, errno);
         } else {

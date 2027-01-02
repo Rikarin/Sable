@@ -64,4 +64,62 @@ fn aStreamsFileThatIsADirectorySaysAsOpeningItDoes() throws {
     expect(refusal(saying("a", "b").stdout(.File(path: path))) == .File(path: path, error: .IsDirectory(path: path)))
 }
 
+// The lines, without what ends each: cmd's echo writes the space before '&' too.
+fn lines(_ path: String) throws -> String[] {
+    return try File.readLines(path).map { $0.trimmed() }
+}
+
+// #4938: a shell's '>>'.
+@test
+async fn whatIsAppendedIsAfterWhatTheFileHas() throws {
+    let temp = try Temp.directory()
+    let path = "\(temp.path.appending("server.log"))"
+    for word in ["first", "second"] {
+        let status = try await saying(word, "unheard").stdout(.AppendedFile(path: path)).stderr(.Null).status()
+        expect(status.success)
+    }
+
+    assertEqual(try lines(path), ["first", "second"])
+    // And as '>' empties it.
+    expect(try await saying("third", "unheard").stdout(.File(path: path)).stderr(.Null).status().success)
+    assertEqual(try lines(path), ["third"])
+}
+
+@test
+async fn outputAndErrorsAreAppendedToOneFile() throws {
+    let temp = try Temp.directory()
+    let path = "\(temp.path.appending("server.log"))"
+    try File.write(path, "there\n")
+    for _ in 0..<2 {
+        let status = try await saying("out", "err").stdout(.AppendedFile(path: path)).stderr(.AppendedFile(path: path)).status()
+        expect(status.success)
+    }
+
+    assertEqual(try lines(path), ["there", "out", "err", "out", "err"])
+}
+
+// What this program appends while the child has the file is not written over.
+@test
+async fn whatIsAppendedMeanwhileIsKept() throws {
+    let temp = try Temp.directory()
+    let path = "\(temp.path.appending("server.log"))"
+    #if os(windows)
+    let asking = Command("cmd.exe").arguments(["/d", "/c", "set /p go=& echo child"])
+    #else
+    let asking = Command("sh").arguments(["-c", "read go; echo child"])
+    #endif
+    let child = try asking.stdin(.Piped).stdout(.AppendedFile(path: path)).spawn()
+    try File.append(path, "parent\n")
+    try await child.stdin!.write("go\n")
+    child.stdin!.close()
+    expect(try await child.wait().success)
+    assertEqual(try lines(path), ["parent", "child"])
+}
+
+@test
+fn aFileToAppendToIsNoInput() {
+    let why = "its standard input is read, and 'x' is a file to append to"
+    expect(refusal(saying("a", "b").stdin(.AppendedFile(path: "x"))) == .Conflict(why: why))
+}
+
 #endif

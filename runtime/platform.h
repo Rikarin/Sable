@@ -1153,6 +1153,7 @@ typedef struct ProcessSpec {
     const char *directory; // where it starts; NULL: where this program is
     int stdio[3];
     const char *files[3];  // for STDIO_FILE: read (0), or made and emptied (1, 2)
+    bool appends[3];       // for STDIO_FILE, 1 and 2: made or not, and written at its end as that is then
     intptr_t handles[3];   // for STDIO_HANDLE: a descriptor, or a HANDLE, this program keeps
     bool session;          // in a session of its own (setsid), or on Windows with no console (DETACHED_PROCESS)
     bool no_window;        // Windows: a console program given no window (CREATE_NO_WINDOW)

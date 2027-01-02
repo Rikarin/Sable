@@ -209,6 +209,7 @@ static void child_main(void *argument) {
 // is not. 16384: the last of 'files' is the terminal it is started in, and a
 // stream that is a handle and has no number is that. 32768: the first of
 // 'arguments' is no argument but the ProcessSpec's 'raw', of those after it.
+// One bit for each stream (65536 for the first) that is a file to append to.
 int64_t sable_process_spawn(const SableString *program, const SableArray *arguments, const SableArray *environment, int64_t flags,
     const SableString *directory, const SableArray *files) {
     ProcessSpec spec = { .argv = c_strings(program, arguments) };
@@ -229,6 +230,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
     for (int i = 0; i < 3; i++) {
         spec.stdio[i] = (flags & (128 << i)) != 0 ? STDIO_HANDLE : (int)(flags >> (2 * i)) & 3;
         spec.files[i] = names[i];
+        spec.appends[i] = (flags & (65536 << i)) != 0;
         spec.handles[i] = spec.stdio[i] == STDIO_HANDLE ? (intptr_t)strtoll(names[i], NULL, 10) : -1;
         if (spec.stdio[i] == STDIO_HANDLE && names[i][0] == '\0') {
             spec.stdio[i] = STDIO_TERMINAL;

@@ -38,7 +38,15 @@ extension Pipeline {
     /// (Pipeline.compilationOf), as 'declared' makes it.
     static fn compilationOf(_ program: SourceFile[]) -> Compilation {
         let standard = Library.forProgram(program, program[0].options)
-        return Pipeline.declared(program, standard, Library.symbolsFor(program, standard, program[0].options))
+        return Pipeline.declared(program, standard, Pipeline.symbols(program, standard))
+    }
+
+    /// The library's symbols for a check of 'program', a small one's where the
+    /// library is not known to check too: it may have an error to say first
+    /// ('declared'), which to find out in a large one is to check it twice.
+    private static fn symbols(_ program: SourceFile[], _ standard: SourceFile[]) -> LibrarySymbols? {
+        let size = program.reduce(0, { $0 + $1.length })
+        return Library.symbolsFor(program, standard, program[0].options, unchecked: size < BodiesRecord.smallest)
     }
 
     /// A compilation of 'program' with the standard library's files
@@ -46,7 +54,8 @@ extension Pipeline {
     /// 'symbols' where they are kept (Library.symbolsFor) and none of its
     /// bodies is to be checked with the program (LibraryCheck.checkFor), so
     /// that its files are read only where the program needs a body of them;
-    /// else from its source.
+    /// else from its source. So they are too of a library not known to check
+    /// where the program itself has an error.
     static fn declared(_ program: SourceFile[], _ standard: SourceFile[], _ symbols: LibrarySymbols?, timings: BuildTimings? = none) -> Compilation {
         var files = program
         files.append(contentsOf: standard)
@@ -56,8 +65,18 @@ extension Pipeline {
             let compilation = Compilation.create(files, options, libraries: [kept])
             BuildTimings.end(timings, "bind: declare", started)
             compilation.typeBinder.forceAll()
-            if LibraryCheck.checkFor(compilation, program, closely: true)?.skipped != none {
-                return compilation
+            if let check = LibraryCheck.checkFor(compilation, program, closely: true) {
+                if check.skipped != none {
+                    return compilation
+                }
+
+                // Not known to check: an error of the program's own is all that
+                // is said of it (bodiesChecked), for which the library need not
+                // be read.
+                let isLibrary = check.files
+                if !check.always && compilation.getAllDiagnosticsByFile(bodiesOf: { !isLibrary($0) }).contains(where: { $0.diagnostic.severity == .Error }) {
+                    return compilation
+                }
             }
         }
 
@@ -82,7 +101,7 @@ extension Pipeline {
 
         started = BuildTimings.start(timings)
         let standard = Library.forProgram(program, program[0].options)
-        let symbols = Library.symbolsFor(program, standard, program[0].options)
+        let symbols = Pipeline.symbols(program, standard)
         BuildTimings.end(timings, "library source", started)
         let compilation = Pipeline.declared(program, standard, symbols, timings: timings)
         var errors = Pipeline.errorsOf(compilation, program, timings: timings, as: written).errors
@@ -141,7 +160,7 @@ extension Pipeline {
         }
 
         started = BuildTimings.start(timings)
-        let symbols = Library.symbolsFor(program, standard, program[0].options)
+        let symbols = Pipeline.symbols(program, standard)
         BuildTimings.end(timings, "library source", started)
         let parsing = BuildSteps.current.begin(.Parse, counts: "files", total: program.count)
         SourceFile.parseAll(program, meter: parsing.meter)

@@ -412,8 +412,9 @@ what counts): libtiff's license; not copied here, and nothing in it run.
 Each of its 30 TIFFs is decoded, page by page, and compared with what a
 small TIFF reader in `run.py`, written from TIFF 6.0 on Python's zlib, makes
 of it, and encoded again by `Tiff.encodeAnimation`, uncompressed and Deflate;
-what the reader refuses as unsupported (old-style JPEG, JPEG, CCITT, SGILog,
-WebP, floating-point samples, old-style LZW) must be refused as unsupported,
+CCITT fax is compared with what libtiff makes of it through Pillow, where it
+is installed, and what the reader refuses as unsupported (old-style JPEG,
+JPEG, SGILog, WebP, floating-point samples, old-style LZW) must be refused as unsupported,
 and an IFD chain that loops refused. Where libtiff's `tiffcp` is on PATH
 (4.7.2, Homebrew, macOS, when it was run), each of the images of 40000
 pixels or fewer that the reader reads is copied by it in 48 ways (none,
@@ -425,7 +426,7 @@ compared with what libtiff's TIFFRGBAImage makes of it, within 1/255. The
 two of more than 2^20 pixels are compared with tiff2rgba alone, and fail
 where Sable refuses one it reads. The TIFFs
 of `tests/lib/Sable.Drawing/images/` are made by `drawing/tiff-fixtures.py`
-with tiffcp, and its icons by `drawing/ico-fixtures.py` with macOS's sips.
+with tiffcp, or by Pillow (`--pillow`), and its icons by `drawing/ico-fixtures.py` with macOS's sips.
 
 ## drawing: the canvas's golden images
 

@@ -6,7 +6,12 @@ of the other compressions and layouts.
 
     python3 -I tools/conformance/drawing/tiff-fixtures.py
 
-It needs tiffcp on PATH (libtiff 4.7.2, Homebrew, macOS, when it was run)."""
+It needs tiffcp on PATH (libtiff 4.7.2, Homebrew, macOS, when it was run).
+
+    python3 -I tools/conformance/drawing/tiff-fixtures.py --pillow
+
+makes instead those that Pillow writes with its libtiff (Pillow 12.3.0 with
+libtiff 4.7.1 when it was run)."""
 
 import argparse
 import pathlib
@@ -75,8 +80,36 @@ def write(path, bits, photometric, samples, extra=None, color_map=None):
     path.write_bytes(out)
 
 
+def ink(x, y):
+    """Whether the faxes' picture is black there, as TiffTests' ink works it
+    out: runs of 1 to 2,600 pixels, of three rows each two pixels apart."""
+    run = 1 + (y // 3) ** 2 * 60
+    return (x + y % 3 * 2) // run % 2 == 1
+
+
+def pillow():
+    from PIL import Image
+
+    fax = Image.new("1", (2600, 24))
+    fax.putdata([0 if ink(x, y) else 255 for y in range(24) for x in range(2600)])
+    # T4Options 1 is two-dimensional, 4 end-of-line codes that end a byte.
+    for name, compression, tags in (
+        ("rle", "tiff_ccitt", {}),
+        ("g3", "group3", {}),
+        ("g3-2d", "group3", {292: 5, 278: 24}),
+        ("g4", "group4", {278: 10}),
+    ):
+        path = IMAGES / f"tiff-fax-{name}.tif"
+        fax.save(path, compression=compression, tiffinfo={262: 0, **tags})
+        print(path.name, path.stat().st_size)
+
+
 def main():
-    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--pillow", action="store_true", help="make those that Pillow writes")
+    if parser.parse_args().pillow:
+        pillow()
+        return
     with tempfile.TemporaryDirectory() as directory:
         scratch = pathlib.Path(directory)
         bases = {

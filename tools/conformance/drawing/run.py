@@ -64,7 +64,8 @@ in strips and in tiles; chunky and planar; little- and big-endian), must
 decode, page by page, to what the small TIFF reader below makes of it, and
 come back the same from the TIFF encoder; what the reader refuses as
 unsupported must be refused as unsupported, and what it finds broken
-refused. Where tiff2rgba is on PATH, each of one page without extra
+refused. What it leaves to libtiff (the faxes) is held to what Pillow, where
+it is installed, makes of it. Where tiff2rgba is on PATH, each of one page without extra
 samples must also be within 1/255 of what libtiff's TIFFRGBAImage makes of
 it."""
 
@@ -806,6 +807,12 @@ def webp(program, data, tally, scratch):
 
 TIFF_TYPES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
 TIFF_COMPRESSIONS = {1, 5, 8, 32773, 32946}
+TIFF_ELSEWHERE = {2, 3, 4}
+
+
+class TiffElsewhere(Exception):
+    """What the reader below does not read and Sable does: held to what
+    libtiff makes of it through Pillow."""
 
 
 class TiffRefused(Exception):
@@ -911,6 +918,8 @@ def tiff_page(data, order, tags):
     predictor = one(317, 1) if compression in (5, 8, 32946) else 1
     bits = tags.get(258, [1])
     depth = bits[0]
+    if compression in TIFF_ELSEWHERE:
+        raise TiffElsewhere(f"compression {compression}")
     if compression not in TIFF_COMPRESSIONS:
         raise TiffRefused(True, f"compression {compression}")
     if one(339, 1) != 1:
@@ -1077,7 +1086,7 @@ def tiff(program, data, tally, scratch):
         for path in list(paths):
             try:
                 pages = tiff_reference(path.read_bytes())
-            except (TiffTooLarge, *TIFF_REFUSED):
+            except (TiffTooLarge, TiffElsewhere, *TIFF_REFUSED):
                 continue
             if sum(p[0] * p[1] for p in pages) > TIFF_COPIED:
                 continue
@@ -1096,6 +1105,9 @@ def tiff(program, data, tally, scratch):
         except TiffTooLarge:
             tiff_large(part, path, reply, scratch, tally)
             continue
+        except TiffElsewhere as why:
+            tiff_pillow(part, path, reply, scratch, tally, why)
+            continue
         except TIFF_REFUSED as refused:
             kind = "Unsupported" if getattr(refused, "unsupported", False) else "error"
             tally.check(part, reply.startswith("error ImageError.") and kind in reply, f"{path.name}: refused by the reader ({refused}), by Sable: {reply}")
@@ -1108,6 +1120,27 @@ def tiff(program, data, tally, scratch):
         shape = "".join(f" {p[0]}x{p[1]}" for p in pages)
         tally.check(part, reply == f"{len(pages)}{shape}" and made == want, f"{path.name}: {reply} for {len(pages)}{shape}, {'the same' if made == want else 'other'} pixels")
         tiff_libtiff(path, reply, scratch, tally)
+
+
+def tiff_pillow(part, path, reply, scratch, tally, why):
+    """Sable's pixels of each page against those of libtiff through Pillow,
+    where it is installed: within 1 of 255."""
+    if reply.startswith("error") or reply.startswith("other"):
+        tally.check(part, False, f"{path.name} ({why}): {reply}")
+        return
+    try:
+        from PIL import Image, ImageSequence
+    except ImportError:
+        tally.skip(part, f"{why}, and no Pillow")
+        return
+    with Image.open(path) as opened:
+        pages = [page.convert("RGBA") for page in ImageSequence.Iterator(opened)]
+    theirs = b"".join(page.tobytes() for page in pages)
+    shape = "".join(f" {page.width}x{page.height}" for page in pages)
+    made = (scratch / (path.stem + ".rgba16")).read_bytes()
+    ours = struct.unpack(f">{len(made) // 2}H", made)
+    worst = max((abs((a * 255 + 32767) // 65535 - b) for a, b in zip(ours, theirs)), default=0)
+    tally.check(part, reply == f"{len(pages)}{shape}" and len(ours) == len(theirs) and worst <= 1, f"{path.name} ({why}): {reply} for {len(pages)}{shape}, {worst} apart")
 
 
 def tiff_large(part, path, reply, scratch, tally):

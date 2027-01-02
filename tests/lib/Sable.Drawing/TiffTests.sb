@@ -4,8 +4,9 @@ module TiffTests
 // TIFF in ImageFormat and ImageInfo. images/tiff-*.tif are a picture of 19
 // by 13 that rgb below works out, written by
 // tools/conformance/drawing/tiff-fixtures.py and copied by libtiff's tiffcp
-// into each compression and layout; the rest are built here. libtiff's own
-// test images are tools/conformance/drawing's.
+// into each compression and layout, and images/tiff-fax-*.tif another, of
+// black and white, by libtiff's fax encoders; the rest are built here.
+// libtiff's own test images are tools/conformance/drawing's.
 
 import DrawingSupport
 import Sable.Drawing
@@ -213,7 +214,8 @@ fn packBitsRunsAndLiterals() throws(ImageError) {
 
 @test(arguments: [
     ((259, 3, 1, 7), ImageError.Unsupported("JPEG inside a TIFF")),
-    ((259, 3, 1, 4), .Unsupported("TIFF compression 4")),
+    ((259, 3, 1, 9), .Unsupported("TIFF compression 9")),
+    ((259, 3, 1, 4), .Corrupt("fax data of 1 samples of 8 bits")),
     ((339, 3, 1, 3), .Unsupported("floating-point samples")),
     ((339, 3, 1, 2), .Unsupported("TIFF sample format 2")),
     ((262, 3, 1, 6), .Unsupported("YCbCr in a TIFF")),
@@ -575,4 +577,83 @@ fn encodingSixteenBitsAllocatesNothingForAPixel() {
     }
 
     expect(made[1] < made[0] + 8, "\(made)")
+}
+
+// ---- Fax ---------------------------------------------------------------------------
+
+/// Whether the faxes' picture is black there, as tiff-fixtures.py's ink.
+fn ink(_ x: Int, _ y: Int) -> Bool => (x + y % 3 * 2) / (1 + (y / 3) * (y / 3) * 60) % 2 == 1
+
+@test(arguments: ["rle", "g3", "g3-2d", "g4"])
+fn aFaxIsReadAsLibtiffWroteIt(_ name: String) throws(ImageError) {
+    let bytes = image("tiff-fax-\(name).tif")
+    let page = try Tiff.decode(bytes) as Image<L8>
+    expect(page == Image(width: 2600, height: 24) { x, y in L8(value: ink(x, y) ? 0 : 255) })
+    expect(try ImageInfo.read(bytes).bitDepth == 1)
+    for cut in 0..<bytes.count where cut % 7 == 0 {
+        expectThrows(ImageError.self) { _ = try Tiff.decode(bytes[..<cut]) as Image<L8> }
+    }
+
+    var state: U32 = 3
+    for at in 0..<bytes.count {
+        var flipped = bytes
+        state = state &* 1103515245 &+ 12345
+        flipped[at] ^= U8(state >> 24) | 1
+        _ = try? Tiff.decode(flipped, limits: ImageLimits(maximumBytes: 1 << 20)) as Image<L8>
+    }
+}
+
+/// The bits of the text, zeros after them to a byte, and no more than these.
+fn bits(_ text: String) -> U8[] {
+    let all = text.scalars.filter { $0 != ' ' }.map { $0 == '1' ? 1 as U8 : 0 }
+    return (0..<(all.count + 7) / 8).map { b in
+        (0..<8).reduce(0 as U8) { v, i in v << 1 | (8 * b + i < all.count ? all[8 * b + i] : 0) }
+    }
+}
+
+/// A fax of 8 pixels by so many rows, white 1, of the compression.
+fn fax(_ compression: Int, _ options: Int, rows: Int, _ data: U8[]) -> U8[] {
+    let entries = [(256, 3, 1, 8), (257, 3, 1, rows), (258, 3, 1, 1), (259, 3, 1, compression), (262, 3, 1, 1), (273, 4, 1, 8 + 2 + 12 * 9 + 4), (277, 3, 1, 1), (279, 4, 1, data.count), (compression == 4 ? 293 : 292, 4, 1, options)]
+    return tiff(false, entries, data)
+}
+
+@test
+fn eachFaxCodeIsRead() throws(ImageError) {
+    fn rows(_ compression: Int, _ options: Int, _ count: Int, _ text: String) throws(ImageError) -> String[] {
+        let page = try Tiff.decode(fax(compression, options, rows: count, bits(text))) as Image<L8>
+        return (0..<count).map { y in
+            (0..<8).map { x in page[x, y].value == 0 ? "." : "#" }.joined(separator: "")
+        }
+    }
+
+    // White 2, black 3, white 3; then white 0, black 8: with end-of-line
+    // codes and without them, and one after zeros.
+    let eol = "000000000001"
+    expect(try rows(3, 0, 2, eol + "0111 10 1000" + "0000" + eol + "00110101 000101") == ["..###...", "########"])
+    expect(try rows(3, 0, 2, "0111 10 1000 00110101 000101") == ["..###...", "########"])
+    expect(try rows(2, 0, 2, "0111 10 1000 000000 00110101 000101") == ["..###...", "########"])
+    // Group 4: horizontal, white 2 and black 3, and to the end; the changes
+    // one and two to the right; three and one to the left; the two passed
+    // over; where there is none above; and one three left of the end.
+    let text = "001 0111 10 1" + "011 000011 1" + "0000010 010 1" + "0001 1" + "1" + "0000010 1"
+    expect(try rows(4, 0, 6, text) == ["..###...", "...####.", "######..", "........", "........", ".....###"])
+    // Group 3 of two dimensions: a row by its runs (1), and one by the last.
+    expect(try rows(3, 1, 2, eol + "1 0111 10 1000" + eol + "0 1 1 1") == ["..###...", "..###..."])
+
+    for (compression, options, text, error) in [
+        (4, 0, "0000001111", ImageError.Unsupported("fax data that is not compressed")),
+        (4, 0, "0000000 000000000000000000", .Corrupt("no fax mode at bit 0")),
+        // Nine pixels of white; a change left of the one before; a change
+        // right of the row's end.
+        (4, 0, "001 10100 10", .Corrupt("a fax row of more than 8 pixels")),
+        (4, 0, "001 1011 10 000010 0000000000000", .Corrupt("a fax change at 6, after one at 7 of 8")),
+        (4, 0, "011 0000000000000", .Corrupt("a fax change at 9, after one at -1 of 8")),
+        (2, 0, "000000001 00000000000000", .Corrupt("no fax code at bit 0")),
+        (2, 0, "10100", .Corrupt("a fax row of more than 8 pixels")),
+        (3, 1, "0111 10 1000 0000000000", .Corrupt("a fax row without its end-of-line code")),
+        (3, 0, "00000000 00000000", .Truncated),
+        (4, 0, "", .Truncated),
+    ] {
+        expectThrows(error) { _ = try rows(compression, options, 1, text) }
+    }
 }

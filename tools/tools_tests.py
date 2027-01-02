@@ -623,7 +623,7 @@ class WhichJobsAChangeRuns(unittest.TestCase):
 
     def outputs(self, file, module=None, was=""):
         lib = {"tests": [{"name": f"tests/lib/{module}", "kind": "program", "reason": file}] if module else [], "everything": None}
-        modules = ["Sable.Math.Tensors", "Sable.Text"]
+        modules = ["Sable.Math.Tensors", "Sable.Security", "Sable.Text"]
         return select.matrices(select.choose([file], lib, {"tests": [], "reached": []}, modules, lambda path: was), modules)
 
     def test_what_a_changed_file_selects(self):
@@ -633,6 +633,8 @@ class WhichJobsAChangeRuns(unittest.TestCase):
                 (".github/workflows/ci.yml", None, "", None, None, every, {"macos", "windows"}),
                 ("lib/Sable.Text/Hex.sb", "Sable.Text", "", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Text", {"test", "vectorized", "symbols-interface", "wasi"}, set()),
                 ("lib/Sable.Text/Gone.sb", "Sable.Text", "#if os(windows)\n#endif\n", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Text", {"test", "vectorized", "symbols-interface", "wasi"}, {"windows"}),
+                ("lib/Sable.Security/Passkeys.sb", "Sable.Security", "", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Security", {"test", "symbols-interface", "webauthn"}, set()),
+                ("tools/conformance/webauthn/server.sb", None, "", "tests/compiler/cli/repository-lint-tests.sb", "", {"test", "webauthn"}, set()),
                 ("tests/compiler/codegen/arc-tests.sb", None, "", "tests/compiler/codegen/arc-tests.sb", "", {"test"}, set()),
                 ("tests/compiler/codegen/wasi-tests.sb", None, "", "tests/compiler/codegen/wasi-tests.sb", "", {"test", "wasi"}, {"macos", "windows"}),
                 ("examples/01-hello.sb", None, "", "tests/compiler/codegen/example-program-tests.sb", "", {"test", "wasi", "android", "cross"}, set()),
@@ -663,6 +665,12 @@ class WhichJobsAChangeRuns(unittest.TestCase):
                     self.assertEqual("windows-2025" in linux, bool(linux) and "windows" in systems)
                 for name in ("oses", "test-oses"):
                     self.assertNotIn("macos-15", json.loads(outputs[name]))
+
+    def test_what_select_writes_is_what_the_workflow_reads(self):
+        workflow = self.WORKFLOW.read_text(encoding="utf-8")
+        written = {name: name for name in self.outputs("docs/README.md")}
+        self.assertEqual(dict(re.findall(r"(?m)^      ([\w-]+): \$\{\{ steps\.select\.outputs\.([\w-]+) \}\}$", workflow)), written)
+        self.assertEqual({name for name in written if f"needs.select.outputs.{name}" not in workflow}, {"full"})
 
     def test_the_modules_of_a_job_are_the_workflows(self):
         workflow = self.WORKFLOW.read_text(encoding="utf-8")
@@ -706,6 +714,18 @@ class AStepOfAffectedTests(unittest.TestCase):
             self.assertEqual(affected_tests.run_gently([sys.executable, "-I", "-c", "raise SystemExit(3)"], dict(os.environ)), 3)
         if os.name != "nt":
             self.assertEqual(affected_tests.run_gently([sys.executable, "-I", "-c", "raise SystemExit(4)"], dict(os.environ)), 4)
+
+    def test_the_conformance_servers_tests_run_for_what_they_drive(self):
+        index, steps = affected_tests.Index(), []
+        for file, runs in (("tools/conformance/webauthn/ServerTests.sb", True), ("lib/Sable.Web/Router.sb", True), ("lib/Sable.Text/Hex.sb", False), ("tools/conformance/webauthn/README.md", False)):
+            plan = affected_tests.plan_for([file], index, {})
+            self.assertEqual(plan.webauthn is not None, runs, file)
+        plan = affected_tests.Plan()
+        plan.webauthn = "a change"
+        with mock.patch.object(affected_tests, "run_gently", side_effect=lambda command, _: steps.append(command[1:]) or 0), \
+                mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(affected_tests.run(plan), 0)
+        self.assertEqual(steps, [["test", "tools/conformance/webauthn"]])
 
     def test_one_that_cannot_start_fails_and_the_rest_run(self):
         plan = affected_tests.Plan()

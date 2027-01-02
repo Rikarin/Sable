@@ -42,6 +42,9 @@ and new files. Each changed file is mapped to what tests it:
   scan of the library's imports;
 - a file a reach of lib/package.sb names to the tests of the modules it
   names;
+- a file of the FIDO2 conformance server's, or a module it is a test of
+  (WEBAUTHN_MODULES) whose tests are reached, to the server's tests,
+  tools/conformance/webauthn;
 - a file a case of tests/compiler names, `{root}/<path>` in it or in its
   '//@ files:', itself, by a directory it is in or by a pattern, to that
   case's file (#4196); but for the cases marked nightly and the one that
@@ -362,6 +365,7 @@ class Plan:
         self.coverage: set[str] = set()
         self.fmt = False
         self.generated = False
+        self.webauthn: str | None = None                         # why the FIDO2 server's tests run
         self.unmapped: list[str] = []
 
     def add_test(self, test: str, why: str) -> None:
@@ -376,6 +380,11 @@ class Plan:
         if (ROOT / "tests/lib" / module).is_dir():
             self.importers[module].add(why)
 
+
+# The FIDO2 conformance server, whose tests drive these modules' passkeys
+# from end to end.
+WEBAUTHN = "tools/conformance/webauthn"
+WEBAUTHN_MODULES = {"Sable.Security", "Sable.Web"}
 
 # The compiler's unit tests, where no selection says which modules of them.
 EVERY_UNIT_TEST = "compiler/tests"
@@ -519,6 +528,10 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
             plan.add_module(m.group(1), f)
             mapped = True
 
+        if f.startswith(f"{WEBAUTHN}/") and f.endswith(".sb"):
+            plan.webauthn = plan.webauthn or f
+            mapped = True
+
         if f in ("tools/stdlib-coverage.sh", "tools/stdlib-coverage.thresholds"):
             mapped = True   # checked by the coverage runs the plan has, if any
         if not mapped:
@@ -530,6 +543,9 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
     for module in list(plan.importers):
         if module in plan.modules:
             del plan.importers[module]
+    for module, whys in sorted({**plan.modules, **plan.importers}.items()):
+        if module in WEBAUTHN_MODULES:
+            plan.webauthn = plan.webauthn or f"{module}'s tests: {sorted(whys)[0]}"
     # A file in a directory the plan runs whole needs no run of its own.
     for test in list(plan.tests):
         if "/" in test and test.split("/")[0] in plan.tests:
@@ -616,11 +632,13 @@ def show(plan: Plan) -> None:
         section("Doc examples:  " + " ".join(sorted(plan.docs)))
     if plan.coverage:
         section("Coverage:      " + " ".join(sorted(plan.coverage)))
+    if plan.webauthn:
+        section(f"The FIDO2 conformance server's tests ({WEBAUTHN}) <- {plan.webauthn}")
     if plan.generated:
         section("Generated:     sable run tools/syntax/generate.sb -- --check")
     if plan.fmt:
         section("Formatting:    sable fmt --check")
-    if not (plan.tests or plan.unit_tests or plan.modules or plan.importers or plan.docs or plan.coverage or plan.generated or plan.fmt):
+    if not (plan.tests or plan.unit_tests or plan.modules or plan.importers or plan.docs or plan.coverage or plan.webauthn or plan.generated or plan.fmt):
         section("Nothing to run: no test here is mapped to the change.")
     if plan.unmapped:
         section("Not mapped, or not checked here:")
@@ -685,6 +703,8 @@ def run(plan: Plan) -> int:
         else:
             print("\n==> coverage\nthere is no bash to run tools/stdlib-coverage.sh with", flush=True)
             results.append(("coverage (there is no bash)", False))
+    if plan.webauthn:
+        step("the FIDO2 conformance server's tests", [str(SABLE), "test", WEBAUTHN])
     if plan.generated:
         step("the syntax's generated files", [str(SABLE), "run", "tools/syntax/generate.sb", "--", "--check"])
     if plan.fmt:

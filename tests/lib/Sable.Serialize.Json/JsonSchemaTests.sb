@@ -498,3 +498,79 @@ fn aReferencesFragmentIsPercentDecoded(_ name: String, _ written: String) {
     assertEqual(violations(schema, "\"x\""), "")
     expect(!violations(schema, "1").isEmpty)
 }
+
+fn ofPattern(_ pattern: String) -> JsonValue {
+    return .Object(members: [Member { key: "pattern", value: .Text(value: pattern) }])
+}
+
+// A pattern's classes are ECMA-262's: the text a pattern is for, whole, and
+// one it is not for (#3622).
+@test(arguments: [
+    (#"\cA"#, "\u{1}", "A"),
+    (#"\cz"#, "\u{1A}", "z"),
+    (#"[\cA-\cC]"#, "\u{2}", "B"),
+    (#"[^]"#, "\n", ""),
+    (#"a[^]b"#, "a]b", "ab"),
+    (#"a|[]"#, "a", "]"),
+    (#"[][a]|b"#, "b", "a"),
+    (#"[\b]"#, "\u{8}", "b"),
+    (#"\p{Script=Greek}"#, "λ", "l"),
+    (#"\P{Script=Greek}"#, "l", "λ"),
+    (#"[[a]"#, "[", "]"),
+    (#"[[:alpha:]"#, "[", "b"),
+    (#"[a&&b]"#, "&", "c"),
+    (#"[a~~b]"#, "a", "-"),
+    (#"[+--]"#, ",", "."),
+    (#"[--/]"#, ".", "+"),
+    (#"[a-c--]"#, "-", "d"),
+    (#"[a-é-x-z]"#, "y", "\u{200}"),
+    (#"[a-\x63-x-z]"#, "y", "w"),
+    (#"[a-\u{63}-x-z]"#, "-", "w"),
+    (#"[a-\u0063x-z]"#, "b", "u"),
+    (#"[\]\[]"#, "]", "\\"),
+    (#"\[]"#, "[]", "["),
+    (#"[\p{Lu}-]"#, "-", "a"),
+    (#"(?!b)[^a]"#, "c", "b"),
+])
+fn aPatternIsEcmaScripts(_ pattern: String, _ text: String, _ other: String) {
+    let schema = try! JsonSchema(ofPattern("^(?:\(pattern))$"))
+    expect(schema.isValid(.Text(value: text)))
+    expect(!schema.isValid(.Text(value: other)))
+}
+
+// An error is at a place of the pattern as the schema has it.
+@test(arguments: [
+    ("[&[~]a**", "regex error at 7"),
+    ("[^][](", "regex error at 5: unclosed group"),
+    ("[&a", "regex error at 0: unclosed character class"),
+    ("[]a[&z-a]", "regex error at 5: range out of order"),
+    ("[&\\", "regex error at 0: unclosed character class"),
+    ("[&\\u{12", "regex error at 2: invalid hexadecimal escape"),
+    ("[\\x4", "regex error at 1: expected 2 hexadecimal digits"),
+    ("[a-\\d]", "regex error at 1: a range cannot end in a class"),
+    ("\\c1", "regex error at 0: expected a letter after \\c"),
+    ("\\uD83D\\uDE00", "regex error at 0: not a Unicode scalar value"),
+    ("\\p{Emoji}", "regex error at 0: unknown Unicode property 'Emoji'"),
+    ("\\07", "regex error at 0: \\0 is a NUL"),
+    ("\\q", "regex error at 0: unrecognized escape"),
+])
+fn aPatternIsRefusedWhereItIsWrong(_ pattern: String, _ why: String) {
+    do {
+        _ = try JsonSchema(ofPattern(pattern))
+        expect(false, "'\(pattern)' is taken")
+    } catch {
+        expect(error.description().hasPrefix("/pattern: the pattern '\(pattern)' is no regular expression: \(why)"), error.description())
+    }
+}
+
+@test
+fn theFormatOfARegularExpressionIsAPatterns() {
+    let schema = try! JsonSchema(try! JsonValue.parse(#"{"format": "regex"}"#), checksFormats: true)
+    for pattern in ["[^]", "[]", "[[]", #"\cA"#, "(?=a)b", #"(a)\1"#] {
+        expect(schema.isValid(.Text(value: pattern)), pattern)
+    }
+
+    for pattern in ["[", "(", #"\c"#, "a**"] {
+        expect(!schema.isValid(.Text(value: pattern)), pattern)
+    }
+}

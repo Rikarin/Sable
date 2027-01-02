@@ -466,10 +466,10 @@ BITS_GRAY = """0: 0 0 0 1;
 
 
 # What Jpeg.encode is asked of testorig.ppm, and of a PGM of its luma: each
-# quality, 4:4:4 and 4:2:0 (the PGM gray), T.81's Huffman tables or ones
-# made for the image, and no restart markers or one each 7 MCUs.
+# quality, 4:4:4, 4:2:2 and 4:2:0 (the PGM gray), T.81's Huffman tables, ones
+# made for the image (1) or progressive (2), and no restart markers or one each 7 MCUs.
 ENCODINGS = [(q, sampling, optimized, restart) for q in (1, 5, 25, 50, 75, 90, 95, 100)
-             for sampling in ("444", "420") for optimized in (0, 1) for restart in (0, 7)]
+             for sampling in ("444", "422", "420") for optimized in (0, 1, 2) for restart in (0, 7)]
 
 
 def luma(width, height, pixels):
@@ -486,10 +486,10 @@ def encodings(program, data, tally, scratch):
     cases = []
     for source in (data / "testorig.ppm", gray):
         for q, sampling, optimized, restart in ENCODINGS:
-            if source == gray and sampling == "444":
+            if source == gray and sampling != "420":
                 continue
-            options = ["-quality", str(q)] + (["-grayscale"] if source == gray else ["-sample", "1x1" if sampling == "444" else "2x2"])
-            options += (["-optimize"] if optimized else []) + (["-restart", f"{restart}B"] if restart else [])
+            options = ["-quality", str(q)] + (["-grayscale"] if source == gray else ["-sample", {"444": "1x1", "422": "2x1", "420": "2x2"}[sampling]])
+            options += [[], ["-optimize"], ["-progressive"]][optimized] + (["-restart", f"{restart}B"] if restart else [])
             name = f"encoded-{source.stem}-q{q}-{sampling}-{optimized}-{restart}"
             cases.append((source, name, options, f"encode\t{source}\t{scratch / (name + '.jpg')}\t{q}\t{sampling}\t{optimized}\t{restart}"))
     replies = ask(program, [request for _, _, _, request in cases])

@@ -1,0 +1,416 @@
+module Sable.Drawing
+
+// The scans of a progressive JPEG (T.81, Annex G), as libjpeg's jcphuff.c
+// codes them, in the order of its jpeg_simple_progression: the DC of all
+// components but its last bit, then bands of each component's AC, and what
+// was left of their bits. Each scan's Huffman tables are made for it, in a
+// pass before the one that writes it.
+
+/// A scan: of a component, or all of them (-1, of DC alone), the
+/// coefficients `start` to `end` of the zigzag, without their `low` lowest
+/// bits; where `isRefinement`, the next of those bits alone.
+struct JpegBand {
+    let component: Int
+    let start: Int
+    let end: Int
+    let isRefinement: Bool
+    let low: Int
+
+    init(_ component: Int, _ start: Int, _ end: Int, low: Int, isRefinement: Bool = false) {
+        self.component = component
+        self.start = start
+        self.end = end
+        self.isRefinement = isRefinement
+        self.low = low
+    }
+
+    /// libjpeg's scans of an image of YCbCr, its chroma after the first of
+    /// its luma, and of a gray one.
+    static fn script(color: Bool) -> JpegBand[] {
+        if !color {
+            return [
+                JpegBand(-1, 0, 0, low: 1), JpegBand(0, 1, 5, low: 2), JpegBand(0, 6, 63, low: 2), JpegBand(0, 1, 63, low: 1, isRefinement: true),
+                JpegBand(-1, 0, 0, low: 0, isRefinement: true), JpegBand(0, 1, 63, low: 0, isRefinement: true),
+            ]
+        }
+
+        return [
+            JpegBand(-1, 0, 0, low: 1), JpegBand(0, 1, 5, low: 2), JpegBand(2, 1, 63, low: 1), JpegBand(1, 1, 63, low: 1), JpegBand(0, 6, 63, low: 2), JpegBand(0, 1, 63, low: 1, isRefinement: true),
+            JpegBand(-1, 0, 0, low: 0, isRefinement: true), JpegBand(2, 1, 63, low: 0, isRefinement: true), JpegBand(1, 1, 63, low: 0, isRefinement: true), JpegBand(0, 1, 63, low: 0, isRefinement: true),
+        ]
+    }
+}
+
+/// The most correction bits that wait for a run of blocks to end, as
+/// libjpeg's MAX_CORR_BITS has it, and the most bytes a block can take: all
+/// of those and its own 63 coefficients, and a zero after each byte.
+let jpegMostCorrections = 1000
+let jpegProgressiveRoom = 1024
+
+/// A row of a component's blocks: how many it has, how many of them there
+/// are across an MCU and in the whole of it, and where in it the row's are.
+struct JpegBlockRow {
+    let blocks: Int
+    let across: Int
+    let mcuBlocks: Int
+    let first: Int
+}
+
+/// What codes a scan's symbols: counts of each (`isCounting`), or their
+/// codes, by the table's 256 at `table`; and the blocks of no more
+/// coefficients (EOBRUN) that are not yet written, with the correction bits
+/// of theirs, `waiting` of them.
+struct JpegProgressiveCoder {
+    let isCounting: Bool
+    let table: Int
+    var run: Int = 0
+    var waiting: Int = 0
+    var corrections: U8[] = U8[](repeating: 0, count: jpegMostCorrections + 64)
+
+    init(isCounting: Bool, table: Int) {
+        self.isCounting = isCounting
+        self.table = table
+    }
+}
+
+extension JpegEncoder {
+    /// The scans, of the whole image's coefficients.
+    mutating fn writeProgressive() {
+        var writesInterval = restartInterval > 0
+        for band in JpegBand.script(color: components == 3) {
+            // The refinement of DC has bits alone, and no table.
+            let isPlain = band.start == 0 && band.isRefinement
+            let used = band.start > 0 ? [band.component == 0 ? 1 : 3] : (isPlain ? [] : (components == 1 ? [0] : [0, 2]))
+            if !isPlain {
+                for i in 0..<counts.count {
+                    counts[i] = 0
+                }
+
+                codeScan(band, isCounting: true)
+                for t in used {
+                    tables[t] = jpegOptimalTable(counts[t * 257..<(t * 257 + 257)])
+                    writeTable(t)
+                }
+            }
+
+            if writesInterval {
+                writeInterval()
+                writesInterval = false
+            }
+
+            var sos: U8[] = []
+            if band.component < 0 {
+                sos = [U8(components), 1, 0]
+                if components == 3 {
+                    sos.append(contentsOf: isPlain ? [2, 0, 3, 0] : [2, 0x10, 3, 0x10])
+                }
+            } else {
+                sos = [1, U8(band.component + 1), band.component == 0 ? 0 : 1]
+            }
+
+            sos.append(contentsOf: [U8(band.start), U8(band.end), U8((band.isRefinement ? band.low + 1 : 0) << 4 | band.low)])
+            segment(0xDA, sos)
+            length = bytes.count
+            codeScan(band, isCounting: false)
+            reserve(jpegProgressiveRoom)
+            jpegFlushBits(&scan, &bytes[length..<length + 16])
+            length += scan.written
+            bytes.removeLast(bytes.count - length)
+        }
+    }
+
+    /// The scan counted, or written but for its last bits.
+    mutating fn codeScan(_ band: JpegBand, isCounting: Bool) {
+        scan = JpegScan()
+        if band.start == 0 {
+            for my in 0..<mcusY {
+                let strip = coefficients[my * stripBlocks * 64..<(my + 1) * stripBlocks * 64]
+                if isCounting {
+                    jpegCountDc(strip, lumaBlocks, mcuBlocks, band.low, restartInterval, &scan, &counts)
+                    continue
+                }
+
+                var mx = 0
+                while mx < mcusX {
+                    reserve(16384)
+                    mx = jpegCodeDc(strip, huffman, lumaBlocks, mcuBlocks, band, restartInterval, mx, &scan, &bytes[length...])
+                    length += scan.written
+                }
+            }
+
+            return
+        }
+
+        let isLuma = band.component == 0
+        var coder = JpegProgressiveCoder(isCounting: isCounting, table: isLuma ? 1 : 3)
+        // What counts writes nothing.
+        var nowhere = U8[](repeating: 0, count: 0)
+        for y in 0..<(isLuma ? blocksY : mcusY) {
+            let down = isLuma ? factorY : 1
+            let at = y / down * stripBlocks * 64
+            let row = JpegBlockRow(blocks: isLuma ? blocksX : mcusX, across: isLuma ? factorX : 1, mcuBlocks: mcuBlocks, first: isLuma ? y % down * factorX : lumaBlocks + band.component - 1)
+            if isCounting {
+                _ = jpegCodeBand(coefficients[at..<at + stripBlocks * 64], row, band, restartInterval, 0, &coder, huffman, &counts, &scan, &nowhere)
+                continue
+            }
+
+            var x = 0
+            while x < row.blocks {
+                reserve(16384)
+                x = jpegCodeBand(coefficients[at..<at + stripBlocks * 64], row, band, restartInterval, x, &coder, huffman, &counts, &scan, &bytes[length...])
+                length += scan.written
+            }
+        }
+
+        if !isCounting {
+            reserve(jpegProgressiveRoom)
+        }
+
+        var n = 0
+        if isCounting {
+            jpegEndRun(&coder, huffman, &counts, &scan, &nowhere, &n)
+        } else {
+            jpegEndRun(&coder, huffman, &counts, &scan, &bytes[length...], &n)
+        }
+
+        length += n
+    }
+}
+
+/// The sizes of the differences of a strip's DCs, without their lowest bits,
+/// counted.
+fn jpegCountDc(_ strip: I16[:], _ luma: Int, _ mcuBlocks: Int, _ low: Int, _ restartInterval: Int, _ scan: inout JpegScan, _ counts: inout Int[:]) {
+    var o = 0
+    while o < strip.count {
+        if restartInterval > 0 && scan.mcuCount > 0 && scan.mcuCount % restartInterval == 0 {
+            scan.predictions = [0, 0, 0]
+        }
+
+        scan.mcuCount += 1
+        for b in 0..<mcuBlocks {
+            let c = b < luma ? 0 : b - luma + 1
+            let dc = Int(strip[o]) >> low
+            counts[(c == 0 ? 0 : 514) + jpegSize(dc - scan.predictions[c])] += 1
+            scan.predictions[c] = dc
+            o += 64
+        }
+    }
+}
+
+/// A strip's DCs from MCU `from` written, or the bit of each that the scan
+/// refines, while there is room in `target`: the MCU it stops before.
+fn jpegCodeDc(_ strip: I16[:], _ huffman: Int[:], _ luma: Int, _ mcuBlocks: Int, _ band: JpegBand, _ restartInterval: Int, _ from: Int, _ scan: inout JpegScan, _ target: inout U8[:]) -> Int {
+    let mcus = strip.count / (mcuBlocks * 64)
+    var n = 0
+    var mx = from
+    while mx < mcus && n + jpegProgressiveRoom <= target.count {
+        jpegRestart(&target, &n, &scan, restartInterval)
+        scan.mcuCount += 1
+        var o = mx * mcuBlocks * 64
+        for b in 0..<mcuBlocks {
+            let dc = Int(strip[o]) >> band.low
+            o += 64
+            if band.isRefinement {
+                jpegPut(&target, &n, &scan.held, &scan.count, dc & 1, 1)
+                continue
+            }
+
+            let c = b < luma ? 0 : b - luma + 1
+            let diff = dc - scan.predictions[c]
+            scan.predictions[c] = dc
+            let size = jpegSize(diff)
+            let code = huffman[(c == 0 ? 0 : 512) + size]
+            jpegPut(&target, &n, &scan.held, &scan.count, (code >> 8) << size | ((diff < 0 ? diff - 1 : diff) & ((1 << size) - 1)), (code & 0xFF) + size)
+        }
+
+        mx += 1
+    }
+
+    scan.written = n
+    return mx
+}
+
+/// A restart marker where one falls before the next MCU, the bits before it
+/// filled up, and the DC predictions begun anew.
+@inline(always)
+fn jpegRestart(_ target: inout U8[:], _ n: inout Int, _ scan: inout JpegScan, _ restartInterval: Int) {
+    if restartInterval > 0 && scan.mcuCount > 0 && scan.mcuCount % restartInterval == 0 {
+        jpegFlush(&target, &n, scan.held, scan.count)
+        scan.held = 0
+        scan.count = 0
+        target[n] = 0xFF
+        target[n + 1] = U8(0xD0 + (scan.mcuCount / restartInterval - 1) % 8)
+        n += 2
+        scan.predictions = [0, 0, 0]
+    }
+}
+
+/// A symbol of the coder's table: counted, or its code written.
+@inline(always)
+fn jpegSymbol(_ coder: JpegProgressiveCoder, _ symbol: Int, _ huffman: Int[:], _ counts: inout Int[:], _ scan: inout JpegScan, _ target: inout U8[:], _ n: inout Int) {
+    if coder.isCounting {
+        counts[coder.table &* 257 &+ symbol] += 1
+        return
+    }
+
+    let code = huffman[coder.table &* 256 &+ symbol]
+    jpegPut(&target, &n, &scan.held, &scan.count, code >> 8, code & 0xFF)
+}
+
+/// So many of the correction bits from `at` on, written.
+fn jpegCorrections(_ coder: JpegProgressiveCoder, _ at: Int, _ count: Int, _ scan: inout JpegScan, _ target: inout U8[:], _ n: inout Int) {
+    if coder.isCounting {
+        return
+    }
+
+    for i in at..<at + count {
+        jpegPut(&target, &n, &scan.held, &scan.count, Int(coder.corrections[i]), 1)
+    }
+}
+
+/// The run of blocks of no more coefficients, where there is one, and the
+/// correction bits that waited for it (libjpeg's emit_eobrun).
+fn jpegEndRun(_ coder: inout JpegProgressiveCoder, _ huffman: Int[:], _ counts: inout Int[:], _ scan: inout JpegScan, _ target: inout U8[:], _ n: inout Int) {
+    if coder.run == 0 {
+        return
+    }
+
+    let bits = jpegSize(coder.run) - 1
+    jpegSymbol(coder, bits << 4, huffman, &counts, &scan, &target, &n)
+    if bits > 0 && !coder.isCounting {
+        jpegPut(&target, &n, &scan.held, &scan.count, coder.run & ((1 << bits) - 1), bits)
+    }
+
+    jpegCorrections(coder, 0, coder.waiting, &scan, &target, &n)
+    coder.run = 0
+    coder.waiting = 0
+}
+
+/// A row's blocks from `from` on of a band of AC, counted or written while
+/// there is room in `target`: the block it stops before.
+fn jpegCodeBand(_ strip: I16[:], _ row: JpegBlockRow, _ band: JpegBand, _ restartInterval: Int, _ from: Int, _ coder: inout JpegProgressiveCoder, _ huffman: Int[:], _ counts: inout Int[:], _ scan: inout JpegScan, _ target: inout U8[:]) -> Int {
+    var n = 0
+    var x = from
+    while x < row.blocks && (coder.isCounting || n + jpegProgressiveRoom <= target.count) {
+        if restartInterval > 0 && scan.mcuCount > 0 && scan.mcuCount % restartInterval == 0 {
+            jpegEndRun(&coder, huffman, &counts, &scan, &target, &n)
+            if !coder.isCounting {
+                jpegRestart(&target, &n, &scan, restartInterval)
+            }
+        }
+
+        scan.mcuCount += 1
+        let o = (x / row.across * row.mcuBlocks + row.first + x % row.across) * 64
+        if band.isRefinement {
+            jpegRefineBlock(strip, o, band, &coder, huffman, &counts, &scan, &target, &n)
+        } else {
+            jpegFirstBlock(strip, o, band, &coder, huffman, &counts, &scan, &target, &n)
+        }
+
+        x += 1
+    }
+
+    scan.written = n
+    return x
+}
+
+/// The block at `o`, its coefficients of the band without their lowest bits
+/// (libjpeg's encode_mcu_AC_first).
+@inline(always)
+fn jpegFirstBlock(_ strip: I16[:], _ o: Int, _ band: JpegBand, _ coder: inout JpegProgressiveCoder, _ huffman: Int[:], _ counts: inout Int[:], _ scan: inout JpegScan, _ target: inout U8[:], _ n: inout Int) {
+    var zeros = 0
+    for k in band.start...band.end {
+        let whole = Int(strip[o &+ Int(jpegZigzag[k])])
+        let magnitude = (whole < 0 ? 0 &- whole : whole) >> band.low
+        if magnitude == 0 {
+            zeros &+= 1
+            continue
+        }
+
+        jpegEndRun(&coder, huffman, &counts, &scan, &target, &n)
+        while zeros > 15 {
+            jpegSymbol(coder, 0xF0, huffman, &counts, &scan, &target, &n)
+            zeros &-= 16
+        }
+
+        let size = jpegSize(magnitude)
+        jpegSymbol(coder, zeros << 4 | size, huffman, &counts, &scan, &target, &n)
+        if !coder.isCounting {
+            jpegPut(&target, &n, &scan.held, &scan.count, (whole < 0 ? ~magnitude : magnitude) & ((1 << size) &- 1), size)
+        }
+
+        zeros = 0
+    }
+
+    if zeros > 0 {
+        coder.run += 1
+        if coder.run == 0x7FFF {
+            jpegEndRun(&coder, huffman, &counts, &scan, &target, &n)
+        }
+    }
+}
+
+/// The next bit of each coefficient of the band of the block at `o`: those
+/// that were zero as symbols, and a correction bit of each of the others
+/// (libjpeg's encode_mcu_AC_refine).
+@inline(always)
+fn jpegRefineBlock(_ strip: I16[:], _ o: Int, _ band: JpegBand, _ coder: inout JpegProgressiveCoder, _ huffman: Int[:], _ counts: inout Int[:], _ scan: inout JpegScan, _ target: inout U8[:], _ n: inout Int) {
+    var magnitudes = Int[64](repeating: 0)
+    // The last coefficient that is no longer zero.
+    var last = 0
+    for k in band.start...band.end {
+        let whole = Int(strip[o &+ Int(jpegZigzag[k])])
+        let magnitude = (whole < 0 ? 0 &- whole : whole) >> band.low
+        magnitudes[k] = magnitude
+        if magnitude == 1 {
+            last = k
+        }
+    }
+
+    var zeros = 0
+    // This block's correction bits, after those that wait.
+    var at = coder.waiting
+    var own = 0
+    for k in band.start...band.end {
+        let magnitude = magnitudes[k]
+        if magnitude == 0 {
+            zeros &+= 1
+            continue
+        }
+
+        while zeros > 15 && k <= last {
+            jpegEndRun(&coder, huffman, &counts, &scan, &target, &n)
+            jpegSymbol(coder, 0xF0, huffman, &counts, &scan, &target, &n)
+            zeros &-= 16
+            jpegCorrections(coder, at, own, &scan, &target, &n)
+            at = 0
+            own = 0
+        }
+
+        if magnitude > 1 {
+            coder.corrections[at &+ own] = (magnitude & 1) unchecked as U8
+            own &+= 1
+            continue
+        }
+
+        jpegEndRun(&coder, huffman, &counts, &scan, &target, &n)
+        jpegSymbol(coder, zeros << 4 | 1, huffman, &counts, &scan, &target, &n)
+        if !coder.isCounting {
+            jpegPut(&target, &n, &scan.held, &scan.count, strip[o &+ Int(jpegZigzag[k])] < 0 ? 0 : 1, 1)
+        }
+
+        jpegCorrections(coder, at, own, &scan, &target, &n)
+        at = 0
+        own = 0
+        zeros = 0
+    }
+
+    if zeros > 0 || own > 0 {
+        coder.run += 1
+        coder.waiting += own
+        // Not so many that the next block's may not fit.
+        if coder.run == 0x7FFF || coder.waiting > jpegMostCorrections - 63 {
+            jpegEndRun(&coder, huffman, &counts, &scan, &target, &n)
+        }
+    }
+}

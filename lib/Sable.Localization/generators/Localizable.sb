@@ -17,6 +17,10 @@ import Sable.Text
 // a file that is not Fluent, a reference to what its locale does not have
 // and a function there is none of; so is calling an accessor without a
 // variable, as it is a parameter.
+//
+// What a translation lacks is shown in the default locale's language, and is
+// said where 'missing:' asks for it, a "warning" or an "error" for each locale
+// that lists what it lacks ('missingKeys').
 @generator("localizable")
 fn localizable(_ pkg: Package, into output: inout Output) {
     for declaration in pkg.declarations {
@@ -39,6 +43,12 @@ fn writeLocalizable(_ declaration: Declaration, _ pkg: Package, _ output: inout 
 
     guard let defaultLocale = localeOf(defaultTag) else {
         output.error("'defaultLocale: \"\(defaultTag)\"' is no locale: a tag is \"en\" or \"pt-BR\", as BCP 47 writes one", at: declaration.location)
+        return
+    }
+
+    let missing = declaration.trigger.string(named: "missing") ?? (declaration.trigger.has("missing") ? "" : "none")
+    if !["none", "warning", "error"].contains(missing) {
+        output.error("'missing:' is \"none\", \"warning\" or \"error\": what is said of a message that a translation lacks", at: declaration.location)
         return
     }
 
@@ -70,10 +80,13 @@ fn writeLocalizable(_ declaration: Declaration, _ pkg: Package, _ output: inout 
 
         locales[i].files.append((input.path, input.text))
         var parser = FluentParser(input.text, input.path)
+        parser.takesCurrencyName = true
         do {
             for entry in try parser.resource() {
                 locales[i].insert(FtlEntry(entry, of: parser.bytes))
             }
+
+            locales[i].usesCurrencyName = locales[i].usesCurrencyName || parser.usesCurrencyName
         } catch {
             output.error(error.description(), at: declaration.location)
             return
@@ -102,6 +115,104 @@ fn writeLocalizable(_ declaration: Declaration, _ pkg: Package, _ output: inout 
         let file = declaration.moduleName.replacing(".", with: "_") + "_" + declaration.qualifiedName.replacing(".", with: "_")
         output.add(file: "\(file).localizable.sb", accessors(declaration, defaults, locales, directory, &output))
     }
+
+    if missing == "none" {
+        return
+    }
+
+    for locale in locales {
+        let keys = missingKeys(locale, defaults, locales)
+        if keys.isEmpty {
+            continue
+        }
+
+        let names = keys[..<keys.count.min(20)].map({ "'\($0)'" }).joined(separator: ", ")
+        let more = keys.count > 20 ? " and \(keys.count - 20) more" : ""
+        let message = "the locale '\(locale.tag)' lacks \(keys.count) of the messages of the default locale '\(defaults.tag)': \(names)\(more)"
+        if missing == "error" {
+            output.error(message, at: declaration.location)
+        } else {
+            output.warning(message, at: declaration.location)
+        }
+    }
+}
+
+// The messages and attributes of the default locale that a locale has not,
+// nor one it falls back to, as 'Localizer.missingKeys' finds them.
+fn missingKeys(_ locale: FtlLocale, _ defaults: FtlLocale, _ locales: FtlLocale[]) -> String[] {
+    let way = fallbackTags(locale.tag, locales)
+    let own = locales.filter({ way.contains(usualTag(tagOf($0.tag))) }).toArray()
+    var missing: String[] = []
+    if own.contains(where: { $0.tag == defaults.tag }) {
+        return missing
+    }
+
+    for entry in defaults.entries where !entry.isTerm {
+        for part in entry.parts where !own.contains(where: { $0.has(part.key) }) {
+            missing.append(part.key)
+        }
+    }
+
+    return missing
+}
+
+// The tag's language, script, region and variants: what messages are of.
+fn tagOf(_ text: String) -> LocaleTag {
+    let parsed = try! LocaleTag.parse(text)
+    var base = LocaleTag(language: parsed.language)
+    base.script = parsed.script
+    base.territory = parsed.territory
+    base.variants = parsed.variants.sorted()
+    return base
+}
+
+// The tag, without a script that the language is written in where none is
+// said: "zh" for "zh-Hans". The CLDR has the root for the parent of any other.
+fn usualTag(_ tag: LocaleTag) -> String {
+    var usual = tag
+    if let script = tag.script, LocaleTag.namedParent(of: "\(tag.language)-\(script)") != "und" {
+        usual.script = none
+    }
+
+    return usual.canonical
+}
+
+// The locales a locale's messages are looked for in, itself first, as
+// 'Locale.parent' has them. Which script a region writes a language in is
+// more than a generator is given: of "zh-TW" it takes what there is for "zh"
+// and for "zh-Hant".
+fn fallbackTags(_ tag: String, _ locales: FtlLocale[]) -> String[] {
+    var tags: String[] = []
+    var at = tagOf(tag)
+    if at.script == none && at.territory != none {
+        for other in locales {
+            let given = tagOf(other.tag)
+            if given.language == at.language && given.script != none && (given.territory == none || given.territory == at.territory) {
+                tags.append(usualTag(given))
+            }
+        }
+    }
+
+    while true {
+        tags.append(usualTag(at))
+        if !at.variants.isEmpty {
+            at.variants.removeLast()
+        } else if let parent = LocaleTag.namedParent(of: at.canonical) {
+            if parent == "und" {
+                break
+            }
+
+            at = tagOf(parent)
+        } else if at.territory != none {
+            at.territory = none
+        } else if at.script != none {
+            at.script = none
+        } else {
+            break
+        }
+    }
+
+    return tags
 }
 
 // The canonical tag of the locale a name is of, as the program reads it.
@@ -174,6 +285,9 @@ struct FtlLocale {
     let tag: String
     var files: (String, String)[] = []
     var entries: FtlEntry[] = []
+
+    /// Whether one of them writes a currency by its name.
+    var usesCurrencyName: Bool = false
 
     // What each pattern uses, by its name, of the first there is of one: a
     // locale has thousands, and each is looked for a few times.
@@ -397,7 +511,8 @@ fn accessors(_ declaration: Declaration, _ defaults: FtlLocale, _ locales: FtlLo
         }
     }
 
-    t.writeLine("])")
+    // The names of the world's currencies are in the program only where this says so.
+    t.writeLine(locales.contains(where: { $0.usesCurrencyName }) ? "], currencyName: .name)" : "])")
     t.writeLine()
     t.writeLine("extension \(declaration.qualifiedName) {")
     t.writeLine("    /// Every locale's messages, from the files under '\(directory)/'.")

@@ -1,5 +1,6 @@
 module Sable.Localization
 
+import Sable.Collections
 import Sable.Concurrency
 import Sable.Globalization
 import Sable.IO
@@ -50,7 +51,8 @@ public struct Localizer {
     /// Resources embedded in the program as text, each a locale's tag and a
     /// file's text; a locale's several files make one bundle. Syntax or
     /// Duplicate, naming the locale and the file's place in the list, when
-    /// one is not Fluent or names a message twice.
+    /// one is not Fluent or names a message twice. `currencyName: .name` for
+    /// messages that write a currency by its name, as `FluentResource.parse`.
     ///
     /// ```sable
     /// let localizer = try! Localizer.embedded(defaultLocale: "en", [("en", "a = A"), ("en", "b = B")])
@@ -62,7 +64,7 @@ public struct Localizer {
     ///     assert(error.description() == "de#2:1:6: an expression expected")
     /// }
     /// ```
-    public static fn embedded(defaultLocale: String, _ resources: (String, String)[]) throws(LocalizationError) -> Localizer {
+    public static fn embedded(defaultLocale: String, _ resources: (String, String)[], currencyName: CurrencyDisplay? = none) throws(LocalizationError) -> Localizer {
         guard let fallback = Locale.of(defaultLocale) else {
             throw .NotFound(source: "the locale '\(defaultLocale)'")
         }
@@ -74,7 +76,7 @@ public struct Localizer {
                 throw .NotFound(source: "the locale '\(tag)' of \(source)")
             }
 
-            try localizer.add(.parse(text, source: source), locale: locale)
+            try localizer.add(.parse(text, source: source, currencyName: currencyName), locale: locale)
         }
 
         return localizer
@@ -85,7 +87,8 @@ public struct Localizer {
     /// `fr/errors.ftl`, or both. Files that do not end in `.ftl`, and names
     /// that are no locale's tag, are left alone. NotFound when the directory
     /// is not there; Unreadable, Syntax or Duplicate, with the file's path,
-    /// when one cannot be read.
+    /// when one cannot be read. `currencyName: .name` for messages that write a
+    /// currency by its name, as `FluentResource.parse`.
     ///
     /// ```sable
     /// let temp = try! Temp.directory()
@@ -96,7 +99,7 @@ public struct Localizer {
     /// assert(localizer.locales.map { $0.tag } == ["en", "sk"])
     /// assert(localizer.format("hello", locale: Locale.of("sk")!) == "Ahoj")
     /// ```
-    public static fn load(_ place: some PathLike, defaultLocale: Locale) throws(LocalizationError) -> Localizer {
+    public static fn load(_ place: some PathLike, defaultLocale: Locale, currencyName: CurrencyDisplay? = none) throws(LocalizationError) -> Localizer {
         let directory = place.filePath
         var localizer = Localizer(defaultLocale: defaultLocale)
         if !Directory.exists(directory) {
@@ -112,7 +115,7 @@ public struct Localizer {
 
                 for file in try listed(path) {
                     if file.hasSuffix(".ftl") {
-                        try localizer.add(read(path.appending(file)), locale: locale)
+                        try localizer.add(read(path.appending(file), currencyName), locale: locale)
                     }
                 }
             } else if name.hasSuffix(".ftl") {
@@ -120,7 +123,7 @@ public struct Localizer {
                     continue
                 }
 
-                try localizer.add(read(path), locale: locale)
+                try localizer.add(read(path, currencyName), locale: locale)
             }
         }
 
@@ -198,10 +201,25 @@ public struct Localizer {
             return kept
         }
 
-        var chain: Int[] = []
         var fallback = candidates(locale)
         fallback.append(contentsOf: defaultLocales)
-        for wanted in fallback {
+        let chain = places(of: fallback)
+        chains.kept.withLock { kept in
+            // A server is asked for whatever locale a client names.
+            if kept.count >= 200 {
+                kept = [:]
+            }
+
+            kept[tag] = chain
+        }
+
+        return chain
+    }
+
+    // The places of the bundles that are those locales', or mean the same.
+    fn places(of locales: Locale[]) -> Int[] {
+        var chain: Int[] = []
+        for wanted in locales {
             if let i = index(wanted.tag), !chain.contains(i) {
                 chain.append(i)
             }
@@ -213,16 +231,40 @@ public struct Localizer {
             }
         }
 
-        chains.kept.withLock { kept in
-            // A server is asked for whatever locale a client names.
-            if kept.count >= 200 {
-                kept = [:]
-            }
+        return chain
+    }
 
-            kept[tag] = chain
+    /// The messages (`id`) and attributes (`id.attribute`) of the default
+    /// locale that the locale's own way does not have, in the default locale's
+    /// order: what would be shown in the default locale's language. What a
+    /// locale falls back to counts as its own, as French for "fr-CA", and
+    /// English for "en-GB". For a test that a translation is whole.
+    ///
+    /// ```sable
+    /// let localizer = try! Localizer.embedded(defaultLocale: "en", [
+    ///     ("en", "hello = Hello\nlogin = Log in\n    .title = Who are you?\nbye = Goodbye"),
+    ///     ("fr", "hello = Bonjour\nlogin = Connexion"),
+    ///     ("fr-CA", "bye = Bonjour"),
+    /// ])
+    /// assert(localizer.missingKeys(in: Locale.of("fr")!) == ["login.title", "bye"])
+    /// assert(localizer.missingKeys(in: Locale.of("fr-CA")!) == ["login.title"])
+    /// assert(localizer.missingKeys(in: Locale.of("en-GB")!).isEmpty)
+    /// ```
+    public fn missingKeys(in locale: Locale) -> String[] {
+        let own = places(of: candidates(locale))
+        var missing: String[] = []
+        var seen = Set<String>()
+        for i in places(of: defaultLocales) where !own.contains(i) {
+            for id in bundles[i].order {
+                for key in bundles[i].messages[id]!.keys {
+                    if seen.insert(key) && !own.contains(where: { bundles[$0].has(key) }) {
+                        missing.append(key)
+                    }
+                }
+            }
         }
 
-        return chain
+        return missing
     }
 
     /// The message (or `id.attribute`) in the first locale of the chain that
@@ -297,7 +339,7 @@ fn listed(_ directory: FilePath) throws(LocalizationError) -> String[] {
     }
 }
 
-fn read(_ path: FilePath) throws(LocalizationError) -> FluentResource {
+fn read(_ path: FilePath, _ currencyName: CurrencyDisplay?) throws(LocalizationError) -> FluentResource {
     var text = ""
     do {
         text = try File.read(path)
@@ -305,5 +347,5 @@ fn read(_ path: FilePath) throws(LocalizationError) -> FluentResource {
         throw .Unreadable(source: "\(path)", reason: error.description())
     }
 
-    return try .parse(text, source: "\(path)")
+    return try .parse(text, source: "\(path)", currencyName: currencyName)
 }

@@ -6481,7 +6481,11 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `minimumIntegerDigits`, `minimumFractionDigits`, `maximumFractionDigits`,
   `useGrouping`, `style` (with `currency` and `currencyDisplay`) and `type`;
   any other option, or a value one cannot take, is an error of the file, in
-  the reader and in the generator (#4141).
+  the reader and in the generator (#4141). `currencyDisplay: "name"` ("5.00
+  Canadian dollars") is taken where the names of the world's currencies are
+  given, as `currencyName: .name` to `FluentResource.parse`, `Localizer.load`
+  or `embedded`: they are 300 KB, which a program has for nothing else. The
+  generator gives them where a file uses the option (#6528).
 - **Arguments.** A `MessageArgument` is a text, a number (`Integer`, `Float`
   or `Decimal`; `MessageArgument.number(_:)` makes one of any number), or a
   `Date`, a `TimeOfDay` or a `LocalDateTime`, which `{ $day }` writes in the
@@ -6498,7 +6502,8 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `zh-CN` (`Locale.likelyScript`), after those of the tag as it is
   written. A message no
   locale has is its name, and `LocalizedString.resourceNotFound` says so,
-  as in .NET.
+  as in .NET. `Localizer.missingKeys(in:)` gives what a locale's own way
+  lacks, which is shown in the default locale's language.
 - **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty
   struct or enum, with the resource directory in the package's
   `generatorInputs:`, has the module's generator write a static function
@@ -6513,7 +6518,10 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   there or a missing argument does not compile; a translation's message,
   attribute or variable the default locale does not have, a reference to
   what its locale lacks, a function other than `NUMBER` and `DATETIME` and a file that is
-  not Fluent are the generator's errors. The generator is compiled with the
+  not Fluent are the generator's errors. What a translation lacks is said
+  only where `missing: "warning"` or `missing: "error"` asks for it, once for
+  each locale with the names (#5919): most are translated after the message
+  is written. The generator is compiled with the
   library's reader of Fluent (docs/08 §8.2), so a file that builds loads.
 - **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
   middleware for a Sable.Web application, in a module of its own,

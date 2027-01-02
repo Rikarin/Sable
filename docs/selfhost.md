@@ -2897,6 +2897,39 @@ three edits and more each:
 | a function more, before | 13.9 s | 15.6 s | 1,737 | 264 |
 | after | 9.0 s | 12.7 s | 2,058 | 132 |
 
+A fourth round looked at what has no `target/` to keep anything in, and at a
+library read from a checkout (`SABLE_LIBRARY_SOURCE`), as every session on the
+library has it. `sable check lib` and `sable lint lib` kept nothing; an edit to
+any module of the checkout left all others unknown, for programs that import
+none of it too; and a first check of `compiler/`, with the library not known,
+kept nothing of the bodies, so the next began again. What is kept now is in
+docs/05 §5.4 ("A folder checked or linted again", `Pipeline.learn`). On Windows
+with `-j 4`, the machine shared, one run each, processor time:
+
+| | before | after | peak MB |
+|---|---:|---:|---:|
+| `check lib`, from nothing | 45.2 s | 46 to 49 s | 2,676 |
+| nothing edited | 47.6 s | 0.7 s | 64 |
+| a statement in a body of `Sable.Drawing` | 45 s | 8.3 s | 1,166 |
+| a function more | 44.7 s | 8.2 s | 1,174 |
+| a statement in a body of `Sable.Core`, `OnceSlots.sb` | 46 s | 8.5 s | 1,177 |
+| the same in `Array.sb`, which is checked whole | 46.2 s | 66.2 s | 3,255 |
+| `lint lib`, nothing edited | 47.2 s | 0.7 s | 61 |
+| a statement in a body | 45.8 s | 7.2 s | 1,145 |
+| `check` of `compiler/`, the library not known | 148 to 160 s | 159 to 170 s | 3,941 |
+| the first edit to a body after it | 97 to 105 s | 10 to 11 s | 1,443 |
+| after an edit to a module it does not import | 160 to 163 s | 20 to 25 s | 1,991 |
+| `test --list` of a module, after an edit to another | 17.1 s | 5.8 s | 337 |
+
+An edit the record cannot answer is checked whole after it was tried, and costs
+more than before by what the trial did: one to a generic body of `Sable.Core`
+that the witnesses of other types' conformances call, which nothing of a file
+asks for, and a static member more in some types, after which a generic function
+is left without an instance. Looking into such a function by itself, with a type
+standing in, only found the next one. A check from nothing has no one place to
+win: 38 % of it is binding, 34 % lowering, and no function of either has above
+4 %.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

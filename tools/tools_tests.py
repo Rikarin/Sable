@@ -1351,6 +1351,65 @@ class ATimeTheSystemMeasuresAsNothing(unittest.TestCase):
         self.assertEqual(len(list(benchmark.unmeasured())), 1)
 
 
+class ABenchmarkThatHangs(unittest.TestCase):
+    """#6052: one that never ended cost the run every other's numbers."""
+
+    HANGS = [sys.executable, "-I", "-c", "import time; print('so far', flush=True); time.sleep(600)"]
+
+    def setUp(self):
+        for patch in (mock.patch.object(compare, "limit", 2), contextlib.redirect_stderr(io.StringIO())):
+            self.said = patch.__enter__()
+            self.addCleanup(patch.__exit__, None, None, None)
+
+    def runner(self, *languages):
+        return compare.Runner({language: language for language in ("sable", *languages)}, pathlib.Path("."), mock.MagicMock())
+
+    def test_its_row_says_so_and_the_rest_are_measured(self):
+        benchmark = compare.Benchmark(pathlib.Path("library/small"))
+        benchmark.ports["rust"], benchmark.ports["c"] = pathlib.Path("small.rs"), pathlib.Path("small.c")
+        runner = self.runner("rust", "c")
+        with (
+            mock.patch.object(runner, "sable", return_value=([8e6], [8e6], (64, 1), "same")),
+            mock.patch.object(runner, "port", side_effect=lambda _, language: compare.run_command(self.HANGS) if language == "rust" else ([4e6], [4e6], (64, 1), "same")),
+        ):
+            runner.measure(benchmark)
+        self.assertEqual(benchmark.errors, {"rust": "timed out"})
+        self.assertEqual(benchmark.ns, {"sable": 8e6, "c": 4e6})
+        self.assertRegex(self.said.getvalue(), r"stopped after 2 seconds: .*\n.*so far")
+        rows, _ = compare.table([benchmark], ["rust", "c"], lambda b: b.ns, compare.duration, "")
+        self.assertIn("timed out", rows[1])
+
+    def test_without_sables_numbers_no_port_is_asked(self):
+        benchmark = compare.Benchmark(pathlib.Path("library/small"))
+        benchmark.ports["rust"] = pathlib.Path("small.rs")
+        runner = self.runner("rust")
+        with mock.patch.object(runner, "sable", side_effect=lambda _: compare.run_command(self.HANGS)), mock.patch.object(runner, "port") as port:
+            runner.measure(benchmark)
+        self.assertEqual(benchmark.errors, {"sable": "timed out"})
+        port.assert_not_called()
+
+    def test_a_whole_process_is_run_no_more_once_it_hung(self):
+        benchmark = compare.Benchmark(pathlib.Path("programs/small"))
+        benchmark.ports["rust"] = pathlib.Path("small.rs")
+        runner = self.runner("rust")
+        ran = []
+        real = compare.run_timed
+        with (
+            mock.patch.object(runner, "executable", lambda _, language: self.HANGS if language == "rust" else [sys.executable, "-I", "-c", "sum(range(3_000_000))"]),
+            mock.patch.object(compare, "run_timed", lambda command, cwd: ran.append(command is not None and "so far" in command[-1]) or real(command, cwd)),
+        ):
+            runner.whole(benchmark)
+        self.assertEqual(benchmark.errors, {"rust": "timed out"})
+        self.assertEqual((ran.count(True), ran.count(False)), (1, compare.WHOLE_RUNS))
+        self.assertGreater(benchmark.whole["sable"], 0)
+
+    def test_a_build_that_hangs_builds_nothing(self):
+        real = compare.run_command
+        with mock.patch.object(compare, "harness_option", return_value="--output"), mock.patch.object(compare, "run_command", lambda command, **options: real(self.HANGS)):
+            self.assertIsNone(compare.build_side("sable", pathlib.Path("."), "base", pathlib.Path("library/small"), dict(os.environ)))
+        self.assertIn("the base's compiler does not build library/small: timed out", self.said.getvalue())
+
+
 class EventsSeqHasAlready(unittest.TestCase):
     """#6080: conformance/clef/run.py against a stand-in for Seq, which keeps
     what every run sends, and a stand-in for events.sb."""

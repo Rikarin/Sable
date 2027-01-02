@@ -2,7 +2,7 @@
 """Sable against .NET, Rust, C and Go, where each has an equal.
 
     tools/bench/compare.py [--samples N] [--warm-up-ms N] [--sample-ms N] [--budget-ms N]
-                           [--markdown FILE] [--require LANGUAGES] [name ...]
+                           [--markdown FILE] [--require LANGUAGES] [--timeout SECONDS] [name ...]
 
 A benchmark is a folder, benchmarks/<set>/<name>, with <name>.sb and the
 ports there are of it: <name>.cs, <name>.rs, <name>.c and <name>.go. The sets are
@@ -30,7 +30,9 @@ A program's whole process is a table of its own: its start-up (programs/startup,
 which does nothing), and each of 'programs' run once, start to end, cold.
 
 A folder that does not build, or is in the old format, is left out and
-reported as a failure, and the rest go on.
+reported as a failure, and the rest go on. So is what has not ended after
+--timeout seconds (600), a build or a program measured: it is stopped, with
+all it started, and its row says 'timed out'.
 
 A benchmark without a port in a language is a dash in its column: one of
 'library' may have none, its time there to be seen. Ports must compute what
@@ -54,7 +56,7 @@ Branch over base
                            [--time-ab reached|all|none] [--allow FILE]
                            [--instructions-tolerance PERCENT] [--cachegrind NAMES]
                            [--size-tolerance PERCENT]
-                           [--shard I/N] [--markdown FILE] [name ...]
+                           [--shard I/N] [--markdown FILE] [--timeout SECONDS] [name ...]
 
 compares Sable's benchmarks as this checkout's compiler (SABLE's) builds them
 with what another compiler, the base's, makes of the same sources, on this
@@ -104,6 +106,7 @@ and when nothing was compared.
 
 import argparse
 import concurrent.futures
+import contextlib
 import importlib.util
 import json
 import math
@@ -119,6 +122,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path += [str(ROOT / "tools"), str(ROOT / "tools" / "bench")]
+import process_tree  # noqa: E402
 import sable_executable  # noqa: E402
 import sizes  # noqa: E402
 BENCHMARKS = ROOT / "benchmarks"
@@ -129,6 +133,34 @@ SETS = {"library": "Standard library", "programs": "Programs"}
 WHOLE_RUNS = 7
 # Under this, an allocated size is mostly the line a benchmark returns.
 LEAST_BYTES = 1024
+# The seconds a build or a program measured may take (--timeout).
+limit = 600
+
+
+class Failure(Exception):
+    """What went wrong with one side of a benchmark, as the table has it."""
+
+
+def timed_out(command, error):
+    """Says what did not end, and what it wrote until then; the Failure of its row."""
+    said = "".join(text.decode("utf-8", errors="replace") for text in (error.stdout, error.stderr) if text)
+    print(f"stopped after {error.timeout:g} seconds: {' '.join(map(str, command))}\n{said}", file=sys.stderr)
+    return Failure("timed out")
+
+
+def run_quietly(command, cwd):
+    """Runs a program whose output is not read: the program, which has ended."""
+    child = process_tree.Program(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    try:
+        child.wait(timeout=limit)
+    except subprocess.TimeoutExpired as error:
+        child.end()
+        raise timed_out(command, error) from None
+    except BaseException:
+        child.end()
+        raise
+    child.leave()
+    return child
 
 
 if sys.platform == "win32":
@@ -142,8 +174,7 @@ if sys.platform == "win32":
     def run_timed(command, cwd):
         """The child's exit code and processor milliseconds, user and kernel: Windows has no
         getrusage, so its times are asked of its handle, which Popen keeps open after the wait."""
-        child = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        child.communicate()
+        child = run_quietly(command, cwd)
         created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
         if not _kernel32.GetProcessTimes(int(child._handle), *(ctypes.byref(t) for t in (created, exited, kernel, user))):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -157,26 +188,46 @@ else:
     def run_timed(command, cwd):
         """The child's exit code and processor milliseconds, user and system, as getrusage counts the children waited for."""
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
-        done = subprocess.run(command, cwd=cwd, capture_output=True)
+        child = run_quietly(command, cwd)
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        return done.returncode, (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000
+        return child.returncode, (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000
 
 
 def build_dotnet(project, directory, name):
-    subprocess.run(
-        ["dotnet", "build", str(project), "-c", "Release", "-o", str(directory), "-v", "quiet", "-nologo"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    command = ["dotnet", "build", str(project), "-c", "Release", "-o", str(directory), "-v", "quiet", "-nologo"]
+    try:
+        code = run_quietly(command, None).returncode
+    except Failure as failure:
+        sys.exit(f"the .NET ports' build {failure}")
+    if code != 0:
+        sys.exit(f"the .NET ports do not build ({code})")
     return directory / name
 
 
-def run_command(command, **options):
-    return subprocess.run([str(part) for part in command], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", **options)
+def run_command(command, cwd=None, env=None):
+    """The program's subprocess.CompletedProcess, its output as text. One that
+    fails is a subprocess.CalledProcessError, one that is stopped a Failure."""
+    command = [str(part) for part in command]
+    try:
+        done = process_tree.run(command, limit, cwd=cwd, env=env)
+    except subprocess.TimeoutExpired as error:
+        raise timed_out(command, error) from None
+    out, errors = (text.decode("utf-8", errors="replace").replace("\r\n", "\n") for text in (done.stdout, done.stderr))
+    if done.returncode != 0:
+        raise subprocess.CalledProcessError(done.returncode, command, out, errors)
+    return subprocess.CompletedProcess(command, 0, out, errors)
 
 
-class Failure(Exception):
-    """What went wrong with one side of a benchmark, as the table has it."""
+@contextlib.contextmanager
+def builders(jobs):
+    """Threads that build. Where the script is interrupted, what they run is stopped, not waited for."""
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        try:
+            yield pool
+        except KeyboardInterrupt:
+            pool.shutdown(wait=False, cancel_futures=True)
+            process_tree.stop()
+            raise
 
 
 class Unsupported(Exception):
@@ -357,6 +408,8 @@ class Runner:
                 continue
             except Failure as failure:
                 benchmark.errors[language] = str(failure)
+                if language == "sable":
+                    return
                 continue
             benchmark.ns[language] = middle(samples)
             if benchmark.has_wall:
@@ -378,9 +431,17 @@ class Runner:
             except subprocess.CalledProcessError as error:
                 benchmark.errors.setdefault(language, f"failed ({error.returncode})")
                 print(f"{benchmark.key}, {language}: {' '.join(map(str, error.cmd))}\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
+            except Failure as failure:
+                benchmark.errors.setdefault(language, str(failure))
         for _ in range(WHOLE_RUNS):
-            for language, command in commands.items():
-                code, milliseconds = run_timed([str(part) for part in command], self.scratch)
+            for language, command in list(commands.items()):
+                try:
+                    code, milliseconds = run_timed([str(part) for part in command], self.scratch)
+                except Failure as failure:
+                    # Not once more: each run would take as long.
+                    benchmark.errors.setdefault(language, str(failure))
+                    del commands[language]
+                    continue
                 if code != 0:
                     benchmark.errors.setdefault(language, f"failed ({code})")
                     continue
@@ -720,10 +781,12 @@ def build_side(sable, scratch, side, folder, environment):
     """The folder's benchmarks as one harness, by one side's compiler; None when they do not build."""
     harness = scratch / f"{side}-{folder.parent.name}-{folder.name}-harness"
     try:
-        subprocess.run([str(sable), "bench", str(folder), harness_option(sable), str(harness)], cwd=ROOT, env=environment,
-                       check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        run_command([sable, "bench", folder, harness_option(sable), harness], cwd=ROOT, env=environment)
     except subprocess.CalledProcessError as error:
         print(f"the {side}'s compiler does not build {folder.parent.name}/{folder.name}:\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
+        return None
+    except Failure as failure:
+        print(f"the {side}'s compiler does not build {folder.parent.name}/{folder.name}: {failure}", file=sys.stderr)
         return None
     return harness
 
@@ -759,7 +822,7 @@ def sizes_over_base(arguments, names):
     base_ref, changed, _ = since_base(arguments)
     allowed = Allowed(arguments.allow, base_ref)
     print(f"building {', '.join(names)} on each side, for their sizes", file=sys.stderr, flush=True)
-    with tempfile.TemporaryDirectory(prefix="sable-sizes-", ignore_cleanup_errors=True) as scratch, concurrent.futures.ThreadPoolExecutor(min(2, arguments.jobs)) as pool:
+    with tempfile.TemporaryDirectory(prefix="sable-sizes-", ignore_cleanup_errors=True) as scratch, builders(min(2, arguments.jobs)) as pool:
         found = sizes.compared(names, two_sides(arguments), pathlib.Path(scratch), allowed.reason, arguments.size_tolerance, pool)
     for program in found:
         source = sizes.PROGRAMS[program.name][0] if program.unbuilt else None
@@ -811,7 +874,7 @@ def against_base(arguments, folders, shard, shards):
         # that a change to one, or one more, would move the rest (#1157).
         print(f"building {len(folders)} folders' benchmarks on each side, each a program", file=sys.stderr, flush=True)
         harnesses = {}  # folder -> (base's, branch's)
-        with concurrent.futures.ThreadPoolExecutor(arguments.jobs) as pool:
+        with builders(arguments.jobs) as pool:
             building = [(f, pool.submit(build_side, base_sable, scratch, "base", f, base_environment),
                          pool.submit(build_side, branch_sable, scratch, "branch", f, branch_environment)) for f in folders]
             for folder, base_harness, branch_harness in building:
@@ -827,7 +890,11 @@ def against_base(arguments, folders, shard, shards):
                 else:
                     harnesses[folder] = (base_harness, branch_harness)
         for folder, (base_harness, branch_harness) in harnesses.items():
-            pairs += [Pair(b, base_harness, branch_harness) for b in listing(folder, branch_harness)]
+            try:
+                pairs += [Pair(b, base_harness, branch_harness) for b in listing(folder, branch_harness)]
+            except (subprocess.CalledProcessError, Failure) as error:
+                print(f"{folder.parent.name}/{folder.name}: its harness does not say its benchmarks: {error}", file=sys.stderr)
+                broken.append((folder, "its harness does not say its benchmarks", True))
         pairs.sort(key=lambda p: (p.benchmark.group, p.benchmark.name))
 
         for pair in pairs:
@@ -921,7 +988,15 @@ def against_base(arguments, folders, shard, shards):
     return 1 if failing or nothing or side_failed else 0
 
 
+def positive(text):
+    """An option's whole number, over 0."""
+    if (number := int(text)) < 1:
+        raise argparse.ArgumentTypeError(f"{number} is not over 0")
+    return number
+
+
 def main():
+    global limit
     # Text is UTF-8 throughout (the sources, the programs' output, the
     # tables' '×' and 'µ'), whatever the locale says: Windows' is a code page.
     for stream in (sys.stdout, sys.stderr):
@@ -943,8 +1018,10 @@ def main():
     parser.add_argument("--instructions-tolerance", type=float, default=1.0, metavar="PERCENT")
     parser.add_argument("--size-tolerance", type=float, default=1.0, metavar="PERCENT", help="how much a part of a program may grow")
     parser.add_argument("--cachegrind", default="", metavar="NAMES", help="instructions under cachegrind too: comma-separated names, or 'all'")
+    parser.add_argument("--timeout", type=positive, default=limit, metavar="SECONDS", help="how long a build or a program measured may take before it is stopped")
     parser.add_argument("names", nargs="*")
     arguments = parser.parse_args()
+    limit = arguments.timeout
     required = [x for x in arguments.require.split(",") if x]
     try:
         shard, shards = (int(x) for x in arguments.shard.split("/"))
@@ -1006,13 +1083,16 @@ def main():
         benchmarks = []
         # The harnesses first, several at once; then nothing is built while anything is measured.
         print(f"building {len(measured)} harnesses", file=sys.stderr, flush=True)
-        with concurrent.futures.ThreadPoolExecutor(arguments.jobs) as pool:
+        with builders(arguments.jobs) as pool:
             for folder, building in [(f, pool.submit(build_harness, tools["sable"], scratch, f)) for f in measured]:
                 try:
                     benchmarks += building.result()
                 except subprocess.CalledProcessError as error:
                     print(f"{folder.parent.name}/{folder.name}, sable: does not build; left out\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
                     broken.append((folder, "does not build"))
+                except Failure as failure:
+                    print(f"{folder.parent.name}/{folder.name}, sable: {failure}; left out", file=sys.stderr)
+                    broken.append((folder, f"its harness {failure}"))
         benchmarks.sort(key=lambda b: b.group)
 
         for benchmark in benchmarks:

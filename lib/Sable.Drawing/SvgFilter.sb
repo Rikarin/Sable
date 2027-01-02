@@ -58,6 +58,29 @@ struct FePrimitive {
     var flag: Bool = false
 }
 
+/// The primitives of a filter read so far, found by their results' names.
+struct FePrimitives {
+    var all: FePrimitive[] = []
+
+    /// The last of each name but the last primitive's.
+    var earlier: [String: Int] = [:]
+
+    /// Makes the last one of those before it: to be called before another is
+    /// appended to `all`.
+    mutating fn nameLast() {
+        if !all.isEmpty {
+            earlier[all[all.count - 1].result] = all.count - 1
+        }
+    }
+
+    fn index(of name: String) -> Int? => !all.isEmpty && name == all[all.count - 1].result ? all.count - 1 : earlier[name]
+}
+
+/// What reading a primitive is counted as of `maxFilterPixels`, which is
+/// about how long it takes: a filter is read for each element it is of, and
+/// may be of many that it draws nothing of.
+let feReadingPixels = 64
+
 /// A filter: its region in user space and its primitives.
 struct FeFilter {
     var rect: RectF
@@ -566,6 +589,7 @@ extension SvgRender {
                 }
 
                 if let f = filterElement(target, bbox) {
+                    filterPixels += feReadingPixels * f.primitives.count
                     filters.append(f)
                 } else {
                     invalid = true
@@ -731,8 +755,7 @@ extension SvgRender {
             hops += 1
         }
 
-        var primitives: FePrimitive[] = []
-        var names: [String: Bool] = [:]
+        var primitives = FePrimitives()
         var counter = 1
         for c in doc.nodes[holder].children {
             let name = doc.nodes[c].name
@@ -746,27 +769,29 @@ extension SvgRender {
             p.linear = filterSpaceIsLinear(c)
             if let given = prop(c, "result") {
                 p.result = given
-                names[given] = true
                 counter += 1
             } else {
                 while true {
                     let generated = "result\(counter)"
                     counter += 1
-                    if names[generated] == none {
+                    if primitives.index(of: generated) == none {
                         p.result = generated
                         break
                     }
                 }
             }
 
-            primitives.append(p)
+            primitives.nameLast()
+            primitives.all.append(p)
         }
 
-        if primitives.isEmpty {
+        if primitives.all.isEmpty {
             return none
         }
 
-        return FeFilter(rect: rect, primitives: primitives)
+        var filter = FeFilter(rect: rect, primitives: [])
+        Memory.swap(&filter.primitives, &primitives.all)
+        return filter
     }
 
     /// Whether the element has an element as a child.
@@ -855,26 +880,15 @@ extension SvgRender {
 
     /// The input of the attribute: a result named, or the previous
     /// primitive's (the source for the first) where it names none known.
-    fn filterInput(_ index: Int, _ attribute: String, _ earlier: FePrimitive[]) -> Int {
-        let previous = earlier.isEmpty ? feSourceGraphic : earlier.count - 1
+    fn filterInput(_ index: Int, _ attribute: String, _ earlier: FePrimitives) -> Int {
+        let previous = earlier.all.count - 1
         guard let value = prop(index, attribute) else { return previous }
         let name = value.trimmed()
         match name {
             case "SourceGraphic"                                                  => return feSourceGraphic
             case "SourceAlpha"                                                    => return feSourceAlpha
             case "BackgroundImage", "BackgroundAlpha", "FillPaint", "StrokePaint" => return feSourceGraphic
-            case _ => {
-                var k = earlier.count - 1
-                while k >= 0 {
-                    if earlier[k].result == name {
-                        return k
-                    }
-
-                    k -= 1
-                }
-
-                return previous
-            }
+            case _                                                                => return earlier.index(of: name) ?? previous
         }
     }
 
@@ -931,7 +945,7 @@ extension SvgRender {
     /// A primitive element as usvg reads it, of the scale of its units
     /// (the bounding box's size, or 1 by 1): none where the element is not
     /// one.
-    fn filterPrimitive(_ index: Int, _ name: String, _ scale: RectF, _ earlier: FePrimitive[]) -> FePrimitive? {
+    fn filterPrimitive(_ index: Int, _ name: String, _ scale: RectF, _ earlier: FePrimitives) -> FePrimitive? {
         var p = FePrimitive(name: name)
         p.node = index
         match name {
@@ -1149,7 +1163,7 @@ extension SvgRender {
     }
 
     /// `feConvolveMatrix` as usvg reads it: none where it is not valid.
-    fn convolveMatrix(_ index: Int, _ earlier: FePrimitive[]) -> FePrimitive? {
+    fn convolveMatrix(_ index: Int, _ earlier: FePrimitives) -> FePrimitive? {
         var p = FePrimitive(name: "feConvolveMatrix")
         p.node = index
         var orderX = 3

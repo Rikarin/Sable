@@ -3428,7 +3428,11 @@ bound.
   one band edge for MPEG-2 at 24 kHz that minimp3 has not (330 for 332),
   taken as dist10's error. `Mp3File(parsing:)` finds free format's frames
   by the next header, and refuses Layer I and II and a stream that changes
-  its rate or channels. It passes over what is not a frame: ID3v2, ID3v1 and
+  its rate or channels. A first frame that only tells of the file ("Xing" or
+  "Info") is left out, and where LAME's extension in it says how much silence
+  the encoder put at the track's ends (`encoderDelay`, `encoderPadding`),
+  that and the 529 frames of a decoder's delay are cut, so that as many
+  frames come out as went in. It passes over what is not a frame: ID3v2, ID3v1 and
   APEv2 tags, a last frame cut short, whatever follows the last frame
   (Lyrics3, zeros), bytes between two frames, up to the next header of the
   stream that another follows, and up to 64 KiB before the first, such as

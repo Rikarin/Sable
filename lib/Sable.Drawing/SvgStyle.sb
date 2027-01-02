@@ -274,6 +274,71 @@ extension CssReader {
         guard token.kind == .Number, let value = SvgLength.parse(source(token))?.value else { return none }
         return value >= 1 && value <= 1000 ? Int(value.rounded()) : none
     }
+
+    /// The degrees of the angle the token is, a number and its unit; none for
+    /// what is not one.
+    fn angle(_ token: CssToken) -> F32? {
+        if token.kind != .Dimension {
+            return none
+        }
+
+        var reader = PathDataReader(bytes: bytes[token.start..<token.end].toArray())
+        let degrees = reader.angle()
+        return reader.at == reader.bytes.count ? degrees : none
+    }
+
+    /// What `font-style` says: `italic`, or how many degrees an `oblique`
+    /// leans to the right (12 where it does not say, as resvg has it), 0 for
+    /// `normal`; none for what it does not take.
+    mutating fn fontSlant() -> (italic: Bool, oblique: F32)? {
+        let word = nextWord()
+        var next = nextWord()
+        var slant = (italic: false, oblique: 0.0 as F32)
+        if isWord(word, "italic") {
+            slant.italic = true
+        } else if isWord(word, "oblique") {
+            slant.oblique = 12
+            if let degrees = angle(next) {
+                if degrees.abs() > 90 {
+                    return none
+                }
+
+                slant.oblique = degrees
+                next = nextWord()
+            }
+        } else if !isWord(word, "normal") {
+            return none
+        }
+
+        return next.kind == .End ? slant : none
+    }
+
+    /// The percentage `font-stretch` says, a word of it or a number from 0;
+    /// none for what it does not take.
+    mutating fn fontStretch() -> F32? {
+        let token = nextWord()
+        if nextWord().kind != .End {
+            return none
+        }
+
+        if token.kind == .Percentage {
+            guard let value = SvgLength.parse(source(token))?.value else { return none }
+            return value >= 0 ? value : none
+        }
+
+        return match token.kind == .Ident ? text(token).lowercased() : "" {
+            case "ultra-condensed"       => 50
+            case "extra-condensed"       => 62.5
+            case "narrower", "condensed" => 75
+            case "semi-condensed"        => 87.5
+            case "normal"                => 100
+            case "semi-expanded"         => 112.5
+            case "wider", "expanded"     => 125
+            case "extra-expanded"        => 150
+            case "ultra-expanded"        => 200
+            case _                       => none
+        }
+    }
 }
 
 extension SvgStyle {
@@ -413,15 +478,9 @@ extension SvgStyle {
             match v.trimmed() {
                 case "normal" => { s.fontWeight = 400 }
                 case "bold"   => { s.fontWeight = 700 }
-                case "bolder" => {
-                    // As resvg (and Chrome) step: 300 from 400, else 100.
-                    let w = s.fontWeight + (s.fontWeight == 400 ? 300 : 100)
-                    s.fontWeight = w > 900 ? s.fontWeight.max(900) : w
-                }
-                case "lighter" => {
-                    let w = s.fontWeight - (s.fontWeight == 400 ? 200 : 100)
-                    s.fontWeight = w < 100 ? s.fontWeight.min(100) : w
-                }
+                // The steps of CSS Fonts 4, 2.2.1, from any weight.
+                case "bolder"  => { s.fontWeight = s.fontWeight < 350 ? 400 : (s.fontWeight < 550 ? 700 : s.fontWeight.max(900)) }
+                case "lighter" => { s.fontWeight = s.fontWeight < 550 ? s.fontWeight.min(100) : (s.fontWeight < 750 ? 400 : 700) }
                 case _ => {
                     var reader = CssReader(v)
                     let token = reader.nextWord()
@@ -435,26 +494,16 @@ extension SvgStyle {
         }
 
         if let v = props["font-stretch"] {
-            match v.trimmed() {
-                case "narrower", "condensed" => { s.fontStretch = 75 }
-                case "ultra-condensed"       => { s.fontStretch = 50 }
-                case "extra-condensed"       => { s.fontStretch = 62.5 }
-                case "semi-condensed"        => { s.fontStretch = 87.5 }
-                case "semi-expanded"         => { s.fontStretch = 112.5 }
-                case "wider", "expanded"     => { s.fontStretch = 125 }
-                case "extra-expanded"        => { s.fontStretch = 150 }
-                case "ultra-expanded"        => { s.fontStretch = 200 }
-                case "inherit"               => { }
-                case _                       => { s.fontStretch = 100 }
+            var reader = CssReader(v)
+            if let stretch = reader.fontStretch() {
+                s.fontStretch = stretch
             }
         }
 
         if let v = props["font-style"] {
-            let t = v.trimmed()
-            if t == "italic" || t == "oblique" {
-                s.italic = true
-            } else if t == "normal" {
-                s.italic = false
+            var reader = CssReader(v)
+            if let slant = reader.fontSlant() {
+                s.italic = slant.italic || slant.oblique != 0
             }
         }
 
@@ -690,21 +739,22 @@ extension PathDataReader {
                 return length()?.resolved(relativeTo: across ? units.viewport.width : units.viewport.height, fontSize: units.fontSize)
             }
             case "rotate", "skew", "skewX", "skewY" => {
-                guard let value = bareNumber() else { return none }
                 // About a center, as the attribute's has it.
-                if function == "rotate" && index > 0 {
-                    return value
-                }
-
-                return match asciiIdent().lowercased() {
-                    case "", "deg" => value
-                    case "grad"    => value * 0.9
-                    case "rad"     => value * 180 / F32.pi
-                    case "turn"    => value * 360
-                    case _         => none
-                }
+                return function == "rotate" && index > 0 ? bareNumber() : angle()
             }
             case _ => return bareNumber()
+        }
+    }
+
+    /// The degrees of an angle, a number and its unit or a number of them.
+    mutating fn angle() -> F32? {
+        guard let value = bareNumber() else { return none }
+        return match asciiIdent().lowercased() {
+            case "", "deg" => value
+            case "grad"    => value * 0.9
+            case "rad"     => value * 180 / F32.pi
+            case "turn"    => value * 360
+            case _         => none
         }
     }
 }

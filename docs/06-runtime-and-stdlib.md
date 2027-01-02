@@ -1780,6 +1780,8 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     PDF's Ascii85, a DecodeError naming the offset,
                     encoded in place; CodePage (the WHATWG Encoding
                     Standard's legacy encodings, read and written);
+                    PercentEncoding with the URL standard's encode sets,
+                    or a set of the caller's to leave as it is;
                     escaping: Html (and its character references read
                     back), Css, and TextEncoder for HTML, JavaScript, CSS
                     and URLs with the characters its settings let through
@@ -1943,8 +1945,7 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     urltestdata.json passes whole; resolution, setters,
                     origin, query items; a path's file URL and back, by
                     either PathStyle), Host (domain, IPv4, IPv6,
-                    opaque), PercentEncoding with the standard's encode
-                    sets, application/x-www-form-urlencoded (QueryItem),
+                    opaque), application/x-www-form-urlencoded (QueryItem),
                     Idna (UTS #46 toASCII/toUnicode, tables from
                     tools/idna-tables.py) and Punycode (RFC 3492);
                     IpAddress (strict parsing, RFC 5952, scopes, IANA's

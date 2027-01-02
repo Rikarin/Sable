@@ -1,6 +1,4 @@
-module Sable.Net
-
-import Sable.Text
+module Sable.Text
 
 /// Percent-encoding (RFC 3986, by the WHATWG URL standard's rules): each
 /// byte of a code point's UTF-8 that the set holds written as '%' and two
@@ -11,21 +9,45 @@ import Sable.Text
 /// assert(PercentEncoding.encode("a b/ü", .Component) == "a%20b%2F%C3%BC")
 /// assert(PercentEncoding.decodeText("a%20b%2F%C3%BC") == "a b/ü")
 /// ```
+///
+/// `decode`, `decodeBytes` and `decodeText` leave a '%' that two hexadecimal
+/// digits do not follow as it is, as browsers do; `decodeStrictly` throws for
+/// one.
 public struct PercentEncoding {
+    private init() { }
+
     /// The text with every code point the set holds percent-encoded; a
     /// space as '+' rather than %20 when asked, as forms write it.
     public static fn encode(_ text: String, _ encodeSet: PercentEncodeSet, spaceAsPlus: Bool = false) -> String {
         return PercentEncoding.encode(text, from: 0, to: text.utf8Count, encodeSet, spaceAsPlus: spaceAsPlus)
     }
 
+    /// The text with every byte percent-encoded but those of the set's
+    /// characters, for a format that has a set of its own: a character past
+    /// ASCII is encoded whether the set has it or not.
+    ///
+    /// ```sable
+    /// let plain = CharSet.asciiAlphanumerics.union(CharSet("-._~"))
+    /// assert(PercentEncoding.encode("à la carte.txt", keeping: plain) == "%C3%A0%20la%20carte.txt")
+    /// ```
+    public static fn encode(_ text: String, keeping kept: CharSet) -> String {
+        let (low, high) = kept.asciiBits
+        return PercentEncoding.encode(text, from: 0, to: text.utf8Count, ByteSet(low: ~low, high: ~high))
+    }
+
     /// The same of the text's bytes from one offset up to another.
-    static fn encode(_ text: String, from start: Int, to end: Int, _ encodeSet: PercentEncodeSet, spaceAsPlus: Bool = false) -> String {
-        let first = firstByte(text, start, end, among: spaceAsPlus ? encodeSet.bytes.with(0x20) : encodeSet.bytes)
+    package static fn encode(_ text: String, from start: Int, to end: Int, _ encodeSet: PercentEncodeSet, spaceAsPlus: Bool = false) -> String {
+        return PercentEncoding.encode(text, from: start, to: end, encodeSet.bytes, spaceAsPlus: spaceAsPlus)
+    }
+
+    @inline(always)
+    static fn encode(_ text: String, from start: Int, to end: Int, _ set: ByteSet, spaceAsPlus: Bool = false) -> String {
+        let first = firstByte(text, start, end, among: spaceAsPlus ? set.with(0x20) : set)
         if first == end {
             return textOf(text, start, end)
         }
 
-        let encoded = spaceAsPlus ? encodeSet.bytes.without(0x20) : encodeSet.bytes
+        let encoded = spaceAsPlus ? set.without(0x20) : set
         let bytes = text.utf8
         var count = 0
         for i in first..<end {
@@ -50,7 +72,7 @@ public struct PercentEncoding {
 
     /// The text's bytes from one offset up to another, those the set holds
     /// encoded, at the writer's end.
-    static fn append(_ text: String, from start: Int, to end: Int, _ encoded: ByteSet, into writer: inout StringWriter) {
+    package static fn append(_ text: String, from start: Int, to end: Int, _ encoded: ByteSet, into writer: inout StringWriter) {
         let bytes = text.utf8
         for i in start..<end {
             let byte = bytes[i]
@@ -74,6 +96,46 @@ public struct PercentEncoding {
         let count = PercentEncoding.decodeInPlace(&written)
         written.removeLast(written.count - count)
         return written
+    }
+
+    /// The bytes the text's percent-encoding writes, as `decode` has them, but
+    /// for a '%' that two hexadecimal digits do not follow, for which it
+    /// throws `DecodeError.InvalidCharacter`, saying where the first is.
+    ///
+    /// ```sable
+    /// assert(try! PercentEncoding.decodeStrictly("a%20b") == [0x61, 0x20, 0x62])
+    /// do {
+    ///     _ = try PercentEncoding.decodeStrictly("50%25 of 100%")
+    /// } catch {
+    ///     assert(error == .InvalidCharacter(at: 12, byte: 0x25))
+    /// }
+    /// ```
+    public static fn decodeStrictly(_ text: String) throws(DecodeError) -> U8[] {
+        var bytes: U8[] = []
+        bytes.append(utf8: text)
+        let count = bytes.count
+        var i = firstByte(text, 0, count, equalTo: 0x25)
+        var j = i
+        while i < count {
+            var byte = bytes[i]
+            if byte == 0x25 {
+                let high = i + 2 < count ? hexDigitValue(bytes[i + 1]) : 0xFF
+                let low = i + 2 < count ? hexDigitValue(bytes[i + 2]) : 0xFF
+                if (high | low) >= 0x10 {
+                    throw .InvalidCharacter(at: i, byte: byte)
+                }
+
+                byte = high << 4 | low
+                i += 2
+            }
+
+            bytes[j] = byte
+            i += 1
+            j += 1
+        }
+
+        bytes.removeLast(count - j)
+        return bytes
     }
 
     /// The bytes decoded where they are: how many that leaves, from the first.
@@ -107,7 +169,7 @@ public struct PercentEncoding {
     }
 
     /// The same of the text's bytes from one offset up to another.
-    static fn decodeText(_ text: String, from start: Int, to end: Int) -> String {
+    package static fn decodeText(_ text: String, from start: Int, to end: Int) -> String {
         if firstByte(text, start, end, equalTo: 0x25) == end {
             return textOf(text, start, end)
         }
@@ -150,7 +212,7 @@ public struct PercentEncoding {
 /// What a hexadecimal digit, in either case, is worth; 0xFF for any other
 /// byte: `U8.digitValue(radix: 16)` with no branch, for the loops that decode.
 @inline(always)
-fn hexDigitValue(_ byte: U8) -> U8 {
+package fn hexDigitValue(_ byte: U8) -> U8 {
     let digit = byte &- 0x30
     let letter = (byte | 0x20) &- 0x61
     return digit < 10 ? digit : letter < 6 ? letter &+ 10 : 0xFF
@@ -158,7 +220,7 @@ fn hexDigitValue(_ byte: U8) -> U8 {
 
 /// The first of the text's bytes from one offset up to another that the set
 /// holds, or the end.
-fn firstByte(_ text: String, _ start: Int, _ end: Int, among stops: ByteSet) -> Int {
+package fn firstByte(_ text: String, _ start: Int, _ end: Int, among stops: ByteSet) -> Int {
     var i = start
     while i < end && !stops.contains(text.utf8[i]) {
         i = i &+ 1
@@ -169,18 +231,29 @@ fn firstByte(_ text: String, _ start: Int, _ end: Int, among stops: ByteSet) -> 
 
 /// The first of the text's bytes from one offset up to another that is the
 /// one given, or the end.
-fn firstByte(_ text: String, _ start: Int, _ end: Int, equalTo byte: U8) -> Int {
+package fn firstByte(_ text: String, _ start: Int, _ end: Int, equalTo byte: U8) -> Int {
+    // One that is near is found with no call.
+    let near = (start &+ 16).min(end)
     var i = start
-    while i < end && text.utf8[i] != byte {
+    while i < near {
+        if text.utf8[i] == byte {
+            return i
+        }
+
         i = i &+ 1
     }
 
-    return i
+    if i >= end {
+        return end
+    }
+
+    let at = Runtime.findUtf8(text, i, end, byte)
+    return at < 0 ? end : at
 }
 
 /// The text's bytes from one offset up to another, which are between
 /// scalars: the text itself, when they are all of it.
-fn textOf(_ text: String, _ start: Int, _ end: Int) -> String {
+package fn textOf(_ text: String, _ start: Int, _ end: Int) -> String {
     if start == 0 && end == text.utf8Count {
         return text
     }
@@ -190,7 +263,7 @@ fn textOf(_ text: String, _ start: Int, _ end: Int) -> String {
 
 /// The byte as '%' and two upper-case hexadecimal digits, the first lowest.
 @inline(always)
-fn percentEncoded(_ byte: U8) -> U64 {
+package fn percentEncoded(_ byte: U8) -> U64 {
     let value = U64(byte)
     let nibbles = value >> 4 | (value & 0x0F) << 8
     // A byte of one where the nibble is ten or more: 'A' is 7 past '9' + 1.

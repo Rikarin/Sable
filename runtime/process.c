@@ -195,7 +195,7 @@ static void child_main(void *argument) {
 }
 
 // The program started: its handle, or 0, with sable_process_error saying
-// why not. Two bits of 'flags' for each stream, what it is (STDIO_); the
+// why not, and for a stream's file sable_file_error too. Two bits of 'flags' for each stream, what it is (STDIO_); the
 // next, whether the environment is the one given rather than this
 // program's; and one for each stream (128 for the first) that is a handle
 // of this program's (STDIO_HANDLE), its number in 'files'. An empty
@@ -286,6 +286,10 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
     }
 
     if (!started) {
+        if (process_last_failure.kind == PROCESS_ERROR_FILE) {
+            file_last_error = process_last_failure.file;
+        }
+
         free(child);
         return 0;
     }

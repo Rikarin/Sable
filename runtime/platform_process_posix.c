@@ -653,6 +653,12 @@ static bool processor_set(const char *ids, cpu_set_t *set) {
 }
 #endif
 
+// A child's stream that could not be opened, errno saying why.
+static bool stream_refused(ProcessError *error, int which) {
+    file_failed(&error->file);
+    return process_failed(error, PROCESS_ERROR_FILE, which);
+}
+
 // A child's stream opened: nothing, a file, or its end of a pipe, whose
 // other is put in 'pipe'. The stream is -1 for one inherited; false when it
 // cannot be opened.
@@ -663,12 +669,14 @@ static bool open_stream(const ProcessSpec *spec, int which, int *stream, Platfor
     case STDIO_NULL:
     case STDIO_FILE: {
         bool null = spec->stdio[which] == STDIO_NULL;
-        int mode = null ? O_RDWR : which == 0 ? O_RDONLY : O_WRONLY | O_CREAT | O_TRUNC;
-        do {
-            *stream = open(null ? "/dev/null" : spec->files[which], mode | O_CLOEXEC, 0666);
-        } while (*stream < 0 && errno == EINTR);
-        *stream = clear_of_streams(*stream);
-        return *stream >= 0 || process_failed(error, PROCESS_ERROR_FILE, which);
+        int mode = null ? FILE_READ | FILE_WRITE : which == 0 ? FILE_READ : FILE_WRITE | FILE_CREATE | FILE_TRUNCATE;
+        int file = file_open(null ? "/dev/null" : spec->files[which], mode, 0666, &error->file);
+        if (file < 0) {
+            return process_failed(error, PROCESS_ERROR_FILE, which);
+        }
+
+        *stream = clear_of_streams(file);
+        return *stream >= 0 || stream_refused(error, which);
     }
     case STDIO_TERMINAL:
         *stream = fcntl((int)spec->terminal, F_DUPFD_CLOEXEC, 3);
@@ -676,7 +684,7 @@ static bool open_stream(const ProcessSpec *spec, int which, int *stream, Platfor
     case STDIO_HANDLE:
         // A copy, closed after as the others are: the handle stays this program's.
         *stream = fcntl((int)spec->handles[which], F_DUPFD_CLOEXEC, 3);
-        return *stream >= 0 || process_failed(error, PROCESS_ERROR_FILE, which);
+        return *stream >= 0 || stream_refused(error, which);
     default: {
         int ends[2];
         if (!make_pipe(ends)) {

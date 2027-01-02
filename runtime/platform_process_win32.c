@@ -457,12 +457,18 @@ static bool open_pipe(int which, HANDLE *stream, PlatformPipe *pipe) {
     return true;
 }
 
+// A child's stream that could not be opened, GetLastError saying why.
+static bool stream_refused(ProcessError *error, int which) {
+    file_failed(&error->file);
+    return process_failed(error, PROCESS_ERROR_FILE, which);
+}
+
 // A child's stream opened, to be inherited: nothing, a file, its end of a
 // pipe, or a copy of this program's own, which may be none (NULL).
 static bool open_stream(const ProcessSpec *spec, int which, HANDLE *stream, PlatformPipe *pipe, ProcessError *error) {
     SECURITY_ATTRIBUTES inherited = { sizeof inherited, NULL, TRUE };
     DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    HANDLE opened = INVALID_HANDLE_VALUE;
+    HANDLE opened;
     switch (spec->stdio[which]) {
     case STDIO_INHERIT: {
         HANDLE own = GetStdHandle(which == 0 ? STD_INPUT_HANDLE : which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
@@ -475,13 +481,20 @@ static bool open_stream(const ProcessSpec *spec, int which, HANDLE *stream, Plat
     }
     case STDIO_NULL:
         opened = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, share, &inherited, OPEN_EXISTING, 0, NULL);
-        break;
+        if (opened == INVALID_HANDLE_VALUE) {
+            return stream_refused(error, which);
+        }
+
+        *stream = opened;
+        return true;
     case STDIO_FILE: {
-        wchar_t *name = to_wide(spec->files[which]);
-        opened = which == 0 ? CreateFileW(name, GENERIC_READ, share, &inherited, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
-                            : CreateFileW(name, GENERIC_WRITE, share, &inherited, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        free(name);
-        break;
+        PlatformFile file = file_open(spec->files[which], which == 0 ? FILE_READ : FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, 0, &error->file);
+        if (file < 0) {
+            return process_failed(error, PROCESS_ERROR_FILE, which);
+        }
+
+        *stream = (HANDLE)(intptr_t)file;
+        return SetHandleInformation(*stream, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) || stream_refused(error, which);
     }
     case STDIO_TERMINAL:
         // The system gives it its console's as it starts.
@@ -490,17 +503,10 @@ static bool open_stream(const ProcessSpec *spec, int which, HANDLE *stream, Plat
     case STDIO_HANDLE:
         // A copy to be inherited, closed after as the others are: the handle stays this program's.
         return DuplicateHandle(GetCurrentProcess(), (HANDLE)spec->handles[which], GetCurrentProcess(), stream, 0, TRUE, DUPLICATE_SAME_ACCESS)
-               || process_failed(error, PROCESS_ERROR_FILE, which);
+               || stream_refused(error, which);
     default:
         return open_pipe(which, stream, pipe) || process_failed(error, PROCESS_ERROR_OTHER, (int64_t)GetLastError());
     }
-
-    if (opened == INVALID_HANDLE_VALUE) {
-        return process_failed(error, PROCESS_ERROR_FILE, which);
-    }
-
-    *stream = opened;
-    return true;
 }
 
 // A batch file: the system would run it with cmd.exe, which reads its

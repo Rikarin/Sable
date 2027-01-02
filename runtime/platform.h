@@ -1130,7 +1130,7 @@ enum {
     PROCESS_ERROR_PERMISSION = 2,
     PROCESS_ERROR_DIRECTORY = 3,
     PROCESS_ERROR_NOT_EXECUTABLE = 4,
-    PROCESS_ERROR_FILE = 5, // a stream's file; 'code' is which stream, 0 to 2
+    PROCESS_ERROR_FILE = 5, // a stream's file; 'code' is which stream, 0 to 2, and 'file' why
     PROCESS_ERROR_UNSUPPORTED = 6,
     PROCESS_ERROR_OTHER = 7,
     PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
@@ -1141,7 +1141,8 @@ enum {
 
 typedef struct ProcessError {
     int kind;
-    int64_t code; // the system's own: errno, or GetLastError
+    int64_t code;   // the system's own: errno, or GetLastError
+    FileError file; // for PROCESS_ERROR_FILE alone
 } ProcessError;
 
 // What to start, and how.

@@ -145,7 +145,29 @@ public struct OpusDecoder {
 
         let toc = Int(packet[0])
 
-        // The frames' sizes (opus_packet_parse).
+        var (sizes, count, at) = try OpusDecoder.layout(of: packet)
+        take(toc)
+        let first = samples.count
+        samples.append(repeating: 0, count: count * frameSize * channels)
+        var written = 0
+        do {
+            for i in 0..<count {
+                let got = try decodeFrame(packet[at..<at + sizes[i]], into: &samples, at: first + written * channels, frames: frameSize)
+                at += sizes[i]
+                written += got
+            }
+        } catch {
+            samples.removeLast(samples.count - first)
+            throw error
+        }
+
+        return written
+    }
+
+    // Where a packet's frames are (opus_packet_parse): each one's size, how
+    // many there are, and where the first starts. The packet is not empty.
+    static fn layout(of packet: U8[:]) throws(AudioError) -> (Int[48], Int, Int) {
+        let toc = Int(packet[0])
         var sizes = Int[48](repeating: 0)
         var at = 1
         var length = packet.count - 1
@@ -241,9 +263,12 @@ public struct OpusDecoder {
         }
 
         sizes[count - 1] = lastSize
+        return (sizes, count, at)
+    }
 
-        // The packet is whole: what its TOC says is the decoder's.
-        mode = (toc & 0x80) != 0 ? 3 : ((toc & 0x60) == 0x60 ? 2 : 1)
+    // What the TOC of a packet that is whole says is the decoder's.
+    mutating fn take(_ toc: Int) {
+        mode = OpusDecoder.mode(toc)
         if (toc & 0x80) != 0 {
             bandwidth = 1 + ((toc >> 5) & 3)
             if bandwidth == 1 {
@@ -257,22 +282,10 @@ public struct OpusDecoder {
 
         frameSize = OpusDecoder.samplesPerFrame(toc, sampleRate)
         streamChannels = (toc & 4) != 0 ? 2 : 1
-        let first = samples.count
-        samples.append(repeating: 0, count: count * frameSize * channels)
-        var written = 0
-        do {
-            for i in 0..<count {
-                let got = try decodeFrame(packet[at..<at + sizes[i]], into: &samples, at: first + written * channels, frames: frameSize)
-                at += sizes[i]
-                written += got
-            }
-        } catch {
-            samples.removeLast(samples.count - first)
-            throw error
-        }
-
-        return written
     }
+
+    // 1 SILK, 2 hybrid, 3 CELT.
+    static fn mode(_ toc: Int) -> Int => (toc & 0x80) != 0 ? 3 : ((toc & 0x60) == 0x60 ? 2 : 1)
 
     static fn parseSize(_ packet: U8[:], _ at: Int, _ length: Int) throws(AudioError) -> (Int, Int) {
         if length < 1 {
@@ -314,6 +327,99 @@ public struct OpusDecoder {
         return frames == 0 ? 0 : try! decodeFrame(packet: none, into: &samples, at: first, frames: frames)
     }
 
+    /// Recovers `frames` frames lost before a packet from the copy of them it
+    /// carries, appending them: how many. An encoder that is told of losses
+    /// puts one of each frame of speech, at fewer bits, into the packet after
+    /// it (RFC 6716 §2.1.7); `packet` itself is decoded after this, as ever.
+    ///
+    /// A packet copies as much as its own first frame is long, 20 ms mostly:
+    /// the frames before those are concealed, as `conceal` does it, and so
+    /// are all where the packet has no copy, is CELT's, which never has, or
+    /// where a gap is shorter than its frame. `frames` are as `conceal`'s,
+    /// and what is wrong with the packet is thrown as `decode` throws it.
+    ///
+    /// ```sable
+    /// // Packets by their numbers, each of 20 ms, one of them lost.
+    /// fn play(_ packets: [Int: U8[]], _ count: Int) throws(AudioError) -> F32[] {
+    ///     var decoder = try OpusDecoder(channels: 1)
+    ///     var samples: F32[] = []
+    ///     for number in 0..<count {
+    ///         if let packet = packets[number] {
+    ///             try decoder.decode(packet, into: &samples)
+    ///         } else if let next = packets[number + 1] {
+    ///             try decoder.recover(frames: 960, from: next, into: &samples)
+    ///         } else {
+    ///             decoder.conceal(frames: 960, into: &samples)
+    ///         }
+    ///     }
+    ///
+    ///     return samples
+    /// }
+    /// ```
+    @discardable
+    public mutating fn recover(frames: Int, from packet: U8[:], into samples: inout F32[]) throws(AudioError) -> Int {
+        precondition(frames >= 0 && frames % (sampleRate / 400) == 0, "OpusDecoder.recover: \(frames) frames are not a multiple of 2.5 ms")
+        if packet.isEmpty || frames == 0 {
+            return conceal(frames: frames, into: &samples)
+        }
+
+        let toc = Int(packet[0])
+        let (sizes, _, at) = try OpusDecoder.layout(of: packet)
+        let copied = OpusDecoder.samplesPerFrame(toc, sampleRate)
+        // As libopus: nothing is taken from a copy after CELT either, whose
+        // sound SILK would not carry on.
+        if copied > frames || sizes[0] <= 1 || mode == 3 || !OpusDecoder.hasCopy(toc, packet[at]) {
+            return conceal(frames: frames, into: &samples)
+        }
+
+        conceal(frames: frames - copied, into: &samples)
+        take(toc)
+        let first = samples.count
+        samples.append(repeating: 0, count: copied * channels)
+        do {
+            _ = try decodeFrame(packet: packet[at..<at + sizes[0]], copy: true, into: &samples, at: first, frames: copied)
+        } catch {
+            samples.removeLast(samples.count - first + (frames - copied) * channels)
+            throw error
+        }
+
+        return frames
+    }
+
+    /// Whether a packet carries a copy of the frame before it, for `recover`.
+    ///
+    /// ```sable
+    /// // 20 ms of SILK: whether there is speech, and whether there is a copy,
+    /// // are the first bits of the frame.
+    /// assert(try! OpusDecoder.carriesRecovery([0x08, 0x40, 0]))
+    /// assert(!(try! OpusDecoder.carriesRecovery([0x08, 0x80, 0])))
+    /// // CELT never does.
+    /// assert(!(try! OpusDecoder.carriesRecovery([0xFC, 0xFF])))
+    /// ```
+    public static fn carriesRecovery(_ packet: U8[:]) throws(AudioError) -> Bool {
+        if packet.isEmpty {
+            throw .Truncated
+        }
+
+        let (sizes, _, at) = try OpusDecoder.layout(of: packet)
+        return sizes[0] > 1 && OpusDecoder.hasCopy(Int(packet[0]), packet[at])
+    }
+
+    // Whether the first frame of a packet has an LBRR flag set, its own byte
+    // first given: a channel's VAD flag for each SILK frame and then that,
+    // all of them as likely as not, which are the byte's bits as they are.
+    static fn hasCopy(_ toc: Int, _ byte: U8) -> Bool {
+        if OpusDecoder.mode(toc) == 3 {
+            return false
+        }
+
+        let silkFrames = (OpusDecoder.samplesPerFrame(toc, 48000) / 960).max(1)
+        let bits = Int(byte)
+        let middle = bits >> (7 - silkFrames) & 1
+        let side = (toc & 4) != 0 ? bits >> (6 - 2 * silkFrames) & 1 : 0
+        return (middle | side) != 0
+    }
+
     // The part of `frames` lost ones to conceal at once: the sizes CELT has
     // (20, 10, 5 and 2.5 ms) or SILK (20 and 10 ms, of whose 10 ms a gap that
     // is shorter takes what it needs).
@@ -335,8 +441,8 @@ public struct OpusDecoder {
     }
 
     // opus_decode_frame: a frame of the packet, or a lost one where there
-    // is none.
-    mutating fn decodeFrame(packet data: U8[:]?, into pcm: inout F32[], at: Int, frames frameSizeIn: Int) throws(AudioError) -> Int {
+    // is none; with `copy`, the copy that the frame has of the one before it.
+    mutating fn decodeFrame(packet data: U8[:]?, copy: Bool = false, into pcm: inout F32[], at: Int, frames frameSizeIn: Int) throws(AudioError) -> Int {
         let f20 = sampleRate / 50
         let f10 = f20 >> 1
         let f5 = f10 >> 1
@@ -402,7 +508,7 @@ public struct OpusDecoder {
 
             var decoded = 0
             while decoded < frameSize {
-                let got = silk.decode(&dec, lost: lost ? 1 : 0, firstFrame: decoded == 0, streamChannels: silkChannels, internalRate: silkRate, payloadMs: payloadMs, into: &silkSamples, at: decoded * channels)
+                let got = silk.decode(&dec, from: lost ? .Lost : (copy ? .Copy : .Frame), firstFrame: decoded == 0, streamChannels: silkChannels, internalRate: silkRate, payloadMs: payloadMs, into: &silkSamples, at: decoded * channels)
                 if got < 0 {
                     if !lost {
                         throw .Corrupt("a SILK frame that cannot be decoded")
@@ -423,7 +529,7 @@ public struct OpusDecoder {
         var redundancy = false
         var redundancyBytes = 0
         var celtToSilk = false
-        if !lost && frameMode != 3 && dec.tell + 17 + (mode == 2 ? 20 : 0) <= 8 * len {
+        if !lost && !copy && frameMode != 3 && dec.tell + 17 + (mode == 2 ? 20 : 0) <= 8 * len {
             redundancy = frameMode == 2 ? dec.bit(logp: 12) : true
             if redundancy {
                 celtToSilk = dec.bit(logp: 1)
@@ -467,7 +573,7 @@ public struct OpusDecoder {
                 celt.reset()
             }
 
-            if lost || len <= 1 {
+            if lost || copy || len <= 1 {
                 _ = celt.decodeLost(into: &pcm, at: at, frameSize: celtFrameSize)
             } else {
                 _ = celt.decode(&dec, length: len, into: &pcm, at: at, frameSize: celtFrameSize)

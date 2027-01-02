@@ -9,3 +9,8 @@ under the Simplified BSD License.
 `tone.bit` is no vector's: 200 ms of a sine of 440 Hz in one channel, as the
 reference implementation codes it in CELT packets of 20 ms, written the same
 way by `tools/conformance/audio/opus_tone.py`.
+
+`recovery-mono.bit` and `recovery-stereo.bit` are a made-up voice as the
+reference implementation codes it in SILK with forward error correction,
+written by `tools/conformance/audio/opus_recovery.py`, which prints what the
+reference makes of them with every third packet lost.

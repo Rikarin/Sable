@@ -338,3 +338,172 @@ fn anEmptyFrameOf40Or60MillisecondsHasSoundToItsEnd(_ name: String, _ empty: (In
     expect(try decoder.decode([U8(toc)], into: &samples) == count)
     expect(levels(samples, 480).allSatisfy { $0 > 0.00001 }, "\(levels(samples, 480))")
 }
+
+// ---- Lost packets recovered from the ones after them --------------------------
+
+// The packets of opus_recovery.py, every third lost, as libopus decodes them
+// with decode_fec: what it prints.
+@test(arguments: [("mono", 1, 960, "0b3fee2b4532a661582967b4a5d7d34f"), ("stereo", 2, 1920, "4506e6773c78f9d8457a5ae8c05a6144")])
+fn aLostPacketIsRecoveredFromTheNextAsTheReferenceHasIt(_ name: String, _ channels: Int, _ frames: Int, _ md5: String) throws(AudioError) {
+    let all = packets("recovery-\(name)")
+    var decoder = try OpusDecoder(channels: channels)
+    var samples: F32[] = []
+    for i in 0..<all.count - 1 {
+        if i % 3 == 2 {
+            expect(try OpusDecoder.carriesRecovery(all[i + 1].0))
+            expect(try decoder.recover(frames: frames, from: all[i + 1].0, into: &samples) == frames)
+        } else {
+            expect(try decoder.decode(all[i].0, into: &samples) == frames)
+            expect(decoder.finalRange == all[i].1)
+        }
+    }
+
+    expect("\(Insecure.Md5.hash(pcm16(samples)))" == md5)
+}
+
+@test
+fn aCopyIsNearerToTheFrameLostThanConcealment() throws(AudioError) {
+    let all = packets("recovery-mono")
+    var decoder = try OpusDecoder(channels: 1)
+    var nearer = 0
+    var copies = 0
+    for i in 0..<all.count - 1 {
+        let copied = try OpusDecoder.carriesRecovery(all[i + 1].0)
+        var whole: F32[] = []
+        var recovered: F32[] = []
+        var concealed: F32[] = []
+        var other = decoder
+        try other.recover(frames: 960, from: all[i + 1].0, into: &recovered)
+        other = decoder
+        other.conceal(frames: 960, into: &concealed)
+        try decoder.decode(all[i].0, into: &whole)
+        if !copied {
+            expect(recovered == concealed)
+            continue
+        }
+
+        copies += 1
+        let far = (0..<960).reduce(F32(0)) { $0 + (whole[$1] - concealed[$1]) * (whole[$1] - concealed[$1]) }
+        let near = (0..<960).reduce(F32(0)) { $0 + (whole[$1] - recovered[$1]) * (whole[$1] - recovered[$1]) }
+        nearer += near < far ? 1 : 0
+    }
+
+    expect(copies >= 28 && nearer >= copies - 2, "\(nearer) of \(copies)")
+}
+
+@test(arguments: [8000, 12000, 16000, 24000, 48000], [1, 2])
+fn aFrameSaidToBeACopyIsDecodedAsTheFrame(_ rate: Int, _ channels: Int) throws(AudioError) {
+    // The flag is the second bit of a frame of 10 ms in one channel, and what
+    // follows it is coded as the frame's own is where that has speech.
+    for (packet, _) in packets("silk-stereo") {
+        if (packet[0] & 7) != 0 || (packet[1] & 0x80) == 0 {
+            continue
+        }
+
+        var copy = packet
+        copy[1] = copy[1] | 0x40
+        expect(try OpusDecoder.carriesRecovery(copy) && !(try OpusDecoder.carriesRecovery(packet)))
+        var one = try OpusDecoder(sampleRate: rate, channels: channels)
+        var other = one
+        var expected: F32[] = []
+        var samples: F32[] = []
+        try one.decode(packet, into: &expected)
+        expect(try other.recover(frames: rate / 100, from: copy, into: &samples) == rate / 100)
+        expect(samples == expected)
+    }
+}
+
+@test
+fn whatNoCopyCoversIsConcealed() throws(AudioError) {
+    let all = packets("recovery-mono")
+    let at = (1..<all.count - 1).first { (try? OpusDecoder.carriesRecovery(all[$0 + 1].0)) == true }!
+    var decoder = try OpusDecoder(channels: 1)
+    var ignored: F32[] = []
+    for i in 0..<at {
+        try decoder.decode(all[i].0, into: &ignored)
+    }
+
+    // 50 ms: 30 concealed, then the 20 of the copy.
+    var parts = decoder
+    var expected: F32[] = []
+    parts.conceal(frames: 1440, into: &expected)
+    try parts.recover(frames: 960, from: all[at + 1].0, into: &expected)
+    var whole = decoder
+    var samples: F32[] = []
+    expect(try whole.recover(frames: 2400, from: all[at + 1].0, into: &samples) == 2400)
+    expect(samples == expected)
+
+    // Less than the copy's own 20 ms, nothing, and no packet.
+    for (frames, packet) in [(480, all[at + 1].0), (0, all[at + 1].0), (960, [])] {
+        var concealing = decoder
+        var recovering = decoder
+        expected = []
+        samples = []
+        concealing.conceal(frames: frames, into: &expected)
+        expect(try recovering.recover(frames: frames, from: packet, into: &samples) == frames)
+        expect(samples == expected && samples.count == frames)
+    }
+}
+
+@test
+fn aPacketOfCeltOrWithoutACopyConcealsAsConcealDoes() throws(AudioError) {
+    for (name, frames) in [("tone", 960), ("silk-nb", 2880), ("hybrid", 480)] {
+        let (given, _) = try after(name, 4)
+        let next = packets(name)[5].0
+        expect(!(try OpusDecoder.carriesRecovery(next)))
+        var concealing = given
+        var recovering = given
+        var expected: F32[] = []
+        var samples: F32[] = []
+        concealing.conceal(frames: frames, into: &expected)
+        try recovering.recover(frames: frames, from: next, into: &samples)
+        expect(samples == expected && samples.count == frames, "\(name)")
+    }
+}
+
+@test
+fn aCopyAfterCeltOrInAHybridPacketIsRecovered() throws(AudioError) {
+    // After CELT, whose sound it would not carry on, it is not used.
+    let voice = packets("recovery-mono").first { (try? OpusDecoder.carriesRecovery($0.0)) == true }!.0
+    let (given, _) = try after("tone", 4)
+    var concealing = given
+    var recovering = given
+    var expected: F32[] = []
+    var samples: F32[] = []
+    concealing.conceal(frames: 960, into: &expected)
+    try recovering.recover(frames: 960, from: voice, into: &samples)
+    expect(samples == expected)
+
+    // A hybrid frame's copy is of its SILK part; CELT's is concealed.
+    let hybrid = packets("hybrid")
+    var copy = hybrid[3].0
+    copy[1] = copy[1] | 0x40
+    var (decoder, before) = try after("hybrid", 3)
+    samples = []
+    expect(try decoder.recover(frames: 480, from: copy, into: &samples) == 480)
+    expect(levels(samples, 480)[0] > 0.3 * levels(before, 480)[0] && samples.allSatisfy { $0.abs() < 1 })
+    expect(try decoder.decode(hybrid[4].0, into: &samples) == 480)
+    expect(decoder.finalRange == hybrid[4].1)
+}
+
+@test
+fn aPacketThatBreaksTheFramingRecoversNothing() throws(AudioError) {
+    var (decoder, _) = try after("recovery-mono", 4)
+    var samples: F32[] = [7]
+    expectThrows(AudioError.Truncated) { try decoder.recover(frames: 960, from: [0x0B], into: &samples) }
+    expectThrows(AudioError.Corrupt("an Opus frame longer than its packet")) { try decoder.recover(frames: 1920, from: [0x0A, 0x09, 0xFF], into: &samples) }
+    expectThrows(AudioError.Truncated) { _ = try OpusDecoder.carriesRecovery([]) }
+    expectThrows(AudioError.Truncated) { _ = try OpusDecoder.carriesRecovery([0x0B]) }
+    expect(samples == [7])
+    // A frame of no byte, or of one, has no copy.
+    expect(!(try OpusDecoder.carriesRecovery([0x08])) && !(try OpusDecoder.carriesRecovery([0x08, 0xFF])))
+    forAll(cases: 300) { (bytes: U8[]) in
+        var made: F32[] = []
+        do {
+            let frames = try decoder.recover(frames: 2880, from: bytes, into: &made)
+            expect(frames == 2880 && made.count == 2880 && made.allSatisfy { !$0.isNaN })
+        } catch {
+            expect(made.isEmpty)
+        }
+    }
+}

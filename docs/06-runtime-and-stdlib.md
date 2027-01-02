@@ -3376,7 +3376,11 @@ bound.
   short-term prediction, stereo, its resampler), CELT (in float: energies,
   allocation, PVQ, the inverse MDCT by a mixed-radix FFT, the post-filter),
   hybrid, the moves between them with redundant frames, and packets lost,
-  concealed by pitch or noise. `OggOpusFile(parsing:)` reads Ogg pages
+  concealed by pitch or noise. `recover(frames:from:into:)` gives back a
+  packet lost from the copy that the packet after it may carry (forward error
+  correction, SILK's LBRR frames), `carriesRecovery` says whether it has one,
+  and what no copy covers is concealed: packets older than the last, and any
+  before a CELT packet. `OggOpusFile(parsing:)` reads Ogg pages
   (RFC 3533, each CRC checked, and none missing by their numbers) and OpusHead (RFC 7845), and decodes at
   48 kHz less the pre-skip, cut at the last granule position, counted from
   where the positions begin, at the output gain; one or two channels, the first logical stream. RFC 6716's twelve

@@ -60,6 +60,7 @@ python3 -I tools/conformance/semver/run.py run data/node-semver
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/opus_excerpts.py data/opus_newvectors
 python3 -I tools/conformance/audio/opus_tone.py path/to/libopus.so.0
+python3 -I tools/conformance/audio/opus_recovery.py path/to/libopus.so.0
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
 python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
@@ -1042,7 +1043,9 @@ checked against them (#528).
 packets of those vectors that the module's own tests decode, which are in the
 repository, and prints the MD5 of the reference's output for those the tests
 hold to it. `opus_tone.py` writes `tone.bit` there, a steady tone coded by
-libopus, for the tests of concealment.
+libopus, for the tests of concealment, and `opus_recovery.py` the
+`recovery-*.bit`, a voice coded with forward error correction, printing the
+MD5 of what libopus recovers of it.
 
 `mp3_tables.py` writes `lib/Sable.Audio/Mp3Tables.sb` from ISO's reference
 software, dist10 (http://www.mp3-tech.org/programmer/sources/dist10.tgz,

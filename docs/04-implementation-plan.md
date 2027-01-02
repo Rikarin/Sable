@@ -4379,9 +4379,11 @@ what fails (minimized, summed up by distinct failure) are kept under
 `target/fuzz/<target>/`, `--replay` runs them again with any clang, and `sable
 test` runs each once. The nightly workflow fuzzes the repository's `@fuzz`
 targets: the library's readers (`tools/fuzz/targets`: JSON, TOML, YAML, CBOR,
-MessagePack, ASN.1, certificates, keys, the decompressors, zip and tar, URLs,
-names and addresses, regular expressions, numbers and text, images, fonts and
-audio) and `fromBytes`
+MessagePack, XML, XPath and XSLT, CSV, Protocol Buffers and packed bits, ASN.1,
+certificates, keys, JOSE, COSE, CMS, PKCS #12, OCSP and timestamps, the
+decompressors, zip and tar, URLs, names and addresses, TLS, QUIC, HTTP/1 to 3
+with their header compression, WebSocket, multipart bodies and header fields,
+regular expressions, numbers and text, images, fonts and audio) and `fromBytes`
 (`tools/fuzz/inline_layout.sb`).
 
 Two things are ready here and wait for a compiler that is a native program:

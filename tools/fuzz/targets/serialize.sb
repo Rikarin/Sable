@@ -5,10 +5,14 @@ module FuzzSerialize
 
 import Sable.Testing
 import Sable.Serialize
+import Sable.Serialize.BitPacking
 import Sable.Serialize.Cbor
+import Sable.Serialize.Csv
 import Sable.Serialize.Json
 import Sable.Serialize.MessagePack
+import Sable.Serialize.Protobuf
 import Sable.Serialize.Toml
+import Sable.Serialize.Xml
 import Sable.Serialize.Yaml
 import Sable.Text
 
@@ -174,4 +178,284 @@ fn records(_ record: Record) throws {
     assert(try Yaml.decode(Record.self, from: try Yaml.encode(record)) == record, "YAML")
     assert(try Cbor.decode(Record.self, from: try Cbor.encode(record)) == record, "CBOR")
     assert(try MessagePack.decode(Record.self, from: try MessagePack.encode(record)) == record, "MessagePack")
+    // XML has no character for some of a String's, and says so.
+    if let text = try? Xml.encode(record) {
+        assert(try Xml.decode(Record.self, from: text) == record, "XML")
+    }
+}
+
+// ---- XML ----------------------------------------------------------------------
+
+/// XML: a document prints as one that prints the same; and the reader of
+/// nodes, given the bytes a few at a time, takes what it takes of them whole.
+@fuzz
+fn xml(_ data: U8[:]) {
+    let options = XmlOptions(maxEntityExpansion: 100_000)
+    if let document = try? Xml.parse(bytes: data.toArray(), options: options) {
+        if let printed = try? Xml.print(document) {
+            guard let again = try? Xml.parse(printed, options: options) else {
+                fatalError("XML printed does not read: \(printed:?)")
+            }
+
+            assert((try? Xml.print(again)) == printed, "XML printed and read is printed otherwise: \(printed:?)")
+        }
+    }
+
+    let whole = nodesOf(data, options)
+    let parts = nodesInParts(data, data.count % 7 + 1, options)
+    assert(whole == parts, "XML read in parts has other nodes: \(whole:?) and \(parts:?)")
+}
+
+fn said(_ reader: XmlReader, _ kind: XmlNodeKind) -> String {
+    return "\(kind) \(reader.name) \(reader.namespace) \(reader.attributes.map { ($0.name, $0.value) }:?) \(reader.value:?) \(reader.depth)"
+}
+
+// What each node is; none when it is not XML.
+fn nodesOf(_ data: U8[:], _ options: XmlOptions) -> String[]? {
+    var nodes: String[] = []
+    do {
+        let reader = try XmlReader(bytes: data.toArray(), options: options)
+        while let kind = try reader.next() {
+            nodes.append(said(reader, kind))
+        }
+
+        return nodes
+    } catch {
+        return none
+    }
+}
+
+fn nodesInParts(_ data: U8[:], _ length: Int, _ options: XmlOptions) -> String[]? {
+    let reader = XmlReader.streaming(options: options)
+    var nodes: String[] = []
+    var at = 0
+    var ended = false
+    do {
+        while true {
+            if let kind = try reader.next() {
+                nodes.append(said(reader, kind))
+            } else if !reader.needsMore {
+                return nodes
+            } else if at < data.count {
+                let end = (at + length).min(data.count)
+                try reader.append(data[at..<end])
+                at = end
+            } else if !ended {
+                try reader.finish()
+                ended = true
+            } else {
+                fatalError("an XML reader that was told of the end needs more")
+            }
+        }
+    } catch {
+        return none
+    }
+}
+
+private let shop = """
+    <shop xmlns:p="urn:p"><item id="1" p:kind="a">one<b/></item><item id="2">two<!--c--></item><?pi x?><p:note xml:lang="en">3</p:note></shop>
+    """
+
+/// An XPath of a small document.
+@fuzz
+fn xpath(_ data: U8[:]) {
+    // Each step may go through the whole document for each node of the last.
+    if data.count > 64 {
+        return
+    }
+
+    let document = try! Xml.parse(shop)
+    if let path = try? XPath(.fromUtf8Lossy(data), namespaces: ["p": "urn:p"]) {
+        _ = try? path.evaluate(on: document)
+        _ = try? path.evaluate(on: document.root)
+    }
+}
+
+/// A stylesheet: compiled, and applied to a small document where none of its
+/// templates can call another, which may go on for ever.
+@fuzz
+fn xslt(_ data: U8[:]) {
+    guard let sheet = try? Xml.parse(bytes: data.toArray(), options: XmlOptions(maxEntityExpansion: 10_000)) else {
+        return
+    }
+
+    guard let transform = try? XslTransform(sheet) else {
+        return
+    }
+
+    let text = String.fromUtf8Lossy(data)
+    if data.count <= 1024 && !["call-template", "apply-", "for-each", "&"].contains(where: { text.contains($0) }) {
+        _ = try? transform.transform(try! Xml.parse(shop))
+    }
+}
+
+// ---- CSV ----------------------------------------------------------------------
+
+/// CSV, of the dialect the first byte says: records written read as they were;
+/// and the bytes read a few at a time are the same records.
+@fuzz
+fn csv(_ data: U8[:]) {
+    if data.isEmpty {
+        return
+    }
+
+    var dialect = CsvDialect()
+    dialect.hasHeader = (data[0] & 1) != 0
+    dialect.flexible = (data[0] & 2) != 0
+    dialect.trim = (data[0] & 4) != 0
+    dialect.skipsBlankLines = (data[0] & 8) == 0
+    if (data[0] & 16) != 0 {
+        dialect.escape = 0x5C
+    }
+
+    if (data[0] & 32) != 0 {
+        dialect.comment = 0x23
+    }
+
+    let bytes = data[1..<data.count]
+    var whole = CsvReader(bytes: bytes, dialect: dialect)
+    let records = recordsOf(&whole)
+    let inParts = recordsInParts(bytes, data.count % 7 + 1, dialect)
+    assert(records == inParts, "CSV read in parts has other records: \(records:?) and \(inParts:?)")
+    if let records = records {
+        var plain = CsvDialect()
+        plain.hasHeader = false
+        plain.flexible = true
+        let text = Csv.write(records, dialect: plain)
+        assert((try? Csv.parse(text, dialect: plain)) == records, "CSV reads otherwise than it is written: \(text:?)")
+    }
+}
+
+// The records there are to read now; none where one is not CSV.
+fn recordsOf(_ reader: inout CsvReader) -> String[][]? {
+    var records: String[][] = []
+    do {
+        while try reader.next() {
+            records.append(reader.record)
+        }
+
+        return records
+    } catch {
+        return none
+    }
+}
+
+fn recordsInParts(_ data: U8[:], _ length: Int, _ dialect: CsvDialect) -> String[][]? {
+    var reader = CsvReader.streaming(dialect: dialect)
+    var records: String[][] = []
+    var at = 0
+    while true {
+        guard let more = recordsOf(&reader) else {
+            return none
+        }
+
+        records.append(contentsOf: more)
+        if at < data.count {
+            let end = (at + length).min(data.count)
+            reader.append(data[at..<end])
+            at = end
+        } else if !reader.isAtEnd {
+            reader.finish()
+        } else {
+            return records
+        }
+    }
+}
+
+// ---- Protobuf ------------------------------------------------------------------
+
+private let messages = ProtoRegistry(
+    messages: [
+        ProtoMessageDescriptor("fuzz.All", fields: [
+            ProtoField(number: 1, name: "a_double", type: .Double), ProtoField(number: 2, name: "a_float", type: .Float),
+            ProtoField(number: 3, name: "an_int32", type: .Int32), ProtoField(number: 4, name: "a_uint64", type: .UInt64, isOptional: true),
+            ProtoField(number: 5, name: "a_sint64", type: .SInt64, oneof: "one"), ProtoField(number: 6, name: "a_string", type: .String, oneof: "one"),
+            ProtoField(number: 7, name: "some_bytes", type: .Bytes), ProtoField(number: 8, name: "packed", type: .Int64, isRepeated: true),
+            ProtoField(number: 9, name: "fixed", type: .Fixed32, isRepeated: true, isPacked: false), ProtoField(number: 10, name: "inner", type: .Message, typeName: "fuzz.All"),
+            ProtoField(number: 11, name: "map", type: .Message, typeName: "fuzz.All.MapEntry", isRepeated: true),
+            ProtoField(number: 12, name: "an_enum", type: .Enum, typeName: "fuzz.E"), ProtoField(number: 13, name: "group", type: .Group, typeName: "fuzz.All", isRepeated: true),
+            ProtoField(number: 14, name: "a_bool", type: .Bool),
+        ]),
+        ProtoMessageDescriptor("fuzz.All.MapEntry", fields: [
+            ProtoField(number: 1, name: "key", type: .String), ProtoField(number: 2, name: "value", type: .Message, typeName: "fuzz.All"),
+        ], isMapEntry: true),
+    ], enums: [ProtoEnumDescriptor("fuzz.E", values: [ProtoEnumValue(name: "ZERO", number: 0), ProtoEnumValue(name: "ONE", number: 1)])])
+
+/// A message of Protocol Buffers, and the descriptors of a schema: what parses
+/// is written as what is written the same again, in bytes and in JSON.
+@fuzz
+fn protobuf(_ data: U8[:]) {
+    let descriptor = messages.message("fuzz.All")!
+    if let message = try? ProtoMessage.parse(data.toArray(), as: descriptor, registry: messages) {
+        let bytes = message.serialize()
+        guard let again = try? ProtoMessage.parse(bytes, as: descriptor, registry: messages) else {
+            fatalError("a message does not read as it is written")
+        }
+
+        assert(again.serialize() == bytes, "a message is written otherwise the second time")
+        if let text = try? ProtoJson.write(message) {
+            guard let read = try? ProtoJson.read(text, as: descriptor, registry: messages) else {
+                fatalError("a message's JSON does not read: \(text)")
+            }
+
+            assert((try? ProtoJson.write(read)) == text, "a message's JSON is written otherwise the second time: \(text)")
+        }
+    }
+
+    var registry = ProtoRegistry()
+    _ = try? registry.add(descriptorSet: data.toArray())
+}
+
+// ---- Bits ---------------------------------------------------------------------
+
+/// A value of each kind a struct's fields are packed as.
+@derive(BitPackable)
+struct Packed {
+    @bits(.Ranged(0...100))
+    var health: Int
+
+    @bits(.Quantized(-512...512, bits: 16))
+    var x: F32
+
+    var count: I64
+    var alive: Bool
+    var name: String
+    var port: U16?
+    var tags: I32[]
+    var exact: F64
+}
+
+/// Bits: a value read writes as bits that read as it, in full and against
+/// another value.
+@fuzz
+fn bits(_ data: U8[:]) {
+    var reader = BitReader(data, maximumCount: 4096)
+    guard let value = try? Packed.unpack(from: &reader) else {
+        assert(reader.position == 0, "a reader that read no value is not where it was")
+        return
+    }
+
+    let written = packed(value)
+    var again = BitReader(written)
+    guard let same = try? Packed.unpack(from: &again) else {
+        fatalError("a packed value does not read")
+    }
+
+    assert(packed(same) == written, "a value is packed otherwise the second time")
+    if let other = try? Packed.unpack(from: &reader) {
+        var writer = BitWriter()
+        other.pack(into: &writer, against: value)
+        var against = BitReader(writer.takeBytes())
+        guard let back = try? Packed.unpack(from: &against, against: value) else {
+            fatalError("a value packed against another does not read")
+        }
+
+        assert(packed(back) == packed(other), "a value packed against another reads otherwise")
+    }
+}
+
+fn packed(_ value: Packed) -> U8[] {
+    var writer = BitWriter()
+    value.pack(into: &writer)
+    return writer.takeBytes()
 }

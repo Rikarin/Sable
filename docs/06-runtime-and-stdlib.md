@@ -3340,7 +3340,9 @@ bound.
 - **WAV.** `WavFile(parsing:)` reads RIFF WAVE: integer PCM of 8, 16, 24 and
   32 bits and IEEE floats of 32 and 64, plain or WAVE_FORMAT_EXTENSIBLE,
   other chunks passed over, a `data` chunk longer than the file (as a
-  recorder leaves it) cut to what is there. `samples()` gives the integers
+  recorder leaves it) cut to what is there, and what follows a `data` chunk of
+  no size read where the whole file has none either, as a recorder that was
+  stopped leaves them. `samples()` gives the integers
   exactly, `floats()` any of them as floats; `WavFile.encode` writes either,
   samples of other bits (12, 20) in the high bits of whole bytes, the count
   that is valid written and read back. Past two channels, or with fewer bits

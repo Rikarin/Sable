@@ -15,18 +15,20 @@ module Sable.Concurrency
 /// ```
 @immutable
 public final class Promise<T: Sendable, E: Error> {
-    let state: Mutex<Outcome<T, E>?>
-    let completed: WaitList
+    let given: GivenOnce<Outcome<T, E>>
 
     /// One not yet completed.
     public init() {
-        state = Mutex(none)
-        completed = WaitList()
+        given = GivenOnce()
+    }
+
+    deinit {
+        given.end()
     }
 
     /// Whether it has been completed: its waiters then go on, each by its
     /// own priority.
-    public var isCompleted: Bool => state.withLock { $0 != none }
+    public var isCompleted: Bool => given.state == GivenOnceState.given
 
     /// What it has been completed with, without waiting: none while it has not
     /// been.
@@ -37,7 +39,7 @@ public final class Promise<T: Sendable, E: Error> {
     /// answer.succeed(42)
     /// assert(answer.outcome?.get() == 42)
     /// ```
-    public var outcome: Outcome<T, E>? => state.withLock { $0 }
+    public var outcome: Outcome<T, E>? => given.value
 
     /// Completed with the value: whether this was the completion, false
     /// when it had been completed already.
@@ -54,21 +56,7 @@ public final class Promise<T: Sendable, E: Error> {
 
     /// Completed with the outcome: whether this was the completion.
     public fn complete(with outcome: Outcome<T, E>) -> Bool {
-        Runtime.share(outcome)
-        let isFirst = state.withLock { (held: inout Outcome<T, E>?) in
-            if held != none {
-                return false
-            }
-
-            held = outcome
-            return true
-        }
-
-        if isFirst {
-            completed.wakeAll()
-        }
-
-        return isFirst
+        return given.give(outcome)
     }
 
     /// The value it is completed with, waiting for it; the error, thrown. The
@@ -76,12 +64,14 @@ public final class Promise<T: Sendable, E: Error> {
     /// `valueOrCanceled()` is for that.
     public fn value() async throws(E) -> T {
         while true {
-            let ticket = completed.ticket
-            if let given = state.withLock({ $0 }) {
-                return try given.get()
+            if let outcome = given.value {
+                return try outcome.get()
             }
 
-            await completed.park(since: ticket)
+            let ticket = given.waiters.ticket()
+            if given.state != GivenOnceState.given {
+                await given.waiters.park(since: ticket)
+            }
         }
     }
 
@@ -98,16 +88,18 @@ public final class Promise<T: Sendable, E: Error> {
     /// ```
     public fn valueOrCanceled() async throws(CancellationError) -> Outcome<T, E> {
         while true {
-            let ticket = completed.ticket
-            if let given = state.withLock({ $0 }) {
-                return given
+            if let outcome = given.value {
+                return outcome
             }
 
             if Task.isCanceled {
                 throw CancellationError()
             }
 
-            await completed.parkCancellably(since: ticket)
+            let ticket = given.waiters.ticket()
+            if given.state != GivenOnceState.given {
+                await given.waiters.parkCancellably(since: ticket)
+            }
         }
     }
 }

@@ -1,0 +1,126 @@
+module Sable.Concurrency
+
+// What a Promise and a Oneshot hold: a value given once, and the tasks that
+// wait for it, with no lock. It is one block of memory beside the object that
+// has it, and not in that object: many tasks change it, and the fields of an
+// '@immutable' object, which alone tasks may share, are read as what never
+// changes. The wait list is made by the first task that waits, so one given
+// before anyone does takes no more than the object and the block.
+
+/// A block as it is laid out: its words changed by atomic operations alone,
+/// the value there only while the state is 'given'.
+struct GivenOnceBlock<Value> {
+    // sable:allow unused_internal: read by its address alone
+    var state: Int
+
+    // sable:allow unused_internal: read by its address alone
+    var waiting: Int
+    var value: Value
+}
+
+/// What the state of a block is. It goes one way, each step an atomic exchange
+/// that one task wins: empty, filling, given, over; or from empty to over.
+struct GivenOnceState {
+    static const empty = 0
+    static const filling = 1
+    static const given = 2
+    static const over = 3
+}
+
+/// Whoever has one says 'end()' of it, once.
+struct GivenOnce<Value> {
+    let block: RawPtr<GivenOnceBlock<Value>>
+
+    /// One with no value yet.
+    init() {
+        unsafe {
+            block = .allocate(count: 1)
+        }
+
+        Int.atomicStore(block.address, GivenOnceState.empty, MemoryOrdering.Relaxed.code)
+        Int.atomicStore(waiting, 0, MemoryOrdering.Relaxed.code)
+    }
+
+    // The word after the state: the handle of the wait list, or 0.
+    var waiting: Int => block.address + 8
+
+    var place: RawPtr<Value> => RawPtr(address: block.address + (15 + MemoryLayout<Value>.alignment) / MemoryLayout<Value>.alignment * MemoryLayout<Value>.alignment)
+
+    var waiters: LateWaitList => LateWaitList(word: waiting)
+
+    var state: Int => .atomicLoad(block.address, MemoryOrdering.SequentiallyConsistent.code)
+
+    /// The value, if it is there.
+    var value: Value? {
+        get {
+            if state != GivenOnceState.given {
+                return none
+            }
+
+            unsafe {
+                return place.load()
+            }
+        }
+    }
+
+    /// The value given, and whoever waits woken: whether it was the first, and
+    /// the block not over. Where it was not, the first one is there as this returns.
+    fn give(_ value: Value) -> Bool {
+        Runtime.share(value)
+        if !moved(from: GivenOnceState.empty, to: GivenOnceState.filling) {
+            settle()
+            return false
+        }
+
+        unsafe {
+            place.initialize(to: value)
+        }
+
+        Int.atomicStore(block.address, GivenOnceState.given, MemoryOrdering.SequentiallyConsistent.code)
+        waiters.wakeAll()
+        return true
+    }
+
+    /// The value, for the one that takes it, after which the block is over.
+    fn take() -> Value? {
+        if !moved(from: GivenOnceState.given, to: GivenOnceState.over) {
+            return none
+        }
+
+        unsafe {
+            return place.move()
+        }
+    }
+
+    /// No value is to be given any more, and whoever waits is woken. One that
+    /// is there stays.
+    fn close() {
+        if moved(from: GivenOnceState.empty, to: GivenOnceState.over) {
+            waiters.wakeAll()
+        } else {
+            settle()
+        }
+    }
+
+    /// Lets go of the block and what it holds, which no task can reach.
+    fn end() {
+        unsafe {
+            if state == GivenOnceState.given {
+                place.deinitialize()
+            }
+
+            waiters.end()
+            block.deallocate()
+        }
+    }
+
+    fn moved(from: Int, to: Int) -> Bool => Int.atomicCompareExchange(block.address, from, to, MemoryOrdering.SequentiallyConsistent.code).1
+
+    // Another thread may be putting the value there just now: a move, and over
+    // at once but where the system stops that thread in the middle of it.
+    fn settle() {
+        while state == GivenOnceState.filling {
+            Runtime.sleep(nanoseconds: 1000)
+        }
+    }
+}

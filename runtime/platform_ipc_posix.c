@@ -1445,8 +1445,71 @@ static void pcb_address(const unsigned char *at, bool six, int port, PlatformAdd
     }
 }
 
-static bool connection_address_is(const PlatformAddress *a, const PlatformAddress *b) {
-    return a->family == b->family && a->high == b->high && a->low == b->low && a->port == b->port;
+// The rows in the order of their addresses, to find a socket's by them. Of
+// rows with the same ones (listeners that share a port), the first has how
+// many of them have their process.
+typedef struct ConnectionPlace {
+    PlatformConnection *row;
+    int taken;
+} ConnectionPlace;
+
+static int connection_address_order(const PlatformAddress *a, const PlatformAddress *b) {
+    return a->port != b->port       ? (a->port < b->port ? -1 : 1)
+           : a->low != b->low       ? (a->low < b->low ? -1 : 1)
+           : a->high != b->high     ? (a->high < b->high ? -1 : 1)
+           : a->family != b->family ? (a->family < b->family ? -1 : 1)
+                                    : 0;
+}
+
+static int connection_order(const PlatformConnection *row, const PlatformAddress *local, const PlatformAddress *remote) {
+    int order = connection_address_order(&row->local, local);
+    return order != 0 ? order : connection_address_order(&row->remote, remote);
+}
+
+static int connection_place_order(const void *a, const void *b) {
+    const PlatformConnection *x = ((const ConnectionPlace *)a)->row, *y = ((const ConnectionPlace *)b)->row;
+    int order = connection_order(x, &y->local, &y->remote);
+    return order != 0 ? order : x < y ? -1 : x > y;
+}
+
+static ConnectionPlace *connection_places(PlatformConnection *rows, int count) {
+    ConnectionPlace *places = malloc((size_t)count * sizeof *places);
+    if (places == NULL) {
+        sable_trap("out of memory");
+    }
+
+    for (int i = 0; i < count; i++) {
+        places[i] = (ConnectionPlace){ &rows[i], 0 };
+    }
+
+    qsort(places, (size_t)count, sizeof *places, connection_place_order);
+    return places;
+}
+
+// The next row of the addresses that has no process yet, now taken; NULL
+// where there is none.
+static PlatformConnection *connection_take(ConnectionPlace *places, int count, const PlatformAddress *local, const PlatformAddress *remote) {
+    int low = 0, high = count;
+    while (low < high) {
+        int middle = low + (high - low) / 2;
+        if (connection_order(places[middle].row, local, remote) < 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+
+    if (low == count) {
+        return NULL;
+    }
+
+    int next = low + places[low].taken;
+    if (next >= count || connection_order(places[next].row, local, remote) != 0) {
+        return NULL;
+    }
+
+    places[low].taken++;
+    return places[next].row;
 }
 
 // The socket's addresses, if it is one of the protocol's.
@@ -1484,6 +1547,7 @@ static void connections_owners(int protocol, PlatformConnection *rows, int count
     }
 
     int listed = proc_listallpids(pids, room * (int)sizeof *pids);
+    ConnectionPlace *places = connection_places(rows, count);
     pid_t self = getpid();
     int remaining = count;
     for (int i = -1; i < listed && remaining > 0; i++) {
@@ -1510,18 +1574,17 @@ static void connections_owners(int protocol, PlatformConnection *rows, int count
                 continue;
             }
 
-            for (int r = 0; r < count; r++) {
-                if (rows[r].process < 0 && connection_address_is(&rows[r].local, &local) && connection_address_is(&rows[r].remote, &remote)) {
-                    rows[r].process = pid;
-                    remaining--;
-                    break;
-                }
+            PlatformConnection *row = connection_take(places, count, &local, &remote);
+            if (row != NULL) {
+                row->process = pid;
+                remaining--;
             }
         }
 
         free(fds);
     }
 
+    free(places);
     free(pids);
 }
 

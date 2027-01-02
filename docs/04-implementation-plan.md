@@ -2248,7 +2248,10 @@ function, the body, which runs from where the frame's state says until it
 finishes or must wait, and says which. Every slot the body makes is a field
 of the frame, and so is every value live across a point where it may
 suspend — stored as it is made and read back where it is used, as bits,
-since its ownership is the body's as before. A call to an async function
+since its ownership is the body's as before. An object the escape analysis
+put in the function's stack frame that lives across such a point, as a
+closure's context does that a callee is given, has room in the coroutine's
+frame, after the fields (`ClassType.framedObjects`). A call to an async function
 starts the callee's frame and polls it there and then, so an await that
 need not wait costs a bump of the slab and a call; when the callee must
 wait, the caller records its state and returns, and so on up to the task.

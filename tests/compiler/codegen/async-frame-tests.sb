@@ -263,3 +263,139 @@ async fn main() {
     task.cancel()
     print("\(await task.value)")
 }
+//=== a-closure-an-async-callee-is-given-is-in-the-callers-frame
+//@ stderr: grep -o sable: allocations \d+
+//@ env: SABLE_STATS=1
+// #6838: the callee does not keep the closure, so its context lives while the
+// caller is suspended in the caller's coroutine, also where the callee waits
+// before it calls it, and where the closure is given on through several.
+module Test
+protocol Waits {
+    async fn handle(_ next: async () throws -> Int) throws -> Int
+}
+
+struct Plain: Waits {
+    let n: Int
+    async fn handle(_ next: async () throws -> Int) throws -> Int => try await next() + n
+}
+
+struct Waiting: Waits {
+    let n: Int
+    async fn handle(_ next: async () throws -> Int) throws -> Int {
+        await Task.yield()
+        let first = try await next()
+        await Task.yield()
+        return first + n
+    }
+}
+
+@inline(never)
+async fn through(_ outer: any Waits, _ inner: any Waits, _ i: Int) throws -> Int {
+    return try await outer.handle({ try await inner.handle({ i * 2 }) + i })
+}
+
+// The variable the closures change, shared with them.
+@inline(never)
+async fn call(_ body: async () -> Void) {
+    await Task.yield()
+    await body()
+}
+
+@inline(never)
+async fn counted(_ n: Int) -> Int {
+    var total = n
+    await call({ total += 1 })
+    await call({ total += 2 })
+    return total
+}
+
+@main
+async fn main() throws {
+    let plain: any Waits = Plain(n: 1)
+    let waiting: any Waits = Waiting(n: 2)
+    var sum = 0
+    for i in 0..<1000 {
+        sum += try await plain.handle({ sum % 7 + i })
+        sum += try await waiting.handle({ sum % 7 + i })
+        sum += try await through(plain, waiting, i)
+        sum += await counted(i)
+    }
+
+    print("\(sum)")
+}
+//=== a-closure-an-async-callee-is-given-is-in-the-callers-frame--interpreted
+//@ source: a-closure-an-async-callee-is-given-is-in-the-callers-frame
+//@ agree: interpret
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+//=== what-a-closure-holds-while-its-callee-waits-is-let-go-once
+//@ agree: interpret
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+// #6838: one that is kept past the call is on the heap, as is what a child
+// task calls; a caller canceled while the callee waits still has what the
+// closure holds, until the callee has returned; and a task dropped as the
+// program ends lets go of it where it waited.
+module Test
+final class Noisy {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("\(n) goes") }
+}
+
+final class Kept {
+    var calls: (async () -> Int)[] = []
+}
+
+@inline(never)
+async fn keep(_ into: Kept, _ call: @escaping async () -> Int) -> Int {
+    into.calls.append(call)
+    await Task.yield()
+    return await call()
+}
+
+@inline(never)
+async fn waits(_ call: async () -> Int) -> Int {
+    for _ in 0..<3 {
+        await Task.yield()
+    }
+
+    return await call() + (Task.isCanceled ? 1000 : 0)
+}
+
+@inline(never)
+async fn apart(_ call: @escaping @Sendable async () -> Int) -> Int {
+    async let other = call()
+    await Task.yield()
+    let own = await call()
+    return await other + own
+}
+
+@inline(never)
+async fn kept(_ into: Kept, _ n: Int) -> Int {
+    let own = Noisy(n)
+    return await keep(into, { own.n })
+}
+
+@inline(never)
+async fn held(_ n: Int) -> Int {
+    let own = Noisy(n)
+    return await waits({ own.n })
+}
+
+@main
+async fn main() {
+    let all = Kept()
+    print("\(await kept(all, 1))")
+    print("again \(await all.calls[0]())")
+    all.calls.removeAll()
+    let n = all.calls.count + 20
+    print("\(await apart({ n }))")
+    let task = Task.detached { await held(3) }
+    await Task.yield()
+    task.cancel()
+    print("\(await task.value)")
+    print("\(await held(4))")
+    let executor = LocalExecutor()
+    _ = executor.start { print("\(await held(5))") }
+    executor.runReady()
+    print("end")
+}

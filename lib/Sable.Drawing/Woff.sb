@@ -1,0 +1,88 @@
+module Sable.Drawing
+
+import Sable.IO.Compression
+
+// A font for the web: an sfnt whose tables are compressed. WOFF (W3C's WOFF
+// File Format 1.0) has each table in a zlib stream of its own, or as it is
+// where that is no smaller. What is unpacked is an sfnt of the same tables,
+// which is read as any other.
+
+/// The most bytes that a WOFF or WOFF2 font's tables may take, and for each
+/// byte of the file past the first 64 KiB: what they take comes from the
+/// file, which a small one could say is gigabytes.
+let maximumUnpackedFont: Int = 128 << 20
+let maximumUnpackedRatio: Int = 1000
+
+/// Whether tables of so many bytes may be unpacked of a file of so many.
+fn unpacksWithin(_ unpacked: Int, _ packed: Int) -> Bool => unpacked <= maximumUnpackedFont && (unpacked - 65536) / maximumUnpackedRatio <= packed
+
+/// Whether the bytes start as a WOFF or a WOFF2 font does.
+fn isPackedFont(_ bytes: U8[:]) -> Bool => bytes.count >= 4 && (fontU32(bytes, 0) == 0x774F4646 || fontU32(bytes, 0) == 0x774F4632)
+
+/// The sfnt of the face of the index in such a font.
+fn unpackedFont(_ bytes: U8[:], _ index: Int) throws(FontError) -> U8[] {
+    if fontU32(bytes, 0) == 0x774F4632 {
+        throw .Unsupported("WOFF2")
+    }
+
+    if index != 0 {
+        throw .Corrupt("face \(index) of a font that is no collection")
+    }
+
+    return try unpackedWoff(bytes)
+}
+
+/// The sfnt of a WOFF font.
+fn unpackedWoff(_ bytes: U8[:]) throws(FontError) -> U8[] {
+    if bytes.count < 44 {
+        throw .Truncated
+    }
+
+    let count = fontU16(bytes, 12)
+    if 44 + 20 * count > bytes.count {
+        throw .Truncated
+    }
+
+    var total = 0
+    for k in 0..<count {
+        total += fontU32(bytes, 44 + 20 * k + 12)
+    }
+
+    if !unpacksWithin(total, bytes.count) {
+        throw .Unsupported("a WOFF font of \(total) bytes")
+    }
+
+    var writer = SfntWriter()
+    for k in 0..<count {
+        let at = 44 + 20 * k
+        let offset = fontU32(bytes, at + 4)
+        let packed = fontU32(bytes, at + 8)
+        let length = fontU32(bytes, at + 12)
+        if offset > bytes.count || packed > bytes.count - offset {
+            throw .Truncated
+        }
+
+        if packed > length {
+            throw .Corrupt("a WOFF table of \(length) bytes packed in \(packed)")
+        }
+
+        let data = bytes[offset..<offset + packed]
+        if packed == length {
+            writer.add(U32(fontU32(bytes, at)), data.toArray())
+            continue
+        }
+
+        do {
+            let table = try Zlib.decompress(data, limits: DecompressionLimits(maximumLength: length))
+            if table.count != length {
+                throw CompressionError.Truncated
+            }
+
+            writer.add(U32(fontU32(bytes, at)), table)
+        } catch {
+            throw .Corrupt("a WOFF table of \(length) bytes: \(error)")
+        }
+    }
+
+    return writer.finish(U32(fontU32(bytes, 4)))
+}

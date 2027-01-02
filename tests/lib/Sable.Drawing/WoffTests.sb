@@ -1,0 +1,142 @@
+module WoffTests
+
+// Fonts for the web (Sable.Drawing's Woff): the committed fonts packed here as
+// the formats say, read again and compared with themselves; and what is
+// malformed.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Testing
+
+fn bytesOf(_ name: String) -> U8[] => try! File.readBytes(drawingData("fonts/" + name))
+
+fn put16(_ bytes: inout U8[], _ v: Int) => bytes.append(contentsOf: [U8(v >> 8 & 0xFF), U8(v & 0xFF)])
+
+fn put32(_ bytes: inout U8[], _ v: Int) {
+    put16(&bytes, v >> 16)
+    put16(&bytes, v & 0xFFFF)
+}
+
+fn set32(_ bytes: inout U8[], _ at: Int, _ v: Int) => bytes.writeU32(U32(v), at: at, endian: .Big)
+
+/// The sfnt as WOFF: each table by zlib where that is smaller.
+fn woff(_ sfnt: U8[]) -> U8[] {
+    let count = Int(sfnt.readU16(at: 4, endian: .Big))
+    var file: U8[] = [0x77, 0x4F, 0x46, 0x46]
+    file.append(contentsOf: sfnt[..<4])
+    put32(&file, 0)
+    put16(&file, count)
+    put16(&file, 0)
+    put32(&file, sfnt.count)
+    for _ in 0..<6 {
+        put32(&file, 0)
+    }
+
+    var body: U8[] = []
+    for k in 0..<count {
+        let record = 12 + 16 * k
+        let offset = Int(sfnt.readU32(at: record + 8, endian: .Big))
+        let length = Int(sfnt.readU32(at: record + 12, endian: .Big))
+        let table = sfnt[offset..<offset + length]
+        let packed = Zlib.compress(table)
+        file.append(contentsOf: sfnt[record..<record + 4])
+        put32(&file, 44 + 20 * count + body.count)
+        put32(&file, packed.count < length ? packed.count : length)
+        put32(&file, length)
+        file.append(contentsOf: sfnt[record + 4..<record + 8])
+        body.append(contentsOf: packed.count < length ? packed[0...] : table)
+        while body.count % 4 != 0 {
+            body.append(0)
+        }
+    }
+
+    file.append(contentsOf: body)
+    set32(&file, 8, file.count)
+    return file
+}
+
+/// Whether the two are one font: its names, metrics, characters, and each
+/// glyph's advance, bearing and outline.
+fn expectSame(_ a: Font, _ b: Font) {
+    expect(a.family == b.family && a.style == b.style && a.metrics == b.metrics && a.glyphCount == b.glyphCount)
+    expect(a.names.map { $0.text } == b.names.map { $0.text } && a.outlineFormat == b.outlineFormat && a.axes == b.axes)
+    for c in "AVTaxo éÁ漢".scalars {
+        expect(a.glyph(for: c) == b.glyph(for: c))
+    }
+
+    for g in 0..<a.glyphCount {
+        let glyph = GlyphID(U16(g))
+        expect(a.advance(of: glyph) == b.advance(of: glyph) && a.leftSideBearing(of: glyph) == b.leftSideBearing(of: glyph), "glyph \(g)")
+        expect((try? a.outline(of: glyph)) == (try? b.outline(of: glyph)), "glyph \(g)")
+    }
+}
+
+@test(arguments: ["SableTestSans.ttf", "SableTestCff.otf", "SableTestCid.otf", "SableTestVar.ttf", "SableTestVarCff.otf", "chromacheck-sbix.ttf"])
+fn aWoffFontIsTheFontItWasMadeOf(_ name: String) throws {
+    let sfnt = bytesOf(name)
+    let packed = woff(sfnt)
+    let font = try Font(packed)
+    expectSame(font, try Font(sfnt))
+    expect(try Font.collectionCount(packed) == 1)
+    // What is embedded is the font unpacked.
+    expectSame(try Font(font.sfntData), font)
+}
+
+@test
+fn malformedWoffFontsAreTyped() throws {
+    let good = woff(bytesOf("SableTestSans.ttf"))
+    for cut in 0..<400 {
+        expectThrows(FontError.Truncated) { _ = try Font(good[..<cut].toArray()) }
+    }
+
+    expectThrows(FontError.Corrupt("face 1 of a font that is no collection")) { _ = try Font(good, index: 1) }
+    // The first table: packed in more bytes than it has, in fewer, or more
+    // or fewer bytes than it says.
+    let length = Int(good.readU32(at: 44 + 12, endian: .Big))
+    for (at, value) in [(44 + 12, 3), (44 + 8, 9), (44 + 12, length + 1), (44 + 12, length - 1)] {
+        var bad = good
+        set32(&bad, at, value)
+        do {
+            _ = try Font(bad)
+            recordFailure("\(value) at \(at)")
+        } catch {
+            expect(error.description().hasPrefix("the font is corrupt: a WOFF table"), "\(error)")
+        }
+    }
+
+    var past = good
+    set32(&past, 44 + 4, good.count + 1)
+    expectThrows(FontError.Truncated) { _ = try Font(past) }
+}
+
+@test
+fn aWoffFontIsUnpackedWithinLimits() {
+    // Sixty thousand tables that are one zlib stream of 64 KiB of zeros: 4
+    // GiB of 1.2 MB, none of which is unpacked.
+    let zeros = Zlib.compress(U8[](repeating: 0, count: 65536))
+    var file: U8[] = [0x77, 0x4F, 0x46, 0x46, 0, 1, 0, 0]
+    put32(&file, 0)
+    put16(&file, 60000)
+    file.append(repeating: 0, count: 30)
+    for k in 0..<60000 {
+        put32(&file, k)
+        put32(&file, 44 + 20 * 60000)
+        put32(&file, zeros.count)
+        put32(&file, 65536)
+        put32(&file, 0)
+    }
+
+    file.append(contentsOf: zeros)
+    expectThrows(FontError.Unsupported("a WOFF font of \(60000 * 65536) bytes")) { _ = try Font(file) }
+    // And a small one past a thousand times its size.
+    var small: U8[] = [0x77, 0x4F, 0x46, 0x46, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
+    small.append(repeating: 0, count: 30)
+    for v in [1, 64, 4, 1 << 20, 0] {
+        put32(&small, v)
+    }
+
+    small.append(contentsOf: [0, 0, 0, 0])
+    expectThrows(FontError.Unsupported("a WOFF font of 1048576 bytes")) { _ = try Font(small) }
+}

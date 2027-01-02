@@ -1369,7 +1369,7 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
   is the same), and `TypeInfo.of(T.self)` requires it — the binder's usual
   constraint error otherwise, and `@reflectable` on a protocol is S3080.
   `TypeInfo` gives the name, kind, stored fields (type, mutability,
-  visibility), methods, initializers and operators (signature, parameter
+  visibility, and whether they can be set where they can be read), methods, initializers and operators (signature, parameter
   names and types, return type, static/public/mutating), union and enum
   cases with their payloads, declared conformances and the attributes as
   written, and the program's own attributes as values

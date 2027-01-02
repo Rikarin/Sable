@@ -1,0 +1,706 @@
+module Sable.Drawing
+
+// Apple's extended glyph metamorphosis table (`morx`), which a font for
+// the Mac may have in place of GSUB (Apple Color Emoji's sequences are in
+// it), applied to a run of glyphs as HarfBuzz applies it: each chain's
+// subtables that the chain's default flags and the features asked for turn
+// on, of rearrangement (0), contextual substitution (1), ligatures (2),
+// substitution without a context (4) and insertion (5). Its older form,
+// `mort`, is not read.
+
+/// The glyph that stands for one taken out of the run.
+let deletedGlyph = 0xFFFF
+
+/// How deep a ligature's components are stacked: of more, the last.
+let morxStack = 64
+
+/// Whether the font's text is substituted by `morx`: it has one of a
+/// version known, and no GSUB.
+fn usesMorx(_ font: Font, _ layout: OpenTypeLayout) -> Bool {
+    if layout.hasSubstitutions {
+        return false
+    }
+
+    let version = LayoutBytes(font.bytes, font.findTable("morx")).u16(0)
+    return version >= 1 && version <= 3
+}
+
+extension LayoutBytes {
+    /// Whether so many bytes at the offset are in the table.
+    fn has(_ at: Int, _ count: Int) -> Bool => at >= 0 && at <= length - count
+
+    /// What Apple's lookup table at the offset has for the glyph, -1 for
+    /// none: an array of all glyphs (format 0), of a range (8 and 10), or
+    /// by binary search ranges with a value (2) or an array each (4), and
+    /// single glyphs (6).
+    fn aatValue(_ at: Int, _ glyph: Int) -> Int {
+        let format = u16(at)
+        if format == 0 {
+            return valueAt(at &+ 2 &+ 2 &* glyph)
+        } else if format == 8 {
+            let k = glyph &- u16(at &+ 2)
+            return k >= 0 && k < u16(at &+ 4) ? valueAt(at &+ 6 &+ 2 &* k) : -1
+        } else if format == 10 {
+            let size = u16(at &+ 2)
+            let k = glyph &- u16(at &+ 4)
+            if k < 0 || k >= u16(at &+ 6) {
+                return -1
+            }
+
+            // A value of 4 bytes is no glyph nor class unless it fits in 2.
+            return size == 2 ? valueAt(at &+ 8 &+ 2 &* k) : (size == 1 && has(at &+ 8 &+ k, 1) ? u16(at &+ 7 &+ k) & 0xFF : (size == 4 ? valueAt(at &+ 10 &+ 4 &* k) : -1))
+        } else if format != 2 && format != 4 && format != 6 {
+            return -1
+        }
+
+        let size = u16(at &+ 2)
+        if size < (format == 6 ? 4 : 6) {
+            return -1
+        }
+
+        var low = 0
+        var high = u16(at &+ 4)
+        while low < high {
+            let mid = (low &+ high) >> 1
+            let unit = at &+ 12 &+ size &* mid
+            if !has(unit, size) {
+                high = mid
+                continue
+            }
+
+            let last = u16(unit)
+            if last < glyph {
+                low = mid &+ 1
+            } else if format == 6 {
+                if last == glyph {
+                    return u16(unit &+ 2)
+                }
+
+                high = mid
+            } else if u16(unit &+ 2) > glyph {
+                high = mid
+            } else {
+                let value = u16(unit &+ 4)
+                return format == 2 ? value : valueAt(at &+ value &+ 2 &* (glyph &- u16(unit &+ 2)))
+            }
+        }
+
+        return -1
+    }
+
+    /// The 16 bits at the offset, -1 past the table.
+    fn valueAt(_ at: Int) -> Int => has(at, 2) ? u16(at) : -1
+}
+
+/// The state table of a `morx` subtable: where its classes, states and
+/// entries are, how many classes it has and how long an entry is.
+struct MorxStates {
+    let data: LayoutBytes
+    let classes: Int
+    let states: Int
+    let entries: Int
+    let count: Int
+    let size: Int
+
+    init(_ data: LayoutBytes, _ at: Int, size: Int) {
+        self.data = data
+        count = data.u32(at)
+        classes = at + data.u32(at + 4)
+        states = at + data.u32(at + 8)
+        entries = at + data.u32(at + 12)
+        self.size = size
+    }
+
+    /// The glyph's class: 1 for one the table does not name, 2 for one
+    /// taken out.
+    fn classOf(_ glyph: Int) -> Int {
+        if glyph == deletedGlyph {
+            return 2
+        }
+
+        let found = data.aatValue(classes, glyph)
+        return found < 0 || found >= count ? 1 : found
+    }
+
+    /// Where the entry of the state for the class is, -1 past the table.
+    fn entry(_ state: Int, _ cls: Int) -> Int {
+        let index = data.valueAt(states + 2 * (state * count + cls))
+        let at = entries + size * index
+        return index >= 0 && data.has(at, size) ? at : -1
+    }
+}
+
+/// What a text's features are to `morx`: Apple's feature types and their
+/// settings, for each part of the text from an offset of `starts` on.
+struct MorxFeatures {
+    var starts: Int[] = [0]
+    var settings: (Int, Int)[][] = [[]]
+
+    /// Which of `starts` the cluster is from.
+    fn part(_ cluster: Int) -> Int {
+        var low = 1
+        var high = starts.count
+        while low < high {
+            let mid = (low + high) / 2
+            if starts[mid] <= cluster {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        return low - 1
+    }
+}
+
+/// Apple's feature type and its settings that turn the OpenType feature of
+/// the tag on and off, as Core Text and HarfBuzz pair them; none for a
+/// feature without one.
+fn appleFeature(_ tag: U32) -> (Int, Int, Int)? {
+    let number = Int(tag & 0xFFFF)
+    if tag >> 16 == 0x7373 {
+        // ss01 to ss20.
+        let set = (number >> 8) * 10 + (number & 0xFF) - 0x30 * 11
+        return set >= 1 && set <= 20 ? (35, 2 * set, 2 * set + 1) : none
+    }
+
+    return match tag {
+        case 0x61667263 => (11, 1, 0) // afrc
+        case 0x63327063 => (38, 2, 0) // c2pc
+        case 0x63327363 => (38, 1, 0) // c2sc
+        case 0x63616C74 => (36, 0, 1) // calt
+        case 0x63617365 => (33, 0, 1) // case
+        case 0x636C6967 => (1, 18, 19) // clig
+        case 0x63707370 => (33, 2, 3) // cpsp
+        case 0x63737768 => (36, 4, 5) // cswh
+        case 0x646C6967 => (1, 4, 5) // dlig
+        case 0x65787074 => (20, 10, 16) // expt
+        case 0x66726163 => (11, 2, 0) // frac
+        case 0x66776964 => (22, 1, 7) // fwid
+        case 0x68616C74 => (22, 6, 7) // halt
+        case 0x686C6967 => (1, 20, 21) // hlig
+        case 0x686F6A6F => (20, 12, 16) // hojo
+        case 0x68776964 => (22, 2, 7) // hwid
+        case 0x6A703034 => (20, 11, 16) // jp04
+        case 0x6A703738 => (20, 2, 16) // jp78
+        case 0x6A703833 => (20, 3, 16) // jp83
+        case 0x6A703930 => (20, 4, 16) // jp90
+        case 0x6C696761 => (1, 2, 3) // liga
+        case 0x6C6E756D => (21, 1, 2) // lnum
+        case 0x6E6C636B => (20, 13, 16) // nlck
+        case 0x6F6E756D => (21, 0, 2) // onum
+        case 0x6F72646E => (10, 3, 0) // ordn
+        case 0x70616C74 => (22, 5, 7) // palt
+        case 0x70636170 => (37, 2, 0) // pcap
+        case 0x706E756D => (6, 1, 4) // pnum
+        case 0x70776964 => (22, 0, 7) // pwid
+        case 0x71776964 => (22, 4, 7) // qwid
+        case 0x726C6967 => (1, 0, 1) // rlig
+        case 0x72756279 => (28, 2, 3) // ruby
+        case 0x73696E66 => (10, 4, 0) // sinf
+        case 0x736D6370 => (37, 1, 0) // smcp
+        case 0x736D706C => (20, 1, 16) // smpl
+        case 0x73756273 => (10, 2, 0) // subs
+        case 0x73757073 => (10, 1, 0) // sups
+        case 0x73777368 => (36, 2, 3) // swsh
+        case 0x7469746C => (19, 4, 0) // titl
+        case 0x746E616D => (20, 14, 16) // tnam
+        case 0x746E756D => (6, 0, 4) // tnum
+        case 0x74726164 => (20, 0, 16) // trad
+        case 0x74776964 => (22, 3, 7) // twid
+        case 0x76657274 => (4, 0, 1) // vert
+        case 0x7A65726F => (14, 4, 5) // zero
+        case _          => none
+    }
+}
+
+extension OpenTypeShaper {
+    /// The shaper's features, and those of its `ranges`, as Apple's.
+    fn morxFeatures() -> MorxFeatures {
+        var result = MorxFeatures()
+        for part in ranges {
+            for at in [part.range.lowerBound, part.range.upperBound] {
+                if at > 0 && !result.starts.contains(element: at) {
+                    result.starts.append(at)
+                }
+            }
+        }
+
+        result.starts.sort()
+        result.settings = result.starts.map { start in
+            var values = features
+            for part in ranges {
+                if part.range.lowerBound <= start && start < part.range.upperBound {
+                    values[part.feature] = part.value
+                }
+            }
+
+            var settings: (Int, Int)[] = []
+            for (feature, value) in values {
+                if let apple = appleFeature(feature.tag) {
+                    settings.append((apple.0, value > 0 ? apple.1 : apple.2))
+                } else if feature.tag == 0x61616C74 {
+                    // `aalt` picks a character's alternate by its number.
+                    settings.append((17, value))
+                }
+            }
+
+            return settings
+        }.toArray()
+
+        return result
+    }
+}
+
+extension LayoutEngine {
+    /// The font's `morx` applied to the glyphs, as far as the text's work
+    /// goes, and those it deletes taken out. Bytes that are no such table
+    /// change nothing.
+    mutating fn applyMorx(_ font: Font, _ features: MorxFeatures) {
+        data = LayoutBytes(font.bytes, font.findTable("morx"))
+        var chain = 8
+        for _ in 0..<data.u32(4) {
+            let length = data.u32(chain + 4)
+            if work <= 0 || length < 16 || !data.has(chain, 16) {
+                break
+            }
+
+            work -= 1
+            let listed = data.u32(chain + 8)
+            let flags = features.settings.map { chainFlags(chain, listed, $0) }.toArray()
+            var at = chain + 16 + 12 * listed
+            for _ in 0..<data.u32(chain + 12) {
+                let size = data.u32(at)
+                if work <= 0 || size < 12 || !data.has(at, 12) {
+                    break
+                }
+
+                work -= 1
+                applySubtable(at, features, flags)
+                at += size
+            }
+
+            chain += length
+        }
+
+        takeOut { $0.glyph == deletedGlyph }
+    }
+
+    /// The chain's subtables turned on: its defaults, changed by each of its
+    /// features (`listed` of them) whose setting is asked for.
+    mutating fn chainFlags(_ chain: Int, _ listed: Int, _ settings: (Int, Int)[]) -> Int {
+        var flags = data.u32(chain)
+        if settings.isEmpty {
+            return flags
+        }
+
+        for k in 0..<listed {
+            let at = chain + 16 + 12 * k
+            if work <= 0 || !data.has(at, 12) {
+                break
+            }
+
+            work -= 1
+            let type = data.u16(at)
+            let setting = data.u16(at + 2)
+            // Small capitals by the older type of letter cases too.
+            let asked = settings.contains { ($0.0 == type && $0.1 == setting) || (type == 3 && setting == 3 && $0.0 == 37 && $0.1 == 1) }
+            if asked {
+                flags = (flags & data.u32(at + 8)) | data.u32(at + 4)
+            }
+        }
+
+        return flags
+    }
+
+    /// The subtable applied where the chain's flags of each part of the
+    /// text turn it on.
+    mutating fn applySubtable(_ at: Int, _ features: MorxFeatures, _ flags: Int[]) {
+        let own = data.u32(at + 8)
+        if !(flags.contains { ($0 & own) != 0 }) {
+            return
+        }
+
+        // For text across (0) or down (the top bit) unless it is for both.
+        let coverage = data.u32(at + 4)
+        if (coverage & 0x2000_0000) == 0 && ((coverage & 0x8000_0000) != 0) != vertical {
+            return
+        }
+
+        // Which glyphs it is for: empty for all.
+        let on = flags.count == 1 ? [] : flags.map { ($0 & own) != 0 }.toArray()
+        // The glyphs are in the order they are read. A subtable takes them in
+        // that order or in the order they are drawn, from either end.
+        let backwards = (coverage & 0x4000_0000) != 0
+        let reversed = (coverage & 0x1000_0000) != 0 ? backwards : backwards != rightToLeft
+        if reversed {
+            glyphs.reverse()
+        }
+
+        let body = at + 12
+        match coverage & 0xFF {
+            case 0 => rearrange(body, features, on)
+            case 1 => substituteInContext(body, features, on)
+            case 2 => joinLigatures(body, features, on)
+            case 4 => substituteEach(body, features, on)
+            case 5 => insert(body, features, on)
+            case _ => ()
+        }
+
+        if reversed {
+            glyphs.reverse()
+        }
+    }
+
+    /// Whether the subtable is turned on for the glyph's part of the text.
+    fn isOn(_ i: Int, _ features: MorxFeatures, _ on: Bool[]) -> Bool => on.isEmpty || on[features.part(glyphs[i].cluster)]
+
+    /// The glyph at the index made another.
+    mutating fn replace(_ i: Int, _ glyph: Int) {
+        glyphs[i] = classified(glyphs[i], glyph, guess: 0)
+        if glyph == deletedGlyph {
+            glyphs[i].glyphClass = removedGlyph
+        }
+    }
+
+    /// Goes through the glyphs by the subtable's states, `act` done at each
+    /// with its entry's offset and the glyph's index, which at the end of
+    /// the text is how many there are. Each glyph read takes one of the
+    /// text's work, so that entries that do not go on come to an end.
+    mutating fn run(_ states: MorxStates, _ features: MorxFeatures, _ on: Bool[], _ act: (inout LayoutEngine, Int, Int) -> Void) {
+        var state = 0
+        var i = 0
+        while work > 0 {
+            work -= 1
+            if i < glyphs.count && !isOn(i, features, on) {
+                state = 0
+                i += 1
+                continue
+            }
+
+            let entry = states.entry(state, i < glyphs.count ? states.classOf(glyphs[i].glyph) : 0)
+            if entry < 0 {
+                return
+            }
+
+            act(&self, entry, i)
+            if i >= glyphs.count {
+                return
+            }
+
+            state = data.u16(entry)
+            if (data.u16(entry + 2) & 0x4000) == 0 {
+                i += 1
+            }
+        }
+    }
+
+    /// A subtable of type 0: the glyphs from a first to a last one marked
+    /// have up to two at either end moved to the other, as the entry's verb
+    /// says.
+    mutating fn rearrange(_ body: Int, _ features: MorxFeatures, _ on: Bool[]) {
+        // How many go from the front to the end and back, 3 for two that
+        // change places as they go.
+        let verbs = [0x00, 0x10, 0x01, 0x11, 0x20, 0x30, 0x02, 0x03, 0x12, 0x13, 0x21, 0x31, 0x22, 0x32, 0x23, 0x33]
+        var first = 0
+        var last = 0
+        run(MorxStates(data, body, size: 4), features, on) { engine, entry, i in
+            let flags = engine.data.u16(entry + 2)
+            if (flags & 0x8000) != 0 {
+                first = i
+            }
+
+            if (flags & 0x2000) != 0 {
+                last = (i + 1).min(engine.glyphs.count)
+            }
+
+            let verb = verbs[flags & 15]
+            let length = last - first
+            let front = (verb >> 4).min(2)
+            let back = (verb & 15).min(2)
+            if verb == 0 || length < front + back || length > morxStack {
+                return
+            }
+
+            engine.work -= length + (i - first).max(0)
+            engine.mergeClusters(first, (i + 1).min(engine.glyphs.count))
+            engine.mergeClusters(first, last)
+            let old = engine.glyphs[first..<last].toArray()
+            var at = first
+            for k in 0..<back {
+                engine.glyphs[at] = old[(verb & 15) == 3 ? length - 1 - k : length - back + k]
+                at += 1
+            }
+
+            for k in front..<(length - back) {
+                engine.glyphs[at] = old[k]
+                at += 1
+            }
+
+            for k in 0..<front {
+                engine.glyphs[at] = old[(verb >> 4) == 3 ? front - 1 - k : k]
+                at += 1
+            }
+        }
+    }
+
+    /// A subtable of type 1: the glyph marked before, and the one read,
+    /// each replaced by the lookup the entry names.
+    mutating fn substituteInContext(_ body: Int, _ features: MorxFeatures, _ on: Bool[]) {
+        let lookups = body + data.u32(body + 16)
+        var marked = 0
+        var isMarked = false
+        run(MorxStates(data, body, size: 8), features, on) { engine, entry, i in
+            // At the end of the text nothing is, unless a glyph was marked,
+            // as Core Text has it.
+            if i >= engine.glyphs.count && !isMarked || engine.glyphs.isEmpty {
+                return
+            }
+
+            for (offset, at) in [(4, marked), (6, i.min(engine.glyphs.count - 1))] {
+                let index = engine.data.u16(entry + offset)
+                if index != 0xFFFF && engine.data.has(lookups + 4 * index, 4) && at < engine.glyphs.count {
+                    let found = engine.data.aatValue(lookups + engine.data.u32(lookups + 4 * index), engine.glyphs[at].glyph)
+                    if found >= 0 {
+                        engine.replace(at, found)
+                    }
+                }
+            }
+
+            if (engine.data.u16(entry + 2) & 0x8000) != 0 {
+                isMarked = true
+                marked = i
+            }
+        }
+    }
+
+    /// A subtable of type 2: the glyphs stacked as components are made one
+    /// by an entry's actions, each of which takes one off the stack and adds
+    /// its component to the ligature's number.
+    mutating fn joinLigatures(_ body: Int, _ features: MorxFeatures, _ on: Bool[]) {
+        let actions = body + data.u32(body + 16)
+        let components = body + data.u32(body + 20)
+        let ligatures = body + data.u32(body + 24)
+        var stack = Int[](repeating: 0, count: morxStack)
+        var depth = 0
+        run(MorxStates(data, body, size: 6), features, on) { engine, entry, i in
+            let flags = engine.data.u16(entry + 2)
+            if (flags & 0x8000) != 0 && i < engine.glyphs.count {
+                // A glyph that does not go on is stacked once.
+                if depth == 0 || stack[(depth - 1) % morxStack] != i {
+                    stack[depth % morxStack] = i
+                    depth += 1
+                }
+            }
+
+            if (flags & 0x2000) == 0 || depth == 0 {
+                return
+            }
+
+            let end = stack[(depth - 1) % morxStack] + 1
+            var at = actions + 4 * engine.data.u16(entry + 4)
+            var left = depth
+            var sum = 0
+            while engine.work > 0 && engine.data.has(at, 4) {
+                engine.work -= 1
+                if left == 0 || depth - left >= morxStack {
+                    depth = 0
+                    return
+                }
+
+                left -= 1
+                let action = engine.data.u32(at)
+                at += 4
+                // The offset is of 30 bits, with its sign.
+                let offset = (action & 0x3FFF_FFFF) - ((action & 0x2000_0000) != 0 ? 0x4000_0000 : 0)
+                let place = stack[left % morxStack]
+                let component = engine.data.valueAt(components + 2 * (engine.glyphs[place].glyph + offset))
+                if component < 0 {
+                    return
+                }
+
+                sum += component
+                if (action & 0xC000_0000) != 0 {
+                    let ligature = engine.data.valueAt(ligatures + 2 * sum)
+                    if ligature < 0 {
+                        return
+                    }
+
+                    engine.replace(place, ligature)
+                    while depth - 1 > left {
+                        depth -= 1
+                        engine.replace(stack[depth % morxStack], deletedGlyph)
+                    }
+
+                    if place < end {
+                        engine.work -= end - place
+                        engine.mergeClusters(place, end)
+                    }
+                }
+
+                if (action & 0x8000_0000) != 0 {
+                    return
+                }
+            }
+        }
+    }
+
+    /// A subtable of type 4: each glyph replaced by the lookup's.
+    mutating fn substituteEach(_ body: Int, _ features: MorxFeatures, _ on: Bool[]) {
+        for i in 0..<glyphs.count {
+            work -= 1
+            if work <= 0 {
+                return
+            }
+
+            if glyphs[i].glyph != deletedGlyph && isOn(i, features, on) {
+                let found = data.aatValue(body, glyphs[i].glyph)
+                if found >= 0 {
+                    replace(i, found)
+                }
+            }
+        }
+    }
+
+    /// A subtable of type 5: glyphs put before or after the one marked, and
+    /// the one read. The glyphs are kept as those before the place and, from
+    /// the last, those after it, so that one put in moves no other.
+    mutating fn insert(_ body: Int, _ features: MorxFeatures, _ on: Bool[]) {
+        let states = MorxStates(data, body, size: 8)
+        let list = body + data.u32(body + 16)
+        var rest = glyphs
+        rest.reverse()
+        glyphs.removeAll(keepingCapacity: true)
+        var state = 0
+        var marked = 0
+        while work > 0 {
+            work -= 1
+            if let next = rest.last, !on.isEmpty && !on[features.part(next.cluster)] {
+                state = 0
+                glyphs.append(rest.removeLast())
+                continue
+            }
+
+            let entry = states.entry(state, rest.last == none ? 0 : states.classOf(rest.last!.glyph))
+            if entry < 0 {
+                break
+            }
+
+            let flags = data.u16(entry + 2)
+            let place = glyphs.count
+            let atMark = data.u16(entry + 6)
+            if atMark != 0xFFFF {
+                move(to: marked, &rest)
+                let count = put(list, atMark, flags & 31, before: (flags & 0x400) != 0, &rest)
+                move(to: place + count, &rest)
+            }
+
+            if (flags & 0x8000) != 0 {
+                marked = place
+            }
+
+            let atCurrent = data.u16(entry + 4)
+            if atCurrent != 0xFFFF {
+                let end = glyphs.count
+                let count = put(list, atCurrent, flags >> 5 & 31, before: (flags & 0x800) != 0, &rest)
+                // One that does not go on reads what was put in.
+                move(to: (flags & 0x4000) != 0 ? end : end + count, &rest)
+            }
+
+            if rest.isEmpty {
+                break
+            }
+
+            state = data.u16(entry)
+            if (flags & 0x4000) == 0 {
+                glyphs.append(rest.removeLast())
+            }
+        }
+
+        rest.reverse()
+        glyphs.append(contentsOf: rest)
+    }
+
+    /// The place gone to, each glyph gone over taking one of the text's work.
+    mutating fn move(to place: Int, _ rest: inout LayoutGlyph[]) {
+        work -= (glyphs.count - place).abs()
+        while glyphs.count > place {
+            rest.append(glyphs.removeLast())
+        }
+
+        while glyphs.count < place && !rest.isEmpty {
+            glyphs.append(rest.removeLast())
+        }
+    }
+
+    /// The list's glyphs from `index` put in, in the cluster of the glyph
+    /// they are put before or after; how many they are, 0 where the list
+    /// has not so many or the text has grown too long.
+    mutating fn put(_ list: Int, _ index: Int, _ count: Int, before: Bool, _ rest: inout LayoutGlyph[]) -> Int {
+        guard let beside = rest.last ?? glyphs.last else { return 0 }
+        if !data.has(list + 2 * index, 2 * count) || glyphs.count + rest.count + count > limit {
+            return 0
+        }
+
+        if !before && !rest.isEmpty {
+            glyphs.append(rest.removeLast())
+        }
+
+        for k in 0..<count {
+            var glyph = classified(beside, data.u16(list + 2 * (index + k)), guess: 0)
+            if glyph.glyph == deletedGlyph {
+                glyph.glyphClass = removedGlyph
+            }
+
+            glyphs.append(glyph)
+        }
+
+        work -= count
+        return count
+    }
+
+    /// The glyphs that `isOut` says taken out of the run, as HarfBuzz
+    /// deletes them: one's cluster, where no glyph beside it is of it, merged
+    /// into the glyphs before it (where its is the lower) or else into those
+    /// after it.
+    mutating fn takeOut(_ isOut: (LayoutGlyph) -> Bool) {
+        let count = glyphs.count
+        let placed = !positions.isEmpty
+        var kept = 0
+        for i in 0..<count {
+            if isOut(glyphs[i]) {
+                let cluster = glyphs[i].cluster
+                if i + 1 < count && cluster == glyphs[i + 1].cluster {
+                    continue
+                }
+
+                if kept > 0 {
+                    let old = glyphs[kept - 1].cluster
+                    var k = kept
+                    while cluster < old && k > 0 && glyphs[k - 1].cluster == old {
+                        glyphs[k - 1].cluster = cluster
+                        k -= 1
+                    }
+                } else if i + 1 < count {
+                    mergeGlyphClusters(&glyphs, i, i + 2)
+                }
+
+                continue
+            }
+
+            if kept != i {
+                glyphs[kept] = glyphs[i]
+                if placed {
+                    positions[kept] = positions[i]
+                }
+            }
+
+            kept += 1
+        }
+
+        glyphs.removeLast(count - kept)
+        if placed {
+            positions.removeLast(count - kept)
+        }
+    }
+}

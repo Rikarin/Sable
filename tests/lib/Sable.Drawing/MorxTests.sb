@@ -1,0 +1,310 @@
+module MorxTests
+
+// Apple's `morx` (Sable.Drawing's Morx.sb), which OpenTypeShaper applies
+// in a font without GSUB, in small fonts made here. What a font does is
+// given as its chain's subtables, each of which is the bytes after its
+// length, coverage and flags.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+/// A subtable of the type, in logical order, of the chain's `flags`.
+struct Subtable {
+    let type: Int
+    let body: U8[]
+    var flags: Int = 1
+    var coverage: Int = 0x1000_0000
+}
+
+/// The table of one chain, whose defaults are `defaults` and whose features
+/// are (type, setting, flags turned on, flags kept).
+fn morxOf(_ subtables: Subtable[], defaults: Int = 1, features: (Int, Int, Int, Int)[] = []) -> U8[] {
+    var parts: U8[] = []
+    for s in subtables {
+        put32(&parts, s.body.count + 12)
+        put32(&parts, s.coverage | s.type)
+        put32(&parts, s.flags)
+        parts.append(contentsOf: s.body)
+    }
+
+    var table: U8[] = []
+    put16(&table, [2, 0])
+    put32(&table, 1)
+    put32(&table, defaults)
+    put32(&table, 16 + 12 * features.count + parts.count)
+    put32(&table, features.count)
+    put32(&table, subtables.count)
+    for (type, setting, on, kept) in features {
+        put16(&table, [type, setting])
+        put32(&table, on)
+        put32(&table, kept)
+    }
+
+    table.append(contentsOf: parts)
+    return table
+}
+
+/// A lookup table of format 6: the glyphs, sorted, and their values.
+fn lookupOf(_ pairs: (Int, Int)[]) -> U8[] {
+    var bytes: U8[] = []
+    put16(&bytes, [6, 4, pairs.count, 0, 0, 0])
+    for (glyph, value) in pairs {
+        put16(&bytes, [glyph, value])
+    }
+
+    return bytes
+}
+
+/// A state table of the classes, with each state's entry numbers and the
+/// entries' 16-bit fields; then where each of the `more` parts is, and they.
+fn statesOf(_ classes: (Int, Int)[], _ states: Int[][], _ entries: Int[][], _ more: U8[][] = []) -> U8[] {
+    let classTable = lookupOf(classes)
+    var at = 16 + 4 * more.count
+    var bytes: U8[] = []
+    put32(&bytes, states[0].count)
+    put32(&bytes, at)
+    at += classTable.count
+    put32(&bytes, at)
+    at += 2 * states.count * states[0].count
+    put32(&bytes, at)
+    at += 2 * entries.count * entries[0].count
+    for part in more {
+        put32(&bytes, at)
+        at += part.count
+    }
+
+    bytes.append(contentsOf: classTable)
+    for s in states {
+        put16(&bytes, s)
+    }
+
+    for e in entries {
+        put16(&bytes, e)
+    }
+
+    for part in more {
+        bytes.append(contentsOf: part)
+    }
+
+    return bytes
+}
+
+fn words(_ values: Int[]) -> U8[] {
+    var bytes: U8[] = []
+    put16(&bytes, values)
+    return bytes
+}
+
+fn longs(_ values: Int[]) -> U8[] {
+    var bytes: U8[] = []
+    for v in values {
+        put32(&bytes, v)
+    }
+
+    return bytes
+}
+
+fn joined(_ parts: U8[][]) -> U8[] => parts.flatMap { $0 }.toArray()
+
+let morxTag: U32 = 0x6D6F7278
+
+/// A font of the letters a to h (glyphs 1 to 8), a woman, a joiner and a
+/// laptop (9, 10 and 11), and U+FE0F (12), with the table.
+fn fontWith(_ morx: U8[]) -> Font {
+    return try! Font(withTables(fontBytesOf([0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x1F469, 0x200D, 0x1F4BB, 0xFE0F]), [(morxTag, morx)]))
+}
+
+fn glyphs(_ text: String, _ font: Font, features: [Feature: Int] = [:]) -> Int[] {
+    return OpenTypeShaper(features: features).shape(text, font: font).map { Int($0.glyph.value) }
+}
+
+/// The glyphs 9, 10 and 11 (classes 4, 5 and 6) made glyph 7.
+fn emoji() -> U8[] {
+    return statesOf(
+        [(9, 4), (10, 5), (11, 6)],
+        [[0, 0, 0, 0, 1, 0, 0], [0, 0, 0, 0, 1, 0, 0], [0, 0, 0, 0, 1, 2, 0], [0, 0, 0, 0, 1, 0, 3]],
+        [[0, 0, 0], [2, 0x8000, 0], [3, 0x8000, 0], [0, 0xA000, 0]],
+        // The components are 0, 1 and 2 of the glyphs 9 to 11, from the
+        // last; the ligature of their sum (3) is glyph 7.
+        [longs([0x3FFF_FFF7, 0x3FFF_FFF7, 0xBFFF_FFF7]), words([0, 1, 2]), words([0, 0, 0, 7])],
+    )
+}
+
+@test
+fn aLigatureJoinsASequenceOfEmoji() {
+    let font = fontWith(morxOf([Subtable(type: 2, body: emoji())]))
+    let shaped = OpenTypeShaper().shape("a\u{1F469}\u{200D}\u{1F4BB}b", font: font)
+    expect(shaped.map { Int($0.glyph.value) } == [1, 7, 2])
+    expect(shaped.map { $0.cluster } == [0, 1, 12])
+    expect(shaped.map { $0.xAdvance } == [500, 500, 500])
+    // A sequence cut short, and one of other characters, stay as they are.
+    expect(glyphs("\u{1F469}a\u{1F4BB}", font) == [9, 1, 11])
+}
+
+@test
+fn aGlyphIsReplacedByItsOwnOrDeleted() {
+    // b becomes c, and the variation selector is taken out.
+    let font = fontWith(morxOf([Subtable(type: 4, body: lookupOf([(2, 3), (12, 0xFFFF)]))]))
+    let shaped = OpenTypeShaper().shape("ab\u{FE0F}a", font: font)
+    expect(shaped.map { Int($0.glyph.value) } == [1, 3, 1])
+    expect(shaped.map { $0.cluster } == [0, 1, 5])
+}
+
+@test(arguments: [0, 2, 4, 8, 10])
+fn eachFormatOfLookupIsRead(_ format: Int) {
+    // Glyph 2 becomes 3, and glyph 3 becomes 4.
+    let table = match format {
+        case 0 => words([0, 0, 1, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        case 2 => words([2, 6, 2, 0, 0, 0, 2, 2, 3, 3, 3, 4])
+        case 4 => words([4, 6, 1, 0, 0, 0, 3, 2, 18, 3, 4])
+        case 8 => words([8, 2, 2, 3, 4])
+        case _ => words([10, 2, 2, 2, 3, 4])
+    }
+
+    expect(glyphs("abca", fontWith(morxOf([Subtable(type: 4, body: table)]))) == [1, 3, 4, 1])
+}
+
+@test
+fn aGlyphIsReplacedByTheOneBesideIt() {
+    // An a followed by b becomes d, and the b then c.
+    let body = statesOf(
+        [(1, 4), (2, 5)],
+        [[0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 1, 2]],
+        [[0, 0, 0xFFFF, 0xFFFF], [2, 0x8000, 0xFFFF, 0xFFFF], [0, 0, 0, 1]],
+        [joined([longs([8, 24]), lookupOf([(1, 4)]), lookupOf([(2, 3)])])],
+    )
+    let font = fontWith(morxOf([Subtable(type: 1, body: body)]))
+    expect(glyphs("abcaab", font) == [4, 3, 3, 1, 4, 3])
+}
+
+/// The glyphs from an a to an e, rearranged by the verb.
+@test(arguments: [
+    (0, "abcde"), (1, "bcdea"), (2, "eabcd"), (3, "ebcda"), (4, "cdeab"), (5, "cdeba"), (6, "deabc"), (7, "edabc"),
+    (8, "debca"), (9, "edbca"), (10, "ecdab"), (11, "ecdba"), (12, "decab"), (13, "decba"), (14, "edcab"), (15, "edcba"),
+])
+fn glyphsAreRearranged(_ verb: Int, _ expected: String) {
+    let body = statesOf(
+        [(1, 4), (5, 5)],
+        [[0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 1, 0], [0, 2, 0, 0, 1, 3]],
+        [[0, 0], [2, 0x8000], [2, 0], [0, 0x2000 | verb]],
+    )
+    let font = fontWith(morxOf([Subtable(type: 0, body: body)]))
+    let shaped = OpenTypeShaper().shape("abcdeh", font: font)
+    expect(shaped.map { Int($0.glyph.value) } == "\(expected)h".utf8.map { Int($0) - 0x60 }.toArray())
+    expect(shaped.map { $0.cluster } == (verb == 0 ? [0, 1, 2, 3, 4, 5] : [0, 0, 0, 0, 0, 5]))
+}
+
+@test(arguments: [
+    // Two glyphs after the one read, and before it.
+    (0x0040, [1, 7, 8, 2, 3]),
+    (0x0840, [7, 8, 1, 2, 3]),
+])
+fn glyphsArePutInBesideTheOneRead(_ flags: Int, _ expected: Int[]) {
+    let body = statesOf([(1, 4)], [[0, 0, 0, 0, 1], [0, 0, 0, 0, 1]], [[0, 0, 0xFFFF, 0xFFFF], [0, flags, 0, 0xFFFF]], [words([7, 8])])
+    let font = fontWith(morxOf([Subtable(type: 5, body: body)]))
+    let shaped = OpenTypeShaper().shape("abc", font: font)
+    expect(shaped.map { Int($0.glyph.value) } == expected)
+    expect(shaped.map { $0.cluster } == [0, 0, 0, 1, 2])
+}
+
+@test
+fn aGlyphIsPutInBesideTheOneMarked() {
+    // An a is marked; where c follows somewhere, g is put before the a.
+    let body = statesOf(
+        [(1, 4), (3, 5)],
+        [[0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 1, 0], [0, 2, 0, 0, 1, 3]],
+        [[0, 0, 0xFFFF, 0xFFFF], [2, 0x8000, 0xFFFF, 0xFFFF], [2, 0, 0xFFFF, 0xFFFF], [0, 0x0401, 0xFFFF, 0]],
+        [words([7])],
+    )
+    let font = fontWith(morxOf([Subtable(type: 5, body: body)]))
+    expect(glyphs("babcd", font) == [2, 7, 1, 2, 3, 4])
+    expect(glyphs("babd", font) == [2, 1, 2, 4])
+}
+
+@test
+fn aFeatureTurnsASubtableOnAndOff() {
+    // The first is on by default, `liga` its switch; the second is off, and
+    // `smcp` turns it on.
+    let morx = morxOf(
+        [Subtable(type: 4, body: lookupOf([(1, 5)])), Subtable(type: 4, body: lookupOf([(2, 6)]), flags: 2)],
+        features: [(1, 2, 1, 0xFFFF_FFFF), (1, 3, 0, 0xFFFF_FFFE), (37, 1, 2, 0xFFFF_FFFF)],
+    )
+    let font = fontWith(morx)
+    expect(glyphs("ab", font) == [5, 2])
+    expect(glyphs("ab", font, features: [Feature("liga"): 0]) == [1, 2])
+    expect(glyphs("ab", font, features: [Feature("smcp"): 1]) == [5, 6])
+    var shaper = OpenTypeShaper()
+    shaper.ranges = [(Feature("liga"), 0, 1..<3), (Feature("smcp"), 1, 3..<5)]
+    expect(shaper.shape("aaabbb", font: font).map { Int($0.glyph.value) } == [5, 1, 1, 6, 6, 2])
+}
+
+@test
+fn aSubtableIsReadInTheOrderItAsks() {
+    // An a followed by b is made e, whichever way the text runs, in logical
+    // order; in the order drawn, one right to left reads b and then a.
+    let body = statesOf(
+        [(1, 4), (2, 5)],
+        [[0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 1, 2]],
+        [[0, 0, 0xFFFF, 0xFFFF], [2, 0x8000, 0xFFFF, 0xFFFF], [0, 0, 0, 0xFFFF]],
+        [joined([longs([4]), lookupOf([(1, 5)])])],
+    )
+    let logical = fontWith(morxOf([Subtable(type: 1, body: body)]))
+    let drawn = fontWith(morxOf([Subtable(type: 1, body: body, coverage: 0)]))
+    let backwards = fontWith(morxOf([Subtable(type: 1, body: body, coverage: 0x5000_0000)]))
+    let down = fontWith(morxOf([Subtable(type: 1, body: body, coverage: 0x8000_0000)]))
+    expect(glyphs("abc", logical) == [5, 2, 3])
+    expect(glyphs("abc", drawn) == [5, 2, 3])
+    expect(glyphs("ba", backwards) == [2, 5])
+    expect(glyphs("abc", down) == [1, 2, 3])
+    expect(OpenTypeShaper(vertical: true).shape("abc", font: down).map { Int($0.glyph.value) } == [5, 2, 3])
+}
+
+@test
+fn aTableThatAsksForNoEndComesToOne() {
+    // Each entry puts 31 glyphs in and reads the same one again.
+    let body = statesOf([(1, 4)], [[0, 0, 0, 0, 0]], [[0, 0x4BE0, 0, 0xFFFF]], [words(Int[](repeating: 1, count: 31))])
+    let shaped = glyphs("abc", fontWith(morxOf([Subtable(type: 5, body: body)])))
+    expect(shaped.count >= 3 && shaped.count <= 32 * 3 + 1024)
+    // One that never goes on.
+    let still = statesOf([(1, 4)], [[0, 0, 0, 0, 0]], [[0, 0x4000, 0]], [longs([0]), words([0]), words([0])])
+    expect(glyphs("abc", fontWith(morxOf([Subtable(type: 2, body: still)]))) == [1, 2, 3])
+}
+
+@test
+fn aMalformedTableNeverTraps() {
+    let whole = morxOf(
+        [Subtable(type: 2, body: emoji()), Subtable(type: 4, body: lookupOf([(1, 5), (12, 0xFFFF)]))],
+        features: [(1, 2, 1, 0xFFFF_FFFF)],
+    )
+    let text = "a\u{1F469}\u{200D}\u{1F4BB}b\u{FE0F}"
+    let letters = OpenTypeShaper(features: [Feature("liga"): 1])
+    for end in 0..<whole.count {
+        expect(!letters.shape(text, font: fontWith(whole[0..<end].toArray())).isEmpty)
+    }
+
+    for at in 0..<whole.count {
+        for value in [0 as U8, 1, 0x7F, 0x80, 0xFF] {
+            var damaged = whole
+            damaged[at] = value
+            _ = letters.shape(text, font: fontWith(damaged))
+        }
+    }
+
+    // A version unknown is passed over.
+    var later = whole
+    later[1] = 9
+    expect(glyphs("a", fontWith(later)) == [1])
+}
+
+let appleEmoji = "/System/Library/Fonts/Apple Color Emoji.ttc"
+
+@test(skip(if: !File.exists(appleEmoji), "Apple Color Emoji is not installed here"))
+fn appleColorEmojisSequencesAreOneGlyph() {
+    let mapped = try! MappedFile.open(appleEmoji)
+    let font = try! Font(mapped.bytes)
+    for text in ["\u{1F600}", "\u{1F469}\u{200D}\u{1F4BB}", "\u{1F1E8}\u{1F1ED}", "\u{1F44D}\u{1F3FB}", "1\u{FE0F}\u{20E3}"] {
+        expect(OpenTypeShaper().shape(text, font: font).count == 1)
+    }
+}

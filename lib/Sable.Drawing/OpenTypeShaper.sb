@@ -69,6 +69,13 @@ import Sable.Text
 /// voiced mark, the two letters of a flag are one, and so is an emoji
 /// joined to another; and a ligature is in the smallest of its components'.
 ///
+/// A font without GSUB that has Apple's `morx` (Apple Color Emoji) is
+/// substituted by that: its ligature, contextual, rearrangement, insertion
+/// and plain subtables, those on by default and those of the `features`
+/// that Apple's feature types have. Its text of a script that has a shaper
+/// of its own is then shaped by the table alone. `mort`, and Apple's
+/// positioning (`kerx`), are not read.
+///
 /// A `vertical` shaper sets the text down the page, as HarfBuzz does: from
 /// the top (from the bottom for `.RightToLeft`, its graphemes taken from
 /// the last and mirrored), each glyph upright. Its GSUB features are those
@@ -909,7 +916,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
         }
 
         let positioning = plan.positioning
-        if let l = layout, l.hasSubstitutions {
+        if plan.morx {
+            engine.applyMorx(font, morxFeatures())
+        } else if let l = layout, l.hasSubstitutions {
             var indic = plan.indic
             indic?.table = l.gsub
             var broken = false
@@ -956,7 +965,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             engine.kernPairs(font, plan.numbered ? setting(layoutTag("kern")) : none)
         }
 
-        if !isSyllabic(shaper) && shaper != hangulShaper {
+        if !isSyllabic(shaper) && shaper != hangulShaper && shaper != appleShaper {
             zeroMarks(&engine, positioning, backward)
         } else if layout == none && (shaper == myanmarShaper || shaper == universalShaper) {
             zeroMarks(&engine, false, backward)
@@ -977,7 +986,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
         let space = font.glyph(for: ' ')
         if space == none {
-            removeIgnorables(&engine)
+            // For a font with no space to draw them by, as HarfBuzz deletes
+            // them.
+            engine.takeOut { $0.ignorable }
         }
 
         if backward {
@@ -1066,46 +1077,6 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
             glyphs = output
         }
-    }
-
-    /// The default ignorables taken out, for a font with no space to draw
-    /// them by, as HarfBuzz deletes them: one's cluster, where no glyph
-    /// beside it is of it, merged into the glyphs before it (where its is
-    /// the lower) or else into those after it.
-    fn removeIgnorables(_ engine: inout LayoutEngine) {
-        let count = engine.glyphs.count
-        var kept = 0
-        for i in 0..<count {
-            if engine.glyphs[i].ignorable {
-                let cluster = engine.glyphs[i].cluster
-                if i + 1 < count && cluster == engine.glyphs[i + 1].cluster {
-                    continue
-                }
-
-                if kept > 0 {
-                    let old = engine.glyphs[kept - 1].cluster
-                    var k = kept
-                    while cluster < old && k > 0 && engine.glyphs[k - 1].cluster == old {
-                        engine.glyphs[k - 1].cluster = cluster
-                        k -= 1
-                    }
-                } else if i + 1 < count {
-                    mergeGlyphClusters(&engine.glyphs, i, i + 2)
-                }
-
-                continue
-            }
-
-            if kept != i {
-                engine.glyphs[kept] = engine.glyphs[i]
-                engine.positions[kept] = engine.positions[i]
-            }
-
-            kept += 1
-        }
-
-        engine.glyphs.removeLast(count - kept)
-        engine.positions.removeLast(count - kept)
     }
 
     /// The advances of the marks zeroed, as HarfBuzz zeroes them by GDEF's
@@ -1255,7 +1226,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             breakVowelSequences(&glyphs, gdef, font)
         }
 
-        if (needs & 3) != 0 || syllabic {
+        if ((needs & 3) != 0 && shaper != appleShaper) || syllabic {
             normalize(&glyphs, shaper, gposMarks, gdef, font)
         }
 

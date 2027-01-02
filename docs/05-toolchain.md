@@ -4908,7 +4908,11 @@ its files (`sable check lib/Sable.Text`); a
 build, which makes code for those types, does not. Where the library is not
 known, its bodies are checked after the program's, and only once those have no
 error (`Pipeline.bodiesChecked`, `after`): a program with one would have the
-library checked each time, and never found to check. The build that checks the library whole, the first in a cache (or
+library checked each time, and never found to check. A check that keeps what it finds of
+a program's bodies ("The bodies of a program, kept", below) has the library
+checked before the program instead, by itself (`Pipeline.learn`): found with
+those of the library, they could not be kept, and the next check would begin
+again. The build that checks the library whole, the first in a cache (or
 each, with `SABLE_CHECK_LIBRARY` set), then compiles the program again
 that way before any pass, so that it builds the same program as every build
 after it (#750): lowered whole, the passes met the library's functions in

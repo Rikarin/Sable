@@ -119,7 +119,7 @@ RUNTIME_SMOKE = ["codegen/native-tests.sb", "codegen/panic-tests.sb",
 # The library modules a runtime file serves, by the first word of its name
 # (runtime_word). Those of CORE_RUNTIME serve Sable.Core.
 RUNTIME_MODULES = {
-    "net": ["Sable.Net"],
+    "net": ["Sable.Net"], "sockets": ["Sable.Net"],
     "ipc": ["Sable.IO.Ipc", "Sable.IO.Ports"],
     "fs": ["Sable.IO"], "files": ["Sable.IO"], "watch": ["Sable.IO"],
     "io": ["Sable.IO", "Sable.Core"],
@@ -140,7 +140,7 @@ RUNTIME_MODULES = {
 }
 # The runtime files that serve Sable.Core, by the same word: what every program
 # has, and what the compiler calls for it.
-CORE_RUNTIME = {"arrays", "console", "coverage", "exclusivity", "executors", "hashing", "inline", "internal", "leaks", "lines",
+CORE_RUNTIME = {"arrays", "console", "coverage", "exclusivity", "executors", "hashing", "inline", "internal", "leaks", "libc", "lines",
                 "memory", "metadata", "objects", "page", "parent", "platform", "posix", "profile", "random", "references",
                 "runtime", "session", "streams", "strings", "symbols", "traps", "wasi", "wide", "win32"}
 

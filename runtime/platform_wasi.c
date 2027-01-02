@@ -135,18 +135,7 @@ static void unmap_slab(void *slab, size_t size) {
     free(slab);
 }
 
-static inline void *alloc_aligned(size_t alignment, size_t size) {
-    void *block = NULL;
-    return posix_memalign(&block, alignment, size) == 0 ? block : NULL;
-}
-
-static inline void free_aligned(void *block) {
-    free(block);
-}
-
-static inline size_t block_size(void *block) {
-    return malloc_usable_size(block);
-}
+#include "platform_libc_posix.c"
 
 // Linear memory never shrinks: its size now is the most there has been.
 static int64_t peak_memory(void) {
@@ -168,145 +157,10 @@ static int64_t hardware_counter(bool cycles) {
     return -1;
 }
 
-// ---- Time (Sable.Time's floor) ------------------------------------------
-
-int64_t sable_time_monotonic(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-}
-
-// WASI has one monotonic clock, and does not say whether it stops in a sleep.
-int64_t sable_time_suspending(void) {
-    return sable_time_monotonic();
-}
-
-int64_t sable_time_wall_clock(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-}
-
-void sable_time_sleep(int64_t nanoseconds) {
-    if (nanoseconds <= 0) {
-        return;
-    }
-
-    struct timespec wait = { (time_t)(nanoseconds / 1000000000), (long)(nanoseconds % 1000000000) };
-    while (nanosleep(&wait, &wait) != 0 && errno == EINTR) {
-    }
-}
-
 // ---- Threads ---------------------------------------------------------------
 
 #if SABLE_WASI_THREADS
-// wasi-libc's pthreads, as POSIX's: a timed wait counts on the monotonic clock.
-static void mutex_init(PlatformMutex *mutex) {
-    pthread_mutex_init(mutex, NULL);
-}
-
-static void mutex_lock(PlatformMutex *mutex) {
-    pthread_mutex_lock(mutex);
-}
-
-static void mutex_unlock(PlatformMutex *mutex) {
-    pthread_mutex_unlock(mutex);
-}
-
-static bool mutex_try_lock(PlatformMutex *mutex) {
-    return pthread_mutex_trylock(mutex) == 0;
-}
-
-static bool mutex_looks_free(PlatformMutex *mutex) {
-    (void)mutex;
-    return true;
-}
-
-static void condition_init(PlatformCondition *condition) {
-    pthread_condattr_t attributes;
-    pthread_condattr_init(&attributes);
-    pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
-    pthread_cond_init(condition, &attributes);
-    pthread_condattr_destroy(&attributes);
-}
-
-static void condition_wait(PlatformCondition *condition, PlatformMutex *mutex, int64_t until) {
-    if (until < 0) {
-        pthread_cond_wait(condition, mutex);
-        return;
-    }
-
-    struct timespec deadline = { (time_t)(until / 1000000000), (long)(until % 1000000000) };
-    pthread_cond_timedwait(condition, mutex, &deadline);
-}
-
-static void condition_signal(PlatformCondition *condition) {
-    pthread_cond_signal(condition);
-}
-
-static void condition_broadcast(PlatformCondition *condition) {
-    pthread_cond_broadcast(condition);
-}
-
-static void mutex_destroy(PlatformMutex *mutex) {
-    pthread_mutex_destroy(mutex);
-}
-
-static void condition_destroy(PlatformCondition *condition) {
-    pthread_cond_destroy(condition);
-}
-
-typedef struct ThreadStart {
-    void (*run)(void *argument);
-    void *argument;
-} ThreadStart;
-
-static void *thread_main(void *pointer) {
-    ThreadStart start = *(ThreadStart *)pointer;
-    free(pointer);
-    start.run(start.argument);
-    return NULL;
-}
-
-static _Thread_local int thread_start_failure;
-
-static int thread_start_error(char **text) {
-    *text = copy_text(strerror(thread_start_failure));
-    return thread_start_failure;
-}
-
-// The stack is the heap's, in linear memory shared by every thread: as
-// large as asked, which is as large as the main thread's for a task's calls.
-static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
-    ThreadStart *start = malloc(sizeof *start);
-    if (start == NULL) {
-        thread_start_failure = ENOMEM;
-        return false;
-    }
-
-    start->run = run;
-    start->argument = argument;
-    enum { LEAST = 256 * 1024 };
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    pthread_t thread;
-    thread_start_failure = pthread_attr_setstacksize(&attributes, stack < LEAST ? LEAST : stack);
-    if (thread_start_failure == 0) {
-        thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
-    }
-
-    pthread_attr_destroy(&attributes);
-    if (thread_start_failure != 0) {
-        free(start);
-    }
-
-    return thread_start_failure == 0;
-}
-
-static bool thread_start(void (*run)(void *argument), void *argument) {
-    return thread_start_sized(run, argument, THREAD_STACK);
-}
+#include "platform_threads_posix.c"
 #else
 // One thread: a mutex is never held by another, and a condition never
 // signaled by one. A wait with a time is a sleep until then; one without
@@ -435,10 +289,6 @@ static int processor_count(void) {
     return count < 1 ? 1 : (int)count;
 }
 
-static void thread_yield(void) {
-    sched_yield();
-}
-
 // WebAssembly's own instructions, as wasi-libc's locks wait. They trap on a
 // page's main thread, which never comes here: a browser's module has no
 // threads (NativeTarget.clangFlags gives '-pthread' to WASI's alone), and the
@@ -453,22 +303,6 @@ static void word_wake(int32_t *word) {
 
 static bool process_barrier(void) {
     return false;
-}
-
-static void foreign_thread_end(void *pointer); // foreign.c
-
-static pthread_key_t foreign_key;
-
-static void foreign_key_make(void) {
-    if (pthread_key_create(&foreign_key, foreign_thread_end) != 0) {
-        sable_trap("no thread key is left");
-    }
-}
-
-static void platform_at_thread_exit(void *value) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, foreign_key_make);
-    pthread_setspecific(foreign_key, value);
 }
 #else
 static int processor_count(void) {
@@ -709,87 +543,10 @@ static int socket_error_kind(int code) {
     }
 }
 
-static int socket_fail(void) {
-    net_last_failure.code = errno;
-    net_last_failure.kind = socket_error_kind(errno);
-    return IO_FAILED;
-}
-
-static int socket_fail_as(int kind) {
-    net_last_failure.code = 0;
-    net_last_failure.kind = kind;
-    return IO_FAILED;
-}
+#include "platform_sockets_posix.c"
 
 static int socket_unsupported(void) {
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
-}
-
-// Would block: so said, and the reactor told to say when it no longer does.
-static int64_t socket_blocked(PlatformSocket socket, int direction) {
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        socket_rearm(socket, direction);
-        return IO_WOULD_BLOCK;
-    }
-
-    return socket_fail();
-}
-
-// The address as the system takes it: its length, or 0 for one it cannot.
-static socklen_t socket_address(const PlatformAddress *address, struct sockaddr_storage *to) {
-    memset(to, 0, sizeof *to);
-    if (address->family == NET_IPV4) {
-        struct sockaddr_in *at = (struct sockaddr_in *)to;
-        at->sin_family = AF_INET;
-        at->sin_port = htons((uint16_t)address->port);
-        at->sin_addr.s_addr = htonl((uint32_t)address->low);
-        return sizeof *at;
-    }
-
-    if (address->family == NET_IPV6) {
-        struct sockaddr_in6 *at = (struct sockaddr_in6 *)to;
-        at->sin6_family = AF_INET6;
-        at->sin6_port = htons((uint16_t)address->port);
-        at->sin6_scope_id = address->scope;
-        for (int i = 0; i < 8; i++) {
-            at->sin6_addr.s6_addr[i] = (uint8_t)(address->high >> (56 - 8 * i));
-            at->sin6_addr.s6_addr[8 + i] = (uint8_t)(address->low >> (56 - 8 * i));
-        }
-
-        return sizeof *at;
-    }
-
-    return 0;
-}
-
-static void socket_address_from(const struct sockaddr_storage *from, socklen_t length, PlatformAddress *address) {
-    memset(address, 0, sizeof *address);
-    if (length >= (socklen_t)sizeof(struct sockaddr_in) && from->ss_family == AF_INET) {
-        const struct sockaddr_in *at = (const struct sockaddr_in *)from;
-        address->family = NET_IPV4;
-        address->port = ntohs(at->sin_port);
-        address->low = ntohl(at->sin_addr.s_addr);
-    } else if (length >= (socklen_t)sizeof(struct sockaddr_in6) && from->ss_family == AF_INET6) {
-        const struct sockaddr_in6 *at = (const struct sockaddr_in6 *)from;
-        address->family = NET_IPV6;
-        address->port = ntohs(at->sin6_port);
-        address->scope = at->sin6_scope_id;
-        for (int i = 0; i < 8; i++) {
-            address->high = address->high << 8 | at->sin6_addr.s6_addr[i];
-            address->low = address->low << 8 | at->sin6_addr.s6_addr[8 + i];
-        }
-    }
-}
-
-static bool socket_set(int fd, int level, int name, int value) {
-    return setsockopt(fd, level, name, &value, sizeof value) == 0;
-}
-
-static int socket_give_up(int fd) {
-    int code = errno;
-    close(fd);
-    errno = code;
-    return socket_fail();
 }
 
 // A nonblocking socket of the kind (SOCK_STREAM, SOCK_DGRAM) for the
@@ -943,32 +700,6 @@ static int socket_connect_datagram(PlatformSocket socket, const PlatformAddress 
     return connect((int)socket, (struct sockaddr *)&to, length) == 0 ? 0 : socket_fail();
 }
 
-static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
-    for (;;) {
-        ssize_t got = recv((int)socket, bytes, (size_t)size, 0);
-        if (got >= 0) {
-            return got;
-        }
-
-        if (errno != EINTR) {
-            return socket_blocked(socket, REACTOR_READABLE);
-        }
-    }
-}
-
-static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size) {
-    for (;;) {
-        ssize_t sent = send((int)socket, bytes, (size_t)size, 0);
-        if (sent >= 0) {
-            return sent;
-        }
-
-        if (errno != EINTR) {
-            return socket_blocked(socket, REACTOR_WRITABLE);
-        }
-    }
-}
-
 static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size) {
     (void)socket;
     (void)bytes;
@@ -1034,19 +765,6 @@ static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, 
             return socket_blocked(socket, REACTOR_READABLE);
         }
     }
-}
-
-static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address) {
-    struct sockaddr_storage at;
-    socklen_t length = sizeof at;
-    memset(&at, 0, sizeof at);
-    if ((peer ? getpeername : getsockname)((int)socket, (struct sockaddr *)&at, &length) != 0) {
-        socket_fail();
-        return false;
-    }
-
-    socket_address_from(&at, length, address);
-    return true;
 }
 
 // The level and name of an option wasi:sockets has; false for one it has not.
@@ -1120,79 +838,9 @@ static bool socket_membership(PlatformSocket socket, bool join, const PlatformAd
     return false;
 }
 
-static void socket_shutdown(PlatformSocket socket, bool writing) {
-    shutdown((int)socket, writing ? SHUT_WR : SHUT_RD);
-}
-
-static void socket_close(PlatformSocket socket) {
-    close((int)socket);
-}
-
 static int unix_datagram_send(const char *name, size_t name_length, const void *bytes, size_t length) {
     (void)name, (void)name_length, (void)bytes, (void)length;
     return 1;
-}
-
-// wasi:sockets' ip-name-lookup, which the engine may refuse
-// ('wasmtime run -S allow-ip-name-lookup=y' allows it).
-static NetFailure resolver_failure(int error, int number) {
-    switch (error) {
-        case EAI_NONAME:
-#ifdef EAI_NODATA
-#if EAI_NODATA != EAI_NONAME
-        case EAI_NODATA:
-#endif
-#endif
-        case EAI_FAMILY:
-            return (NetFailure) { NET_ERROR_NOT_FOUND, error };
-        case EAI_AGAIN:
-            return (NetFailure) { NET_ERROR_TRY_LATER, error };
-        case EAI_SYSTEM: {
-            // Out of descriptors is no lookup that ran out of time.
-            int kind = socket_error_kind(number);
-            return (NetFailure) { kind == NET_ERROR_TRY_LATER ? NET_ERROR_OTHER : kind, number };
-        }
-        default:
-            return (NetFailure) { NET_ERROR_RESOLVER, error };
-    }
-}
-
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
-    *addresses = NULL;
-    struct addrinfo hints = { 0 };
-    hints.ai_family = family == NET_IPV4 ? AF_INET : family == NET_IPV6 ? AF_INET6 : AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo *found = NULL;
-    int error = getaddrinfo(host, NULL, &hints, &found);
-    if (error != 0) {
-        *failure = resolver_failure(error, errno);
-        return -1;
-    }
-
-    int count = 0;
-    for (struct addrinfo *at = found; at != NULL; at = at->ai_next) {
-        count++;
-    }
-
-    PlatformAddress *all = calloc((size_t)count + 1, sizeof *all);
-    if (all == NULL) {
-        sable_trap("out of memory");
-    }
-
-    int n = 0;
-    for (struct addrinfo *at = found; at != NULL; at = at->ai_next) {
-        struct sockaddr_storage address;
-        memset(&address, 0, sizeof address);
-        if (at->ai_addrlen <= sizeof address) {
-            memcpy(&address, at->ai_addr, at->ai_addrlen);
-            socket_address_from(&address, at->ai_addrlen, &all[n]);
-            n += all[n].family == NET_IPV4 || all[n].family == NET_IPV6 ? 1 : 0;
-        }
-    }
-
-    freeaddrinfo(found);
-    *addresses = all;
-    return n;
 }
 
 #else
@@ -1464,15 +1112,10 @@ static uint32_t interface_index(const char *name) {
     return 0;
 }
 
-// ---- Arguments, files and the environment ----------------------------------
+// ---- Files -----------------------------------------------------------------
 
 // The engine gives the module only the directories it is told to
 // ('wasmtime run --dir'); a path elsewhere is not found.
-static char **platform_arguments(int argc, char **argv, int *count) {
-    *count = argc;
-    return argv;
-}
-
 static FILE *open_file(const char *name, const char *mode) {
     return fopen(name, mode);
 }
@@ -1488,17 +1131,7 @@ static bool append_file(const char *name, const char *bytes, size_t length) {
     return fclose(file) == 0 && written == length;
 }
 
-static char *environment_variable(const char *name) {
-    const char *value = getenv(name);
-    return value == NULL ? NULL : copy_text(value);
-}
-
 // ---- Processes (Sable.Process's floor) ----------------------------------
-
-static char *current_directory(void) {
-    char path[4096];
-    return getcwd(path, sizeof path) == NULL ? NULL : copy_text(path);
-}
 
 // A module is no process of the system's, and has no id: 1, as the only one.
 static int64_t process_id(void) {

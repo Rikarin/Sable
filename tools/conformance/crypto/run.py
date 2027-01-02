@@ -23,7 +23,7 @@ asked = []
 
 
 def want(part, name, expected, *words):
-    asked.append((part, name, expected, " ".join(str(word) or "-" for word in words)))
+    asked.append((part, name, expected if callable(expected) else (expected or "-").lower(), " ".join(str(word) or "-" for word in words)))
 
 
 def names(algorithm):
@@ -260,7 +260,7 @@ def main():
     })
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), [request for _, _, _, request in asked])
     for (part, name, expected, request), answer in zip(asked, answers):
-        passed = expected(answer) if callable(expected) else answer == expected.lower()
+        passed = expected(answer) if callable(expected) else answer == expected
         tally.check(part, passed, f"{name}: {request[:120]} -> {answer[:120]}" + ("" if callable(expected) else f", not {expected[:120]}"))
     tally.finish()
 

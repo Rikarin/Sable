@@ -1549,6 +1549,11 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     return false;
 }
 
+static bool process_on_end(const PlatformProcess *process, void (*ended)(void *context), void *context) {
+    (void)process, (void)ended, (void)context;
+    return false;
+}
+
 static void process_wait(const PlatformProcess *process) {
     (void)process;
 }

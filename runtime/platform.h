@@ -1205,6 +1205,13 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
 // Waits for the process to end, and leaves it unreaped: its identifier
 // stays its own until process_reap.
 static void process_wait(const PlatformProcess *process);
+// Has 'ended' called once, with the context, when the process has ended, and
+// leaves it unreaped too: on a thread the platform has for every process
+// watched so, or on this one, before it returns, where it has ended already.
+// False, and nothing called, where the system can say it only to a thread
+// that waits for that process alone (Linux before 5.3, Android), or has no
+// descriptor left.
+static bool process_on_end(const PlatformProcess *process, void (*ended)(void *context), void *context);
 // How the ended process ended — its exit code, and the signal that ended
 // it, or 0 — and the system's record of it let go. Once.
 static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal);

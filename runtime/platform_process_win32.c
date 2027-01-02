@@ -893,6 +893,49 @@ static void process_wait(const PlatformProcess *process) {
     WaitForSingleObject(process->process, INFINITE);
 }
 
+// One process's end, heard by the thread pool, whose one thread waits for up
+// to 63 of them. What registers the wait and what it calls may come to its
+// end in either order: the later lets go of it.
+typedef struct ProcessEnd {
+    void (*ended)(void *context);
+    void *context;
+    HANDLE wait;
+    LONG done; // how many of the two are
+} ProcessEnd;
+
+static void process_end_done(ProcessEnd *end) {
+    if (InterlockedIncrement(&end->done) == 2) {
+        // It is called no more, and may be still at its call, this one.
+        UnregisterWaitEx(end->wait, NULL);
+        free(end);
+    }
+}
+
+static VOID CALLBACK process_signaled(PVOID context, BOOLEAN timed_out) {
+    (void)timed_out;
+    ProcessEnd *end = context;
+    end->ended(end->context);
+    process_end_done(end);
+}
+
+static bool process_on_end(const PlatformProcess *process, void (*ended)(void *context), void *context) {
+    ProcessEnd *end = malloc(sizeof *end);
+    if (end == NULL) {
+        sable_trap("out of memory");
+    }
+
+    *end = (ProcessEnd){ ended, context, NULL, 0 };
+    HANDLE wait;
+    if (!RegisterWaitForSingleObject(&wait, process->process, process_signaled, end, INFINITE, WT_EXECUTEONLYONCE)) {
+        free(end);
+        return false;
+    }
+
+    end->wait = wait;
+    process_end_done(end);
+    return true;
+}
+
 static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal) {
     DWORD ended = 0;
     GetExitCodeProcess(process->process, &ended);

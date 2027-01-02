@@ -150,15 +150,16 @@ SableString *sable_process_run(const SableString *program, const SableArray *arg
 
 // ---- Children -----------------------------------------------------------------
 
-// A program started and left running (Sable.Process's Child). A thread of
-// its own waits for it and reaps it, whether or not the program asks how
-// it ended, so that no child stays a zombie. It is signaled and reaped
-// under the lock: a signal never goes to an identifier that has been let
-// go, which might by then be another process's.
+// A program started and left running (Sable.Process's Child). The platform
+// says when it has ended (process_on_end), or else a thread of its own waits
+// for that, and it is reaped there, whether or not the program asks how it
+// ended, so that no child stays a zombie. It is signaled and reaped under the
+// lock: a signal never goes to an identifier that has been let go, which
+// might by then be another process's.
 typedef struct ChildProcess {
     PlatformMutex lock;
     PlatformProcess process;
-    int64_t references; // the Child's, and the thread's
+    int64_t references; // the Child's, and that of who hears it end
     bool ended;
     int64_t code, signal;
     int64_t *events; // told once it has ended
@@ -175,9 +176,8 @@ static void child_release(ChildProcess *child) {
     }
 }
 
-static void child_main(void *argument) {
-    ChildProcess *child = argument;
-    process_wait(&child->process);
+static void child_ended(void *context) {
+    ChildProcess *child = context;
     mutex_lock(&child->lock);
     process_reap(&child->process, &child->code, &child->signal);
     child->ended = true;
@@ -194,8 +194,15 @@ static void child_main(void *argument) {
     child_release(child);
 }
 
+static void child_main(void *argument) {
+    ChildProcess *child = argument;
+    process_wait(&child->process);
+    child_ended(child);
+}
+
 // The program started: its handle, or 0, with sable_process_error saying
-// why not, and for a stream's file sable_file_error too. Two bits of 'flags' for each stream, what it is (STDIO_); the
+// why not, and for a stream's file sable_file_error too. Two bits of 'flags'
+// for each stream, what it is (STDIO_); the
 // next, whether the environment is the one given rather than this
 // program's; and one for each stream (128 for the first) that is a handle
 // of this program's (STDIO_HANDLE), its number in 'files'. An empty
@@ -317,7 +324,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
     }
 
     int refused = reactor_refusal;
-    if (watched && !thread_start(child_main, child)) {
+    if (watched && !process_on_end(&child->process, child_ended, child) && !thread_start(child_main, child)) {
         char *why = NULL;
         refused = thread_start_error(&why);
         free(why);

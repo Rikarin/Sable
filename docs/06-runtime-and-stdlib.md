@@ -4950,16 +4950,19 @@ place.
   stream's file is opened as Sable.IO opens one, and refused with the error
   it gives; `Stdio.AppendedFile` is opened to append (O_APPEND,
   FILE_APPEND_DATA), so that what several write to it is all kept.
-- **Ending.** A thread per child waits for it without reaping it, then reaps
-  it under the child's lock, the lock a signal is sent under: a signal never
-  goes to an identifier that may be another process's. A child is reaped
-  whether or not it is waited for. `kill(tree: true)` ends the job a child
-  was put in before it ran on Windows; elsewhere it stops each process, waits
-  until nothing of it runs (one in a `fork` goes on to the end of it), and
-  lists what they started until nothing new comes, then ends them all. It does
-  not reach one whose parent had ended before. A process is signaled only
-  while it is the one that was listed: by its start, and on Linux through a
-  descriptor of it.
+- **Ending.** One thread hears every child end: of a pidfd of each on Linux
+  (5.3), of a kqueue's EVFILT_PROC on macOS, the thread pool's on Windows
+  (`RegisterWaitForSingleObject`). On an older Linux, on Android and with no
+  descriptor left, a thread of the child's own waits for it. It is heard
+  before the child is reaped, and then reaped under the child's lock, the lock
+  a signal is sent under: a signal never goes to an identifier that may be
+  another process's. A child is reaped whether or not it is waited for.
+  `kill(tree: true)` ends the job a child was put in before it ran on Windows;
+  elsewhere it stops each process, waits until nothing of it runs (one in a
+  `fork` goes on to the end of it), and lists what they started until nothing
+  new comes, then ends them all. It does not reach one whose parent had ended
+  before. A process is signaled only while it is the one that was listed: by
+  its start, and on Linux through a descriptor of it.
 - **Signals.** The handler notes the signal and writes to a pipe; a thread
   reads it and wakes the tasks listening. What the signal did before is put
   back when the last of them goes. A task waiting for a signal does not keep

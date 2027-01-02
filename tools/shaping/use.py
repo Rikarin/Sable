@@ -97,18 +97,10 @@ def use_properties(directory):
     ignorable = set()
     for fields in ucd.data_lines(os.path.join(directory, "DerivedCoreProperties.txt")):
         if len(fields) > 1 and fields[1] == "Default_Ignorable_Code_Point":
-            first, _, last = fields[0].partition("..")
-            ignorable.update(range(int(first, 16), int(last or first, 16) + 1))
+            first, last = ucd.code_range(fields[0])
+            ignorable.update(range(first, last + 1))
     scripts = ranged(os.path.join(directory, "Scripts.txt"))
-    general = {}
-    first = None
-    for fields in ucd.data_lines(os.path.join(directory, "UnicodeData.txt")):
-        code = int(fields[0], 16)
-        if fields[1].endswith(", First>"):
-            first = code
-            continue
-        for c in range(first if fields[1].endswith(", Last>") else code, code + 1):
-            general[c] = fields[2]
+    general = ucd.general_categories(directory)
     out = {}
     for u in set(isc) | set(ipc) | set(joining) | ignorable:
         if scripts.get(u, "Unknown") in DISABLED:
@@ -117,7 +109,7 @@ def use_properties(directory):
         if 0x1CE2 <= u <= 0x1CE8: s = "Cantillation_Mark"
         if 0x0F18 <= u <= 0x0F19 or 0x0F3E <= u <= 0x0F3F: s = "Vowel_Dependent"
         if u == 0x1CED: s = "Tone_Mark"
-        kind = use_kind(u, s, u in ignorable, general.get(u, "Cn"), joining.get(u, "X"))
+        kind = use_kind(u, s, u in ignorable, general[u], joining.get(u, "X"))
         if u in (0x11302, 0x11303, 0x114C1): p = "Top"
         if u == 0x113CF: p = "Bottom"
         positions = USE_POSITIONS.get(kind)

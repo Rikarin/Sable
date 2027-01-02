@@ -2831,7 +2831,7 @@ class AGeneratorsFile(unittest.TestCase):
         script = load("shaping-tables.py")
         output = self.write("ShapingTables.sb", "the tables\n")
         self.write("IndicShapingInvalidCluster.txt", "").unlink()
-        with mock.patch.object(script, "OUTPUT", output), mock.patch.object(script, "general_categories", lambda directory: [0] * 0x110000), \
+        with mock.patch.object(script, "OUTPUT", output), mock.patch.object(script.ucd, "general_categories", lambda directory: ["Lu"] * 0x110000), \
                 mock.patch.object(script, "indic_properties", lambda directory: {}), mock.patch.object(script, "use_properties", lambda directory: {}), \
                 mock.patch.object(script, "right_to_left_scripts", lambda directory: ""):
             with self.assertRaisesRegex(SystemExit, "IndicShapingInvalidCluster.txt: no such file"):
@@ -2841,6 +2841,52 @@ class AGeneratorsFile(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 script.main([str(self.root)])
             self.assertTrue(output.read_text(encoding="utf-8").endswith("let vowelConstraints: Int[] = [\n    2, 0x905, 0x946,\n]\n"))
+
+    def test_the_committed_tables_are_the_shared_codes(self):
+        tables = load("tables.py")
+        for name in ("lib/Sable.Drawing/ShapingTables.sb", "lib/Sable.Net/IdnaTables.sb"):
+            text = (pathlib.Path(HERE).parent / name).read_text(encoding="utf-8")
+            found = 0
+            for made in re.finditer(r'^// ([^\n]*)\n// \d+ records of (\d+) digits\.\nconst (\w+)Count = \d+\nconst \w+ = """\n(.*?)\n    """\n', text, re.M | re.S):
+                comment, width, called, body = made[1], int(made[2]), made[3], [line[4:] for line in made[4].split("\n")]
+                whole = "".join(body)
+                records = [whole[i:i + width] for i in range(0, len(whole), width)]
+                self.assertEqual(tables.table(called, records, width, comment, len(body[0]) // width), made[0])
+                found += 1
+            staged = (r'(?:^// ([^\n]*)\n)?^// \d+ blocks of (\d+) named in (\w+)Index, \d+ distinct ones in \w+, (\d) digit\(s\) a value\.\n'
+                      r'const \w+ = \d+\nconst \w+ = \d+\n(const \w+Width = \d\n)?const \w+ = """\n(.*?)\n    """\nconst \w+ = """\n(.*?)\n    """\n')
+            for made in re.finditer(staged, text, re.M | re.S):
+                comment, size, called, width, says_width, index, blocks = made.groups()
+                index, blocks = ([line[4:].replace("\\\\", "\\") for line in part.split("\n")] for part in (index, blocks))
+                index, width = "".join(index), int(width)
+
+                def number(text):
+                    return sum((ord(c) - 48) << 6 * i for i, c in enumerate(text))
+
+                values = [number(blocks[number(index[i:i + 2])][j:j + width]) for i in range(0, len(index), 2) for j in range(0, int(size) * width, width)]
+                values += [0] * (0x110000 - len(values))
+                self.assertEqual(tables.staged_table(called, values, comment, (int(size).bit_length() - 1,), bool(says_width)), made[0])
+                found += 1
+            self.assertGreater(found, 1, name)
+
+    def test_a_range_of_unicode_data_is_one_line(self):
+        ucd = load("ucd.py")
+        self.write("UnicodeData.txt", "0041;LATIN CAPITAL LETTER A;Lu\n3400;<CJK Ideograph Extension A, First>;Lo\n4DBF;<CJK Ideograph Extension A, Last>;Lo\n")
+        self.assertEqual([(first, last) for first, last, _ in ucd.unicode_data(self.root)], [(0x41, 0x41), (0x3400, 0x4DBF)])
+        found = ucd.general_categories(self.root)
+        self.assertEqual([found[c] for c in (0x41, 0x42, 0x33FF, 0x3400, 0x4000, 0x4DBF, 0x4DC0)], ["Lu", "Cn", "Cn", "Lo", "Lo", "Lo", "Cn"])
+        self.assertEqual(ucd.code_range("0041"), (0x41, 0x41))
+        self.assertEqual(ucd.code_range("0041..005A"), (0x41, 0x5A))
+
+    def test_a_file_is_replaced_by_a_whole_one(self):
+        tables = load("tables.py")
+        path = self.write("Tables.sb", "the tables\n")
+        with self.assertRaises(UnicodeEncodeError):
+            tables.write(path, "half of them\n\ud800")
+        self.assertEqual(path.read_bytes(), b"the tables\n")
+        tables.write(path, "all of them, \u00e9\n")
+        self.assertEqual(path.read_bytes(), "all of them, \u00e9\n".encode())
+        self.assertEqual([file.name for file in self.root.iterdir()], ["Tables.sb"])
 
     def icu(self, directory, version, *endings):
         for name in ("libicudata", "libicuuc", "libicui18n"):

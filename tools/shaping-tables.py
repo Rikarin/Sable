@@ -66,79 +66,10 @@ sys.path[:0] = [str(HERE), str(HERE / "shaping")]
 import ucd  # noqa: E402
 from grammars import machine  # noqa: E402
 from indic import indic_properties  # noqa: E402
+from tables import digits64, lines_literal, staged_table, write  # noqa: E402
 from use import use_properties  # noqa: E402
 
 OUTPUT = HERE.parent / "lib/Sable.Drawing/ShapingTables.sb"
-
-# The order GeneralCategory's cases are in.
-CATEGORIES = [
-    "Lu", "Ll", "Lt", "Lm", "Lo",
-    "Mn", "Mc", "Me",
-    "Nd", "Nl", "No",
-    "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
-    "Sm", "Sc", "Sk", "So",
-    "Zs", "Zl", "Zp",
-    "Cc", "Cf", "Cs", "Co", "Cn",
-]
-
-
-def general_categories(directory):
-    category = [CATEGORIES.index("Cn")] * 0x110000
-    first = None
-    for fields in ucd.data_lines(os.path.join(directory, "UnicodeData.txt")):
-        code = int(fields[0], 16)
-        value = CATEGORIES.index(fields[2])
-        if fields[1].endswith(", First>"):
-            first = code
-            continue
-        if fields[1].endswith(", Last>"):
-            for c in range(first, code + 1):
-                category[c] = value
-            continue
-        category[code] = value
-    return category
-
-
-def digits64(value, width):
-    """The value's digits of base 64, the lowest first."""
-    assert 0 <= value < 64 ** width, (value, width)
-    return "".join(chr(0x30 + (value >> 6 * i & 63)) for i in range(width))
-
-
-def lines_literal(lines):
-    return '"""\n' + "\n".join("    " + line.replace("\\", "\\\\") for line in lines) + '\n    """'
-
-
-def staged_table(name, values, shifts=(4, 5, 6, 7, 8)):
-    """The values of every code point in two stages, in the shape that is
-    smallest, and its width in digits."""
-    width = next(w for w in range(1, 6) if max(values) < 64 ** w)
-    best = None
-    for shift in shifts:
-        blocks, index = {}, []
-        size = 1 << shift
-        for start in range(0, 0x110000, size):
-            block = tuple(values[start:start + size])
-            index.append(blocks.setdefault(block, len(blocks)))
-        zero = blocks.get((0,) * size)
-        while index and index[-1] == zero:
-            index.pop()
-        cost = len(index) * 2 + len(blocks) * size * width
-        if best is None or cost < best[0]:
-            best = cost, shift, index, list(blocks)
-    _, shift, index, blocks = best
-    entries = [digits64(i, 2) for i in index]
-    index_lines = ["".join(entries[i:i + 64]) for i in range(0, len(entries), 64)]
-    block_lines = ["".join(digits64(v, width) for v in block) for block in blocks] + ["0" * 8]
-    return (
-        f"// {len(index)} blocks of {1 << shift} named in {name}Index, "
-        f"{len(blocks)} distinct ones in {name}Blocks, {width} digit(s) a value.\n"
-        f"const {name}Shift = {shift}\n"
-        f"const {name}Limit = {len(index)}\n"
-        f"const {name}Width = {width}\n"
-        f"const {name}Index = {lines_literal(index_lines)}\n"
-        f"const {name}Blocks = {lines_literal(block_lines)}\n"
-    )
 
 
 def machine_tables(name):
@@ -194,8 +125,8 @@ def right_to_left_scripts(directory):
             letters[int(fields[0], 16)] = fields[4]
     found = {}
     for fields in ucd.data_lines(os.path.join(directory, "Scripts.txt")):
-        first, _, last = fields[0].partition("..")
-        for code in range(int(first, 16), int(last or first, 16) + 1):
+        first, last = ucd.code_range(fields[0])
+        for code in range(first, last + 1):
             if code in letters:
                 found.setdefault(names[fields[1]], letters[code])
     tags = sorted(OPENTYPE_TAGS.get(name, name.lower()) for name, bidi in found.items() if bidi in ("R", "AL"))
@@ -219,7 +150,7 @@ def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("ucd", nargs="?", type=pathlib.Path, default=ucd.DIRECTORY, help="the directory of the database's files")
     directory = parser.parse_args(arguments).ucd
-    values = general_categories(directory)
+    values = [ucd.CATEGORIES.index(category) for category in ucd.general_categories(directory)]
     # The third tier's, where a scalar has any, in a table of their own.
     syllabic = [0] * 0x110000
     for code, (category, position) in indic_properties(directory).items():
@@ -234,11 +165,10 @@ def main(arguments=None):
         "// licenses/unicode.txt has the license of the data, and licenses/harfbuzz.txt\n"
         "// that of HarfBuzz, whose grammars the machines are made from.\n\n"
     )
-    parts = [staged_table("shaping", values), staged_table("syllabic", syllabic)]
+    parts = [staged_table("shaping", values, says_width=True), staged_table("syllabic", syllabic, says_width=True)]
     parts += [machine_tables(name) for name in ("khmer", "myanmar", "indic", "use")]
     parts += [right_to_left_scripts(directory), vowel_constraints(directory)]
-    # The file is opened once all its parts are made.
-    OUTPUT.write_text(header + "\n".join(parts), encoding="utf-8", newline="\n")
+    write(OUTPUT, header + "\n".join(parts))
     print(f"wrote {OUTPUT}: {OUTPUT.stat().st_size} bytes")
 
 

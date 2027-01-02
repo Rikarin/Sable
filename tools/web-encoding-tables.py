@@ -36,22 +36,12 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import ucd  # noqa: E402
+from tables import digits, write  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DIGITS = "".join(chr(0x30 + i) for i in range(32))  # '0'..'O'
 RECORDS_PER_LINE = 8
 NAMES_PER_LINE = 128
 EXCLUDED_BLOCKS = {"High Surrogates", "High Private Use Surrogates", "Low Surrogates", "Private Use Area"}
-
-
-def digits(value, width):
-    if value < 0 or value >= 32 ** width:
-        raise ValueError(f"{value} does not fit {width} base-32 digits")
-    out = []
-    for _ in range(width):
-        out.append(DIGITS[value % 32])
-        value //= 32
-    return "".join(reversed(out))
 
 
 def lines(text, width):
@@ -176,7 +166,7 @@ def main(arguments=None):
     ranges, test = blocks(options.blocks)
     for name, text in [("lib/Sable.Text/HtmlEntities.sb", entities(options.entities)), ("lib/Sable.Text/UnicodeRange+Blocks.sb", ranges),
                        ("tests/lib/Sable.Text/UnicodeBlocks.sb", test)]:
-        (ROOT / name).write_text(text, encoding="utf-8", newline="\n")
+        write(ROOT / name, text)
 
 
 if __name__ == "__main__":

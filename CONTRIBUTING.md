@@ -218,7 +218,7 @@ plan under `nice`:
 ```bash
 tools/affected-tests.py
 tools/affected-tests.py --run
-tools/affected-tests.py --files runtime/tasks.c --modes default
+tools/affected-tests.py --files runtime/tasks.c
 ```
 
 It tests the checkout's `lib/` and `runtime/`, whatever library the `sable`

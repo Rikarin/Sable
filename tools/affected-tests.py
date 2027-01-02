@@ -7,8 +7,6 @@
                                              merge base with origin/master)
     tools/affected-tests.py --files A B ...  for these files instead (their
                                              paths from where it is run)
-    tools/affected-tests.py --modes default  library modes to run (default:
-                                             default)
     tools/affected-tests.py --benchmarks     the benchmarks it can reach
 
 A change is what differs from the base: commits, staged and unstaged edits,
@@ -35,11 +33,10 @@ and new files. Each changed file is mapped to what tests it:
   minutes);
 - a runtime file to the codegen/ test files that build native code, those
   its name matches, and the library modules it serves;
-- a library module's file (lib/Sable.<M>/...) to that module's tests in each
-  mode, the tests of the modules that depend on it (default mode), its doc
-  examples, its coverage and the test files that hold the library's
-  interface; Sable.Core is imported by every module, so a change there runs
-  Sable.Core alone. Which tests depend on it is `sable test --affected <base>
+- a library module's file (lib/Sable.<M>/...) to that module's tests, the
+  tests of the modules that depend on it, its doc examples, its coverage and
+  the test files that hold the library's interface; Sable.Core is imported
+  by every module, so a change there runs Sable.Core alone. Which tests depend on it is `sable test --affected <base>
   --list --json`'s selection, run in lib/ (docs/05 §5.2.17), when a
   compiler is built and the change is a branch's; else this script's own
   scan of the library's imports;
@@ -103,9 +100,6 @@ LAYERS = {
     "LanguageServer": ["lsp"],
 }
 SABLE = Path(sable_executable.sable("Debug", missing_ok=True))
-MODES = {
-    "default": {},
-}
 
 # What every change to the front end or the back end can break: the library
 # built and checked, from its source and its interface, and whole programs.
@@ -363,7 +357,7 @@ class Plan:
         self.unit_tests: dict[str, set[str]] = defaultdict(set)  # a test module of compiler/tests, or EVERY_UNIT_TEST
         self.tests: dict[str, set[str]] = defaultdict(set)       # a file or a directory of tests/compiler
         self.modules: dict[str, set[str]] = defaultdict(set)
-        self.importers: dict[str, set[str]] = defaultdict(set)   # default mode only
+        self.importers: dict[str, set[str]] = defaultdict(set)
         self.docs: set[str] = set()
         self.coverage: set[str] = set()
         self.fmt = False
@@ -594,7 +588,7 @@ def benchmarks_for(files: list[str], index: Index) -> Reach:
     return reach
 
 
-def show(plan: Plan, modes: list[str]) -> None:
+def show(plan: Plan) -> None:
     def section(title: str) -> None:
         print(f"\n{title}")
 
@@ -610,12 +604,12 @@ def show(plan: Plan, modes: list[str]) -> None:
             more = f" (+{len(why) - 1} more)" if len(why) > 1 else ""
             print(f"  {'every module' if module == EVERY_UNIT_TEST else module:<28} <- {sorted(why)[0]}{more}")
     if plan.modules:
-        section(f"Library tests ({', '.join(modes)}):")
+        section("Library tests:")
         for module, why in sorted(plan.modules.items()):
             more = f" (+{len(why) - 1} more)" if len(why) > 1 else ""
             print(f"  {module:<28} <- {sorted(why)[0]}{more}")
     if plan.importers:
-        section("Library tests of the modules importing those (default mode):")
+        section("Library tests of the modules importing those:")
         for module, why in sorted(plan.importers.items()):
             print(f"  {module:<28} <- {sorted(why)[0]}")
     if plan.docs:
@@ -653,7 +647,7 @@ def run_gently(cmd: list[str], env: dict[str, str]) -> int:
     return subprocess.run([*(["nice"] if shutil.which("nice") else []), *cmd], cwd=ROOT, env=env).returncode
 
 
-def run(plan: Plan, modes: list[str]) -> int:
+def run(plan: Plan) -> int:
     results: list[tuple[str, bool]] = []
 
     def step(label: str, cmd: list[str], env: dict[str, str] | None = None) -> bool:
@@ -680,10 +674,9 @@ def run(plan: Plan, modes: list[str]) -> int:
         # whose tests see no module's internals; as CI's job has it.
         step("the compiler's unit tests", [str(SABLE), "test", "compiler/fuzz", "compiler/src", "compiler/tests"])
     for module in sorted(plan.modules):
-        for mode in modes:
-            step(f"{module} ({mode})", [str(SABLE), "test", f"tests/lib/{module}"], MODES[mode])
+        step(module, [str(SABLE), "test", f"tests/lib/{module}"])
     for module in sorted(plan.importers):
-        step(f"{module} (default, imports a changed module)", [str(SABLE), "test", f"tests/lib/{module}"])
+        step(f"{module} (imports a changed module)", [str(SABLE), "test", f"tests/lib/{module}"])
     for module in sorted(plan.docs):
         step(f"{module} doc examples", [str(SABLE), "test", "--doc", f"lib/{module}"])
     if plan.coverage:
@@ -710,14 +703,8 @@ def main() -> int:
     parser.add_argument("--run", action="store_true", help="run the plan")
     parser.add_argument("--benchmarks", action="store_true",
                         help="print the benchmarks the change can reach instead")
-    parser.add_argument("--modes", default="default",
-                        help="library test modes, comma-separated: default")
     args = parser.parse_args()
 
-    modes = [m for m in args.modes.split(",") if m]
-    unknown = [m for m in modes if m not in MODES]
-    if unknown:
-        parser.error(f"unknown mode {unknown[0]!r}: the modes are {', '.join(MODES)}")
     # What `sable` embeds is the library it was built with, not the changed one.
     os.environ.setdefault("SABLE_LIBRARY_SOURCE", str(ROOT))
     try:
@@ -748,8 +735,8 @@ def main() -> int:
         print(f"(the end-to-end set: {end_to_end})")
     plan = plan_for(files, Index(), selection, end_to_end, unit_tests)
     print(f"{len(files)} changed file(s).", end="")
-    show(plan, modes)
-    return run(plan, modes) if args.run else 0
+    show(plan)
+    return run(plan) if args.run else 0
 
 
 if __name__ == "__main__":

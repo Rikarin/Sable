@@ -340,7 +340,8 @@ class WhatAChangeRuns(unittest.TestCase):
         self.assertIn("  AGENTS.md: nothing here maps it to tests", said)
 
     def test_every_step_tests_the_checkouts_library(self):
-        _, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run")
+        said, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run")
+        self.assertRegex(said, r"\nLibrary tests:\n  Sable\.Mediator +<- lib/Sable\.Mediator/Mediator\.sb\n")
         self.assertTrue(any("tests/lib/Sable.Mediator" in command for command, _ in commands))
         self.assertEqual({library for _, library in commands}, {str(affected_tests.ROOT)})
 
@@ -638,7 +639,7 @@ class WhichJobsAChangeRuns(unittest.TestCase):
             steps = []
             plan = affected_tests.Plan()
             plan.fmt = True
-            affected_tests.run(plan, [])
+            affected_tests.run(plan)
         self.assertEqual(" ".join(steps[0][3:]), said)
         repository = (select.ROOT / "tests/compiler/syntax/formatter-repository.sb").read_text(encoding="utf-8")
         self.assertIn("{root}/tests/lib ", repository)
@@ -659,7 +660,7 @@ class AStepOfAffectedTests(unittest.TestCase):
         said = io.StringIO()
         with mock.patch.object(affected_tests, "find_bash", lambda: None), mock.patch.object(affected_tests, "run_gently", side_effect=FileNotFoundError("none")), \
                 mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), contextlib.redirect_stdout(said):
-            self.assertEqual(affected_tests.run(plan, []), 1)
+            self.assertEqual(affected_tests.run(plan), 1)
         self.assertIn("there is no bash to run tools/stdlib-coverage.sh with", said.getvalue())
         self.assertIn("FAILED coverage", said.getvalue())
         self.assertIn("FAILED formatting", said.getvalue())

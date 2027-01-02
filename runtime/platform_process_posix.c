@@ -1005,12 +1005,16 @@ static bool process_on_end(const PlatformProcess *process, void (*ended)(void *c
 }
 #endif
 
-static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal) {
+static bool process_reap(PlatformProcess *process, bool waits, int64_t *code, int64_t *signal) {
     int ended = 0;
     pid_t reaped;
     do {
-        reaped = waitpid((pid_t)process->id, &ended, 0);
+        reaped = waitpid((pid_t)process->id, &ended, waits ? 0 : WNOHANG);
     } while (reaped < 0 && errno == EINTR);
+
+    if (reaped == 0) {
+        return false;
+    }
 
     if (reaped < 0) {
         // Reaped by something else in the program: how it ended is lost.
@@ -1023,6 +1027,8 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
         *signal = 0;
         *code = WEXITSTATUS(ended);
     }
+
+    return true;
 }
 
 static void process_let_go(PlatformProcess *process) {

@@ -936,13 +936,15 @@ static bool process_on_end(const PlatformProcess *process, void (*ended)(void *c
     return true;
 }
 
-static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal) {
+static bool process_reap(PlatformProcess *process, bool waits, int64_t *code, int64_t *signal) {
+    (void)waits;
     DWORD ended = 0;
     GetExitCodeProcess(process->process, &ended);
     *code = (int64_t)ended;
     *signal = 0;
     CloseHandle(process->process);
     process->process = NULL;
+    return true;
 }
 
 // The job closed, not ended: it has no limit that ends what is in it.

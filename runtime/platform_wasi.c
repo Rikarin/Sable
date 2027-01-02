@@ -1191,10 +1191,11 @@ static void process_wait(const PlatformProcess *process) {
     (void)process;
 }
 
-static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal) {
-    (void)process;
+static bool process_reap(PlatformProcess *process, bool waits, int64_t *code, int64_t *signal) {
+    (void)process, (void)waits;
     *code = -1;
     *signal = 0;
+    return true;
 }
 
 static void process_let_go(PlatformProcess *process) {

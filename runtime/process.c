@@ -137,7 +137,7 @@ SableString *sable_process_run(const SableString *program, const SableArray *arg
 
     free(chunk);
     process_wait(&child);
-    process_reap(&child, &process_last_status, &process_last_signal);
+    process_reap(&child, true, &process_last_status, &process_last_signal);
     process_let_go(&child);
     free(process_last_errors);
     process_last_errors = gathered[2].bytes;
@@ -176,10 +176,14 @@ static void child_release(ChildProcess *child) {
     }
 }
 
-static void child_ended(void *context) {
-    ChildProcess *child = context;
+// Reaps the child and tells who waits for it; false where it is not over yet.
+static bool child_reap(ChildProcess *child) {
     mutex_lock(&child->lock);
-    process_reap(&child->process, &child->code, &child->signal);
+    if (!process_reap(&child->process, false, &child->code, &child->signal)) {
+        mutex_unlock(&child->lock);
+        return false;
+    }
+
     child->ended = true;
     int64_t *events = child->events;
     int64_t count = child->event_count;
@@ -192,12 +196,29 @@ static void child_ended(void *context) {
 
     free(events);
     child_release(child);
+    return true;
+}
+
+static void child_reap_soon(void *argument) {
+    while (!child_reap(argument)) {
+        sable_time_sleep(1000000);
+    }
+}
+
+// macOS says that a child ends while it still closes its terminal, which
+// waits for what it wrote to be read, maybe by who asks after the child: to
+// wait for it under its lock, or on the thread that hears of every child,
+// might be for ever.
+static void child_ended(void *context) {
+    if (!child_reap(context) && !thread_start(child_reap_soon, context)) {
+        child_reap_soon(context);
+    }
 }
 
 static void child_main(void *argument) {
     ChildProcess *child = argument;
     process_wait(&child->process);
-    child_ended(child);
+    child_reap_soon(child);
 }
 
 // The program started: its handle, or 0, with sable_process_error saying
@@ -335,7 +356,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
         // Nothing to hear of it by: it is ended, as if it never began.
         process_signal(&child->process, 9);
         process_wait(&child->process);
-        process_reap(&child->process, &child->code, &child->signal);
+        process_reap(&child->process, true, &child->code, &child->signal);
         process_let_go(&child->process);
         for (int i = 0; i < 3; i++) {
             io_source_close(child->pipes[i]);

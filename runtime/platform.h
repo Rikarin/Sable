@@ -1213,8 +1213,10 @@ static void process_wait(const PlatformProcess *process);
 // descriptor left.
 static bool process_on_end(const PlatformProcess *process, void (*ended)(void *context), void *context);
 // How the ended process ended — its exit code, and the signal that ended
-// it, or 0 — and the system's record of it let go. Once.
-static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal);
+// it, or 0 — and the system's record of it let go. Once. False, and nothing
+// done, where it is not over yet and 'waits' is not set: macOS says that a
+// process ends before that can be asked.
+static bool process_reap(PlatformProcess *process, bool waits, int64_t *code, int64_t *signal);
 // What is kept of a reaped process for process_signal_group, let go of: what
 // it started and left runs on.
 static void process_let_go(PlatformProcess *process);

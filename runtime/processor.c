@@ -17,6 +17,39 @@ enum {
 #define SABLE_TARGET_AVX2 __attribute__((target("avx2,bmi,bmi2")))
 #define SABLE_TARGET_AVX512 __attribute__((target("avx2,bmi,bmi2,avx512f,avx512vl,avx512bw,avx512dq")))
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+
+static bool processor_sysctl(const char *name) {
+    int value = 0;
+    size_t size = sizeof value;
+    return sysctlbyname(name, &value, &size, NULL, 0) == 0 && value != 0;
+}
+#endif
+
+// Whether the system keeps AVX-512's registers, 'kept' being XCR0's low half.
+// macOS sets its bits there only as a thread first uses such an instruction,
+// and keeps the registers from then on: it is asked by name instead. Before
+// Darwin 21.3 (macOS 12.2) a signal could leave a thread's mask registers
+// wrong, so there it has none.
+static bool processor_keeps_avx512(unsigned int kept) {
+#if defined(__APPLE__)
+    (void)kept;
+    char release[32] = "";
+    size_t size = sizeof release - 1;
+    int major = 0, minor = 0;
+    if (sysctlbyname("kern.osrelease", release, &size, NULL, 0) != 0 || sscanf(release, "%d.%d", &major, &minor) != 2
+        || major < 21 || (major == 21 && minor < 3)) {
+        return false;
+    }
+
+    return processor_sysctl("hw.optional.avx512f") && processor_sysctl("hw.optional.avx512bw") && processor_sysctl("hw.optional.avx512dq")
+           && processor_sysctl("hw.optional.avx512vl");
+#else
+    return (kept & 0xE6) == 0xE6;
+#endif
+}
+
 static int processor_features(void) {
     unsigned int a, b, c, d;
     // OSXSAVE, AVX, POPCNT, FMA and F16C (every processor with AVX2 but a
@@ -36,7 +69,8 @@ static int processor_features(void) {
     }
 
     // F, DQ, BW and VL: every processor with VL has the other two.
-    return PROCESSOR_AVX2 | ((low & 0xE6) == 0xE6 && (b >> 16 & 1) && (b >> 17 & 1) && (b >> 30 & 1) && (b >> 31 & 1) ? PROCESSOR_AVX512 : 0);
+    bool avx512 = (b >> 16 & 1) && (b >> 17 & 1) && (b >> 30 & 1) && (b >> 31 & 1);
+    return PROCESSOR_AVX2 | (avx512 && processor_keeps_avx512(low) ? PROCESSOR_AVX512 : 0);
 }
 
 #endif

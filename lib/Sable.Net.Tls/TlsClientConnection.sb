@@ -75,10 +75,12 @@ public struct TlsClientConnection: Sendable {
     var exporterSecret: SymmetricKey? = none
     var exporterRandoms: U8[] = []
 
-    /// The context and the signature schemes of the server's
-    /// CertificateRequest, once one has come.
-    var requestContext: U8[]? = none
-    var requestedSchemes: Int[] = []
+    /// The server's CertificateRequest, once one has come, and its context.
+    var certificateRequest: TlsCertificateRequest? = none
+    var requestContext: U8[] = []
+
+    /// The certificates sent for it, where the options choose them.
+    var chosenChain: Certificate[] = []
 
     /// The suite of the HelloRetryRequest, once one has come, and the group
     /// and the cookie, where it has them.
@@ -266,7 +268,7 @@ public struct TlsClientConnection: Sendable {
             // In one record, but where a session's ticket makes it longer.
             var sent = 0
             while sent < clientHello.count {
-                let end = (sent + TlsRecordCipher.maximumContentByteCount).min(other: clientHello.count)
+                let end = (sent + TlsRecordCipher.maximumContentByteCount).min(clientHello.count)
                 appendRecord(&records.outgoing, 22, clientHello[sent..<end], legacyVersion: true)
                 sent = end
             }
@@ -430,7 +432,7 @@ public struct TlsClientConnection: Sendable {
                 state = isResumed ? .WaitFinished : .WaitCertificate
             }
             case .WaitCertificate => {
-                if type == 13 && requestContext == none {
+                if type == 13 && certificateRequest == none {
                     try readCertificateRequest(&body)
                     addToTranscript(message)
                     return
@@ -482,13 +484,15 @@ public struct TlsClientConnection: Sendable {
     }
 
     /// A message of the server's added to the transcript: where it must
-    /// grow, by room for the messages already come after it and the
-    /// client's Finished as well, so that a flight is one growth, not one
-    /// for each of its messages.
+    /// grow, by room for the messages already come after it and what ends the
+    /// handshake as well, so that a flight is one growth, not one for each of
+    /// its messages: the client's Finished, and in TLS 1.2 its
+    /// ClientKeyExchange, of 70 bytes or fewer but for the largest groups, and
+    /// the server's Finished.
     mutating fn addToTranscript(_ message: U8[:]) {
         let count = transcript.count + message.count
         if transcript.capacity < count {
-            transcript.reserveCapacity(count + records.handshakeBytes.count - records.handshakeAt + 4 + 48)
+            transcript.reserveCapacity(count + records.handshakeBytes.count - records.handshakeAt + (tls12 != none ? 70 + 16 + 16 : 4 + 48))
         }
 
         transcript.append(contentsOf: message)
@@ -788,7 +792,12 @@ public struct TlsClientConnection: Sendable {
 
         let suite = cipherSuite!
         let key = TlsKeySchedule.expandLabel(suite, resumptionSecret!, "resumption", context: nonce, byteCount: suite.hashAlgorithm.digestByteCount)
-        let session = TlsSession(ticket: ticket, resumptionKey: key, cipherSuite: suite, received: options.time(), lifetime: .seconds(lifetime), ageAdd: ageAdd, maxEarlyData: maxEarlyData, applicationProtocol: applicationProtocol, quicTransportParameters: records.quic?.peerParameters, peerCertificates: peerCertificates, clientCertificates: options.certificateChain)
+        // The server knows a session resumed by the certificates it began
+        // with.
+        let before = isResumed ? offeredSession : none
+        let own = before?.clientCertificates ?? (options.chooseCertificate != none ? chosenChain : options.certificateChain)
+        var session = TlsSession(ticket: ticket, resumptionKey: key, cipherSuite: suite, received: options.time(), lifetime: .seconds(lifetime), ageAdd: ageAdd, maxEarlyData: maxEarlyData, applicationProtocol: applicationProtocol, quicTransportParameters: records.quic?.peerParameters, peerCertificates: peerCertificates, clientCertificates: own)
+        session.certificateRequest = before != none ? before!.certificateRequest : certificateRequest
         cache.add(session, host: host)
     }
 
@@ -907,14 +916,15 @@ public struct TlsClientConnection: Sendable {
         return text
     }
 
-    /// A CertificateRequest (RFC 8446 §4.3.2): its context, and the
-    /// signature schemes the server takes; the authorities it names are
-    /// not asked.
+    /// A CertificateRequest (RFC 8446 §4.3.2): its context, the signature
+    /// schemes the server takes, and the authorities it names
+    /// (certificate_authorities, §4.2.4) where the client chooses by them.
     mutating fn readCertificateRequest(_ body: inout TlsReader) throws(TlsError) {
         let context = try body.vector(1)
         var extensions = TlsExtensions(try body.reader(2, "CertificateRequest's extensions"), "a CertificateRequest extension")
         try body.finish()
         var schemes: Int[]? = none
+        var authorities: DistinguishedName[] = []
         while let type = try extensions.next() {
             if type == 13 {
                 var list = try extensions.data.reader(2, "signature_algorithms")
@@ -924,6 +934,9 @@ public struct TlsClientConnection: Sendable {
                 }
 
                 schemes = read
+            } else if type == 47 && options.chooseCertificate != none {
+                var list = try extensions.data.reader(2, "certificate_authorities")
+                authorities = try readAuthorities(&list)
             } else {
                 try extensions.data.skip(extensions.data.remaining)
             }
@@ -936,28 +949,33 @@ public struct TlsClientConnection: Sendable {
         }
 
         requestContext = context
-        requestedSchemes = taken
+        certificateRequest = TlsCertificateRequest(host: host, authorities: authorities, signatureSchemes: taken)
     }
 
     /// The client's Certificate and CertificateVerify for the server's
-    /// request: the options' chain if its key makes a signature the server
-    /// takes, and an empty Certificate if not.
-    mutating fn sendCertificate(_ context: U8[:]) throws(TlsError) {
+    /// request: the options' chain, or the one they choose, if its key makes
+    /// a signature the server takes, and an empty Certificate if not.
+    mutating fn sendCertificate(_ request: TlsCertificateRequest) throws(TlsError) {
         var scheme: Int? = none
-        if let key = options.privateKey, !options.certificateChain.isEmpty {
-            scheme = TlsServerConnection.signatureScheme(for: key, offered: requestedSchemes)
-        }
-
+        var signing: PrivateKey? = none
         var entries: U8[] = []
-        if scheme != none {
-            for certificate in options.certificateChain {
-                appendVector(&entries, certificate.der, 3)
-                entries.append(contentsOf: [0, 0])
+        if let (chain, key) = options.identity(for: request), !chain.isEmpty {
+            signing = key
+            scheme = TlsServerConnection.signatureScheme(for: key, offered: request.signatureSchemes)
+            if scheme != none {
+                for certificate in chain {
+                    appendVector(&entries, certificate.der, 3)
+                    entries.append(contentsOf: [0, 0])
+                }
+            }
+
+            if options.chooseCertificate != none {
+                chosenChain = chain
             }
         }
 
         var body: U8[] = []
-        appendVector(&body, context, 1)
+        appendVector(&body, requestContext, 1)
         appendVector(&body, entries, 3)
         let certificate = handshakeMessage(11, body)
         try records.send(certificate)
@@ -966,7 +984,7 @@ public struct TlsClientConnection: Sendable {
             let content = certificateVerifyContent(server: false, transcriptHash: transcriptHash())
             var verify: U8[] = []
             appendNumber(&verify, chosen, 2)
-            appendVector(&verify, TlsServerConnection.sign(content, scheme: chosen, key: options.privateKey!), 2)
+            appendVector(&verify, TlsServerConnection.sign(content, scheme: chosen, key: signing!), 2)
             let message = handshakeMessage(15, verify)
             try records.send(message)
             transcript.append(contentsOf: message)
@@ -981,41 +999,23 @@ public struct TlsClientConnection: Sendable {
     static fn isValid(_ signature: U8[:], scheme: Int, of content: U8[:], key: PublicKey, tls12: Bool = false) -> Bool {
         if tls12 {
             match (scheme, key) {
-                case (0x0401, .Rsa(let own)) => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha256))
-                case (0x0501, .Rsa(let own)) => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha384))
-                case (0x0601, .Rsa(let own)) => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha512))
-                case (0x0503, .P256(let own)) => {
-                    guard let read = try? EcdsaSignature<Sable.Crypto.P256>(der: signature) else {
-                        return false
-                    }
-
-                    return own.isValid(read, for: content, hash: .Sha384)
-                }
-                case (0x0403, .P384(let own)) => {
-                    guard let read = try? EcdsaSignature<Sable.Crypto.P384>(der: signature) else {
-                        return false
-                    }
-
-                    return own.isValid(read, for: content, hash: .Sha256)
-                }
-                default => { }
+                case (0x0401, .Rsa(let own))                 => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha256))
+                case (0x0501, .Rsa(let own))                 => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha384))
+                case (0x0601, .Rsa(let own))                 => return own.isValid(signature, for: content, padding: .Pkcs1(.Sha512))
+                case (0x0403, _) | (0x0503, _) | (0x0603, _) => return isEcdsaValid(signature, for: content, key: key, hash: TlsServerConnection.ecdsaHash(scheme))
+                default                                      => { }
             }
         }
 
         match (scheme, key) {
-            case (0x0403, .P256(let own)) => {
-                guard let read = try? EcdsaSignature<Sable.Crypto.P256>(der: signature) else {
-                    return false
-                }
-
-                return own.isValid(read, for: content, hash: .Sha256)
+            case (0x0403, .P256(_)) => {
+                return isEcdsaValid(signature, for: content, key: key, hash: .Sha256)
             }
-            case (0x0503, .P384(let own)) => {
-                guard let read = try? EcdsaSignature<Sable.Crypto.P384>(der: signature) else {
-                    return false
-                }
-
-                return own.isValid(read, for: content, hash: .Sha384)
+            case (0x0503, .P384(_)) => {
+                return isEcdsaValid(signature, for: content, key: key, hash: .Sha384)
+            }
+            case (0x0603, .P521(_)) => {
+                return isEcdsaValid(signature, for: content, key: key, hash: .Sha512)
             }
             case (0x0804, .Rsa(let own)) => {
                 return own.isValid(signature, for: content, padding: .Pss(.Sha256))
@@ -1035,6 +1035,35 @@ public struct TlsClientConnection: Sendable {
         }
     }
 
+    /// Whether the signature, in DER, is the key's of the content by the
+    /// hash: false for a key that is not ECDSA's of one of NIST's curves.
+    static fn isEcdsaValid(_ signature: U8[:], for content: U8[:], key: PublicKey, hash: HashAlgorithm) -> Bool {
+        match key {
+            case .P256(let own) => {
+                guard let read = try? EcdsaSignature<Sable.Crypto.P256>(der: signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: content, hash: hash)
+            }
+            case .P384(let own) => {
+                guard let read = try? EcdsaSignature<Sable.Crypto.P384>(der: signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: content, hash: hash)
+            }
+            case .P521(let own) => {
+                guard let read = try? EcdsaSignature<Sable.Crypto.P521>(der: signature) else {
+                    return false
+                }
+
+                return own.isValid(read, for: content, hash: hash)
+            }
+            default => return false
+        }
+    }
+
     mutating fn readFinished(_ body: inout TlsReader) throws(TlsError) {
         let data = try body.take(body.remaining)
         let wanted = TlsKeySchedule.finishedData(cipherSuite!, trafficSecret: records.peerSecret!, transcriptHash: transcriptHash())
@@ -1047,8 +1076,8 @@ public struct TlsClientConnection: Sendable {
         let hash = transcriptHash()
         var keys = schedule!
         keys.advance()
-        if let context = requestContext {
-            try sendCertificate(context)
+        if let request = certificateRequest {
+            try sendCertificate(request)
         }
 
         let finished = handshakeMessage(20, TlsKeySchedule.finishedData(cipherSuite!, trafficSecret: records.ownSecret!, transcriptHash: transcriptHash()))
@@ -1138,6 +1167,9 @@ public struct TlsClientConnection: Sendable {
         appendVector(&body, suites, 2)
         body.append(contentsOf: [1, 0])
         var extensions: U8[] = []
+        // What there is beside the key shares and a session comes to less, but
+        // for a long name.
+        extensions.reserveCapacity(160)
         if let asked = TlsClientConnection.serverName(of: host) {
             var name: U8[] = [0]
             appendVector(&name, asked, 2)

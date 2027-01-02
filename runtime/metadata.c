@@ -124,14 +124,16 @@ SableString *sable_metadata_field_name(const SableTypeMetadata *type, int64_t in
     return metadata_text(field_name(metadata_field(type, index)));
 }
 
+// -1 for a case with no payload, which has no type either.
 int64_t sable_metadata_field_offset(const SableTypeMetadata *type, int64_t index) {
-    return metadata_field(type, index)->offset;
+    const SableField *field = metadata_field(type, index);
+    return field_type(field) == NULL ? -1 : field->offset;
 }
 
 const SableTypeMetadata *sable_metadata_field_type(const SableTypeMetadata *type, int64_t index) {
     const SableTypeMetadata *field = field_type(metadata_field(type, index));
     if (field == NULL) {
-        sable_trap("the metadata has no field types");
+        sable_trap("the field has no type");
     }
 
     return field;
@@ -518,42 +520,48 @@ typedef struct SableTypeRecord {
     SableTypeFunction function;
 } SableTypeRecord;
 
-static SableRegistry describers = { NULL, sizeof(SableTypeRecord) };
+// A registry for each kind of function, by its SABLE_REGISTERS_*; the places
+// of the kinds that are not a type's function hold none. And the members of
+// the types that ask for theirs to be callable, which no entry lists.
+enum { REGISTERS_CALLABLE = SABLE_REGISTERS_ASKING_TEMPLATE + 1, FUNCTION_KINDS };
 
-// What a registry has of a type, as its entry's list says it.
-static int64_t registered_kind(const SableRegistry *registry);
+static SableRegistry type_functions[FUNCTION_KINDS];
 
-static void register_function(SableRegistry *registry, const SableTypeMetadata *type, SableTypeFunction function) {
-    registry_add(registry, &(SableTypeRecord){ .type = type, .function = function });
+static void register_function(int64_t kind, const SableTypeMetadata *type, SableTypeFunction function) {
+    type_functions[kind].size = sizeof(SableTypeRecord);
+    registry_add(&type_functions[kind], &(SableTypeRecord){ .type = type, .function = function });
 }
 
 // The function of a type, by its record or, of another image's, by its
 // name; null where there is none. The thread stays 'entered' where it is a
 // plugin's, until function_done says that it has been called.
-static SableTypeFunction function_for(const SableRegistry *registry, const SableTypeMetadata *type, bool *entered) {
-    int64_t count;
+static SableTypeFunction function_for(int64_t kind, const SableTypeMetadata *type, bool *entered) {
     *entered = false;
     if (linked_images) {
-        const void *own = entry_made(type, registered_kind(registry), NULL);
+        const void *own = entry_made(type, kind, NULL);
         if (own != NULL) {
             return (SableTypeFunction)(uintptr_t)own;
         }
     }
 
     registry_enter();
-    const SableTypeRecord *all = registry_read(registry, &count), *found = NULL;
-    for (int64_t i = 0; i < count; i++) {
-        if (all[i].type == type) {
-            found = &all[i];
+    const SableTypeRecord *found = NULL;
+    int64_t passed = 0;
+    SableTypeWalk walk = walk_type(&type_functions[kind], type);
+    for (const SableTypeRecord *at; (at = walk_next(&walk)) != NULL;) {
+        if (at->type == type) {
+            found = at;
             break;
+        }
+
+        if (!sable_metadata_equal(at->type, type)) {
+            passed++;
+        } else if (found == NULL && !image_leaves(at->image)) {
+            found = at;
         }
     }
 
-    for (int64_t i = 0; i < count && found == NULL; i++) {
-        if (sable_metadata_equal(all[i].type, type) && !image_leaves(all[i].image)) {
-            found = &all[i];
-        }
-    }
+    records_pass(passed);
 
     SableTypeFunction function = found == NULL ? NULL : found->function;
     *entered = found != NULL && found->image != 0;
@@ -562,7 +570,7 @@ static SableTypeFunction function_for(const SableRegistry *registry, const Sable
     }
 
     if (linked_images && function == NULL) {
-        function = (SableTypeFunction)(uintptr_t)entry_made_for_equal(type, registered_kind(registry), NULL);
+        function = (SableTypeFunction)(uintptr_t)entry_made_for_equal(type, kind, NULL);
     }
 
     return function;
@@ -575,7 +583,7 @@ static inline void function_done(bool entered) {
 }
 
 void sable_register_describer(const SableTypeMetadata *type, SableDescriber describe) {
-    register_function(&describers, type, (SableTypeFunction)describe);
+    register_function(SABLE_REGISTERS_DESCRIBER, type, (SableTypeFunction)describe);
 }
 
 // A value of a type no image registered a describer for: one generic code
@@ -706,9 +714,9 @@ static void no_description(const SableTypeMetadata *type) {
     trap_here(message);
 }
 
-static SableString *described_by(const SableRegistry *registry, void *value, const SableTypeMetadata *type, bool debug) {
+static SableString *described_by(int64_t kind, void *value, const SableTypeMetadata *type, bool debug) {
     bool entered;
-    SableDescriber describe = (SableDescriber)function_for(registry, type, &entered);
+    SableDescriber describe = (SableDescriber)function_for(kind, type, &entered);
     SableString *text = describe != NULL ? describe(value, type) : described_as_made(value, type, debug);
     function_done(entered);
     if (text == NULL) {
@@ -730,18 +738,16 @@ SableString *sable_describe_made(void *value, const SableTypeMetadata *made, int
 }
 
 SableString *sable_opaque_describe(void *value, const SableTypeMetadata *type) {
-    return described_by(&describers, value, type, false);
+    return described_by(SABLE_REGISTERS_DESCRIBER, value, type, false);
 }
 
 // The same for '"\(x:?)"': what writes a value out as Debug describes it.
-static SableRegistry debug_describers = { NULL, sizeof(SableTypeRecord) };
-
 void sable_register_debug_describer(const SableTypeMetadata *type, SableDescriber describe) {
-    register_function(&debug_describers, type, (SableTypeFunction)describe);
+    register_function(SABLE_REGISTERS_DEBUG_DESCRIBER, type, (SableTypeFunction)describe);
 }
 
 SableString *sable_opaque_debug_describe(void *value, const SableTypeMetadata *type) {
-    return described_by(&debug_describers, value, type, true);
+    return described_by(SABLE_REGISTERS_DEBUG_DESCRIBER, value, type, true);
 }
 
 int64_t sable_enum_tag(const void *value, const SableTypeMetadata *type);
@@ -756,10 +762,8 @@ static bool is_error_object(const SableTypeMetadata *type);
 // the call takes, is then destroyed.
 typedef void *(*SableErrorEraser)(void *value, const SableTypeMetadata *type);
 
-static SableRegistry erasers = { NULL, sizeof(SableTypeRecord) };
-
 void sable_register_error_eraser(const SableTypeMetadata *type, SableErrorEraser erase) {
-    register_function(&erasers, type, (SableTypeFunction)erase);
+    register_function(SABLE_REGISTERS_ERASER, type, (SableTypeFunction)erase);
 }
 
 // The value boxed by its type's eraser, or null where no image made one; by
@@ -767,7 +771,7 @@ void sable_register_error_eraser(const SableTypeMetadata *type, SableErrorEraser
 // registered of a null type.
 static void *erased_by(const SableTypeMetadata *registered, void *value, const SableTypeMetadata *type) {
     bool entered;
-    SableErrorEraser erase = (SableErrorEraser)function_for(&erasers, registered, &entered);
+    SableErrorEraser erase = (SableErrorEraser)function_for(SABLE_REGISTERS_ERASER, registered, &entered);
     void *boxed = erase == NULL ? NULL : erase(value, type);
     function_done(entered);
     return boxed;
@@ -1108,10 +1112,8 @@ void sable_opaque_free(void *buffer) {
 // buffer let go.
 typedef void *(*SableBoxer)(void *value, const SableTypeMetadata *type);
 
-static SableRegistry boxers = { NULL, sizeof(SableTypeRecord) };
-
 void sable_register_boxer(const SableTypeMetadata *type, SableBoxer box) {
-    register_function(&boxers, type, (SableTypeFunction)box);
+    register_function(SABLE_REGISTERS_BOXER, type, (SableTypeFunction)box);
 }
 
 // What converts the closures of a generic struct that holds closures of its
@@ -1125,17 +1127,15 @@ void sable_register_boxer(const SableTypeMetadata *type, SableBoxer box) {
 // once can read, both ways alike.
 typedef void (*SableReconvener)(void *value, int64_t to_known);
 
-static SableRegistry reconveners = { NULL, sizeof(SableTypeRecord) };
-
 void sable_register_reconvener(const SableTypeMetadata *type, SableReconvener convert) {
-    register_function(&reconveners, type, (SableTypeFunction)convert);
+    register_function(SABLE_REGISTERS_RECONVENER, type, (SableTypeFunction)convert);
 }
 
 // The value at 'value', of the type, its closures converted in place: to the
 // convention of its types ('to_known') or to the generic one.
 void sable_reconvene(void *value, const SableTypeMetadata *type, int64_t to_known) {
     bool entered;
-    SableReconvener convert = (SableReconvener)function_for(&reconveners, type, &entered);
+    SableReconvener convert = (SableReconvener)function_for(SABLE_REGISTERS_RECONVENER, type, &entered);
     if (convert != NULL) {
         convert(value, to_known);
     }
@@ -1148,10 +1148,8 @@ void sable_reconvene(void *value, const SableTypeMetadata *type, int64_t to_know
 // function that gives its members' descriptors, an array.
 typedef void *(*SableCallables)(void);
 
-static SableRegistry callables = { NULL, sizeof(SableTypeRecord) };
-
 void sable_register_callable(const SableTypeMetadata *type, SableCallables members) {
-    register_function(&callables, type, (SableTypeFunction)members);
+    register_function(REGISTERS_CALLABLE, type, (SableTypeFunction)members);
 }
 
 // Those there were as this thread last asked how many, which its asking of
@@ -1162,7 +1160,7 @@ static _Thread_local const SableTypeRecord *callables_counted;
 
 int64_t sable_callable_type_count(void) {
     int64_t count;
-    callables_counted = registry_read(&callables, &count);
+    callables_counted = registry_read(&type_functions[REGISTERS_CALLABLE], &count);
     return count;
 }
 
@@ -1201,7 +1199,7 @@ void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
 
     // No image knows an instance of a generic type made at run time: its box's class is made here too.
     bool entered;
-    SableBoxer box = (SableBoxer)function_for(&boxers, type, &entered);
+    SableBoxer box = (SableBoxer)function_for(SABLE_REGISTERS_BOXER, type, &entered);
     void *boxed = box != NULL ? box(buffer, type) : box_made(buffer, type);
     function_done(entered);
     SABLE_WITNESS(type, destroy)(buffer, type);
@@ -1308,10 +1306,8 @@ bool sable_box_holds_none(const void *box) {
 // 'into' when the box holds one.
 typedef bool (*SableCaster)(void *box, void *into);
 
-static SableRegistry casters = { NULL, sizeof(SableTypeRecord) };
-
 void sable_register_caster(const SableTypeMetadata *type, SableCaster cast) {
-    register_function(&casters, type, (SableTypeFunction)cast);
+    register_function(SABLE_REGISTERS_CASTER, type, (SableTypeFunction)cast);
 }
 
 // Whether values of a type are of an existential one of whose protocols is an
@@ -1319,15 +1315,13 @@ void sable_register_caster(const SableTypeMetadata *type, SableCaster cast) {
 // finds of a box.
 typedef bool (*SableTeller)(const SableTypeMetadata *type);
 
-static SableRegistry tellers = { NULL, sizeof(SableTypeRecord) };
-
 void sable_register_teller(const SableTypeMetadata *type, SableTeller tell) {
-    register_function(&tellers, type, (SableTypeFunction)tell);
+    register_function(SABLE_REGISTERS_TELLER, type, (SableTypeFunction)tell);
 }
 
 static bool is_told_one(const SableTypeMetadata *type, const SableTypeMetadata *of) {
     bool entered;
-    SableTeller tell = (SableTeller)function_for(&tellers, of, &entered);
+    SableTeller tell = (SableTeller)function_for(SABLE_REGISTERS_TELLER, of, &entered);
     bool is_one = tell != NULL && tell(type);
     function_done(entered);
     return is_one;
@@ -1448,7 +1442,7 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
 
     if (to->kind == SABLE_KIND_EXISTENTIAL && type_name_of(to) != NULL && strncmp(type_name_of(to), "any ", 4) == 0) {
         bool entered;
-        SableCaster cast = (SableCaster)function_for(&casters, to, &entered);
+        SableCaster cast = (SableCaster)function_for(SABLE_REGISTERS_CASTER, to, &entered);
         bool is_one = cast != NULL ? cast(box, into) : existential_made(box, held, to, into);
         function_done(entered);
         return is_one;
@@ -2301,7 +2295,7 @@ static SableAggregateInstance *aggregate_make(const SableAggregateShape *shape, 
     made->type.kind = shape == NULL ? SABLE_KIND_TUPLE : shape->kind;
     made->type.field_count = part_count;
     sable_set_ref(&made->type.fields, fields);
-    made->type.flags = SABLE_TYPE_FIELDS | SABLE_TYPE_FIELD_TYPES;
+    made->type.flags = SABLE_TYPE_MADE | SABLE_TYPE_FIELDS | SABLE_TYPE_FIELD_TYPES;
     made->type.flags |= shape == NULL || optional ? all_sendable(parts, part_count) : shape->flags & all_sendable(parts + part_count, shape->argument_count);
     if (enumeration) {
         lay_out_enum(made);
@@ -2629,13 +2623,7 @@ const SableTypeMetadata *sable_function_type(void **cache, const SableTypeMetada
 // register (SilGen.partDescribers). Null for any other.
 
 static bool is_made_aggregate(const SableTypeMetadata *type) {
-    for (SableAggregateInstance *at = __atomic_load_n(&aggregate_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
-        if (&at->type == type) {
-            return true;
-        }
-    }
-
-    return false;
+    return (type->flags & SABLE_TYPE_MADE) != 0;
 }
 
 static const SableWitnessTable *table_by_name(const SableTypeMetadata *type, const char *name) {
@@ -2921,7 +2909,7 @@ static SableString *described_as_made(void *value, const SableTypeMetadata *type
     // registered of a null type (SilGen.madeFormatter, #6687).
     if (!debug && table_by_name(type, "Sable.Core.Formattable") != NULL) {
         bool entered;
-        SableDescriber format = (SableDescriber)function_for(&describers, NULL, &entered);
+        SableDescriber format = (SableDescriber)function_for(SABLE_REGISTERS_DESCRIBER, NULL, &entered);
         SableString *text = format == NULL ? NULL : format(value, type);
         function_done(entered);
         return text;
@@ -3234,7 +3222,8 @@ const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShap
     registry_enter();
     spin_lock(&class_lock);
     const SableClassRecord *registered = registry_read(&registered_classes, &count);
-    for (int64_t i = 0; i < count && found == NULL; i++) {
+    int64_t passed = 0;
+    for (int64_t i = 0; i < count && found == NULL; i++, passed++) {
         if (same_shape(registered[i].shape, shape) && class_arguments_are(registered[i].type, shape->argument_count, arguments, false)
             && (registered[i].shape == shape || !image_leaves(registered[i].image))) {
             found = registered[i].type;
@@ -3245,12 +3234,13 @@ const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShap
         }
     }
 
-    for (SableClassInstance *at = class_instances; at != NULL && found == NULL; at = at->next) {
+    for (SableClassInstance *at = class_instances; at != NULL && found == NULL; at = at->next, passed++) {
         if (same_shape(at->shape, shape) && class_arguments_are(&at->type, shape->argument_count, arguments, false)) {
             found = &at->type;
         }
     }
 
+    records_pass(passed);
     if (found == NULL) {
         SableClassInstance *made = class_make(shape, parts, superclass);
         made->next = class_instances;
@@ -3285,8 +3275,18 @@ const SableTypeMetadata *sable_object_ancestor(const void *object, const char *n
 // A box for a value of a type no image boxes, an instance of a generic type
 // made at run time (#297): an object of a class made here for the type, laid
 // out as a compiled box is, its one field the value and its one type argument
-// the type, so that what it holds is found as any box's is.
-static void *box_made(void *value, const SableTypeMetadata *type) {
+// the type, so that what it holds is found as any box's is. The class is found
+// by the type's address the next time: sable_class_type looks through all.
+typedef struct SableBoxClass {
+    const SableTypeMetadata *type; // null once it is let go
+    const SableTypeMetadata *made;
+    struct SableBoxClass *next;
+} SableBoxClass;
+
+enum { BOX_CLASS_LISTS = 256 };
+static SableBoxClass *box_classes[BOX_CLASS_LISTS];
+
+static const SableTypeMetadata *box_class_make(const SableTypeMetadata *type) {
     // Its shape's pointers are SableRefs, which C cannot write as constants: made once, here.
     static SableAggregateShape shape;
     static SableRef names[1];
@@ -3309,7 +3309,34 @@ static void *box_made(void *value, const SableTypeMetadata *type) {
 
     void *cache = NULL;
     const SableTypeMetadata *parts[] = {type, type};
-    const SableTypeMetadata *made = sable_class_type(&cache, &shape, parts);
+    return sable_class_type(&cache, &shape, parts);
+}
+
+static const SableTypeMetadata *box_class(const SableTypeMetadata *type) {
+    SableBoxClass **list = &box_classes[((uint64_t)(uintptr_t)type * 0x9E3779B97F4A7C15ULL) >> 56];
+    for (SableBoxClass *at = __atomic_load_n(list, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (__atomic_load_n(&at->type, __ATOMIC_ACQUIRE) == type) {
+            return at->made;
+        }
+    }
+
+    SableBoxClass *kept = malloc(sizeof *kept);
+    if (kept == NULL) {
+        sable_trap("out of memory");
+    }
+
+    // Another thread may keep one too: of a type there is one class.
+    kept->type = type;
+    kept->made = box_class_make(type);
+    kept->next = __atomic_load_n(list, __ATOMIC_ACQUIRE);
+    while (!__atomic_compare_exchange_n(list, &kept->next, kept, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+    }
+
+    return kept->made;
+}
+
+static void *box_made(void *value, const SableTypeMetadata *type) {
+    const SableTypeMetadata *made = box_class(type);
     void *box = sable_alloc(type_object(made), type_object(made)->size);
     SABLE_WITNESS(type, initialize_with_copy)((char *)box + type_fields(made)[0].offset, value, type);
     return box;
@@ -3336,48 +3363,21 @@ void sable_register_generic(int64_t kind, const SableGenericRecord *made) {
 }
 
 static void register_made(const SableTypeMetadata *type, int64_t kind, const void *what) {
-    uintptr_t function = (uintptr_t)what;
     switch (kind) {
     case SABLE_REGISTERS_TABLE:
         sable_register_witness_table(type, what);
         break;
-    case SABLE_REGISTERS_DESCRIBER:
-        sable_register_describer(type, (SableDescriber)function);
-        break;
-    case SABLE_REGISTERS_DEBUG_DESCRIBER:
-        sable_register_debug_describer(type, (SableDescriber)function);
-        break;
-    case SABLE_REGISTERS_ERASER:
-        sable_register_error_eraser(type, (SableErrorEraser)function);
-        break;
-    case SABLE_REGISTERS_BOXER:
-        sable_register_boxer(type, (SableBoxer)function);
-        break;
-    case SABLE_REGISTERS_RECONVENER:
-        sable_register_reconvener(type, (SableReconvener)function);
-        break;
-    case SABLE_REGISTERS_CASTER:
-        sable_register_caster(type, (SableCaster)function);
-        break;
-    case SABLE_REGISTERS_TELLER:
-        sable_register_teller(type, (SableTeller)function);
-        break;
     case SABLE_REGISTERS_KEPT:
         break;
-    default:
+    case SABLE_REGISTERS_TEMPLATE:
+    case SABLE_REGISTERS_ASKING_TEMPLATE:
+    case SABLE_REGISTERS_DEINIT:
         sable_register_generic(kind, what);
         break;
+    default:
+        register_function(kind, type, (SableTypeFunction)(uintptr_t)what);
+        break;
     }
-}
-
-static int64_t registered_kind(const SableRegistry *registry) {
-    return registry == &describers         ? SABLE_REGISTERS_DESCRIBER
-           : registry == &debug_describers ? SABLE_REGISTERS_DEBUG_DESCRIBER
-           : registry == &erasers          ? SABLE_REGISTERS_ERASER
-           : registry == &boxers           ? SABLE_REGISTERS_BOXER
-           : registry == &reconveners      ? SABLE_REGISTERS_RECONVENER
-           : registry == &tellers          ? SABLE_REGISTERS_TELLER
-                                           : SABLE_REGISTERS_CASTER;
 }
 
 void sable_register_types(const SableTypeEntry *at, const SableTypeEntry *end) {
@@ -3576,14 +3576,10 @@ static void forget_class_fields(int64_t image) {
 }
 
 static void forget_image_metadata(int64_t image) {
-    registry_forget(&describers, image);
-    registry_forget(&debug_describers, image);
-    registry_forget(&erasers, image);
-    registry_forget(&boxers, image);
-    registry_forget(&reconveners, image);
-    registry_forget(&callables, image);
-    registry_forget(&casters, image);
-    registry_forget(&tellers, image);
+    for (int64_t kind = 0; kind < FUNCTION_KINDS; kind++) {
+        registry_forget(&type_functions[kind], image);
+    }
+
     registry_forget(&generic_deinits, image);
     registry_forget(&registered_classes, image);
     forget_class_fields(image);
@@ -3595,6 +3591,15 @@ static void forget_image_types(int64_t image) {
     }
 
     forget_class_fields(image);
+
+    // A class kept for a type of the image, or for one made of it.
+    for (int64_t i = 0; i < BOX_CLASS_LISTS; i++) {
+        for (SableBoxClass *at = __atomic_load_n(&box_classes[i], __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (at->type != NULL && (image_owns(image, at->type) || at->type->argument_count < 0 || at->made->argument_count < 0)) {
+                __atomic_store_n(&at->type, NULL, __ATOMIC_RELEASE);
+            }
+        }
+    }
 
     for (SableWitnessCacheEntry *at = __atomic_load_n(&witness_cache_entries, __ATOMIC_ACQUIRE); at != NULL; at = at->made_before) {
         if (image_owns(image, at->type) || image_owns(image, at->table)) {

@@ -563,3 +563,126 @@ fn aParallelSortOfAFewAllocatesNoMoreThanASort() {
     expect(end - middle <= middle - start, "\(end - middle), and \(middle - start) for 'sort'")
     expect(together == alone)
 }
+
+// ---- What a sequence has too (#4686) --------------------------------------------
+
+// Few ages and many names: people of an age are told apart by their names.
+fn people(_ count: Int) -> Person[] {
+    return (0..<count).map { Person { name: "p\($0)", age: ($0 &* 7919 &+ 13) % 89 } }
+}
+
+@test(arguments: sizes)
+fn whatIsMadeOfAllIsWhatASequenceMakes(_ count: Int) {
+    let all = people(count)
+    for degree in [0, 1, 3] {
+        let several = all.parallel.withDegree(degree)
+        let names = several.reduce(into: String[](), { $0.append($1.name) }, combine: { $0.append(contentsOf: $1) })
+        assertEqual(names, all.map { $0.name })
+        // The first of equals, and the last of them.
+        assertEqual(several.min(by: { $0.age < $1.age })?.name, all.min(by: { $0.age < $1.age })?.name)
+        assertEqual(several.max(by: { $0.age < $1.age })?.name, all.max(by: { $0.age < $1.age })?.name)
+        assertEqual(several.min(byKey: { $0.age })?.name, all.min(byKey: { $0.age })?.name)
+        assertEqual(several.max(byKey: { $0.age })?.name, all.max(byKey: { $0.age })?.name)
+
+        let groups = several.grouped(by: { $0.age })
+        let expected = all.grouped(by: { $0.age })
+        assertEqual(groups.count, expected.count)
+        for (age, group) in expected {
+            assertEqual(groups[age]?.map { $0.name }, group.map { $0.name })
+        }
+
+        let letters = several.reduced(by: { $0.age }, into: 0, { $0 += $1.name.count }, combine: { $0 += $1 })
+        expect(letters == all.reduced(by: { $0.age }, into: 0) { $0 += $1.name.count })
+
+        let sorted = try! several.sorted(by: { (a, b) throws(Bad) in a.age < b.age })
+        assertEqual(sorted.map { $0.name }, all.sorted(by: { $0.age < $1.age }).map { $0.name })
+    }
+}
+
+@test
+fn aKeyOfMostElementsThatIsNaNIsPassedOver() {
+    let numbers = (0..<20_000).map { $0 % 5000 == 4000 ? F64($0) : .nan }
+    assertEqual(numbers.parallel.min(byKey: { $0 }), 4000.0)
+    assertEqual(numbers.parallel.max(byKey: { $0 }), 19_000.0)
+}
+
+@test
+fn theseThrowWhatTheirClosuresThrow() {
+    let xs = numbers(20_000)
+    expectThrows(Bad.self) {
+        _ = try xs.parallel.reduce(into: 0, { (_, n) throws in
+            throw Bad(n)
+        }, combine: { $0 += $1 })
+    }
+
+    // Of a closure that combines too.
+    expectThrows(Bad(1)) {
+        _ = try xs.parallel.reduce(into: 0, { $0 += $1 }, combine: { (_, _) throws in
+            throw Bad(1)
+        })
+    }
+
+    expectThrows(Bad.self) {
+        _ = try xs.parallel.min(by: { (a, _) throws in
+            throw Bad(a)
+        })
+    }
+
+    expectThrows(Bad.self) {
+        _ = try xs.parallel.max(by: { (a, _) throws in
+            throw Bad(a)
+        })
+    }
+
+    expectThrows(Bad(5000)) {
+        _ = try xs.parallel.min(byKey: { (n) throws in
+            if n == 5000 {
+                throw Bad(n)
+            }
+
+            return n
+        })
+    }
+
+    expectThrows(Bad(5000)) {
+        _ = try xs.parallel.max(byKey: { (n) throws in
+            if n == 5000 {
+                throw Bad(n)
+            }
+
+            return n
+        })
+    }
+
+    expectThrows(Bad(5000)) {
+        _ = try xs.parallel.grouped(by: { (n) throws in
+            if n == 5000 {
+                throw Bad(n)
+            }
+
+            return n % 10
+        })
+    }
+}
+
+@test(arguments: [3, 100, 30_000])
+fn aSortThatThrowsLeavesItsSource(_ count: Int) {
+    let all = people(count)
+    let before = all.map { $0.name }
+    let asked = Atomic(0)
+    expectThrows(Bad(1)) {
+        _ = try all.parallel.sorted(by: { (a, b) throws in
+            if asked.add(1) >= count / 2 {
+                throw Bad(1)
+            }
+
+            return a.age < b.age
+        })
+    }
+
+    assertEqual(all.map { $0.name }, before)
+    // One thread's count is exact.
+    if count < 4096 {
+        assertEqual(asked.load(), count / 2 + 1)
+    }
+}

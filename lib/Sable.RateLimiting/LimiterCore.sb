@@ -12,21 +12,8 @@ import Sable.Time
 // lazily: a bank is brought up to now as it is asked, so a limiter that is
 // not waited on runs nothing.
 
-// The time a limiter goes by: how long since it was made, and a wait until
-// so long since.
-@immutable
-final class Timeline: Sendable {
-    let elapsed: @Sendable () -> Duration
-    let sleep: @Sendable async (Duration) throws -> ()
-
-    init<C: Clock>(_ clock: C) {
-        let start = clock.now()
-        elapsed = { clock.now().durationSince(start) }
-        sleep = { at in try await clock.sleep(until: start.saturatingAdding(at)) }
-    }
-}
-
-// Permits, and the time they come by; every time given is the timeline's.
+// Permits, and the time they come by; every time given is how long since the
+// limiter was made.
 protocol PermitBank: Sendable {
     // The most one acquire may ask for.
     var limit: Int { get }
@@ -216,7 +203,7 @@ union Admission {
 @immutable
 final class LimiterCore<B: PermitBank>: Sendable {
     let state: Mutex<LimiterState<B>>
-    let timeline: Timeline
+    let clock: ElapsedClock
     let queueLimit: Int
     let order: QueueProcessingOrder
 
@@ -227,7 +214,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
     // The lease of every grant that has nothing to give back.
     let spent: RateLimitLease
 
-    init(_ bank: B, queueLimit: Int, order: QueueProcessingOrder, timeline: Timeline) {
+    init(_ bank: B, queueLimit: Int, order: QueueProcessingOrder, clock: ElapsedClock) {
         precondition(queueLimit >= 0, "a queue cannot hold \(queueLimit) permits")
         state = Mutex(LimiterState(bank))
         limit = bank.limit
@@ -235,7 +222,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
         spent = RateLimitLease()
         self.queueLimit = queueLimit
         self.order = order
-        self.timeline = timeline
+        self.clock = clock
     }
 
     fn check(_ permits: Int) {
@@ -252,7 +239,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
     }
 
     fn giveBack(_ count: Int) {
-        let now = timeline.elapsed()
+        let now = clock.elapsed
         state.withLock { (s: inout LimiterState<B>) in
             s.bank.refresh(at: now)
             s.bank.giveBack(count, at: now)
@@ -262,7 +249,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
 
     fn tryAcquire(_ permits: Int) -> RateLimitLease {
         check(permits)
-        let now = timeline.elapsed()
+        let now = clock.elapsed
         let admission = state.withLock { (s: inout LimiterState<B>) in s.admit(permits, order, at: now) }
         if case .Refused(let after) = admission {
             return RateLimitLease(failedWithRetryAfter: after)
@@ -275,7 +262,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
         check(permits)
         try Task.checkCancellation()
         try cancellation.throwIfCancellationRequested()
-        let now = timeline.elapsed()
+        let now = clock.elapsed
         let admission = state.withLock { (s: inout LimiterState<B>) in
             let places = permits > 0 ? permits : 1
             if places > queueLimit {
@@ -346,7 +333,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
     // released at once: either may let others through. (Permits that come
     // with time are then spent, as .NET's are.)
     fn cancel(_ waiter: Waiter) {
-        let now = timeline.elapsed()
+        let now = clock.elapsed
         state.withLock { (s: inout LimiterState<B>) in
             s.bank.refresh(at: now)
             if !s.withdraw(waiter) && waiter.status.load() == 1 && givesBack {
@@ -361,7 +348,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
     // nothing is queued.
     fn pump() async {
         while true {
-            let now = timeline.elapsed()
+            let now = clock.elapsed
             let next = state.withLock { (s: inout LimiterState<B>) in
                 s.bank.refresh(at: now)
                 s.drain(order, at: now)
@@ -378,7 +365,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
             }
 
             do {
-                try await timeline.sleep(at)
+                try await clock.sleep(until: clock.start.saturatingAdding(at))
             } catch {
                 state.withLock { $0.pumping = false }
                 return
@@ -388,7 +375,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
 
     var statistics: RateLimiterStatistics {
         get {
-            let now = timeline.elapsed()
+            let now = clock.elapsed
             return state.withLock { (s: inout LimiterState<B>) in
                 s.bank.refresh(at: now)
                 return RateLimiterStatistics(availablePermits: s.bank.available, queuedPermits: s.queued, successfulLeases: s.succeeded, failedLeases: s.failed)
@@ -398,7 +385,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
 
     var idleDuration: Duration? {
         get {
-            let now = timeline.elapsed()
+            let now = clock.elapsed
             return state.withLock { (s: inout LimiterState<B>) in
                 s.bank.refresh(at: now)
                 if s.queued > 0 {

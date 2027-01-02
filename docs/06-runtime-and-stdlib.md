@@ -350,8 +350,9 @@ own image that jumps to it (`sable.through.<name>`).
 - **`--deny-reflection`** (`sable build`/`run`/`check`, for a file or a package; or
   `targetSettings: [.target("<triple>", reflection: false)]` in `package.sb`):
   the field descriptors carry no names, and `Mirror`, `TypeInfo` and the `Reflect` questions are refused
-  (S3450). Printing values is not reflection and still works. A type's
-  metadata keeps its name: a trap message has it anyway.
+  (S3450). Printing values is not reflection and still works, and so do
+  `Reflect.kind` and `Type.kind`. A type's metadata keeps its name: a trap
+  message has it anyway.
 
 `Type` (lib/Sable.Core/Type.sb) is a type as a value of the language, the
 existential metatype (SYNTAX.md "Metatypes"): a pointer at the type's
@@ -1314,13 +1315,14 @@ for field in m.fields {
 let x = m.field(named: "x")?.value as? Int   // each part also as itself, in an 'any Any'
 let held: any Any = value
 Mirror(of: held).caseName                    // of what it holds, if that is Reflectable
-
+m.kind == .Union                             // the TypeKind that `Type.kind` gives too
 
 // Requires @reflectable
 let t = TypeInfo.of(Document.self)
 for method in t.methods where method.isPublic {
-    print(method.signature)
+    print(method.signature)                      // a superclass's first, as its fields are
 }
+let above = t.superclass                         // "Page", or none
 
 // Requires @reflectable(callable): its public members, called with boxed arguments
 let doc = try Document.callable("init")!.call("Untitled")
@@ -1391,7 +1393,7 @@ compiler asks for when a `Reflect` member is given an existential
 (`Reflect.heldCaseName` and the others). Its type's name, its kind and its case
 are asked of `Reflectable.mirrorOutline()`, which writes out none of its parts,
 and `Mirror(of:)` takes the one mirror as it is (#3225). Any other value is the existential
-as before: `existential`, `any Any`. Only an existential given directly is
+as before: `.Existential`, `any Any`. Only an existential given directly is
 looked into. Its description is another matter: `print`, a hole, `?` and
 `Reflect.describe` of an existential, alone or a part of a value, write out
 what it holds whatever its type, by the describer of the type its box holds
@@ -1789,8 +1791,9 @@ Sable.Globalization Locale (BCP 47; current, invariant), numbers, money,
 Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     generic over ElementaryFunctions; Complex<T> with
                     them all (Kahan's branch cuts, signed zeros, one point
-                    at infinity); FourierTransform<T> (a plan for complex
-                    FFTs of any count, mixed radix, forward and inverse;
+                    at infinity); FourierTransform<T> (a plan for FFTs
+                    of complex or real numbers of any count, mixed radix, a
+                    large prime by convolution, forward and inverse;
                     Opus's and Vorbis's MDCTs go by it); integer math;
                     interpolation
                     (saturate, inverseLerp, remap, smoothStep,
@@ -1822,23 +1825,24 @@ Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     functions of them
 Sable.Math.Tensors  Tensor<T> (n-dimensional, row- or column-major), TensorView
                     and MutableTensorView (strided, no copy), NumPy's
-                    broadcasting and basic indexing, reductions along an axis,
-                    matmul, softmax, reshape, transpose, permute, squeeze,
+                    broadcasting and basic indexing, reductions along one or
+                    several axes, comparisons to masks, matmul, softmax, reshape, transpose, permute, squeeze,
                     concatenate, stack, split, gather; DLPack in and out;
                     exp, log, tanh, sigmoid, abs, squareRoot by name;
-                    dense linear algebra (LU, Cholesky, QR, SVD, symmetric
-                    eigendecomposition, eigenvalues, determinant, inverse,
-                    solve, least squares); Array2D, Array3D (below)
+                    dense linear algebra (LU, Cholesky, QR, SVD, symmetric and
+                    general eigendecomposition, determinant, inverse and
+                    pseudoinverse, solve, least squares, norm); Array2D, Array3D (below)
 Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
                     Quaternion, Plane and Transform of F32s, Int2 to Int4,
                     Vector3D (F64); Ray, BoundingBox, BoundingSphere,
-                    BoundingFrustum and their tests; Half2, Half4, UNorm8x4
-                    and the like, PackedQuaternion; curves (CubicBezier,
+                    BoundingFrustum and their tests; Half2, Half4, UNorm8x4,
+                    SNorm10x3A2 and the like, PackedQuaternion; curves (CubicBezier,
                     and the PiecewiseCubic ones: CatmullRomSpline,
                     HermiteSpline, BSpline; ArcLengthTable, to go along one
                     at an even speed); BoundingVolumeHierarchy (which boxes
                     a ray, box, sphere or frustum meets, and the nearest)
-                    and TriangleTree, a mesh in one; DelaunayTriangulation
+                    and TriangleTree, a mesh in one, which also says whether
+                    a point is inside; DelaunayTriangulation
                     and DelaunayTetrahedralization, by exact predicates
                     (below)
 Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
@@ -1946,9 +1950,10 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     special-purpose registries), SocketAddress, IpNetwork;
                     TcpListener TcpStream, UdpSocket (multicast, ECN:
                     EcnCodepoint),
-                    UnixListener UnixStream UnixDatagramSocket
-                    (PeerCredentials; a stream's descriptors sent and
-                    received, a datagram's received); Dns, HappyEyeballs (RFC 8305),
+                    UnixListener UnixStream UnixDatagramSocket (a
+                    UnixDatagram, with its sender's path; PeerCredentials;
+                    a stream's descriptors sent and received, a datagram's
+                    received); Dns, HappyEyeballs (RFC 8305),
                     NetworkInterface (below); Ping (PingOptions PingReply
                     PingStatus), RawSocket (IpProtocol), IcmpMessage
                     Ipv4Header Ipv6Header InternetChecksum, NetworkChange
@@ -1962,15 +1967,18 @@ Sable.Net.Tls       TLS 1.3 (RFC 8446) and 1.2 (RFC 5246, ECDHE and AEAD
                     TlsServerConnection with no I/O, which QUIC drives too;
                     TlsClientOptions and TlsServerOptions (versions,
                     TlsCipherSuite, TlsGroup: X25519MLKEM768, X25519,
-                    P-256, P-384, and where asked for SecP256r1MLKEM768 and
-                    SecP384r1MLKEM1024; ALPN; certificates by name, SNI; a
-                    client's certificate asked for or sent;
-                    TlsServerTrust, whom a client believes); sessions
+                    P-256, P-384, P-521, and where asked for
+                    SecP256r1MLKEM768 and SecP384r1MLKEM1024; ALPN; certificates by name, SNI; a
+                    client's certificate asked for
+                    (TlsClientAuthentication) or sent, chosen by a
+                    TlsCertificateRequest; TlsServerTrust, whom a client
+                    believes); sessions
                     resumed (TlsSessionCache) and early data, taken once
                     (TlsReplayCache); TlsKeyLog (SSLKEYLOGFILE, where a
                     program asks for it); TlsError with its TlsAlert
 Sable.Net.Http      HttpClient (a base address, default fields, a timeout
-                    on a Clock; getBytes/getText/getJson, postJson) over
+                    on a Clock; getBytes/getText/getJson, post/put/patchJson,
+                    each with headers of its own) over
                     an HttpHandler: HttpClientHandler, which keeps each
                     origin's connections (keep-alive, a kept one found
                     closed replaced), speaks HTTP/1.1, HTTP/2 (ALPN over
@@ -2080,7 +2088,11 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     close tells each connection's peer. The tokens it
                     makes, those of stateless resets too, outlive it and
                     are other servers' as well where they are given the
-                    same key (tokenKey). QuicEngine is the same with no
+                    same key (tokenKey). A client gives up a handshake
+                    after 15 s (QuicClientOptions.handshakeTimeout).
+                    QuicStream.stopped and wasReset wait for the peer to
+                    give a stream up, and QuicConnection.statistics has
+                    the counters. QuicEngine is the same with no
                     I/O, driven by hand with a clock of its own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives (I128, U128 and F16 too), String and
@@ -2132,11 +2144,15 @@ Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
                     where it is something else. And JsonEncoder, and JsonDecoder over a one-pass index of
                     the document, every error at its path ($.items[3].name);
                     Json.encode/decode, JsonLines, JsonPath (RFC 9535),
-                    JsonSchema, JSON Pointer, merge patches, JsonLogFormatter
+                    JsonSchema, JSON Pointer, merge patches, JsonPatch
+                    (RFC 6902), JsonLogFormatter
 Sable.Serialize.Toml TOML 1.1 read, and written as 1.0 readers take it:
-                    Toml, TomlValue, TomlEncoder and
+                    Toml (from text and bytes, laid out by
+                    TomlPrintOptions), TomlValue, TomlEncoder and
                     TomlDecoder, and TomlDocument, which
-                    edits a text and keeps its comments and layout
+                    edits a text and keeps its comments and layout: a
+                    value set, added, inserted, renamed or taken out, the
+                    comments above it and after it, and many at once (edit)
 Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
                     escape, header, trimming, comments, flexible records):
                     CsvReader a record at a time over text, bytes, or bytes
@@ -2176,7 +2192,8 @@ Sable.Serialize.Yaml YAML 1.2: YamlParser (events, linear in the text,
                     no types from tags; a key twice is an error),
                     YamlStream (edited with its comments and formatting
                     kept, unedited byte for byte), YamlEncoder and
-                    YamlDecoder, Yaml.encode/decode
+                    YamlDecoder, Yaml.encode/decode, as text or bytes:
+                    each of these reads UTF-8, UTF-16 and UTF-32
 Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     time; errors by line and column; UTF-8, UTF-16,
                     US-ASCII, ISO-8859-1; the internal subset's entities
@@ -2304,7 +2321,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     CurrentValueSubject; dataflow blocks — BufferBlock,
                     TransformBlock, TransformManyBlock, ActionBlock,
                     BatchBlock, BroadcastBlock, JoinBlock — linked with
-                    predicates and limits, bounded (a send waits: the
+                    predicates and limits, unlinked, bounded (a send waits: the
                     producer's backpressure), parallel in order or not,
                     completion and faults passed along the links, and a
                     faulted target faulting what feeds it; ObjectPool
@@ -2348,14 +2365,16 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     TaskGroup, WaitList, LocalExecutor, LocalTaskGroup, AsyncSequence with map,
                     filter, compactMap, flatMap, prefix, dropFirst,
                     drop(while:), enumerated, scan, chained, distinct,
-                    chunked, reduce, first(where:), allSatisfy, count,
-                    min, max, grouped(by:), suffix, collect and zip,
+                    chunks(of:), windows(of:), reduce, forEach,
+                    first(where:), last(where:), single, contains,
+                    allSatisfy, count, min and max (by:, byKey: and using:
+                    too), grouped(by:), suffix, collect and zip,
                     Atomic<T>, AtomicReference<T> (epoch-reclaimed) and
                     OnceCell are Sable.Core's: an Atomic's cell is Core's
                     raw memory)
 Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     Clock: MonotonicClock SuspendingClock SystemClock;
-                    Stopwatch, measure; UtcDateTime (the moment),
+                    ElapsedClock, Stopwatch, measure; UtcDateTime (the moment),
                     Date TimeOfDay LocalDateTime (civil), UtcOffset
                     OffsetDateTime, TimeZone (IANA, TZif, POSIX rules)
                     ZonedDateTime, Period, Weekday Month, Disambiguation;
@@ -3487,11 +3506,23 @@ System.Numerics.Tensors 11.0's TensorPrimitives, steady state (87 ms with 9.0). 
 its exponentials out a vector at a time too (`VectorExponential.sb`), within
 two units in the last place rather than as libm's.
 
-Beyond those, `TensorPrimitives` has every one of .NET's (System.Numerics.Tensors
+A kernel writes into an array or a part of one (`into: &rows[4..<8]`), and
+nothing beside it. A destination that is also an operand is copied first, as
+the operand keeps the elements it has; the arithmetic with an array or a
+number, `min`, `max`, `minimum`, `maximum` and `clamp` with numbers, `negate`,
+`abs`, `squareRoot`, `exp`, `log`, `tanh`, `sigmoid` and `softmax` have a form
+that writes over its first operand, which is then the `inout` one
+(`TensorPrimitives.add(&x, y)`, `VectorKernels+InPlace.sb`), gives the same
+numbers and allocates nothing.
+
+Beyond those, `TensorPrimitives` does all that .NET's does (System.Numerics.Tensors
 10's 171 names, and the two more of its build for .NET 9, `ConvertToInteger`
 and `ConvertToIntegerNative`: 173, counting as one the overloads that differ
-only in which operand is a number), under the 169 names of the table below,
-each into a destination or to a number as .NET's. Each is generic over the
+only in which operand is a number), under the 159 names of the table below,
+each into a destination or to a number as .NET's. Left out are the nine whose
+answer no element of an integer or a real float changes: `IsCanonical`, which
+is true of each, and `IsComplexNumber` and `IsImaginaryNumber`, false of each,
+with their `...All` and `...Any`. Each is generic over the
 protocol its operation needs, as .NET's are over theirs, and excludes what
 theirs does: arithmetic and the folds over `SIMDScalar` (every integer of
 every width, F16, BF16, F32 and F64; `negate`, `abs` and `signum` the signed
@@ -3565,11 +3596,11 @@ and one name stands for one operation, as the scalar's name for it is:
 | `Cbrt` | `cbrt` |  |
 | `Ceiling` | `ceiling` |  |
 | `Clamp` | `clamp` |  |
-| `ConvertChecked` | `convertChecked` | traps where .NET throws |
-| `ConvertSaturating` | `convertClamping` | as the scalar `clamping` |
+| `ConvertChecked` | `convertChecked` | traps where .NET throws; to a float, `convert` |
+| `ConvertSaturating` | `convertClamping` | as the scalar `clamping`; of a float, or to one, `convert` |
 | `ConvertToHalf` | `convert` | one name for a conversion that rounds |
-| `ConvertToInteger` | `convertClamping` | a float to an integer, held to its bounds |
-| `ConvertToIntegerNative` | `convertClamping` | the same bits on every processor |
+| `ConvertToInteger` | `convert` | a float to an integer, held to its bounds |
+| `ConvertToIntegerNative` | `convert` | the same bits on every processor |
 | `ConvertToSingle` | `convert` |  |
 | `ConvertTruncating` | `convert` | as `SIMD.converting` |
 | `CopySign` | `copySign` |  |
@@ -3601,21 +3632,12 @@ and one name stands for one operation, as the scalar's name for it is:
 | `IndexOfMaxMagnitude` | `argmaxMagnitude` |  |
 | `IndexOfMin` | `argmin` |  |
 | `IndexOfMinMagnitude` | `argminMagnitude` |  |
-| `IsCanonical` | `isCanonical` |  |
-| `IsCanonicalAll` | `allCanonical` | true of no elements |
-| `IsCanonicalAny` | `anyCanonical` |  |
-| `IsComplexNumber` | `isComplexNumber` |  |
-| `IsComplexNumberAll` | `allComplexNumbers` | true of no elements |
-| `IsComplexNumberAny` | `anyComplexNumber` |  |
 | `IsEvenInteger` | `isEvenInteger` |  |
 | `IsEvenIntegerAll` | `allEvenIntegers` | true of no elements |
 | `IsEvenIntegerAny` | `anyEvenInteger` |  |
 | `IsFinite` | `isFinite` |  |
 | `IsFiniteAll` | `allFinite` | true of no elements |
 | `IsFiniteAny` | `anyFinite` |  |
-| `IsImaginaryNumber` | `isImaginaryNumber` |  |
-| `IsImaginaryNumberAll` | `allImaginaryNumbers` | true of no elements |
-| `IsImaginaryNumberAny` | `anyImaginaryNumber` |  |
 | `IsInfinity` | `isInfinite` |  |
 | `IsInfinityAll` | `allInfinite` | true of no elements |
 | `IsInfinityAny` | `anyInfinite` |  |
@@ -3673,7 +3695,7 @@ and one name stands for one operation, as the scalar's name for it is:
 | `MinNumber` | `min` | a NaN passed over, as the scalar `min` |
 | `Multiply` | `multiply` |  |
 | `MultiplyAdd` | `multiplyAdd` | rounded twice |
-| `MultiplyAddEstimate` | `multiplyAddEstimate` | rounded twice on every processor |
+| `MultiplyAddEstimate` | `multiplyAdd` | rounded twice on every processor |
 | `Negate` | `negate` |  |
 | `Norm` | `norm` |  |
 | `OnesComplement` | `onesComplement` |  |
@@ -4302,7 +4324,8 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   (`DeterminismTests.sb` has the bits). So is `slerp`, which has a sine and
   an arc cosine of its own for that. The exceptions are what takes the
   platform's sine, cosine or tangent: rotations and quaternions of an angle,
-  a quaternion's `angle`, skews, and the perspective of a field of view.
+  the angle of a quaternion or between two vectors, skews, and the perspective
+  of a field of view.
   A simulation that must agree across machines makes those once, or not.
 - **Equality** is exact and IEEE's (`-0 == 0`, a NaN equals nothing), hashes
   agree with it, and what is near is `nearEqual(_:tolerance:)`: relative above
@@ -4318,7 +4341,8 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   `F32`s and Sable.Core's `bytes` as bytes, the same buffer with no copy, and
   `withMutableComponents` lends the `F32`s to change in place, all safe code
   (`reinterpreted(as:)`, docs/02 §2.5); `simd` and `init(_: SIMD)` go to and
-  from a register.
+  from a register. An array of `Vector3D`, which is no `FloatComponents`, has
+  both of the same names, of `F64`s.
 - **Scalars, and F64.** The types are of `F32`, not generic: generics cost
   nothing specialized, but code compiled once for every type (an opened
   call's) would call an addition through a witness,
@@ -4332,6 +4356,13 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   moved by `transformPositions(_:into:)` and its kin. Nothing allocates but
   `corners` and `toArray()`, which are arrays: `corner(_:)` is not. See
   `benchmarks/library/{matrix-multiply,matrix-invert,transform-points,quaternion-blend,frustum-cull,vector-particles}`.
+- **Delaunay meshes.** `DelaunayTriangulation` and `DelaunayTetrahedralization`
+  take the points in any order and insert them in one of their own: in random
+  rounds, each some eight times what came before it, along a Hilbert curve
+  within a round. So 320,000 points in no order take as long as the same points
+  sorted, and a mesh is the same each time it is made. A mesh has each
+  element's neighbors, its hull and the element that holds a point
+  (`benchmarks/library/delaunay`).
 - **Others' conformances.** Serializable is in Sable.Serialize and Arbitrary in
   Sable.Testing, so that a program of vectors has neither module.
 
@@ -4368,8 +4399,8 @@ nothing (reported as `stoppedEarly`, not thrown), and reports the true
 residual; asked to, it records the residual of each iteration. Wrong shapes
 and negative budgets are a caller's bug and trap.
 
-On one thread — at `degree` 1, or with fewer rows than
-`SparseMatrix.parallelThreshold` — a solve that records nothing allocates
+On one thread — at `degree` 1, or where the matrix's entries and rows together
+are fewer than `SparseMatrix.parallelThreshold` — a solve that records nothing allocates
 nothing an iteration, and a V-cycle allocates nothing. On several, what each
 loop that is shared out needs is allocated: an object for each run of rows
 handed out (at a `grain` of 0 at most four a thread and four more) and about
@@ -4384,7 +4415,12 @@ supernodal and left-looking: columns that share a pattern (or nearly, by
 CHOLMOD's rules of relaxation) are factored as a dense block, four columns of
 each update at a time, in an AMD order postordered. `SparseLU` is Gilbert and
 Peierls's, with partial pivoting, its columns in COLAMD's order. Both are
-sequential, so both are the same bits on every run.
+sequential, so both are the same bits on every run. Both are `Sendable`, so
+tasks may solve with one at a time, and both solve for the columns of a dense
+matrix (`solve(dense:columns:)`), a row of them at a time, to the bits each
+column has alone; the LU also solves the transposed system.
+They have a `determinant` and a `logDeterminant`, as the dense LU and Cholesky
+factorizations of Sable.Math.Tensors do.
 
 `tools/conformance/sparse` solves matrices of the SuiteSparse Matrix
 Collection with each solver and with dense Gaussian elimination, every night
@@ -4417,7 +4453,10 @@ A `Tensor` owns its elements and is a value, copied on write.
   each pair equal or one of them 1), basic indexing (`.At` drops the
   dimension, a negative place counts from the end, a slice's bounds are
   held to the dimension, `.NewAxis`), reductions along an axis with or
-  without `keepingDimension`, `argmax` the first greatest, and `matmul`'s
+  without `keepingDimension` (`sum`, `product`, `mean`, `min`, `max`, `variance`
+  and `standardDeviation`, a sample's unless told), or along several at once
+  (`sum(axes: [1, 2])`, and `mean`, `min` and `max`), running sums
+  (`cumulativeSum(axis:)`), `argmax` the first greatest, and `matmul`'s
   vectors and stacks. A NaN is passed over by `min`, `max`, `argmin` and
   `argmax`, of the whole and along an axis, unless there is nothing else:
   NumPy's `nanmin` and `nanmax`, as an array's `min()` does. `tools/conformance/tensors/numpy_cases.py` writes
@@ -4434,26 +4473,34 @@ A `Tensor` owns its elements and is a value, copied on write.
   (`benchmarks/library/tensor-matmul`, Apple M1 Max); on an Intel Raptor
   Lake (AVX2, Windows) 2.7 ms, the kernel being `@vectorized`: x86-64's
   baseline has no fused multiply-add, and calls libm's `fmaf` a lane at a
-  time (170 to 300 ms, `SABLE_PORTABLE=1`). OpenBLAS is on neither
+  time (170 to 300 ms, `SABLE_PORTABLE=1`). Where either matrix is more than
+  1 MiB the two are packed in blocks the caches hold, for the same bits:
+  2048 x 2048 takes 216 ms there, 74 times 512 x 512, and 730 ms unpacked. OpenBLAS is on neither
   this machine nor CI's image; CI's NumPy job logs NumPy's matmul of the same
   matrices, which is the OpenBLAS its wheel brings. Other number types
   multiply element by element.
 - **Linear algebra** of a matrix of F32s or F64s (generic over
   `BinaryFloatingPoint`), NumPy's linalg on rank 2: `LUFactorization` (partial
   pivoting, getrf's), `CholeskyFactorization` (none unless positive definite),
+  both with a `logDeterminant`,
   `QRFactorization` (Householder, geqrf's reflections, so R's signs are
   LAPACK's; Q reduced; a least-squares `solve`), `SingularValueDecomposition`
-  (one-sided Jacobi, reduced, with `rank`) and `SymmetricEigendecomposition`
-  (cyclic Jacobi, values from the least up), each made by a static `factor`
-  as Sable.Math.Sparse's are; on the tensor, `determinant()`, `inverse()` and
-  `Tensor.solve` by LU, and `eigenvalues()` of any square matrix (balanced,
+  (one-sided Jacobi, reduced, with `rank`, `conditionNumber`, `pseudoinverse()`
+  and the least-squares `solve` of least norm, whatever the shape and rank),
+  `SymmetricEigendecomposition` (cyclic Jacobi, values from the least up) and
+  `Eigendecomposition` (any square matrix's values and vectors, as `Complex`es,
+  EISPACK's hqr2), each made by a static `factor`
+  as Sable.Math.Sparse's are; on the tensor, `determinant()`,
+  `logDeterminant()` (NumPy's `slogdet`, a sign and a logarithm), `inverse()` and
+  `Tensor.solve` by LU, `norm()`, `trace()`, `diagonal()` (a view), and `eigenvalues()` of any square matrix (balanced,
   reduced to Hessenberg form, then Francis' double-shift QR, EISPACK's as
   Numerical Recipes gives them) as `Complex`es ordered by their parts.
   `tools/conformance/tensors/numpy_linalg_cases.py` writes
   `tests/lib/Sable.Math.Tensors/NumpyLinearAlgebraTests.sb` from NumPy's
   results to ten digits, which F64 results must be within 1e-9 of and F32
-  within 1e-4, scaled by the greatest. They are loops over the elements, not
-  blocked: for the sizes a program solves on the side, not LAPACK's.
+  within 1e-4, scaled by the greatest. They go a row at a time
+  (`RowOperations.sb`), not blocked: for the sizes a program solves on the
+  side, not LAPACK's.
 - **Elementwise work** goes a run at a time (`Runs`): the dimensions every
   operand lets it merged, so that two contiguous tensors, or one and a
   number, are one run, and a broadcast operand repeats within a run by a step
@@ -4466,6 +4513,18 @@ A `Tensor` owns its elements and is a value, copied on write.
   temporary of `t + bias` in `(t + bias) * 0.5`. That, summed along an axis of
   a 256 x 256 x 16 F32 tensor, takes 0.95 ms and 4.25 MB against .NET's 1.21
   ms and 4.25 MB over TensorPrimitives, and 2.09 ms with its Tensor<T>.
+- **Comparisons and masks.** `isLess(than:)`, `isLessOrEqual(to:)`,
+  `isGreater(than:)`, `isGreaterOrEqual(to:)` and `isEqual(to:)` take a tensor,
+  broadcast, or a number, and give a `Tensor<Bool>`. That has a `SIMDMask`'s
+  names: `anyTrue`, `allTrue`, `trueCount`, `~`, `&`, `|` and `^`, and
+  `Tensor.select(mask, a, b)` is NumPy's `where`. `min(_:)` and `max(_:)` of two
+  tensors pass a NaN over, as the reductions do, and `clamped(to:)` is a
+  number's.
+- **As text,** NumPy's form: `"\(t)"` is the elements by rows, row-major
+  whatever the layout, `[[1, 2],\n [3, 4]]`, with `...` in the middle of a
+  dimension of more than 6 once there are more than 1,000 elements; a spec
+  (`"\(t:.2)"`) is for each element, and `?` says the type, the shape and the
+  layout too. A view writes the part it shows.
 - **Layouts.** A result is column-major where its operands of its shape are
   (a broadcast one does not count), and arithmetic with a number keeps the
   tensor's layout; `transposed()` is the same elements in the other layout,
@@ -4487,10 +4546,16 @@ A `Tensor` owns its elements and is a value, copied on write.
   so is one from a shared library with a Sable runtime of its own, whose
   deleter is at another address: between two of those, the versioned struct.
   A struct is taken once. Of the CPU and
-  DLPackElement's types (integers, floats, BF16); unsupported, a trap, where
+  DLPackElement's types (integers, floats, BF16, `Complex`), or of Bools, which
+  are copied when taken in, as any byte but 0 is true there; unsupported, a trap, where
   pointers are 32 bits (WASI).
 - `Array2D<T>` and `Array3D<T>` are rectangular arrays of any element, for
-  grids rather than arithmetic, .NET's `T[,]` and `T[,,]`.
+  grids rather than arithmetic, .NET's `T[,]` and `T[,,]`: made of a value, the
+  elements, a closure of the place or a tensor, `Hashable` where their elements
+  are, with `contains(row:column:)`, `places` to loop over, `map`, `toTensor()`,
+  and `withMutableElements` and `withMutableRow`, which lend the elements to be
+  written where they lie (`row`, `column` and `transposed` of a grid, `layer` of
+  three dimensions).
 
 ### Decimal
 
@@ -4560,18 +4625,29 @@ a default. Code that waits or measures takes one, generic over it
 (`fn retry<C: Clock>(clock: C)`), and everything in the library that does
 has an overload that takes a clock beside the one that takes none, which is
 the same code with `MonotonicClock()`: a struct with no fields, specialized
-away. The clocks are the systems', which differ in whether they count while
+away. The clock is `clock: C`, the last of the values and before a closure;
+the overload without it takes everything else. What is made first and set up
+after, as a `Logger` and TLS's options, has `setClock(_:)`. Nothing takes the
+time as a closure or as a moment that stands still. Where the time is a date,
+`C.Instant == UtcDateTime`, and the default is `SystemClock()`. An
+`HttpServer` and an `HttpClientHandler` hand their clock on to the TLS
+options that were given none. The clocks are the systems', which differ in whether they count while
 the machine sleeps:
 
 | Clock | macOS | Linux | Windows | WASI |
 |---|---|---|---|---|
-| `MonotonicClock` | `CLOCK_MONOTONIC`: counts | `CLOCK_MONOTONIC`: does not | `QueryPerformanceCounter`: counts | `CLOCK_MONOTONIC`: not said |
+| `MonotonicClock` | `CLOCK_MONOTONIC_RAW`: counts | `CLOCK_MONOTONIC`: does not | `QueryPerformanceCounter`: counts | `CLOCK_MONOTONIC`: not said |
 | `SuspendingClock` | `CLOCK_UPTIME_RAW` | `CLOCK_MONOTONIC` | `QueryUnbiasedInterruptTime`, to the tick | `CLOCK_MONOTONIC` |
 | `SystemClock` | `CLOCK_REALTIME` | `CLOCK_REALTIME` | `GetSystemTimePreciseAsFileTime` | `CLOCK_REALTIME` |
 
 Interpreted programs have one clock for the first two, the monotonic one.
 The runtime's timers are on the monotonic clock; the other two clocks sleep
 on it and look again.
+
+A class that keeps the clock it is given, without being generic itself,
+keeps an `ElapsedClock` of it: one type for every clock, which tells the time
+since it was made. Of the monotonic clock it is one object and calls no
+closure. What goes by the date keeps a `HostClock` (`Sable.Hosting`).
 
 `TestClock` (`Sable.Concurrency`) is advanced by hand. Its determinism on a
 pool of threads rests on `Task.settle()` (`Sable.Core`): the runtime counts
@@ -4617,6 +4693,15 @@ explicit `Disambiguation` (compatible, earlier, later; or
 it is (`AmbiguousOffset`). A time is rounded and truncated to a unit as a
 `Duration` is, the unit one that a day is a whole number of, counted from the
 local midnight.
+
+What the types share has one name on all of them: `durationSince(_:)` is how
+long after another this is (`-` of two instants of a clock), `adding` and
+`subtracting` move, `with(date:)` and `with(time:)` put one part in place of
+its own, `time` is the time of day, and `to(_:)` is the same moment in a zone or
+at an offset. `LocalDateTime`, which is no moment, has `zoned(in:)` and
+`withOffset(_:)` instead: the moment at which clocks there show it. Each has one
+ISO 8601 text, its `toString()`; `rfc3339()` is another only where that
+text may have what RFC 3339 has not, a zone or the seconds of an offset.
 
 **`DateTime` is renamed `UtcDateTime`.** Beside four other date-and-time
 types, a bare `DateTime` reads as the general one, which in .NET it is
@@ -7233,10 +7318,21 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   as the program's own `configure` and `routes` do, with the test's
   configuration over the program's and its changes to the services made
   last (ASP.NET Core's `WebApplicationFactory`); its client keeps cookies,
-  its WebSockets run over pipes, and `listen()` serves it on a port of
-  loopback too. A test's user is a `Principal` it makes
+  its WebSockets run over pipes. `start()` runs its hosted services without
+  its server, `listen()` runs both, on a port of loopback, and `stop()` waits
+  until all of it has ended and throws what went wrong. A test's user is a `Principal` it makes
   (`Principal.authenticated("ada", roles: ["admin"])`), given to requests by a
   middleware or a scheme of the test's.
+- **Route templates.** A segment is text, a parameter (`{id:int}`), or both
+  (`{name}.{ext}`, `v{version:int}`), tried in that order but for the
+  parameter alone, which comes after both. A segment of both is divided one
+  way: each text is taken where it is last in the value, so that "a.tar.gz"
+  is "a.tar" and "gz", and a URL is made only of values that are read back.
+  Constraints are ASP.NET Core's, with differences: `regex(...)` tells case
+  apart and needs no escaped braces, and is matched without going back, as
+  the value is the client's; `datetime` is RFC 3339's alone, OpenAPI's
+  `date-time`. `app.addRouteConstraint("sku") { value in ... }` adds one of
+  the application's own, for the routes added after it.
 - **Controllers.** ASP.NET Core MVC's, found as the program is compiled
   rather than by reflection: `@controller("api/[controller]")` on a class
   makes it a `Controller` whose `actions()` are its methods with a verb's
@@ -7373,22 +7469,30 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 
 `Sable.Web` has ASP.NET Core's standard middleware, each a `Middleware` to
 `app.use`, each with its secure defaults written in its options' comment.
-An endpoint (or a group) says what it wants of them by metadata:
-`requireCors`, `requireRateLimiting`, `disableRateLimiting`,
-`withRequestTimeout`, `cacheOutput`, `requireAntiforgery`,
-`disableAntiforgery`. An endpoint that requires authorization, an
+An endpoint or a group says what it wants of them by the same words
+(`EndpointConventions`), and the inner one's stand: `requireCors` and
+`disableCors`, `requireRateLimiting` and `disableRateLimiting`,
+`withRequestTimeout` and `disableRequestTimeout`, `cacheOutput` and
+`disableOutputCache`, `requireAntiforgery` and `disableAntiforgery`,
+`requireAuthorization` and `allowAnonymous`; what describes an operation in the
+OpenAPI document (`withSummary`, `produces` and the others) too. No policy may
+be named "disabled". An endpoint that requires authorization, an
 antiforgery token, a rate limit or a time limit and is reached without the
 middleware that checks it is not run: it is answered 500, and the detail
 names the middleware (`EndpointError.Unchecked`); one that allows anonymous
 callers needs no `AuthorizationMiddleware`. A time limit in the metadata that
 is no number of milliseconds, one or more, is an error of the routes, found as
 the application starts (`RouteError.InvalidTimeout`). A middleware that reads the request otherwise hands
-on another (`HttpServerRequest.replacing`, `context.request`).
+on another (`HttpServerRequest.replacing`, `context.request`); one of another
+path or method is routed again, and what was checked before (authorization, an
+antiforgery token, a rate limit, a time limit) is not checked for it, so that
+what writes a path anew comes before the middleware that check.
 
 | Middleware | ASP.NET Core | Secure defaults |
 |---|---|---|
 | `HostFilteringMiddleware` | `UseHostFiltering` | no host until named; no empty `Host`, nor one that is no host with a port or without, whatever is named; the refusal says nothing |
-| `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named; a scheme or host that is not valid passed over alone, the same proxy's address taken |
+| `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named, `X-Forwarded-Prefix` until asked for; a scheme, host or prefix that is not valid passed over alone, the same proxy's address taken |
+| `PathBaseMiddleware` | `UsePathBase` | takes a prefix ("/shop") off the path, which is then routed without it; `url(name:)`, redirects, sign-ins, cookies' paths and the OpenAPI document's server begin with it (`RequestContext.pathBase`), and it is always one '/' and its segments, so that no link is another host's |
 | `HttpsRedirectionMiddleware`, `HstsMiddleware` | `UseHttpsRedirection`, `UseHsts` | 307 (keeps method and body, not remembered); HSTS 30 days, over HTTPS only, not subdomains, not preloaded, never for loopback |
 | `CorsMiddleware` (`CorsPolicy`) | `UseCors` | no origin, simple methods and fields only (`Content-Type` is named to be allowed), no credentials; any origin with credentials refused (`CorsError`); `Vary: Origin`; a preflight held to the policy of the endpoint which answers the method it asks for |
 | `StaticFileMiddleware` | `UseStaticFiles`, `UseDefaultFiles`, `UseDirectoryBrowser` | unknown media types, hidden names (".env", ".git"), Windows' short names ("PRIVAT~1") and paths out of the root are not served; no directory listing; `ETag`, `Last-Modified`, 304/412, one byte range (206/416), `.br`/`.gz` beside a file; a file on disk read as it is sent (`FileSystem.openFile`), and not opened where none of it is |
@@ -7558,7 +7662,9 @@ the usage of the command it was made in and a pointer to that one's
   PowerShell script (`CompletionShell`, `Parsable` for a `completions
   <shell>` argument) that completes each level's subcommands, options,
   choices and file names; what is hidden is not completed, and an alias is
-  not offered, but the value after one is completed.
+  not offered, but the value after one is completed. The words after an
+  option that takes several are its values, up to the next option or `--`,
+  and after `--` only arguments are completed.
 - **Commands.** An option, a flag or a subcommand has `aliases`; one
   `isHidden` (`hidden()`) is taken but neither shown, completed nor
   suggested. `action(_:)` is what a command does, and `run()` parses and
@@ -8610,7 +8716,7 @@ it, every option checked where it is written:
 
 ```sable
 @derive(Serializable)
-@serialize(renameAll: .SnakeCase)   // or .CamelCase, .PascalCase, .ScreamingSnakeCase, .KebabCase
+@serialize(renameAll: .SnakeCase)   // or .CamelCase, .PascalCase, .ScreamingSnakeCase, .KebabCase, .ScreamingKebabCase
 struct Account {
     var userName: String            // "user_name"
     @serialize(rename: "id")
@@ -8645,6 +8751,14 @@ union Id {
     Unknown                         // null: one case at most carries nothing
 }
 ```
+
+`renameAll:` takes a name's words apart: one starts at an upper-case letter of
+any alphabet, and upper-case letters one after another are one word, the last of
+them starting the next where a lower-case letter follows. `userID` is `user_id`
+and `HTTPServer` is `http_server`. `.CamelCase` and `.PascalCase` change the
+first word alone: `HTTPServerID` is `httpServerID`. The compiler calls
+`NamingPolicy.apply`, so a derived type's keys are those it gives; two fields
+that come to one key are an error (S3071).
 
 A property's key is its own name, also where its value is kept in storage of
 the compiler's (`field`, `willSet`, `didSet`). A `lazy` property is left out:
@@ -8691,9 +8805,10 @@ value, so asking for both on one field is an error (S3071), as `skipNone` on a
 field that is no optional is.
 
 A missing optional reads as none; unknown keys are ignored, unless decoding is
-asked to refuse them: `rejectUnknownMembers` — JSON's `ParseOptions`, YAML's
-`YamlOptions`, and an argument of `Toml.decode`, `Cbor.decode`,
-`MessagePack.decode` and `Csv.decode` — throws `SerializeError.UnknownMember`, with the path, for
+asked to refuse them: `rejectUnknownMembers` — of the format's options (JSON's
+`ParseOptions`, `YamlOptions`, `TomlOptions`, `CborOptions`,
+`MessagePackOptions`), which every function that reads takes as `options:`, and
+an argument of `Csv.decode` — throws `SerializeError.UnknownMember`, with the path, for
 the first member of any object in the value that no field read. Of CSV it is a
 column of the header that none of the records read; read one at a time, a
 column that nothing read where the record has something in it. XML has no such
@@ -9100,9 +9215,11 @@ actor or the task that started them may start or run any.
 `Sable.Concurrency`'s, over runtime/parallel.c.
 
 - **Threads.** `Thread.spawn(name:stackSize:priority:)` starts one of the
-  system's, and gives a `JoinHandle<T, E>`: `join()` and `join(atMost:)`
+  system's, and gives a `JoinHandle<T, E>`: `join()` and `join(within:)`
   block, `await value()` suspends, `isFinished` and `detach()`; what the body
-  throws, the join throws, and a trap stops the program as on any thread. A
+  throws, the join throws, and a trap stops the program as on any thread.
+  Where the system has no thread to give, `spawn` traps with its reason, and
+  `trySpawn` gives none. A
   thread ends by returning, and a program waits for every one it started,
   joined or not, as it does for its tasks (so a detached one runs to its end;
   .NET's foreground threads). What the library does every so often for as long

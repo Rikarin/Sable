@@ -5,6 +5,7 @@ import Sable.Crypto
 import Sable.Crypto.DataProtection
 import Sable.Crypto.Jose
 import Sable.Diagnostics
+import Sable.Hosting
 import Sable.Net
 import Sable.Net.Http
 import Sable.Security
@@ -211,7 +212,7 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
 
     let protector: DataProtector
     let authentication: ClientAuthentication
-    let clock: AuthClock
+    let clock: HostClock
 
     /// The scheme of the provider's configuration, its correlation cookies
     /// protected below the protector given (one over a key ring of the
@@ -240,13 +241,21 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
         self.options = options
         self.configuration = configuration
         self.client = client
-        keys = JsonWebKeySetCache(uri: configuration.jwksUri, client: client, clock: clock, requiresHttps: requiresHttps)
+        keys = JsonWebKeySetCache(uri: configuration.jwksUri, client: client, requiresHttps: requiresHttps, clock: clock)
         var validator = JwtValidator(algorithms: try JwtBearerScheme.allowed(options.algorithms, configuration))
         validator.issuers = [configuration.issuer]
         validator.audiences = [options.clientId]
         self.validator = validator
         self.protector = protector.protector(purpose: "OpenIdConnect").protector(purpose: name)
-        self.clock = AuthClock(clock)
+        self.clock = HostClock(clock)
+    }
+
+    /// The scheme by the system's time.
+    public convenience init(
+        _ configuration: OpenIdConfiguration, options: OpenIdConnectOptions, client: HttpClient = HttpClient(), requiresHttps: Bool = true,
+        protector: DataProtector = DataProtector(purpose: "Sable.Web.Authentication"), name: String = "OpenIdConnect"
+    ) throws(JoseError) {
+        try self.init(configuration, options: options, client: client, requiresHttps: requiresHttps, protector: protector, name: name, clock: SystemClock())
     }
 
     /// The scheme of the provider at the authority, its configuration
@@ -264,6 +273,15 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
     ) async throws(JoseError) -> OpenIdConnectScheme where C.Instant == UtcDateTime {
         let configuration = try await OpenIdConfiguration.fetch(issuer: authority, client: client, requiresHttps: requiresHttps)
         return try OpenIdConnectScheme(configuration, options: options, client: client, requiresHttps: requiresHttps, protector: protector, name: name, clock: clock)
+    }
+
+    /// The same by the system's time.
+    public static fn discover(
+        authority: String, options: OpenIdConnectOptions, client: HttpClient = HttpClient(), requiresHttps: Bool = true,
+        protector: DataProtector = DataProtector(purpose: "Sable.Web.Authentication"), name: String = "OpenIdConnect"
+    ) async throws(JoseError) -> OpenIdConnectScheme {
+        return try await discover(
+            authority: authority, options: options, client: client, requiresHttps: requiresHttps, protector: protector, name: name, clock: SystemClock())
     }
 
     /// How the client's secret is sent: as told, or as the provider says.
@@ -291,7 +309,7 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
 
     /// The URL the provider sends the user back to.
     fn redirectUri(_ context: RequestContext) -> String {
-        return options.redirectUri ?? context.request.scheme + "://" + context.request.authority + options.callbackPath
+        return options.redirectUri ?? context.request.scheme + "://" + context.request.authority + context.pathBase + options.callbackPath
     }
 
     static fn url(_ endpoint: String, _ query: QueryItem[]) -> String {
@@ -337,7 +355,7 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
             items: properties.items.isEmpty ? none : properties.items)
         var kept = try cookie(of: correlation, context)
         if kept.utf8Count > 4096 && properties.redirectUri == none {
-            correlation.returnUrl = "/"
+            correlation.returnUrl = context.local("/")
             kept = try cookie(of: correlation, context)
         }
 
@@ -356,7 +374,7 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
 
     /// The `Set-Cookie` that keeps the correlation until its callback.
     fn cookie(of correlation: OidcCorrelation, _ context: RequestContext) throws -> String {
-        return correlationCookie(correlation.state).setCookie(try protector.protect(try Json.encode(correlation)), secure: context.request.scheme == "https")
+        return context.based(correlationCookie(correlation.state)).setCookie(try protector.protect(try Json.encode(correlation)), secure: context.request.scheme == "https")
     }
 
     // What protects where a user goes once signed out: of a purpose of its
@@ -385,10 +403,10 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
             }
         }
 
-        let back = options.signedOutRedirectUri ?? context.request.scheme + "://" + context.request.authority + options.signedOutCallbackPath
+        let back = options.signedOutRedirectUri ?? context.request.scheme + "://" + context.request.authority + context.pathBase + options.signedOutCallbackPath
         query.append(QueryItem("client_id", options.clientId))
         query.append(QueryItem("post_logout_redirect_uri", back))
-        query.append(QueryItem("state", try signOutProtector.protect(properties.redirectUri ?? "/")))
+        query.append(QueryItem("state", try signOutProtector.protect(properties.redirectUri ?? context.local("/"))))
         try await schemes.signOut(context, scheme: keeper)
         return TypedResults.redirect(OpenIdConnectScheme.url(endpoint, query))
     }
@@ -401,7 +419,7 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
             // A state that is not good is nobody's loss: nothing is signed in
             // or out here.
             let back = context.query("state").flatMap { try? signOutProtector.unprotect($0) }
-            return TypedResults.localRedirect(back ?? "/")
+            return TypedResults.localRedirect(back ?? context.local("/"))
         }
 
         // Not the callback, or a scheme no authentication runs.

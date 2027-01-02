@@ -355,3 +355,96 @@ fn aYearTooLongForAPatternIsNoDate() throws {
     expectThrows(ParseError.self) { _ = try Date.parse("9".repeated(20) + "-01-01", pattern: "y".repeated(20) + "-MM-dd") }
     assertEqual(try Date.parse("292277026596-12-31", pattern: "yyyyyyyyyyyy-MM-dd"), .max)
 }
+
+// ---- Walking (#4842) --------------------------------------------------------
+
+@test
+fn everyDayOfASpanIsWalked() {
+    let start = Date.of(year: 2026, month: 1, day: 30)!
+    var seen: String[] = []
+    for day in start.dates(until: start.adding(days: 3)) {
+        seen.append(day.toString())
+    }
+
+    assertEqual(seen, ["2026-01-30", "2026-01-31", "2026-02-01"])
+}
+
+@test(arguments: [
+    ("2026-01-31", "2026-06-01", "P1M", "2026-01-31 2026-02-28 2026-03-31 2026-04-30 2026-05-31"),
+    ("2024-02-29", "2029-01-01", "P1Y", "2024-02-29 2025-02-28 2026-02-28 2027-02-28 2028-02-29"),
+    ("2026-03-31", "2025-12-31", "P-1M", "2026-03-31 2026-02-28 2026-01-31"),
+    ("2026-01-08", "2026-01-01", "P-7D", "2026-01-08"),
+    ("2026-01-09", "2026-01-01", "P-7D", "2026-01-09 2026-01-02"),
+    ("2026-01-01", "2026-01-15", "P7D", "2026-01-01 2026-01-08"),
+    ("2026-01-01", "2026-01-16", "P7D", "2026-01-01 2026-01-08 2026-01-15"),
+    ("2026-01-01", "2026-04-01", "P1M1D", "2026-01-01 2026-02-02 2026-03-03"),
+    // Nothing: no span, the other way, and no step.
+    ("2026-01-01", "2026-01-01", "P1D", ""),
+    ("2026-01-01", "2026-01-01", "P-1D", ""),
+    ("2026-01-02", "2026-01-01", "P1D", ""),
+    ("2026-01-01", "2026-01-02", "P-1M", ""),
+    ("2026-01-01", "2026-01-02", "P0D", ""),
+    // Months and days that go opposite ways: to where they turn back.
+    ("2026-01-01", "2027-01-01", "P1M-30D", "2026-01-01 2026-01-02"),
+])
+fn datesAreWalkedByAPeriod(_ from: String, _ to: String, _ step: String, _ expected: String) throws {
+    let dates = try Date.parse(from).dates(until: Date.parse(to), by: .parse(step))
+    let all = dates.toArray()
+    assertEqual(all.map { $0.toString() }.joined(separator: " "), expected)
+    expect(dates.underestimatedCount == 0 || dates.underestimatedCount == all.count)
+}
+
+@test
+fn aWalkEndsAtTheEndsOfTheCalendar() {
+    assertEqual(Date.max.adding(days: -2).dates(until: .max).toArray().map { Date.max.day - $0.day }, [2, 1])
+    assertEqual(Date.max.adding(days: -2).dates(until: .max, by: .days(5)).toArray().count, 1)
+    assertEqual(Date.max.adding(months: -1).dates(until: .max, by: .months(2)).toArray().count, 1)
+    assertEqual(Date.max.adding(days: -1).dates(until: .max, by: .years(.max)).toArray().count, 1)
+    assertEqual(Date.max.adding(days: -1).dates(until: .max, by: .of(years: .max, months: .max, days: .max)).toArray().count, 1)
+    assertEqual(Date.min.adding(days: 2).dates(until: .min, by: .days(-1)).toArray().count, 2)
+    assertEqual(Date.min.adding(days: 2).dates(until: .min, by: .months(-1)).toArray().count, 1)
+    assertEqual(Date.min.adding(days: 2).dates(until: .min, by: .days(.min)).toArray().count, 1)
+    assertEqual(Date.min.dates(until: .max, by: .years(200_000_000_000)).map { $0.year }.toArray(), [-292277022657, -92277022657, 107722977343])
+}
+
+// ---- One field another (#4843) ----------------------------------------------
+
+@test
+fn aDateWithAnotherFieldIsThatDayOrNone() {
+    let date = Date.of(year: 2024, month: 2, day: 29)!
+    assertEqual(date.with(year: 2028)!.toString(), "2028-02-29")
+    assertEqual(date.with(month: 12)!.toString(), "2024-12-29")
+    assertEqual(date.with(day: 1)!.toString(), "2024-02-01")
+    assertEqual(date.with(year: 1, month: 1, day: 31)!.toString(), "0001-01-31")
+    assertEqual(date.with()!, date)
+    expect(date.with(year: 2025) == none && date.with(day: 30) == none && date.with(month: 13) == none)
+    expect(date.with(year: Date.max.year + 1) == none)
+}
+
+// ---- In one Int (#4839) -----------------------------------------------------
+
+@test
+fn aDateIsEightBytes() {
+    assertEqual(MemoryLayout<Date>.size, 8)
+    assertEqual(MemoryLayout<LocalDateTime>.size, 16)
+    assertEqual(MemoryLayout<OffsetDateTime>.size, 24)
+}
+
+@test
+fn aDateKeepsItsFieldsAndItsOrderInEveryYear() {
+    let years = [Date.min.year, Date.min.year + 1, -1_000_000, -10_000, -401, -1, 0, 1, 1600, 2026, 9999, 1_000_000, Date.max.year - 1, Date.max.year]
+    var last: Date? = none
+    for year in years {
+        for (month, day) in [(1, 1), (1, 31), (2, 1), (2, 28), (8, 15), (12, 1), (12, 31)] {
+            let date = Date.of(year: year, month: month, day: day)!
+            expect(date.year == year && date.month == month && date.day == day)
+            expect(Date.fromDaysSinceEpoch(date.daysSinceEpoch) == date && Date.fromDaysSinceEpoch(date.daysSinceEpoch).hashValue == date.hashValue)
+            if let last = last {
+                expect(last < date && !(date < last) && last != date)
+                expect(last.daysSinceEpoch < date.daysSinceEpoch)
+            }
+
+            last = date
+        }
+    }
+}

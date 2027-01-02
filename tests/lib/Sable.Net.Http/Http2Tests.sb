@@ -2806,3 +2806,114 @@ fn aLargeFrameInPiecesIsReadInRoomOfABoundedSize() async throws {
     let cut = Http2FrameReader(InPieces(small.encoded()[0..<11].toArray(), most: 1))
     await expectThrows(saying: "PROTOCOL_ERROR: the connection ended within a frame") { _ = try await cut.next() }
 }
+
+/// A server that answers the first request on each connection with the frames
+/// and then writes no more: how many connections it had.
+fn endingAfter(_ listener: TcpListener, _ sent: Http2Frame[]) async -> Int {
+    var seen = 0
+    while let tcp = try? await listener.accept() {
+        seen += 1
+        let reader = Http2FrameReader(tcp)
+        do {
+            _ = try await reader.readPreface()
+            try await tcp.write(Http2Settings().frame().encoded())
+            var isOver = false
+            while let frame = try await reader.next() {
+                if frame.type == .headers && !isOver {
+                    isOver = true
+                    try await tcp.write(frames(sent))
+                    tcp.finishWriting()
+                }
+            }
+        } catch { }
+
+        tcp.close()
+    }
+
+    return seen
+}
+
+// #5028: what a GOAWAY says is what the requests fail with. One the server
+// took (stream 1) is sent again where it may be, unless it was asked to calm
+// down; one it did not take (the last stream 0) always is.
+@test(arguments: [
+    (1, Http2ErrorCode.enhanceYourCalm, "too many requests\r\n from you", HttpMethod.get, 1, "ENHANCE_YOUR_CALM: the server ended the connection: too many requests   from you"),
+    (1, .enhanceYourCalm, "", .post, 1, "ENHANCE_YOUR_CALM: the server ended the connection"),
+    (1, .internalError, "oops", .post, 1, "INTERNAL_ERROR: the server ended the connection: oops"),
+    (1, .internalError, "oops", .get, 3, "INTERNAL_ERROR: the server ended the connection: oops"),
+    (0, .enhanceYourCalm, "later", .post, 3, "REFUSED_STREAM: the server ended the connection before the stream (ENHANCE_YOUR_CALM: later)"),
+    (0, .noError, "restarting", .get, 3, "REFUSED_STREAM: the server ended the connection before the stream (restarting)"),
+    (1, .noError, "restarting", .post, 1, "the stream ended before what was needed"),
+])
+fn aRequestFailsWithWhatTheServersGoawaySays(_ last: Int, _ code: Http2ErrorCode, _ text: String, _ method: HttpMethod, _ times: Int, _ why: String) async throws {
+    let listener = listen()
+    let server = Task.spawn { await endingAfter(listener, [.goaway(lastStreamId: last, code, debug: text)]) }
+    let connections = directHandler()
+    await expectThrows(saying: why) { _ = try await HttpClient(connections).send(priorKnowledge(method, base(listener) + "/")) }
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == times)
+}
+
+@test
+fn aBodyCutOffFailsWithWhatTheServersGoawaySays() async throws {
+    let listener = listen()
+    let long = "x".repeated(1000)
+    let sent = [
+        Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])), Http2Frame(.data, streamId: 1, payload: [1, 2]),
+        .goaway(lastStreamId: 1, .internalError, debug: long), .goaway(lastStreamId: 1, .noError),
+    ]
+    let server = Task.spawn { await endingAfter(listener, sent) }
+    let connections = directHandler()
+    let body = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/")).body
+    await expectThrows { _ = try await body.bytes() }
+    guard case .Some(.Protocol(let code, let why)) = body.failure else {
+        fail("\(body.failure:?)")
+    }
+
+    expect(code == .internalError && why == "the server ended the connection: " + "x".repeated(256) + "…")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+// #4992: by tables that are there once, a code at a time. Each symbol alone,
+// padded to its byte, and between others, where its bits begin anywhere in one;
+// and each string cut short, or with a bit more than it may have.
+@test
+fn everyHuffmanCodeIsReadWhereverItBegins() throws {
+    for symbol in 0..<256 {
+        for before in 0..<8 {
+            // '0' is of five bits, so that eight of them begin everywhere.
+            var bytes = U8[](repeating: 0x30, count: before)
+            bytes.append(U8(symbol))
+            bytes.append(contentsOf: [0x20, U8(symbol), 0x61])
+            if (try? Hpack.huffmanDecode(Hpack.huffmanEncode(bytes))) != bytes {
+                recordFailure("\(symbol) after \(before)")
+            }
+        }
+    }
+
+    // A whole byte of padding, and padding that is not ones.
+    let coded = Hpack.huffmanEncode("www.example.com".utf8Bytes())
+    var longer = coded
+    longer.append(0xFF)
+    expect((try? Hpack.huffmanDecode(longer)) == none)
+    var other = coded
+    other[coded.count - 1] = coded[coded.count - 1] ^ 1
+    expect((try? Hpack.huffmanDecode(other)) == none)
+    // EOS in it, and its first bits alone, of each length.
+    expectThrows(saying: "COMPRESSION_ERROR: a Huffman string has EOS in it") { _ = try Hpack.huffmanDecode([0xFF, 0xFF, 0xFF, 0xFC]) }
+    for count in 1...3 {
+        expect((try? Hpack.huffmanDecode(U8[](repeating: 0xFF, count: count))) == none)
+    }
+
+    expect(try Hpack.huffmanDecode([0x07]) == [0x30])
+}
+
+@test
+fn aHeaderDecoderHoldsNoTableOfItsOwn() {
+    expect(allocations(during: {
+        _ = HpackDecoder().tableSize
+    }) == 0)
+}

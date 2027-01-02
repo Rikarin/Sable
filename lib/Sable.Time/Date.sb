@@ -11,7 +11,7 @@ module Sable.Time
 /// The years are those of the moments a `UtcDateTime` holds, -292277022657
 /// to 292277026596 (`Date.min` to `Date.max`): what makes a date of fields or
 /// of a text gives none, or throws, for another, and arithmetic that goes past
-/// either end stops the program.
+/// either end stops the program. One is eight bytes, whatever its year.
 ///
 /// ```sable
 /// let date = Date.of(year: 2024, month: 1, day: 31)!
@@ -21,15 +21,18 @@ module Sable.Time
 /// assert(try! Date.parse("2026-W47-2") == Date.of(year: 2026, month: 11, day: 17)!)
 /// ```
 public struct Date: Comparable, Hashable {
-    let y: Int
-    let m: Int
-    let d: Int
+    /// The year, then four bits of the month and five of the day, so that
+    /// dates are in the order of these. The years need 40 bits with their
+    /// sign, and 55 are left for them.
+    let packed: Int
 
     init(checkedYear year: Int, month: Int, day: Int) {
-        self.y = year
-        self.m = month
-        self.d = day
+        self.packed = year << 9 | month << 5 | day
     }
+
+    var y: Int => packed >> 9
+    var m: Int => packed >> 5 & 15
+    var d: Int => packed & 31
 
     /// The first date there is, the first of January -292277022657.
     public static var min: Date => Date(checkedYear: firstYear, month: 1, day: 1)
@@ -207,6 +210,39 @@ public struct Date: Comparable, Hashable {
         return adding(period.negated())
     }
 
+    /// The date so many months on, the day clamped, and then so many days;
+    /// none where there is no such date.
+    fn moved(months: Int, days: Int) -> Date? {
+        let total = (y * 12 + (m - 1)).saturatingAdd(months)
+        let year = floorDivide(total, 12)
+        if year < firstYear || year > lastYear {
+            return none
+        }
+
+        let month = floorModulo(total, 12) + 1
+        let last = monthLength(year, month)
+        let moved = daysFromCivil(year, month, d > last ? last : d).saturatingAdd(days)
+        return moved < firstDay || moved > lastDay ? none : civilFromDays(moved)
+    }
+
+    /// The dates from this one up to the end, which is left out, a period
+    /// apart: every day of a holiday, every month of a loan. Each is this
+    /// date moved by so many periods, and not the one before moved by one: a
+    /// month apart from the 31st of January are the 28th of February and the
+    /// 31st of March. A negative period goes back, towards an end before this
+    /// date; one of no time gives nothing, as `stride`'s does. jiff's
+    /// Date.series, java.time's datesUntil.
+    ///
+    /// ```sable
+    /// let start = Date.of(year: 2026, month: 1, day: 30)!
+    /// assert(start.dates(until: start.adding(days: 3)).map { $0.day }.toArray() == [30, 31, 1])
+    /// let monthly = Date.of(year: 2026, month: 1, day: 31)!.dates(until: Date.of(year: 2026, month: 5, day: 1)!, by: .months(1))
+    /// assert(monthly.map { "\($0)" }.toArray() == ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"])
+    /// ```
+    public fn dates(until end: Date, by step: Period = .days(1)) -> DateSequence {
+        return DateSequence { start: self, end: end, step: step }
+    }
+
     /// The days from this date to the other: negative when the other is
     /// earlier.
     public fn daysUntil(_ other: Date) -> Int {
@@ -235,6 +271,19 @@ public struct Date: Comparable, Hashable {
 
         let days = other.daysSinceEpoch - adding(months: months).daysSinceEpoch
         return Period { years: months / 12, months: months % 12, days: days }
+    }
+
+    /// The date with the fields given in place of its own; none where there
+    /// is no such day: the 31st of a month of 30, or the 29th of February in
+    /// a year with none. `adding(years:)` and `adding(months:)` clamp it.
+    ///
+    /// ```sable
+    /// let date = Date.of(year: 2024, month: 2, day: 29)!
+    /// assert(date.with(month: 3, day: 1)!.toString() == "2024-03-01")
+    /// assert(date.with(year: 2025) == none)
+    /// ```
+    public fn with(year: Int? = none, month: Int? = none, day: Int? = none) -> Date? {
+        return .of(year: year ?? self.year, month: month ?? self.month, day: day ?? self.day)
     }
 
     /// The first day of the date's month.
@@ -315,25 +364,15 @@ public struct Date: Comparable, Hashable {
     }
 
     public operator == (a: Date, b: Date) -> Bool {
-        return a.y == b.y && a.m == b.m && a.d == b.d
+        return a.packed == b.packed
     }
 
     public operator < (a: Date, b: Date) -> Bool {
-        if a.y != b.y {
-            return a.y < b.y
-        }
-
-        if a.m != b.m {
-            return a.m < b.m
-        }
-
-        return a.d < b.d
+        return a.packed < b.packed
     }
 
     public fn hash(into hasher: inout Hasher) {
-        hasher.combine(y)
-        hasher.combine(m)
-        hasher.combine(d)
+        hasher.combine(packed)
     }
 }
 

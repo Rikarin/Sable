@@ -10,7 +10,7 @@ import TimeSupport
 @test
 fn aDateTimeReadsWhatISO8601Writes() {
     let moment = try! UtcDateTime.parse("2024-02-29T23:59:59Z")
-    assertEqual(moment.iso8601(), "2024-02-29T23:59:59Z")
+    assertEqual(moment.truncated(to: .seconds(1)).toString(), "2024-02-29T23:59:59Z")
     assertEqual(moment.nanosecond, 0)
     assertEqual(try! UtcDateTime.parse("1970-01-01").secondsSinceEpoch, 0)
     assertEqual(try! UtcDateTime.parse("1970-01-01T00:00:01").secondsSinceEpoch, 1)
@@ -25,7 +25,7 @@ fn aDateTimeReadsWhatISO8601Writes() {
     ("2026-01-01T00:30:00+01:00", "2025-12-31T23:30:00Z"),
 ])
 fn anOffsetIsTakenOff(_ text: String, _ utc: String) throws {
-    expect(try UtcDateTime.parse(text).iso8601() == utc)
+    expect(try UtcDateTime.parse(text).truncated(to: .seconds(1)).toString() == utc)
 }
 
 @test(arguments: [
@@ -49,7 +49,7 @@ fn aDayThatIsNotOneIsNone() {
 fn aDateTimeRoundTrips() throws {
     forAll(Gen.number(in: -5000000000...5000000000), cases: 100) { seconds in
         let moment = UtcDateTime.fromUnix(seconds)
-        expect(try UtcDateTime.parse(moment.iso8601()) == moment)
+        expect(try UtcDateTime.parse(moment.truncated(to: .seconds(1)).toString()) == moment)
     }
 }
 
@@ -121,7 +121,7 @@ fn aPointWithNoFractionAfterItIsReadAsItIsWritten() throws {
         let whole = "yyyy-MM-dd " + time
         for nanosecond in nanoseconds {
             let at = UtcDateTime.of(year: 2026, month: 11, day: 17, hour: 9, minute: 5, second: 3, nanosecond: nanosecond)!
-            let offset = at.withOffset(.hours(1))
+            let offset = at.to(.hours(1))
             // What the pattern has room for: format cuts the rest off.
             var kept = nanosecond
             var unit = 1
@@ -168,4 +168,94 @@ fn aPointMayBeMissingBeforeAnF(_ text: String, _ pattern: String, _ nanosecond: 
 ])
 fn aPointIsReadWhereNoFIsAfterIt(_ text: String, _ pattern: String, _ position: Int) {
     expectThrows(ParseError.Invalid(at: position)) { _ = try TimeOfDay.parse(text, pattern: pattern) }
+}
+
+// ---- Read from the bytes (#4838) --------------------------------------------
+
+@test(arguments: [
+    "Tue, 17 Nov 2026 09:05:03 +0100",
+    "tuE, 17 nOV 2026 09:05 (a comment) gmt",
+])
+fn aMailDateIsReadWithoutAnAllocation(_ text: String) {
+    // What the first call alone makes, for the program.
+    expect(try! OffsetDateTime.parseRfc2822(text).day == 17)
+    var day = 0
+    assertNoAllocations { day = try! OffsetDateTime.parseRfc2822(text).day }
+    assertEqual(day, 17)
+}
+
+@test(arguments: [
+    ("Tue, 17 Nov 2026", "ddd, d MMM yyyy"),
+    ("TUESDAY 17 november 2026", "dddd d MMMM yyyy"),
+    ("2026-11-17", "yyyy-MM-dd"),
+])
+fn namesAreReadWithoutAnAllocation(_ text: String, _ pattern: String) {
+    let expected = Date.of(year: 2026, month: 11, day: 17)!
+    expect(try! Date.parse(text, pattern: pattern) == expected)
+    var date = expected
+    assertNoAllocations { date = try! Date.parse(text, pattern: pattern) }
+    assertEqual(date, expected)
+}
+
+@test
+fn everyNameIsReadInAnyCase() {
+    for number in 1...12 {
+        let month = Month.of(number)!
+        let expected = Date.of(year: 2026, month: number, day: 1)!
+        for name in [month.name, month.name.uppercased(), month.name.lowercased()] {
+            assertEqual(try! Date.parse(name + " 2026", pattern: "MMMM yyyy"), expected)
+            assertEqual(try! Date.parse(name.slice(from: 0, to: 3) + "2026", pattern: "MMMyyyy"), expected)
+        }
+    }
+
+    for day in 2...8 {
+        let date = Date.of(year: 2026, month: 11, day: day)!
+        for name in [date.weekday.name, date.weekday.name.uppercased()] {
+            assertEqual(try! Date.parse(name + date.toString(), pattern: "ddddyyyy-MM-dd"), date)
+            assertEqual(try! Date.parse(name.slice(from: 0, to: 3) + date.toString(), pattern: "dddyyyy-MM-dd"), date)
+        }
+    }
+}
+
+@test(arguments: [
+    // Positions count characters, not bytes.
+    ("é 2026-13", "é yyyy-MM", ParseError.Invalid(at: 7)),
+    ("日本 Nov", "日本 MMMM", ParseError.Invalid(at: 3)),
+    ("日 2026", "本 yyyy", ParseError.Invalid(at: 0)),
+    ("2026é", "yyyy", ParseError.Invalid(at: 4)),
+    // A name cut short, and one a letter off.
+    ("No", "MMM", ParseError.Invalid(at: 0)),
+    ("Novembe", "MMMM", ParseError.Invalid(at: 0)),
+    ("Novembre", "MMMM", ParseError.Invalid(at: 0)),
+    ("-ov", "MMM", ParseError.Invalid(at: 0)),
+    ("10 X", "HH tt", ParseError.Invalid(at: 3)),
+    ("10 AN", "hh tt", ParseError.Invalid(at: 3)),
+    ("10 A", "hh tt", ParseError.Invalid(at: 3)),
+    ("2026 B.C.", "yyyy gg", ParseError.Invalid(at: 5)),
+])
+fn whatIsNotThePatternsSaysWhere(_ text: String, _ pattern: String, _ error: ParseError) {
+    expectThrows(error) { _ = try LocalDateTime.parse(text, pattern: pattern) }
+}
+
+@test
+fn theErasAndTheHalvesOfTheDayAreReadInAnyCase() {
+    for era in ["A.D.", "a.d.", "AD", "ad"] {
+        assertEqual(try! Date.parse("2026 " + era, pattern: "yyyy gg").year, 2026)
+    }
+
+    assertEqual(try! TimeOfDay.parse("10 pm", pattern: "hh tt").hour, 22)
+    assertEqual(try! TimeOfDay.parse("10 P", pattern: "hh t").hour, 22)
+    assertEqual(try! TimeOfDay.parse("12 a", pattern: "hh t").hour, 0)
+}
+
+@test(arguments: [
+    ("é, 17 Nov 2026 09:05:03 +0100", ParseError.Invalid(at: 0)),
+    ("(é) Tu, 17 Nov 2026 09:05:03 +0100", ParseError.Invalid(at: 4)),
+    ("(é) 17 Nov 2026 09;05:03 +0100", ParseError.Invalid(at: 18)),
+    ("17 Nov 2026 09:05:03 +010", ParseError.InvalidDigit(at: 25)),
+    ("17 Nov 2026 09:05:03 +0100 é", ParseError.Invalid(at: 27)),
+    ("17 Nov 2026 09:05:03 é", ParseError.Invalid(at: 21)),
+])
+fn whatIsNoMailDateSaysWhere(_ text: String, _ error: ParseError) {
+    expectThrows(error) { _ = try OffsetDateTime.parseRfc2822(text) }
 }

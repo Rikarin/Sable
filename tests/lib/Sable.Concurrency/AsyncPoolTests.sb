@@ -841,3 +841,61 @@ fn theWaitTimeoutDoesNotLimitTheMaking() async throws {
     await clock.advance(by: .seconds(5))
     assertEqual(await renting.value, "7")
 }
+
+// ---- Limits of many idle objects (#4647) ----------------------------------------
+
+// So many leased at once, a second apart, and then given back: the last made
+// first.
+fn fill(_ clock: TestClock<Instant>, _ pool: AsyncPool<Int>, _ count: Int) async throws {
+    let _lease = try await pool.rent()
+    await clock.advance(by: .seconds(1))
+    if count > 1 {
+        try await fill(clock, pool, count - 1)
+    }
+}
+
+// The object to give is the last back, which may be older than those before
+// it: it is dropped, and the next asked.
+@test
+fn aRentPassesOverThoseTooOldAtTheEndOfTheIdle() async throws {
+    let clock = TestClock()
+    let opened = Atomic(0)
+    let pool = AsyncPool(maximumCount: 4, maximumLifetime: .seconds(10), clock: clock, create: { opened.add(1) + 1 })
+    try await fill(clock, pool, 4)
+    assertEqual(pool.idleCount, 4)
+    // Made at 0, 1, 2 and 3 seconds, and idle with the youngest first.
+    await clock.advance(by: .milliseconds(7500))
+    // At 11.5 seconds the first two are too old, and are at the end.
+    assertEqual(try await pool.with { $0 }, 3)
+    assertEqual(pool.count, 2)
+    await clock.advance(by: .seconds(1))
+    assertEqual(pool.tryRent()?.value, 4)
+    assertEqual(pool.count, 1)
+    await clock.advance(by: .seconds(1))
+    assertEqual(try await pool.with { $0 }, 5)
+    assertEqual(pool.count, 1)
+}
+
+@test(arguments: [1, 7, 100])
+fn allIdleTooLongGoAtTheNextRent(_ count: Int) async throws {
+    let clock = TestClock()
+    let pool = AsyncPool(maximumCount: count, minimumCount: 1, idleTimeout: .seconds(300), clock: clock, create: { 1 })
+    try await fill(clock, pool, count)
+    // With none to drop a rent makes nothing, whatever there is.
+    let before = Runtime.allocationCount()
+    for _ in 0..<50 {
+        _ = try await pool.with { $0 }
+    }
+
+    expect(Runtime.allocationCount() - before < 20)
+    assertEqual(pool.idleCount, count)
+    await clock.advance(by: .seconds(299))
+    _ = try await pool.with { $0 }
+    // Only the one just used was idle for less, and one is the minimum.
+    assertEqual(pool.count, count)
+    await clock.advance(by: .seconds(1))
+    _ = try await pool.with { $0 }
+    assertEqual(pool.count, 1)
+    pool.trim()
+    assertEqual(pool.count, 0)
+}

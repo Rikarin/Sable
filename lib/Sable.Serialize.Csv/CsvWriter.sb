@@ -54,6 +54,29 @@ public struct CsvWriter {
     /// The bytes written and not yet flushed.
     public var bytes: U8[] => written
 
+    /// How many bytes are written and not yet flushed.
+    public var pendingCount: Int => written.count
+
+    /// The bytes written and not yet flushed, taken out: the writer is left
+    /// with none, and a record still open goes on in what is written next.
+    ///
+    /// ```sable
+    /// var writer = CsvWriter()
+    /// writer.writeRecord(["a", "b"])
+    /// writer.writeField("c")
+    /// assert(writer.pendingCount == 6 && writer.takeBytes().count == 6)
+    /// writer.writeField("d")
+    /// writer.endRecord()
+    /// assert(writer.toString() == ",d\r\n")
+    /// ```
+    public mutating fn takeBytes() -> U8[] {
+        var taken: U8[] = []
+        Memory.swap(&taken, &written)
+        isPartFlushed = fields > 0 && (isPartFlushed || taken.count > recordStart)
+        recordStart = 0
+        return taken
+    }
+
     /// The text written and not yet flushed.
     public fn toString() -> String {
         // Fields are Strings, and what is put around them ASCII.
@@ -85,6 +108,13 @@ public struct CsvWriter {
         letGo()
     }
 
+    /// Adds what it holds to the buffer, and lets it go, as `flush` to a Writer
+    /// does.
+    public mutating fn flush(to buffer: inout ByteBuffer) {
+        buffer.write(bytes: written)
+        letGo()
+    }
+
     // What was written is flushed.
     mutating fn letGo() {
         isPartFlushed = fields > 0 && (isPartFlushed || written.count > recordStart)
@@ -97,9 +127,16 @@ public struct CsvWriter {
         writeField(text, quoting: dialect.quoting)
     }
 
-    // The next field, given as its UTF-8, quoted as the dialect says.
+    // The next field, given as its UTF-8, quoted as the dialect says; but an
+    // empty one is none, and has no quotes, and one whose end has its bits
+    // turned over an empty text, which has.
     mutating fn writeField(utf8 text: U8[], from: Int, to: Int) {
         let start = beginField()
+        if to <= from {
+            endField(start, to < 0 && dialect.quoting != .Never ? .Always : .Necessary)
+            return
+        }
+
         written.append(contentsOf: text[from..<to])
         endField(start, dialect.quoting)
     }
@@ -127,6 +164,42 @@ public struct CsvWriter {
         let start = beginField()
         written.append(utf8: text)
         endField(start, quoting)
+    }
+
+    /// An integer as the next field.
+    ///
+    /// ```sable
+    /// var writer = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    /// writer.writeInt(-3)
+    /// writer.writeFloat(0.5)
+    /// writer.writeBool(true)
+    /// writer.endRecord()
+    /// assert(writer.toString() == "-3,0.5,true\n")
+    /// ```
+    public mutating fn writeInt(_ value: Int) {
+        let start = beginField()
+        written.append(decimal: value)
+        endField(start, dialect.quoting)
+    }
+
+    /// An unsigned integer as the next field.
+    public mutating fn writeUInt(_ value: U64) {
+        if let small = Int.exactly(value) {
+            writeInt(small)
+        } else {
+            writeField("\(value)")
+        }
+    }
+
+    /// A number as the next field, in the fewest digits that read back as it.
+    /// What is not finite is written as `inf`, `-inf` or `nan`.
+    public mutating fn writeFloat(_ value: F64) {
+        writeField("\(value)")
+    }
+
+    /// `true` or `false` as the next field.
+    public mutating fn writeBool(_ value: Bool) {
+        writeField(value ? "true" : "false")
     }
 
     // The delimiter before the field, if it is not the first: where the

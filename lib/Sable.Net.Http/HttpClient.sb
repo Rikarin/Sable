@@ -61,7 +61,7 @@ public final class HttpClient: Debug {
     /// there is.
     public let maxResponseContentBufferSize: Int
 
-    let sleep: @Sendable async (Duration) throws -> ()
+    let clock: ElapsedClock
 
     /// A client of the handler, its timeout measured on the clock.
     public init<C: Clock>(
@@ -74,7 +74,7 @@ public final class HttpClient: Debug {
         self.secretHeaders = secretHeaders
         self.timeout = timeout
         self.maxResponseContentBufferSize = maxResponseContentBufferSize
-        sleep = { duration in try await clock.sleep(for: duration) }
+        self.clock = ElapsedClock(clock)
     }
 
     /// A client of the handler, its timeout on the monotonic clock.
@@ -106,7 +106,7 @@ public final class HttpClient: Debug {
     /// metrics are recorded, it is a client span, its context sent on in
     /// the request's headers, and it is measured (`Instrumentation`).
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        return try await within(timeout, sleep, { limit in .Timeout(limit) }) { try await self.sendNow(request) }
+        return try await within(timeout, clock, { limit in .Timeout(limit) }) { try await self.sendNow(request) }
     }
 
     /// The request sent, with the default headers, and traced and measured
@@ -136,6 +136,11 @@ public final class HttpClient: Debug {
         return try await send(HttpRequest(.get, try self.url(url), headers: headers))
     }
 
+    /// The response to a HEAD of the URL: a GET's without its body.
+    public fn head(_ url: String, headers: HttpHeaders = HttpHeaders()) async throws(HttpError) -> HttpResponse {
+        return try await send(HttpRequest(.head, try self.url(url), headers: headers))
+    }
+
     /// The response to a POST of the body to the URL.
     public fn post(_ url: String, body: HttpBody, headers: HttpHeaders = HttpHeaders()) async throws(HttpError) -> HttpResponse {
         return try await send(HttpRequest(.post, try self.url(url), headers: headers, body: body))
@@ -157,35 +162,37 @@ public final class HttpClient: Debug {
     }
 
     /// The body of a GET of the URL, whole: `Status` if it is not a 2xx.
-    public fn getBytes(_ url: String) async throws(HttpError) -> U8[] {
-        let request = HttpRequest(.get, try self.url(url))
+    public fn getBytes(_ url: String, headers: HttpHeaders = HttpHeaders()) async throws(HttpError) -> U8[] {
+        let request = HttpRequest(.get, try self.url(url), headers: headers)
         let most = maxResponseContentBufferSize
-        return try await within(timeout, sleep, { limit in .Timeout(limit) }) {
+        return try await within(timeout, clock, { limit in .Timeout(limit) }) {
             let response = try await HttpClient.successful(try await self.sendNow(request))
             return try await response.body.bytes(limit: most)
         }
     }
 
-    /// The body of a GET of the URL, as UTF-8 text.
-    public fn getText(_ url: String) async throws(HttpError) -> String {
-        let request = HttpRequest(.get, try self.url(url))
+    /// The body of a GET of the URL, as the text `HttpBody.text` reads: by
+    /// its byte order mark, else its charset, else as UTF-8.
+    public fn getText(_ url: String, headers: HttpHeaders = HttpHeaders()) async throws(HttpError) -> String {
+        let request = HttpRequest(.get, try self.url(url), headers: headers)
         let most = maxResponseContentBufferSize
-        return try await within(timeout, sleep, { limit in .Timeout(limit) }) {
+        return try await within(timeout, clock, { limit in .Timeout(limit) }) {
             let response = try await HttpClient.successful(try await self.sendNow(request))
             return try await response.body.text(limit: most)
         }
     }
 
     /// The body of a GET of the URL, as JSON of the type; the request
-    /// accepts application/json, unless `defaultHeaders` has an `Accept`.
-    public fn getJson<T: Serializable>(_ url: String, as type: T.Type) async throws(HttpError) -> T {
-        var request = HttpRequest(.get, try self.url(url))
-        if !defaultHeaders.contains("Accept") {
+    /// accepts application/json, unless `headers` or `defaultHeaders` has an
+    /// `Accept`.
+    public fn getJson<T: Serializable>(_ url: String, as type: T.Type, headers: HttpHeaders = HttpHeaders()) async throws(HttpError) -> T {
+        var request = HttpRequest(.get, try self.url(url), headers: headers)
+        if !headers.contains("Accept") && !defaultHeaders.contains("Accept") {
             request.headers.add("Accept", "application/json")
         }
 
         let most = maxResponseContentBufferSize
-        return try await within(timeout, sleep, { limit in .Timeout(limit) }) {
+        return try await within(timeout, clock, { limit in .Timeout(limit) }) {
             let response = try await HttpClient.successful(try await self.sendNow(request))
             return try await response.body.json(type, limit: most)
         }
@@ -194,7 +201,7 @@ public final class HttpClient: Debug {
     /// The response to the request if its status is 2xx; else `Status`
     /// thrown, its connection kept or let go, as `getText` does.
     package fn sendSuccessful(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        return try await within(timeout, sleep, { limit in .Timeout(limit) }) { try await HttpClient.successful(try await self.sendNow(request)) }
+        return try await within(timeout, clock, { limit in .Timeout(limit) }) { try await HttpClient.successful(try await self.sendNow(request)) }
     }
 
     /// The response if its status is 2xx; else `Status` thrown, its body
@@ -221,21 +228,26 @@ public final class HttpClient: Debug {
     /// assert(response.status == .created)
     /// assert(try! await fake.requests[0].body!.text() == "{\"a\":1}")
     /// ```
-    public fn postJson<T: Serializable>(_ url: String, _ value: T) async throws(HttpError) -> HttpResponse {
-        return try await post(url, body: try HttpBody.json(value))
+    public fn postJson<T: Serializable>(_ url: String, _ value: T, headers: HttpHeaders = HttpHeaders()) async throws(HttpError) -> HttpResponse {
+        return try await post(url, body: try HttpBody.json(value), headers: headers)
     }
 
     /// The response to a PUT of the value, as JSON, to the URL.
-    public fn putJson<T: Serializable>(_ url: String, _ value: T) async throws(HttpError) -> HttpResponse {
-        return try await put(url, body: try HttpBody.json(value))
+    public fn putJson<T: Serializable>(_ url: String, _ value: T, headers: HttpHeaders = HttpHeaders()) async throws(HttpError) -> HttpResponse {
+        return try await put(url, body: try HttpBody.json(value), headers: headers)
+    }
+
+    /// The response to a PATCH of the value, as JSON, to the URL.
+    public fn patchJson<T: Serializable>(_ url: String, _ value: T, headers: HttpHeaders = HttpHeaders()) async throws(HttpError) -> HttpResponse {
+        return try await patch(url, body: try HttpBody.json(value), headers: headers)
     }
 }
 
 /// What the body throws, or its value, within the time given, if any is, on
-/// the clock that sleeps: the error once it has passed, the body canceled.
+/// the clock: the error once it has passed, the body canceled.
 /// A value it gives all the same, as one ready just then, is not lost.
-fn within<T>(
-    _ time: Duration?, _ sleep: @escaping @Sendable async (Duration) throws -> (), _ error: (Duration) -> HttpError, _ body: async () throws(HttpError) -> T
+fn within<T, C: Clock>(
+    _ time: Duration?, _ clock: C, _ error: (Duration) -> HttpError, _ body: async () throws(HttpError) -> T
 ) async throws(HttpError) -> T {
     guard let limit = time else {
         return try await body()
@@ -258,7 +270,7 @@ fn within<T>(
 
             group.spawn {
                 do {
-                    try await sleep(limit)
+                    try await clock.sleep(for: limit)
                 } catch {
                     return false
                 }

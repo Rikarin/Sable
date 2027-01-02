@@ -229,9 +229,9 @@ fn cookiesSayWhatTheyAre() {
     cookie.domain = "example.com"
     cookie.maxAge = .hours(1)
     cookie.httpOnly = false
-    cookie.sameSite = "None"
+    cookie.sameSite = .None
     expect(cookie.setCookie("v", secure: false) == "c=v; Path=/; Domain=example.com; Max-Age=3600; Secure; SameSite=None")
-    cookie.sameSite = "Strict"
+    cookie.sameSite = .Strict
     cookie.secure = false
     expect(cookie.expired(secure: true) == "c=; Path=/; Domain=example.com; Max-Age=0; SameSite=Strict")
 }
@@ -863,4 +863,69 @@ fn anAllowedHostInUnicodeIsItsAsciiForm(_ allowed: String, _ host: String, _ exp
 @test
 fn theDebugTextOfHostFilteringOptionsIsWhatTheyWereGiven() {
     expect("\(HostFilteringOptions(allowedHosts: ["bücher.example"]):?)" == "HostFilteringOptions(allowedHosts: [\"bücher.example\"], allowEmptyHosts: false, includeFailureMessage: false)")
+}
+
+@test(arguments: [(SameSite.Strict, "; HttpOnly; SameSite=Strict"), (.Lax, "; HttpOnly; SameSite=Lax"), (.None, "; Secure; HttpOnly; SameSite=None")])
+fn aCookieOfAnySiteIsSecureWhateverItsOptionsSay(_ site: SameSite, _ end: String) {
+    // RFC 6265bis §5.7: browsers drop one of SameSite=None without Secure.
+    var cookie = CookieOptions(name: "id")
+    cookie.sameSite = site
+    cookie.secure = false
+    expect(cookie.setCookie("a", secure: false) == "id=a; Path=/" + end)
+}
+
+@test(arguments: [
+    ("https://app.example", none), ("HTTPS://App.Example", none), ("http://localhost:3000", none), ("https://app.example:80", none),
+    ("https://*.app.example", none), ("https://*.app.example:8443", none), ("null", none), ("http://[::1]:5000", none), ("http://127.0.0.1", none),
+    ("chrome-extension://abcdef", none), ("*", "set allowAnyOrigin for any"), ("", "it has no scheme"), ("app.example", "it has no scheme"),
+    ("://app.example", "it has no scheme"), ("ht tp://app.example", "its scheme is not one"), ("https://app.example/", "no '/' or path after"),
+    ("https://app.example/path", "no '/' or path after"), ("https://app.example?a", "no '/' or path after"),
+    ("https://app.example#a", "no '/' or path after"), ("https://app.example:443", "browsers leave out the port 443 of https"),
+    ("HTTP://app.example:80", "browsers leave out the port 80 of http"), ("https://app.example:", "its port is not one"),
+    ("https://app.example:0443", "its port is not one"), ("https://app.example:70000", "its port is not one"),
+    ("https://app.example:*", "its port is not one"), ("https://*", "the whole first label"), ("https://*.", "it has no host"),
+    ("https://*app.example", "the whole first label"), ("https://api.*.example", "the whole first label"), ("https://", "it has no host"),
+    ("https://user@app.example", "its host is not one"), ("https://app.example, https://b.example", "give each by itself"),
+    ("https://app.example ", "its host is not one"), ("https://[::1", "its host is not one"), ("https://[1.2.3.4]", "its host is not one"),
+    ("https://münchen.example", "send its host as 'xn--mnchen-3ya.example'"),
+])
+fn anOriginNoBrowserSendsIsRefused(_ origin: String, _ why: String?) {
+    var policy = CorsPolicy()
+    policy.origins = ["https://first.example", origin]
+    let found = policy.validate()
+    guard let wanted = why else {
+        expect(found == none)
+        return
+    }
+
+    expect(found != none && found!.hasPrefix("the origin '\(origin)' matches none a browser sends: ") && found!.contains(wanted), "\(found:?)")
+    expect(expectThrows(CorsError.self) { _ = try CorsMiddleware(defaultPolicy: policy) } != none)
+}
+
+@test
+fn aFileInputLeftEmptyIsNoFile() async throws {
+    // HTML's "constructing the entry list": an entry of an empty file.
+    fn part(_ name: String, _ fileName: String, _ bytes: String) -> String {
+        return "--b\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"\(fileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n\(bytes)\r\n"
+    }
+
+    let app = WebApplication()
+    app.post("/") { (form: FormData) in
+        form.files.map { "\($0.name):\($0.fileName):\($0.bytes.count)" }.joined(separator: " ")
+    }
+
+    app.post("/few") { (context: RequestContext) in
+        _ = try await context.form()
+        var limits = FormOptions()
+        limits.maxParts = 2
+        return (try? await context.form(limits)) == none ? "past" : "within"
+    }
+
+    let fields = [HttpField("Content-Type", "multipart/form-data; boundary=b")]
+    // One with no name and bytes, and an empty one with a name, are files.
+    let body = part("a", "", "") + part("b", "", "x") + part("c", "empty.txt", "") + "--b--\r\n"
+    let response = await send(app, .post, "/", fields, body: body)
+    expect(try await response.body.text() == "b::1 c:empty.txt:0")
+    // It counts as a part all the same, whenever the limit is asked for.
+    expect(try await (await send(app, .post, "/few", fields, body: body)).body.text() == "past")
 }

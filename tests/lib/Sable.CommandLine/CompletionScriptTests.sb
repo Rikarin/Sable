@@ -90,16 +90,17 @@ fn keptArgumentsCompleteFiles() {
     expect(tool.completionScript(for: .Bash).contains("'tool run'|'tool x') [[ $cur == -* ]]"))
 }
 
-// What bash completes with the script at each point of a command line:
-// the words, then the replies, apart by spaces.
+// What bash completes with the script at each point of a command line, in a
+// directory without files: the words, then the replies, apart by spaces.
 fn bashCompletes(_ script: String, _ lines: String[]) throws -> String[] {
+    let empty = try Temp.directory()
     let path = FilePath("\(Environment.temporaryDirectory)/sable-completions-\(Runtime.processId()).bash")
     try File.write(path, script)
     defer {
         try? File.remove(path)
     }
 
-    var program = "source '\(path)'\n"
+    var program = "source '\(path)'\ncd '\(empty.path)'\n"
     for line in lines {
         program += "COMP_WORDS=(\(line)); COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); COMPREPLY=(); _app; echo \"${COMPREPLY[*]}\"\n"
     }
@@ -165,13 +166,15 @@ fn theBashScript() {
             done
         }
         _app() {
-            local cur="${COMP_WORDS[COMP_CWORD]}" prev="" command='app' skip=0 joined=0 i word
+            local cur="${COMP_WORDS[COMP_CWORD]}" prev="" command='app' skip=0 joined=0 ended=0 i word
             COMPREPLY=()
             (( COMP_CWORD > 0 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
             for ((i = 1; i < COMP_CWORD; i++)); do
                 word="${COMP_WORDS[i]}"
                 if [[ $word == "=" ]]; then skip=2; continue; fi
-                if (( skip == 2 )) || { (( skip )) && [[ $word != -[^0-9]* ]]; }; then skip=0; continue; fi
+                if (( skip == 2 )); then skip=0; continue; fi
+                if [[ $word == "--" ]]; then ended=1; break; fi
+                if (( skip )) && [[ $word != -[^0-9]* ]]; then skip=0; continue; fi
                 skip=0
                 case "$command:$word" in
                     'app:run') command='app run' ;;
@@ -179,6 +182,12 @@ fn theBashScript() {
                 esac
             done
             if [[ $cur == "=" ]]; then cur=""; joined=1; elif [[ $prev == "=" ]] && (( COMP_CWORD > 1 )); then prev="${COMP_WORDS[COMP_CWORD-2]}"; joined=1; fi
+            if (( ended )); then
+                case "$command" in
+                    'app run') _app_files "$cur" ;;
+                esac
+                return
+            fi
             case "$command:$prev" in
                 'app run:--mode') _app_choices "$cur" 'a' 'b'; return ;;
             esac
@@ -206,15 +215,22 @@ fn theZshScript() {
         # Completions of app for zsh: put in a directory of $fpath, named _app.
         _app() {
             local command='app' word cur="${words[CURRENT]}" prev="${words[CURRENT-1]}"
-            local -i i skip=0 joined=0
+            local -i i skip=0 joined=0 ended=0
             for ((i = 2; i < CURRENT; i++)); do
                 word="${words[i]}"
+                if [[ $word == "--" ]]; then ended=1; break; fi
                 if (( skip )); then skip=0; [[ $word == -[^0-9]* ]] || continue; fi
                 case "$command:$word" in
                     ('app:run') command='app run' ;;
                     ('app run:--mode') skip=1 ;;
                 esac
             done
+            if (( ended )); then
+                case "$command" in
+                    ('app run') _files ;;
+                esac
+                return
+            fi
             if [[ $cur == -*=* ]]; then
                 prev="${cur%%=*}"
                 joined=1
@@ -251,6 +267,10 @@ fn theFishScript() {
             set -l given ''
             for word in $words
                 set given ''
+                if test "$word" = --
+                    set given --
+                    break
+                end
                 if test $skip = 1
                     set skip 0
                     string match -qr '^-[^0-9]' -- $word; or continue
@@ -272,6 +292,7 @@ fn theFishScript() {
         complete -c app -n '__app_command_is "app run"' -l 'quiet' -s 'q' -d 'Say less'
         complete -c app -n '__app_command_is "app run"' -l 'help' -s 'h' -d 'Show this help'
         complete -c app -n '__app_command_is "app run"' -F
+        complete -c app -n '__app_command_is "app run" --' -F
 
         """)
 }
@@ -286,6 +307,7 @@ fn thePowerShellScript() {
             $command = 'app'
             $skip = $false
             for ($i = 1; $i -lt $words.Count; $i++) {
+                if ($words[$i] -ceq '--') { return }
                 if ($skip) { $skip = $false; if ($words[$i] -notmatch '^-[^0-9]') { continue } }
                 switch -CaseSensitive -Exact ("${command}:$($words[$i])") {
                     'app:run' { $command = 'app run' }
@@ -451,6 +473,7 @@ fn aliasesAreInTheCasesOfEachShellAndNotOffered() {
         """))
     expect(fish.contains("""
             set -l token (commandline -ct)
+            test "$given" = --; and set token ''
             switch "$command:$token"
                 case 'app:--out=*'
                     set given '--out='
@@ -468,4 +491,141 @@ fn aliasesAreInTheCasesOfEachShellAndNotOffered() {
 fn eachQuoteIsDoubledForPowerShell(_ quote: String) {
     let script = ArgumentParser("tool").flag("list", help: "Don\(quote)t build").completionScript(for: .PowerShell)
     expect(script.contains("'--list', 'Don\(quote)\(quote)t build', "))
+}
+
+// Options that take several values: the words after one are its values, up to
+// the next option or '--'.
+fn several() -> ArgumentParser {
+    return ArgumentParser("app")
+        .option("define", short: 'D', choices: ["one", "two"], takesSeveral: true, aliases: ["def"])
+        .option("jobs", choices: ["4", "8"], takesSeveral: true, implicitValue: "4")
+        .option("out", choices: ["here"])
+        .flag("list")
+        .subcommand(ArgumentParser("clean").flag("all"))
+}
+
+// What is completed after each line, the last word of which is typed in part.
+let severalLines: (String, String)[] = [
+    ("app --define ", "one two"),
+    ("app --define clean ", "one two"),
+    ("app --define clean t", "two"),
+    ("app -D clean -5 o", "one"),
+    ("app --def one clean ", "one two"),
+    ("app --define one --list c", "clean"),
+    ("app --define one --out clean c", "clean"),
+    ("app --define clean --l", "--list"),
+    ("app --jobs clean 4 ", "4 8"),
+    ("app --jobs clean --list c", "clean"),
+    ("app clean --define clean --a", "--all"),
+]
+
+@test(skip(if: Platform.operatingSystem == .Windows || Platform.operatingSystem == .Wasi, "bash on Windows may be WSL's, which reads no Windows path; WASI runs no program"))
+fn bashCompletesTheValuesOfAnOptionThatTakesSeveral() throws {
+    let found = try? Process.run("bash", ["-c", "exit 0"])
+    try skip(if: found?.succeeded != true, "there is no bash")
+    // A word that is empty is quoted for it, and '=' is a word of its own.
+    var lines = severalLines
+    lines.append(contentsOf: [("app --define = clean ", "one two"), ("app --define = clean c", ""), ("app --out = here c", "clean"), ("app -Done clean ", "one two")])
+    let replies = try bashCompletes(several().completionScript(for: .Bash), lines.map { $0.0.hasSuffix(" ") ? $0.0 + "''" : $0.0 })
+    assertEqual(replies.dropLast(1).toArray(), lines.map { $0.1 })
+}
+
+@test(skip(if: Platform.operatingSystem != .Windows, "Windows PowerShell is Windows'"))
+fn powerShellCompletesTheValuesOfAnOptionThatTakesSeveral() throws {
+    var lines = severalLines
+    lines.append(contentsOf: [("app --define=one clean ", "one two"), ("app --out=here c", "clean"), ("app -Done clean ", "one two")])
+    let path = FilePath("\(Environment.temporaryDirectory)/sable-completions-several-\(Runtime.processId()).ps1")
+    var script = several().completionScript(for: .PowerShell)
+    for (line, _) in lines {
+        script += "'[' + (((TabExpansion2 -inputScript '\(line)' -cursorColumn \(line.count)).CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' ') + ']'\n"
+    }
+
+    try File.write(path, script)
+    defer {
+        try? File.remove(path)
+    }
+
+    let found = try? Process.run("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "\(path)"])
+    try skip(if: found == none, "there is no Windows PowerShell")
+    let replies = found!.output.split(separator: '\n').map({ $0.trimmed() }).filter({ !$0.isEmpty })
+    assertEqual(replies, lines.map { "[\($0.1)]" })
+}
+
+// After '--' there are arguments alone: files where the level takes them,
+// and no option, subcommand or choice.
+@test(skip(if: Platform.operatingSystem == .Windows || Platform.operatingSystem == .Wasi, "bash on Windows may be WSL's, which reads no Windows path; WASI runs no program"))
+fn bashCompletesOnlyArgumentsAfterTwoDashes() throws {
+    let found = try? Process.run("bash", ["-c", "exit 0"])
+    try skip(if: found?.succeeded != true, "there is no bash")
+    let replies = try bashCompletes(app().completionScript(for: .Bash), [
+        "app -- r",
+        "app -- --q",
+        "app run -- --m",
+        "app run -- --mode a-name-no-file-has",
+        "app run --mode -- a",
+    ])
+    assertEqual(replies, ["", "", "", "", "", ""])
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("run.txt"), "")
+    let program = app().completionScript(for: .Bash) + "cd '\(temp.path)'\nCOMP_WORDS=(app run -- --mode r); COMP_CWORD=4; _app; echo \"${COMPREPLY[*]}\"\n"
+    assertEqual(try Process.run("bash", ["-c", program]).output, "run.txt\n")
+}
+
+@test(skip(if: Platform.operatingSystem != .Windows, "Windows PowerShell is Windows'"))
+fn powerShellCompletesOnlyArgumentsAfterTwoDashes() throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("run.txt"), "")
+    var script = app().completionScript(for: .PowerShell) + "Set-Location '\(temp.path)'\n"
+    for line in ["app -- r", "app run -- --mode ", "app run -- r"] {
+        script += "'[' + (((TabExpansion2 -inputScript '\(line)' -cursorColumn \(line.count)).CompletionMatches | ForEach-Object { $_.ListItemText }) -join ' ') + ']'\n"
+    }
+
+    let path = temp.path.appending("complete.ps1")
+    try File.write(path, script)
+    let found = try? Process.run("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "\(path)"])
+    try skip(if: found == none, "there is no Windows PowerShell")
+    let lines = found!.output.split(separator: '\n').map({ $0.trimmed() }).filter({ !$0.isEmpty })
+    // PowerShell's own completion, of the files there are.
+    assertEqual(lines, ["[run.txt]", "[complete.ps1 run.txt]", "[run.txt]"])
+}
+
+@test
+fn zshAndFishKnowTheOptionsThatTakeSeveral() {
+    let zsh = several().completionScript(for: .Zsh)
+    expect(zsh.contains("""
+                if { (( skip )) || [[ -n $several ]]; } && [[ $word != -[^0-9]* ]]; then skip=0; continue; fi
+
+        """))
+    expect(zsh.contains("('app:--define'|'app:-D'|'app:--def') skip=1 several=\"$name\" ;;\n"))
+    expect(zsh.contains("('app:--jobs') several=\"$name\" ;;\n"))
+    expect(zsh.contains("""
+            if [[ -n $several && $cur != -* ]]; then
+                case "$command:$several" in
+                    ('app:--define'|'app:-D'|'app:--def') compadd -- 'one' 'two' ;;
+                    ('app:--jobs') compadd -- '4' '8' ;;
+
+        """))
+    let fish = several().completionScript(for: .Fish)
+    expect(fish.contains("""
+                if test $skip = 1; or test -n "$several"
+                    set skip 0
+                    if not string match -qr '^-[^0-9]' -- $word
+                        set given $several
+                        continue
+                    end
+                    set several ''
+                end
+
+        """))
+    expect(fish.contains("""
+                    case 'app:--define' 'app:-D' 'app:--def'
+                        set several $name
+                        set given $name
+                        set skip 1
+                    case 'app:--jobs'
+                        set several $name
+                        set given $name
+
+        """))
+    expect(fish.contains("complete -c app -n '__app_command_is app --def' -a 'one two'\ncomplete -c app -n '__app_command_is app --jobs' -a '4 8'\n"))
 }

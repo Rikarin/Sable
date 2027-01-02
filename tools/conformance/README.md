@@ -29,7 +29,7 @@ python3 -I tools/conformance/xml/xslt-run.py data/xslt [--only id-prefix] [--sho
 python3 -I tools/conformance/json/fetch.py data/JSONTestSuite
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
-python3 -I tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
+python3 -I tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional] [--meta data/openapi]
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
 python3 -I tools/conformance/compression/throughput.py [--rounds N] [--codec lz4:1,9] corpus file ...
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images
@@ -877,11 +877,12 @@ https://github.com/json-schema-org/JSON-Schema-Test-Suite, the release
 `23.1.0` (`archive/refs/tags/23.1.0.zip`, SHA-256 `71b397a1…e3adf61ba`), MIT;
 `tests/draft2020-12` and `remotes` of it, the remotes given to the schema as
 the documents of `http://localhost:1234/`. All 1,189 of the required tests
-pass; the 21 that refer to the draft's own meta-schema, which the suite does
-not have, are skipped. With `--optional` the optional tests run too: 1,548 of
-1,800 pass, most of the rest asserting `format`s, which the draft leaves an
-annotation by default and `JsonSchema` does not check; the 36 of
-`dependencies` and the one that refers to a schema of draft 2019-09 are
+pass. 21 more refer to the draft's own meta-schema, which the suite does not
+have: they are skipped unless `--meta` names the directory that
+`openapi/fetch.py` downloads it and its vocabularies into (see openapi). With
+`--optional` the optional tests run too, those of `format/` with
+`checksFormats`, which has not been counted yet: without it 1,548 of 1,800
+passed, most of the rest asserting `format`s. The 36 of `dependencies` and the one that refers to a schema of draft 2019-09 are
 schemas it refuses, as another draft's.
 
 ## net: IANA's registries

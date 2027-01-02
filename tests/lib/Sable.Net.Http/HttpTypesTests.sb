@@ -159,8 +159,8 @@ fn aResponseThatIsNotASuccessThrowsWhereOneIsRequired() throws {
     response.headers.add("Content-Type", "text/plain")
     response.headers.add("Content-Length", "x")
     expect(response.contentType == "text/plain" && response.contentLength == none)
-    _ = try response.ensureSuccess()
-    expectThrows(saying: "the response was 500 Internal Server Error") { _ = try HttpResponse(.internalServerError).ensureSuccess() }
+    try response.ensureSuccess()
+    expectThrows(saying: "the response was 500 Internal Server Error") { try HttpResponse(.internalServerError).ensureSuccess() }
 }
 
 @test
@@ -368,10 +368,10 @@ fn everyStatusAndErrorCodeHasItsNumber() {
 }
 
 @test
-fn cookiesExpireAndKeepToTheirDomainAndPath() throws {
+async fn cookiesExpireAndKeepToTheirDomainAndPath() throws {
     let now = UtcDateTime.of(year: 2026, month: 12, day: 1, hour: 0, minute: 0, second: 0)!
-    let clock = Mutex(now)
-    let jar = CookieJar(time: { clock.withLock { $0 } })
+    let clock = TestClock(at: now)
+    let jar = CookieJar(clock: clock)
     let site = try Url.parse("https://shop.example.com/a/b")
     jar.store("short=1; Max-Age=60", from: site)
     jar.store("dated=2; Expires=Wed, 02 Dec 2026 00:00:00 GMT", from: site)
@@ -384,9 +384,9 @@ fn cookiesExpireAndKeepToTheirDomainAndPath() throws {
     expect(jar.cookies(for: site).count == 3)
     expect(jar.header(for: try Url.parse("https://example.com/")) == "top=6")
     expect(jar.header(for: try Url.parse("https://shop.example.com/ab")) == "top=6")
-    clock.withLock { $0 = now.adding(.seconds(61)) }
+    await clock.advance(by: .seconds(61))
     expect(jar.cookies.count == 2)
-    clock.withLock { $0 = now.adding(.hours(48)) }
+    await clock.advance(to: now.adding(.hours(48)))
     expect(jar.cookies.count == 1)
     jar.clear()
     expect(jar.header(for: site) == none)
@@ -402,7 +402,7 @@ fn cookiesExpireAndKeepToTheirDomainAndPath() throws {
 ])
 fn aCookiesMaxAgeOfAnyLengthIsTaken(_ text: String, _ seconds: Int) throws {
     let now = UtcDateTime.fromUnix(1_800_000_000)
-    let jar = CookieJar(time: { now })
+    let jar = CookieJar(clock: TestClock(at: now))
     let site = try Url.parse("https://example.com/")
     jar.store("a=1", from: site)
     jar.store("a=2; Max-Age=" + text, from: site)
@@ -420,7 +420,7 @@ fn aCookiesMaxAgeOfAnyLengthIsTaken(_ text: String, _ seconds: Int) throws {
     "Fri, 01 Jan 1970 00:00:01 GMT",
 ])
 fn aCookieIsDeletedByAnExpiresOfEveryForm(_ date: String) throws {
-    let jar = CookieJar(time: { UtcDateTime.fromUnix(1_800_000_000) })
+    let jar = CookieJar(clock: TestClock(at: UtcDateTime.fromUnix(1_800_000_000)))
     let site = try Url.parse("https://example.com/")
     jar.store("a=1", from: site)
     jar.store("a=; Expires=" + date, from: site)
@@ -437,7 +437,7 @@ fn aCookieIsDeletedByAnExpiresOfEveryForm(_ date: String) throws {
     ("Wed, 15 Jul 2026 09:34 GMT", -1), ("Wed, 15 Jul 2026 009:34:56 GMT", -1), ("Wed, 15 Jul 1600 09:34:56 GMT", -1), ("Wed, 15 Jul 20266 09:34:56 GMT", -1),
 ])
 fn anExpiresIsReadAsTheRfcSays(_ date: String, _ seconds: Int) throws {
-    let jar = CookieJar(time: { UtcDateTime.fromUnix(1_784_000_000) })
+    let jar = CookieJar(clock: TestClock(at: UtcDateTime.fromUnix(1_784_000_000)))
     jar.store("a=1; Expires=" + date, from: try Url.parse("https://example.com/"))
     expect(jar.cookies.count == 1)
     expect(jar.cookies[0].expires == (seconds < 0 ? none : UtcDateTime.fromUnix(seconds)))
@@ -446,13 +446,13 @@ fn anExpiresIsReadAsTheRfcSays(_ date: String, _ seconds: Int) throws {
 // A year of two digits is of 1970 to 2069.
 @test
 fn anExpiresYearOfTwoDigitsIsOf1970To2069() throws {
-    let jar = CookieJar(time: { UtcDateTime.fromUnix(-1_000_000_000) })
+    let jar = CookieJar(clock: TestClock(at: UtcDateTime.fromUnix(-1_000_000_000)))
     let site = try Url.parse("https://example.com/")
     jar.store("a=1; Expires=Thu, 01-Jan-70 00:00:00 GMT", from: site)
     // Limited to 400 days, both.
     jar.store("b=1; Expires=Tue, 01-Jan-69 00:00:00 GMT", from: site)
     expect(jar.cookies.map { $0.expires } == [UtcDateTime.fromUnix(-965_440_000), UtcDateTime.fromUnix(-965_440_000)])
-    let later = CookieJar(time: { UtcDateTime.fromUnix(3_100_000_000) })
+    let later = CookieJar(clock: TestClock(at: UtcDateTime.fromUnix(3_100_000_000)))
     later.store("a=1; Expires=Tue, 01-Jan-69 00:00:00 GMT", from: site)
     later.store("b=1; Expires=Thu, 01-Jan-70 00:00:00 GMT", from: site)
     expect(later.cookies.map { $0.name } == ["a"])
@@ -461,7 +461,7 @@ fn anExpiresYearOfTwoDigitsIsOf1970To2069() throws {
 @test
 fn anExpiresIsLimitedAsAMaxAgeIsWhichGoesBeforeIt() throws {
     let now = UtcDateTime.fromUnix(1_800_000_000)
-    let jar = CookieJar(time: { now })
+    let jar = CookieJar(clock: TestClock(at: now))
     let site = try Url.parse("https://example.com/")
     jar.store("far=1; Expires=Fri, 31 Dec 9999 23:59:59 GMT", from: site)
     jar.store("first=1; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:01 GMT", from: site)
@@ -472,7 +472,7 @@ fn anExpiresIsLimitedAsAMaxAgeIsWhichGoesBeforeIt() throws {
 
 @test(arguments: ["", "-", "+5", "1.5", "soon", "--1", "5x"])
 fn aMaxAgeThatIsNotANumberIsIgnored(_ text: String) throws {
-    let jar = CookieJar(time: { UtcDateTime.fromUnix(1_800_000_000) })
+    let jar = CookieJar(clock: TestClock(at: UtcDateTime.fromUnix(1_800_000_000)))
     jar.store("a=1; Max-Age=" + text, from: try Url.parse("https://example.com/"))
     expect(jar.cookies.count == 1 && jar.cookies[0].expires == none)
 }
@@ -577,12 +577,12 @@ fn aCookieSetOverCleartextLeavesASecureOneAlone(_ setCookie: String, _ from: Str
 }
 
 @test
-fn anExpiredSecureCookieIsNotInTheWay() {
-    let now = Atomic(1_800_000_000)
-    let jar = CookieJar(time: { UtcDateTime.fromUnix(now.load()) })
+async fn anExpiredSecureCookieIsNotInTheWay() {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1_800_000_000))
+    let jar = CookieJar(clock: clock)
     let http = try! Url.parse("http://example.com/")
     jar.store("sid=1; Secure; Max-Age=60; Path=/", from: try! Url.parse("https://example.com/"))
-    now.store(1_800_000_060)
+    await clock.advance(by: .seconds(60))
     jar.store("sid=2; Path=/", from: http)
     expect(jar.header(for: http) == "sid=2")
 }
@@ -619,13 +619,13 @@ fn aFullJarLetsTheCookieUsedLongestAgoGo() {
 }
 
 @test
-fn expiredCookiesGoBeforeAnyOther() {
-    let now = Atomic(1_800_000_000)
-    let jar = CookieJar(maxCookiesPerDomain: 2, time: { UtcDateTime.fromUnix(now.load()) })
+async fn expiredCookiesGoBeforeAnyOther() {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1_800_000_000))
+    let jar = CookieJar(maxCookiesPerDomain: 2, clock: clock)
     let site = try! Url.parse("https://example.com/")
     jar.store("old=1", from: site)
     jar.store("brief=1; Max-Age=60", from: site)
-    now.store(1_800_000_060)
+    await clock.advance(by: .seconds(60))
     jar.store("new=1", from: site)
     expect(jar.cookies.map { $0.name } == ["old", "new"])
 }
@@ -701,7 +701,7 @@ fn theDebugTextOfAnAuthenticationHeaderHasNoCredentials() throws {
 @test
 fn theDebugTextOfACookieHasNoValue() {
     let url = try! Url.parse("https://example.com/")
-    let jar = CookieJar(time: { UtcDateTime.unixEpoch })
+    let jar = CookieJar(clock: TestClock(at: UtcDateTime.unixEpoch))
     jar.store("sid=s3cret; Secure", from: url)
     let text = "Cookie(name: \"sid\", value: \"***\", domain: \"example.com\", hostOnly: true, path: \"/\", expires: none, secure: true, httpOnly: false)"
     expect("\(jar.cookies:?)" == "[\(text)]" && "\(jar.cookies[0])" == text)
@@ -755,4 +755,104 @@ fn aCookieThatCannotBeSentAsItIsIsNotAdded(_ name: String, _ value: String, _ do
     expect(!jar.add(Cookie(name: name, value: value, domain: domain, path: path)))
     expect(jar.cookies.isEmpty)
     expect(jar.add(Cookie(name: "a", value: "b=\"c\", d", domain: "example.com")))
+}
+
+// #5024: as curl and Go read an entry of `no_proxy` with a '/'.
+@test(arguments: [
+    ("10.0.0.0/8", ["10.1.2.3", "10.255.0.1:8080", "[::ffff:10.1.2.3]", "0xa.1"], ["11.0.0.1", "9.255.255.255", "[fd00::1]", "10.example.com", "example.com"]),
+    ("fd00::/8", ["[fd00::1]", "[fdff:1::2]:81"], ["[fc00::1]", "[fe80::1]", "10.0.0.1", "fd00.example.com"]),
+    ("192.168.7.9/24", ["192.168.7.1"], ["192.168.8.1"]),
+    ("0.0.0.0/0", ["8.8.8.8"], ["[2001:db8::1]", "example.com"]),
+    ("10.0.0.0/33", [], ["10.0.0.0"]),
+    ("10.0.0.0/", [], ["10.0.0.0"]),
+    ("example.com/8", [], ["example.com"]),
+    ("10.0.0.1:80", ["10.0.0.1", "10.0.0.1:443"], ["10.0.0.2", "110.0.0.1"]),
+    // No name's end is an address's.
+    ("0.0.1", [], ["10.0.0.1"]),
+])
+fn aNetworkInTheBypassListIsItsAddresses(_ entry: String, _ direct: String[], _ proxied: String[]) throws {
+    let proxy = HttpProxy(try Url.parse("http://proxy.local:3128"), bypass: [entry])
+    for host in direct {
+        expect(proxy.bypasses(try Url.parse("http://\(host)/")), host)
+    }
+
+    for host in proxied {
+        expect(!proxy.bypasses(try Url.parse("http://\(host)/")), host)
+    }
+
+    expect(HttpProxy(try Url.parse("http://p")).bypasses(try Url.parse("http://[::ffff:127.0.0.1]/")), "loopback, as an IPv6 address")
+}
+
+// #5018: every code of IANA's registry by name, with the phrase it has there.
+@test(arguments: [
+    (HttpStatus.continuing, 100, "Continue"),
+    (HttpStatus.switchingProtocols, 101, "Switching Protocols"),
+    (HttpStatus.earlyHints, 103, "Early Hints"),
+    (HttpStatus.ok, 200, "OK"),
+    (HttpStatus.created, 201, "Created"),
+    (HttpStatus.accepted, 202, "Accepted"),
+    (HttpStatus.nonAuthoritativeInformation, 203, "Non-Authoritative Information"),
+    (HttpStatus.noContent, 204, "No Content"),
+    (HttpStatus.resetContent, 205, "Reset Content"),
+    (HttpStatus.partialContent, 206, "Partial Content"),
+    (HttpStatus.multiStatus, 207, "Multi-Status"),
+    (HttpStatus.alreadyReported, 208, "Already Reported"),
+    (HttpStatus.imUsed, 226, "IM Used"),
+    (HttpStatus.multipleChoices, 300, "Multiple Choices"),
+    (HttpStatus.movedPermanently, 301, "Moved Permanently"),
+    (HttpStatus.found, 302, "Found"),
+    (HttpStatus.seeOther, 303, "See Other"),
+    (HttpStatus.notModified, 304, "Not Modified"),
+    (HttpStatus.temporaryRedirect, 307, "Temporary Redirect"),
+    (HttpStatus.permanentRedirect, 308, "Permanent Redirect"),
+    (HttpStatus.badRequest, 400, "Bad Request"),
+    (HttpStatus.unauthorized, 401, "Unauthorized"),
+    (HttpStatus.paymentRequired, 402, "Payment Required"),
+    (HttpStatus.forbidden, 403, "Forbidden"),
+    (HttpStatus.notFound, 404, "Not Found"),
+    (HttpStatus.methodNotAllowed, 405, "Method Not Allowed"),
+    (HttpStatus.notAcceptable, 406, "Not Acceptable"),
+    (HttpStatus.proxyAuthenticationRequired, 407, "Proxy Authentication Required"),
+    (HttpStatus.requestTimeout, 408, "Request Timeout"),
+    (HttpStatus.conflict, 409, "Conflict"),
+    (HttpStatus.gone, 410, "Gone"),
+    (HttpStatus.lengthRequired, 411, "Length Required"),
+    (HttpStatus.preconditionFailed, 412, "Precondition Failed"),
+    (HttpStatus.contentTooLarge, 413, "Content Too Large"),
+    (HttpStatus.uriTooLong, 414, "URI Too Long"),
+    (HttpStatus.unsupportedMediaType, 415, "Unsupported Media Type"),
+    (HttpStatus.rangeNotSatisfiable, 416, "Range Not Satisfiable"),
+    (HttpStatus.expectationFailed, 417, "Expectation Failed"),
+    (HttpStatus.misdirectedRequest, 421, "Misdirected Request"),
+    (HttpStatus.unprocessableContent, 422, "Unprocessable Content"),
+    (HttpStatus.locked, 423, "Locked"),
+    (HttpStatus.failedDependency, 424, "Failed Dependency"),
+    (HttpStatus.tooEarly, 425, "Too Early"),
+    (HttpStatus.upgradeRequired, 426, "Upgrade Required"),
+    (HttpStatus.preconditionRequired, 428, "Precondition Required"),
+    (HttpStatus.tooManyRequests, 429, "Too Many Requests"),
+    (HttpStatus.requestHeaderFieldsTooLarge, 431, "Request Header Fields Too Large"),
+    (HttpStatus.unavailableForLegalReasons, 451, "Unavailable For Legal Reasons"),
+    (HttpStatus.internalServerError, 500, "Internal Server Error"),
+    (HttpStatus.notImplemented, 501, "Not Implemented"),
+    (HttpStatus.badGateway, 502, "Bad Gateway"),
+    (HttpStatus.serviceUnavailable, 503, "Service Unavailable"),
+    (HttpStatus.gatewayTimeout, 504, "Gateway Timeout"),
+    (HttpStatus.httpVersionNotSupported, 505, "HTTP Version Not Supported"),
+    (HttpStatus.variantAlsoNegotiates, 506, "Variant Also Negotiates"),
+    (HttpStatus.insufficientStorage, 507, "Insufficient Storage"),
+    (HttpStatus.loopDetected, 508, "Loop Detected"),
+    (HttpStatus.networkAuthenticationRequired, 511, "Network Authentication Required"),
+])
+fn aStatusHasItsNameAndItsPhrase(_ status: HttpStatus, _ code: Int, _ phrase: String) {
+    expect(status.code == code && status.reasonPhrase == phrase && "\(status)" == "\(code) \(phrase)")
+}
+
+@test
+fn aCodeTheRegistryHasNoPhraseForHasNone() {
+    for code in [104, 306, 418, 599] {
+        expect(HttpStatus(code: code).reasonPhrase == "")
+    }
+
+    expect(HttpStatus(code: 510).reasonPhrase == "Not Extended")
 }

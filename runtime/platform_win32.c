@@ -1790,12 +1790,14 @@ static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
-static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost, PlatformAddress *from, bool *truncated) {
     (void)socket;
     (void)bytes;
     (void)size;
     (void)descriptors;
     (void)room;
+    (void)from;
+    (void)truncated;
     *count = 0;
     *lost = false;
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
@@ -1810,6 +1812,11 @@ static int64_t socket_send_memory(PlatformSocket socket, const void *bytes, int6
 }
 
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
+    // A file's mode is POSIX's: who may connect here is by its access list.
+    if (address->family == NET_UNIX && (flags & NET_MODE)) {
+        return socket_fail_as(NET_ERROR_UNSUPPORTED);
+    }
+
     SOCKET handle = socket_open(address, SOCK_STREAM);
     if (handle == INVALID_SOCKET) {
         return socket_fail();
@@ -1848,7 +1855,7 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
     }
 }
 
-static PlatformSocket socket_connect(const PlatformAddress *address) {
+static PlatformSocket socket_connect(const PlatformAddress *address, const PlatformAddress *from) {
     struct sockaddr_storage to;
     int length = socket_address(address, &to);
     if (length == 0) {
@@ -1869,6 +1876,10 @@ static PlatformSocket socket_connect(const PlatformAddress *address) {
     SOCKET handle = socket_open(address, SOCK_STREAM);
     if (handle == INVALID_SOCKET) {
         return socket_fail();
+    }
+
+    if (from != NULL && !socket_bind(handle, from, 0)) {
+        return socket_give_up(handle);
     }
 
     if (connect(handle, (struct sockaddr *)&to, length) != 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
@@ -1970,6 +1981,22 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size) {
     int sent = send((SOCKET)socket, bytes, size > INT32_MAX ? INT32_MAX : (int)size, 0);
     return sent >= 0 ? sent : socket_status();
+}
+
+static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size) {
+    int got = recv((SOCKET)socket, bytes, size > INT32_MAX ? INT32_MAX : (int)size, MSG_PEEK);
+    return got >= 0 ? got : socket_status();
+}
+
+static int64_t socket_write_parts(PlatformSocket socket, const NetPart *parts, int count) {
+    WSABUF at[NET_PARTS_MOST];
+    for (int i = 0; i < count; i++) {
+        at[i].buf = (char *)(intptr_t)parts[i].address;
+        at[i].len = (ULONG)parts[i].size;
+    }
+
+    DWORD sent = 0;
+    return WSASend((SOCKET)socket, at, (DWORD)count, &sent, 0, NULL, NULL) == 0 ? (int64_t)sent : socket_status();
 }
 
 static bool socket_is_six(SOCKET handle);
@@ -2476,6 +2503,8 @@ static int interfaces_list(PlatformInterface **interfaces) {
         row.flags = (at->OperStatus == IfOperStatusUp ? NET_INTERFACE_UP | NET_INTERFACE_RUNNING : 0)
                     | (at->IfType == IF_TYPE_SOFTWARE_LOOPBACK ? NET_INTERFACE_LOOPBACK : 0)
                     | (at->IfType == IF_TYPE_PPP || at->IfType == IF_TYPE_TUNNEL ? NET_INTERFACE_POINT_TO_POINT : 0)
+                    // Windows has no flag for it: it is so of the kinds of link that have one.
+                    | (at->IfType == IF_TYPE_ETHERNET_CSMACD || at->IfType == IF_TYPE_IEEE80211 || at->IfType == IF_TYPE_ISO88025_TOKENRING ? NET_INTERFACE_BROADCAST : 0)
                     | (at->Flags & IP_ADAPTER_NO_MULTICAST ? 0 : NET_INTERFACE_MULTICAST);
         row.mtu = at->Mtu == 0xFFFFFFFF ? 0 : (int64_t)at->Mtu;
         row.hardware = -1;

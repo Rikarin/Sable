@@ -105,13 +105,13 @@ public struct QuicConnectionOptions: Sendable {
     public var maxPacketsPerKey: Int? = none
 
     /// The clock connections go by; none for the monotonic one.
-    var clock: QuicClock? = none
+    var clock: ElapsedClock? = none
 
     /// The time on that clock.
     var now: Instant {
         get {
             if let clock {
-                return clock.time()
+                return clock.now()
             }
 
             return .now()
@@ -223,31 +223,18 @@ public struct QuicConnectionOptions: Sendable {
     /// assert(options.connection.idleTimeout == .seconds(30))
     /// ```
     public init<C: Clock>(clock: C) {
-        self.clock = QuicClock(clock)
+        self.clock = ElapsedClock(clock)
     }
 }
 
-/// A clock that QUIC's connections go by instead of the monotonic one, its
-/// instants counted from when this was made of it. An object, as the options
-/// that have it are copied, and next to none have one.
-@immutable
-final class QuicClock: Sendable {
-    let time: @Sendable () -> Instant
-    let sleep: @Sendable async (Duration) throws(CancellationError) -> ()
-
-    init<C: Clock>(_ clock: C) {
-        let (start, origin) = (Instant.now(), clock.now())
-        time = { start + clock.now().durationSince(origin) }
-        sleep = { duration in try await clock.sleep(for: duration) }
-    }
-
+extension ElapsedClock {
     /// The next of the inbox, if one comes within so long on the clock. One
     /// taken as the time runs out is given.
     fn receive(_ inbox: Channel<QuicInbound>, within duration: Duration) async -> QuicInbound? {
         return await withTaskGroup(of: QuicInbound?.self) { group in
             group.spawn { await inbox.receive() }
             group.spawn {
-                try? await self.sleep(duration)
+                try? await self.sleep(for: duration)
                 return none
             }
 
@@ -291,6 +278,13 @@ public struct QuicClientOptions: Sendable {
 
     /// The connection's.
     public var connection: QuicConnectionOptions = QuicConnectionOptions()
+
+    /// How long the handshake may take, by the connection's clock, before
+    /// it is given up with QuicError.IdleTimeout; zero for the idle timeout
+    /// alone. Each address `QuicConnection.connect(host:port:)` tries has as
+    /// long. As much as a listener gives it
+    /// (`QuicListenerOptions.handshakeTimeout`), for the same paths.
+    public var handshakeTimeout: Duration = .seconds(15)
 
     /// Where the tokens servers give for the next connection are kept and
     /// taken from; none to keep none.

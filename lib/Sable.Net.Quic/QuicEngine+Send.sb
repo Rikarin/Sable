@@ -195,7 +195,7 @@ extension QuicEngine {
     /// lets two go.
     fn leastWindow(_ index: Int) -> Int {
         let isPadded = index == 0 || (index == 2 && (pathChallengePending || !pathAnswers.isEmpty))
-        return isPadded ? QuicEngine.datagramSize : QuicEngine.datagramSize.min(other: congestion.window / 4)
+        return isPadded ? QuicEngine.datagramSize : QuicEngine.datagramSize.min(congestion.window / 4)
     }
 
     /// Whether a packet of the space may go now, as far as its keys and what
@@ -292,21 +292,21 @@ extension QuicEngine {
             return
         }
 
-        let limit = keys.confidentialityLimit.min(other: options.maxPacketsPerKey ?? .max)
+        let limit = keys.confidentialityLimit.min(options.maxPacketsPerKey ?? .max)
 
         // Keys but the 1-RTT ones have sealed every packet of their space so
         // far.
         var sealed = spaces[packet.space].nextPacketNumber
         if isUpdated {
             packetsInPhase += 1
-            if packetsInPhase >= (limit / 2).min(other: 1 << 22) {
+            if packetsInPhase >= (limit / 2).min(1 << 22) {
                 _ = updateKeys()
             }
 
             sealed = packetsInPhase
         }
 
-        if sealed >= limit - (limit / 4).min(other: 64) {
+        if sealed >= limit - (limit / 4).min(64) {
             fail(.Transport(.aeadLimitReached, reason: "a key has sealed as many packets as it may", byPeer: false), now)
         }
     }
@@ -459,7 +459,7 @@ extension QuicEngine {
             return true
         }
 
-        if (!pathAnswers.isEmpty && owesPathAnswer) || pathChallengePending || !datagramsOut.isEmpty || dataBlockedPending {
+        if (!pathAnswers.isEmpty && owesPathAnswer) || pathChallengePending || !datagramsOut.isEmpty || dataBlockedPending || bidiBlockedPending || uniBlockedPending {
             return true
         }
 
@@ -607,16 +607,30 @@ extension QuicEngine {
 
         if dataBlockedPending && limit - payload.count >= 9 {
             QuicFrame.DataBlocked(sendLimit).encode(into: &payload)
-            frames.append(.DataBlocked)
+            frames.append(.DataBlocked(sendLimit))
             dataBlockedPending = false
+            eliciting = true
+        }
+
+        if bidiBlockedPending && limit - payload.count >= 9 {
+            QuicFrame.StreamsBlocked(bidirectional: true, peerMaxBidi).encode(into: &payload)
+            frames.append(.StreamsBlocked(true, peerMaxBidi))
+            bidiBlockedPending = false
+            eliciting = true
+        }
+
+        if uniBlockedPending && limit - payload.count >= 9 {
+            QuicFrame.StreamsBlocked(bidirectional: false, peerMaxUni).encode(into: &payload)
+            frames.append(.StreamsBlocked(false, peerMaxUni))
+            uniBlockedPending = false
             eliciting = true
         }
 
         return eliciting
     }
 
-    /// RESET_STREAM, STOP_SENDING and MAX_STREAM_DATA of the streams that
-    /// owe them.
+    /// RESET_STREAM, STOP_SENDING, MAX_STREAM_DATA and STREAM_DATA_BLOCKED
+    /// of the streams that owe them.
     mutating fn fillStreamControl(_ payload: inout U8[], _ frames: inout SentFrames, _ limit: Int) -> Bool {
         let holds = holdsStreams
         var eliciting = false
@@ -649,6 +663,13 @@ extension QuicEngine {
                 QuicFrame.MaxStreamData(id, stream.receiveLimit).encode(into: &payload)
                 frames.append(.MaxStreamData(id))
                 stream.receiveLimitPending = false
+                eliciting = true
+            }
+
+            if stream.blockedPending && stream.resetCode == none && limit - payload.count >= 1 + 16 {
+                QuicFrame.StreamDataBlocked(id, stream.sendLimit).encode(into: &payload)
+                frames.append(.StreamDataBlocked(id, stream.sendLimit))
+                stream.blockedPending = false
                 eliciting = true
             }
 
@@ -698,7 +719,6 @@ extension QuicEngine {
 
         ready.sort { a, b in a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) }
         var eliciting = false
-        var blocked = false
         for (_, id) in ready {
             while limit - payload.count > 24 {
                 var stream = streams.remove(id)!
@@ -706,7 +726,6 @@ extension QuicEngine {
                 var streamLimit = stream.sendLimit
                 if streamLimit > stream.sentHighest + credit {
                     streamLimit = stream.sentHighest + credit
-                    blocked = true
                 }
 
                 let head = QuicFrame.streamHeadLength(id, stream.send!.pending.first ?? stream.send!.written, limit)
@@ -723,6 +742,9 @@ extension QuicEngine {
                 if end > stream.sentHighest {
                     sentTotal += end - stream.sentHighest
                     stream.sentHighest = end
+                    if end >= stream.sendLimit {
+                        noteBlocked(&stream)
+                    }
                 }
 
                 streams[id] = stream
@@ -730,9 +752,14 @@ extension QuicEngine {
             }
         }
 
-        if blocked && sentTotal >= sendLimit && dataBlockedAt != sendLimit {
-            dataBlockedAt = sendLimit
-            dataBlockedPending = true
+        // The last of the credit may fill the packet, and none of the
+        // streams that wait be looked at again.
+        if sentTotal >= sendLimit && dataBlockedAt != sendLimit {
+            for (_, id) in ready {
+                var stream = streams.remove(id)!
+                noteBlocked(&stream)
+                streams[id] = stream
+            }
         }
 
         return eliciting

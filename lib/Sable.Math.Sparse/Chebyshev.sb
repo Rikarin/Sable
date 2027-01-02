@@ -41,6 +41,14 @@ public final class Chebyshev: Preconditioning {
     /// How many steps `apply` takes from 0.
     public let steps: Int
 
+    /// How many threads the products of `apply` run on (0: as many as there
+    /// are workers), as `SparseMatrix.multiply` takes it. `solve` and
+    /// `smooth` take their own.
+    public let degree: Int
+
+    /// How many rows each takes at a time (0: chosen).
+    public let grain: Int
+
     let preconditioner: (any Preconditioning)?
     let kind: PreconditionerKind
     let fellBack: Bool
@@ -53,15 +61,19 @@ public final class Chebyshev: Preconditioning {
     var history: F64[] = []
 
     /// The iteration of an operator over its eigenvalues' interval (of
-    /// `M⁻¹A`, with a preconditioner), `0 < lower ≤ upper`.
-    public init(_ matrix: any LinearOperator, lower: F64, upper: F64, preconditioner: (any Preconditioning)? = none, steps: Int = 4) {
+    /// `M⁻¹A`, with a preconditioner), `0 < lower ≤ upper`. The answer is the
+    /// same bits for any `degree` and `grain`.
+    public init(_ matrix: any LinearOperator, lower: F64, upper: F64, preconditioner: (any Preconditioning)? = none, steps: Int = 4, degree: Int = 0, grain: Int = 0) {
         precondition(matrix.rowCount == matrix.columnCount, "a Chebyshev iteration of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
         precondition(lower > 0 && upper >= lower, "eigenvalues in [\(lower), \(upper)]")
         precondition(steps >= 1, "a polynomial of \(steps) steps")
+        precondition(degree >= 0 && grain >= 0, "a degree of \(degree) and a grain of \(grain)")
         self.matrix = matrix
         self.lower = lower
         self.upper = upper
         self.steps = steps
+        self.degree = degree
+        self.grain = grain
         self.preconditioner = preconditioner
         let described = describe(preconditioner)
         kind = described.0
@@ -84,9 +96,9 @@ public final class Chebyshev: Preconditioning {
     /// let smoother = Chebyshev.smoothing(a, steps: 2)
     /// assert(smoother.upper > 3.41 && smoother.lower == smoother.upper / 30)
     /// ```
-    public static fn smoothing(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, steps: Int = 2, lanczosSteps: Int = 10) -> Chebyshev {
-        let upper = 1.05 * Lanczos.bounds(of: matrix, preconditioner: preconditioner, steps: lanczosSteps).upper
-        return Chebyshev(matrix, lower: upper / 30, upper: upper, preconditioner: preconditioner, steps: steps)
+    public static fn smoothing(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, steps: Int = 2, lanczosSteps: Int = 10, degree: Int = 0, grain: Int = 0) -> Chebyshev {
+        let upper = 1.05 * Lanczos.bounds(of: matrix, preconditioner: preconditioner, steps: lanczosSteps, degree: degree, grain: grain).upper
+        return Chebyshev(matrix, lower: upper / 30, upper: upper, preconditioner: preconditioner, steps: steps, degree: degree, grain: grain)
     }
 
     /// A solver of the operator whose interval is estimated: `Lanczos`'s
@@ -102,10 +114,10 @@ public final class Chebyshev: Preconditioning {
     /// _ = chebyshev.solve([1, 1, 1, 1], &x, iterations: 80)
     /// assert((x[0] - 1).abs() < 1e-8)
     /// ```
-    public static fn estimating(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, lanczosSteps: Int = 20, lowerShare: F64 = 1, steps: Int = 4) -> Chebyshev {
+    public static fn estimating(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, lanczosSteps: Int = 20, lowerShare: F64 = 1, steps: Int = 4, degree: Int = 0, grain: Int = 0) -> Chebyshev {
         precondition(lowerShare > 0 && lowerShare <= 1, "a lower share of \(lowerShare)")
-        let (lower, upper) = Lanczos.bounds(of: matrix, preconditioner: preconditioner, steps: lanczosSteps)
-        return Chebyshev(matrix, lower: lower * lowerShare, upper: 1.05 * upper, preconditioner: preconditioner, steps: steps)
+        let (lower, upper) = Lanczos.bounds(of: matrix, preconditioner: preconditioner, steps: lanczosSteps, degree: degree, grain: grain)
+        return Chebyshev(matrix, lower: lower * lowerShare, upper: 1.05 * upper, preconditioner: preconditioner, steps: steps, degree: degree, grain: grain)
     }
 
     /// Solves `Ax = b` from what `solution` holds, in at most `iterations`
@@ -134,14 +146,15 @@ public final class Chebyshev: Preconditioning {
         _ = iterate(right, &solution, sweeps, false, false, 0, degree, grain)
     }
 
-    /// The polynomial preconditioner: `steps` steps from 0 toward `A⁻¹r`.
+    /// The polynomial preconditioner: `steps` steps from 0 toward `A⁻¹r`,
+    /// its products shared out as `degree` and `grain` say.
     public fn apply(_ residual: F64[:], into result: inout F64[:]) {
         precondition(residual.count == matrix.rowCount && result.count == matrix.rowCount, "a residual of \(residual.count) into \(result.count)")
         for i in 0..<result.count {
             x[i] = 0
         }
 
-        _ = iterate(residual, &x, steps, true, false, 0, 1, 0)
+        _ = iterate(residual, &x, steps, true, false, 0, degree, grain)
         for i in 0..<result.count {
             result[i] = x[i]
         }

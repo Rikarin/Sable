@@ -92,7 +92,7 @@ struct CachedResponse: Sendable {
         let before = headers["Age"].flatMap { try? Int.parse($0) } ?? 0
         all.set("Age", "\((now - at).totalSeconds + before)")
         all.add("X-Cache", "HIT")
-        if FileResponder.isUnchanged(request, etag: headers["ETag"], lastModified: FileResponder.date(headers["Last-Modified"])) {
+        if FileResponder.isUnchanged(request, etag: headers["ETag"], lastModified: headers.lastModified) {
             for name in ["Content-Type", "Content-Length", "Content-Encoding", "Content-Language", "Content-Range"] {
                 all.remove(name)
             }
@@ -268,22 +268,25 @@ public final class OutputCacheMiddleware: Middleware {
     /// completed once it is known whether it was.
     let making: Mutex<Dictionary<String, Promise<Bool, Never>>> = Mutex(Dictionary())
     let index: KeptIndex
-    let clock: WebClock
+    let clock: ElapsedClock
 
     /// The middleware of the policies, which keeps no more responses than
     /// the capacity, and as many bytes as it is told, by the clock's time.
+    /// A policy may have any name but "disabled", which an endpoint whose
+    /// responses are not kept says.
     public init<C: Clock>(
         policies: Dictionary<String, OutputCachePolicy> = ["default": OutputCachePolicy()], basePolicy: OutputCachePolicy? = none, capacity: Int = 10000,
         maximumBodyLength: Int = 64 * 1024 * 1024, maximumSize: Int = 100 * 1024 * 1024, clock: C
     ) {
+        precondition(policies["disabled"] == none, "no output-cache policy is named 'disabled', which says that an endpoint has none")
         self.policies = policies
         self.basePolicy = basePolicy
         self.maximumBodyLength = maximumBodyLength
         self.maximumSize = maximumSize
-        self.clock = WebClock(clock)
+        self.clock = ElapsedClock(clock)
         let index = KeptIndex(maximumSize: maximumSize)
         self.index = index
-        entries = MemoryCache(capacity: capacity, clock: clock, name: "output-cache", onEvicted: { _, kept, _ in
+        entries = MemoryCache(capacity: capacity, name: "output-cache", clock: clock, onEvicted: { _, kept, _ in
             index.remove(kept.id, kept.tags)
         })
     }
@@ -297,7 +300,8 @@ public final class OutputCacheMiddleware: Middleware {
             policies: policies, basePolicy: basePolicy, capacity: capacity, maximumBodyLength: maximumBodyLength, maximumSize: maximumSize, clock: MonotonicClock())
     }
 
-    /// The metadata key that names an endpoint's policy.
+    /// The metadata key that names an endpoint's policy, or is "disabled"
+    /// where nothing of it is kept (`disableOutputCache`).
     public static var policyKey: String => "outputCache"
 
     /// How many responses are kept.
@@ -358,6 +362,12 @@ public final class OutputCacheMiddleware: Middleware {
         add(request.scheme)
         add(request.authority.asciiLowercased())
         add(request.path)
+        // A response has links, which begin with it.
+        if !context.pathBase.isEmpty {
+            key += "b"
+            add(context.pathBase)
+        }
+
         var items = request.queryItems
         items.sort { $0.name < $1.name }
         for item in items {
@@ -432,7 +442,7 @@ public final class OutputCacheMiddleware: Middleware {
         let request = context.request
         let key = OutputCacheMiddleware.key(context, policy)
         if let kept = entries.get(key) {
-            return kept.response(to: request, now: clock.now())
+            return kept.response(to: request, now: clock.elapsed)
         }
 
         if !policy.allowsLocking {
@@ -455,7 +465,7 @@ public final class OutputCacheMiddleware: Middleware {
             // Made once more where the one waited for is not kept, or was
             // evicted at once.
             if await OutputCacheMiddleware.wait(for: others), let kept = entries.get(key) {
-                return kept.response(to: request, now: clock.now())
+                return kept.response(to: request, now: clock.elapsed)
             }
 
             return try await make(context, policy, key, next).0
@@ -474,7 +484,7 @@ public final class OutputCacheMiddleware: Middleware {
         // Kept since it was looked for, by one that was done just before.
         if let kept = entries.get(key) {
             isKept = true
-            return kept.response(to: request, now: clock.now())
+            return kept.response(to: request, now: clock.elapsed)
         }
 
         let (response, wasKept) = try await make(context, policy, key, next)
@@ -537,7 +547,7 @@ public final class OutputCacheMiddleware: Middleware {
         }
 
         let bytes = try await response.body.bytes(limit: maximumBodyLength)
-        var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType, at: clock.now())
+        var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType, at: clock.elapsed)
         let size = kept.size(under: key)
         var isKept = false
         if size <= maximumSize {

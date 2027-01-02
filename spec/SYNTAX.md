@@ -2867,8 +2867,13 @@ A key path is read only. As an argument it waits for its parameter, as a
 closure does, and settles type parameters: `fn field<V>(_ path: KeyPath<T,
 V>)` is called `field(\.email)`. Of two overloads that differ in whether what
 it leads to is optional, `KeyPath<T, V>` and `KeyPath<T, V?>`, it is passed to
-the one it fits. There are no key paths through subscripts, nor to the value
-itself.
+the one it fits. There are no key paths through subscripts.
+
+`\.self` and `\Customer.self` lead to the value itself, whose `path` is empty:
+what a function that takes a `KeyPath<T, V>` is given for the whole value.
+Joined to another with `appending`, it adds nothing:
+`(\Customer.self).appending(\.address.city).path` is `"address.city"`. (A member
+that is called `self` is named in backquotes, `` \.`self` ``.)
 
 Where a `FieldPath<Output, Signal>` is wanted, `\.events.frame` is where that
 field is in the struct, a constant known as the program is compiled:

@@ -296,12 +296,12 @@ fn placesByLooking(_ start: Int?, _ end: Int?, _ step: Int, _ length: Int) -> In
     fn resolved(_ bound: Int) -> Int => bound < 0 ? bound + length : bound
     let places = (0..<length).toArray()
     if step > 0 {
-        let from = start.map { resolved($0).max(other: 0) } ?? 0
+        let from = start.map { resolved($0).max(0) } ?? 0
         let to = end.map(resolved) ?? length
         return places.filter { $0 >= from && $0 < to && ($0 - from) % step == 0 }
     }
 
-    let from = start.map { resolved($0).min(other: length - 1) } ?? length - 1
+    let from = start.map { resolved($0).min(length - 1) } ?? length - 1
     let to = end.map(resolved) ?? -1
     return places.reversed().toArray().filter { $0 <= from && $0 > to && ($0 - from) % step == 0 }
 }
@@ -404,4 +404,99 @@ fn aViewWithNoElementsHasThemContiguous() {
     // One with elements lies so by its strides still.
     let t = Tensor(shape: [2, 4], repeating: 1)
     expect(t[.All, .range(1..<2)].contiguousElements == none && t[.range(1..<2)].contiguousElements != none)
+}
+
+// #5855: an error of a closure goes on to who called, and what was lent is
+// whole again, the elements written before it changed.
+@derive(Debug, Equatable)
+struct Refused: Error {
+    let value: Int
+}
+
+fn checked(_ value: Int) throws(Refused) -> Int {
+    if value == 3 {
+        throw Refused(value: value)
+    }
+
+    return value * 10
+}
+
+@test
+fn aClosureThatThrowsStopsAMap() {
+    let t = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
+    expectThrows(Refused(value: 3)) { _ = try t.map { try checked($0) } }
+    expectThrows(Refused(value: 3)) { _ = try t.view.transposed().map { try checked($0) } }
+    expectThrows(Refused(value: 3)) { _ = try t.zip(t) { x, _ in try checked(x) } }
+    expectThrows(Refused(value: 3)) { _ = try t.view.zip(t.view) { x, _ in try checked(x) } }
+    let grid = Array2D(rows: 2, columns: 2, elements: [1, 2, 3, 4])
+    expectThrows(Refused(value: 3)) { _ = try grid.map { try checked($0) } }
+    expect((try? t[.At(0)].map { try checked($0) })?.toArray() == [10, 20])
+}
+
+@test
+fn aTensorIsWholeAfterABodyThatThrows() {
+    var t = Tensor(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
+    expectThrows(Refused(value: 3)) {
+        try t.withMutableView([.At(0)]) { (row: inout MutableTensorView<Int>) throws(Refused) in
+            try row.update { try checked($0) }
+        }
+    }
+
+    expect(t.shape == [2, 3] && t.toArray() == [10, 20, 3, 4, 5, 6])
+    var numbers = [7, 3, 9]
+    expectThrows(Refused(value: 3)) {
+        try numbers.withTensorView(shape: [3]) { (view: inout MutableTensorView<Int>) throws(Refused) in
+            try view.update { try checked($0) }
+        }
+    }
+
+    expect(numbers == [70, 3, 9])
+}
+
+class Counter {
+    var comparisons = 0
+}
+
+/// A number that counts how often it is compared.
+struct Counted: Equatable {
+    let value: Int
+    let counter: Counter
+
+    operator == (lhs: Counted, rhs: Counted) -> Bool {
+        lhs.counter.comparisons += 1
+        return lhs.value == rhs.value
+    }
+}
+
+// #5869: two views are compared where they lie.
+@test
+fn viewsAreComparedWithoutACopyUpToTheFirstDifference() {
+    let t = Tensor<Int>(shape: [64, 64]) { $0[0] * 64 + $0[1] }
+    let same = t.map { $0 }
+    let columns = t.laidOut(.ColumnMajor)
+    var equal = 0
+    let made = allocations(during: {
+        equal += t.view == same.view ? 1 : 0
+        equal += t.view.transposed() == same.view.transposed() ? 1 : 0
+        equal += columns.view == t.view ? 1 : 0
+        equal += columns == t ? 1 : 0
+        equal += t[.All, .step(2)] == same[.All, .step(2)] ? 1 : 0
+        equal += t.view == t.view.transposed() ? 100 : 0
+    })
+
+    expect(equal == 5)
+    expect(made < 64, "\(made) allocations")
+    expect(t[.At(0)] != t[.At(1)] && t[.At(0)] != t[.At(0), .range(0..<63)] && t.view.broadcast(to: [2, 64, 64]) == t.view.broadcast(to: [2, 64, 64]))
+}
+
+@test
+fn aComparisonOfViewsStopsAtTheFirstDifference() {
+    let counter = Counter()
+    let t = Tensor<Counted>(shape: [100, 2]) { Counted(value: $0[0] * 2 + $0[1], counter: counter) }
+    let u = Tensor<Counted>(shape: [100, 2]) { Counted(value: $0[0] == 1 ? 0 : $0[0] * 2 + $0[1], counter: counter) }
+    let before = counter.comparisons
+    expect(t.view != u.view && counter.comparisons - before == 3)
+    let between = counter.comparisons
+    expect(t[.All, .At(0)] != u[.All, .At(0)] && counter.comparisons - between == 2)
+    expect(t == t && t.laidOut(.ColumnMajor) == t.laidOut(.ColumnMajor))
 }

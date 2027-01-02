@@ -178,16 +178,16 @@ final class Http3ClientConnection {
     let state: Mutex<Http3State>
 
     /// The handler's clock.
-    let now: @Sendable () -> Duration
+    let clock: ElapsedClock
 
     /// Whether the server sent GOAWAY: what a request that waits for a stream
     /// asks with QUIC's lock held, so not under the state's.
     let isGoingAway: Atomic<Bool> = Atomic(false)
 
-    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int, sendsEarly: Bool, now: @escaping @Sendable () -> Duration) {
+    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int, sendsEarly: Bool, clock: ElapsedClock) {
         self.quic = quic
         self.sendsEarly = sendsEarly
-        self.now = now
+        self.clock = clock
         self.control = control
         encoderStream = encoder
         decoderStream = decoder
@@ -195,7 +195,7 @@ final class Http3ClientConnection {
         self.maxFieldSectionSize = maxFieldSectionSize
         self.maxPushes = maxPushes > 0 ? maxPushes : 0
         var initial = Http3State()
-        initial.idleSince = now()
+        initial.idleSince = clock.elapsed
         initial.maxPushId = self.maxPushes - 1
         for id in 0..<self.maxPushes {
             initial.openPushes.append(id)
@@ -204,12 +204,14 @@ final class Http3ClientConnection {
         state = Mutex(move initial)
     }
 
+    fn now() -> Duration => clock.elapsed
+
     /// A connection to the host at the port, or to the address the options say
     /// (`connectTo`), over QUIC, "h3" agreed, its
     /// control stream opened with its settings, and the task that takes
     /// the server's streams started. How long it is idle goes by the clock
     /// given.
-    static fn connect(host: String, port: Int, options: HttpConnectionOptions, now: @escaping @Sendable () -> Duration, timing: HttpTimingRun? = none) async throws(HttpError) -> Http3ClientConnection {
+    static fn connect(host: String, port: Int, options: HttpConnectionOptions, clock: ElapsedClock, timing: HttpTimingRun? = none) async throws(HttpError) -> Http3ClientConnection {
         var quicOptions = QuicClientOptions(tls: options.tls)
         quicOptions.tls.applicationProtocols = ["h3"]
         if let given = options.quic {
@@ -222,7 +224,7 @@ final class Http3ClientConnection {
             // QPACK's two: else the pushes past what is left would wait, and a
             // request with them.
             let wanted = options.maxPushes.saturatingAdd(3)
-            quicOptions.connection.maxInboundUnidirectionalStreams = quicOptions.connection.maxInboundUnidirectionalStreams.max(other: wanted)
+            quicOptions.connection.maxInboundUnidirectionalStreams = quicOptions.connection.maxInboundUnidirectionalStreams.max(wanted)
         }
 
         quicOptions.connection.defaultStreamErrorCode = Http3ErrorCode.requestCanceled.code
@@ -280,7 +282,7 @@ final class Http3ClientConnection {
             throw .of(ended ?? (error as? QuicError) ?? .Closed)
         }
 
-        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes, sendsEarly: options.tls.earlyData, now: now)
+        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes, sendsEarly: options.tls.earlyData, clock: clock)
         unsafe {
             _ = Task.detached { await client.acceptStreams() }
         }

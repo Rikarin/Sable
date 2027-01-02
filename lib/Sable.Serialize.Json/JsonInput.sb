@@ -34,9 +34,10 @@ final class JsonInput {
     // place in it, and rolling back unmarks what follows.
     var journal: Int[] = []
 
-    // Whether an object may have a key twice, and the last of them is to be
-    // looked for: `noteKeys` found two alike, or one with an escape.
-    var repeats: Bool = false
+    // Where each object starts that may have a key twice, whose last is to be
+    // looked for: in which `noteKeys` found two alike, there in the document.
+    var doubled: Int[] = []
+    var repeating: [Int: Bool] = [:]
 
     // Where each long array and object deep in the document starts and ends,
     // in the order they start: `valueEnd` steps over one at once, where
@@ -65,7 +66,11 @@ final class JsonInput {
         hints.removeAll(keepingCapacity: true)
         consumed = []
         journal.removeAll(keepingCapacity: true)
-        repeats = false
+        if !doubled.isEmpty {
+            doubled.removeAll(keepingCapacity: true)
+            repeating = [:]
+        }
+
         marksStart = 0
         way.removeAll(keepingCapacity: true)
         spans.removeAll(keepingCapacity: true)
@@ -74,37 +79,22 @@ final class JsonInput {
 
     // ---- Keys an object has twice ----------------------------------------------
 
-    // The token of a document being checked, looked at: whether any object
+    // The token of a document being checked, looked at: whether an object
     // has a key twice, which few have, is so known before a member is looked
     // for, and a search for one need not go on to the object's end. The marks
     // of two keys may be alike where they are not: the search is then only
     // longer.
     @inline(always)
     fn noteKeys(_ token: JsonToken, _ reader: JsonReader) {
-        if repeats {
-            return
-        }
-
         if token == .Key {
-            if reader.isEscaped {
-                repeats = true
-                return
-            }
-
-            var mark = 0x4BF29CE484222325
-            var i = reader.valueStart
-            while i < reader.valueEnd {
-                mark = (mark ^ Int(bytes[i])) &* 0x100000001B3
-                i += 1
-            }
-
+            let mark = reader.isEscaped ? escapedMark(reader) : keyMark(bytes, reader.valueStart, reader.valueEnd)
             // Of a few keys each is compared with those before it; of many,
             // all are sorted once the object ends.
             if hints.count - marksStart <= 32 {
                 for j in marksStart..<hints.count {
                     if hints[j] == mark {
-                        repeats = true
-                        return
+                        doubled.append(reader.valueStart)
+                        break
                     }
                 }
             }
@@ -119,8 +109,8 @@ final class JsonInput {
                 sorted.sortUnstable()
                 for j in 1..<sorted.count {
                     if sorted[j] == sorted[j - 1] {
-                        repeats = true
-                        return
+                        doubled.append(reader.valueStart)
+                        break
                     }
                 }
             }
@@ -129,6 +119,14 @@ final class JsonInput {
             hints.removeLast(hints.count - marksStart + 1)
             marksStart = outer
         }
+    }
+
+    // The mark of a key written with an escape: that of the key without.
+    @inline(never)
+    fn escapedMark(_ reader: JsonReader) -> Int {
+        scratch.removeAll(keepingCapacity: true)
+        appendUnescapedJson(bytes, reader.valueStart, reader.valueEnd, to: &scratch)
+        return keyMark(scratch, 0, scratch.count)
     }
 
     // The start or end of an array or object of a document being checked,
@@ -169,9 +167,46 @@ final class JsonInput {
         return low < spans.count && spans[low].start == i ? spans[low].end : none
     }
 
-    // The document is checked: what the marks took is the hints' now.
-    fn endKeys() {
+    // The document is checked, and its value starts there: what the marks took
+    // is the hints' now, and the objects that have a key twice are looked for.
+    fn endKeys(_ root: Int) {
+        self.root = root
         hints.removeAll(keepingCapacity: true)
+        if !doubled.isEmpty {
+            noteRepeating()
+        }
+    }
+
+    // The objects that the second keys, or the ends, in 'doubled' are of: they
+    // are in the document's order, and found in going through it once.
+    @inline(never)
+    fn noteRepeating() {
+        var open: Int[] = []
+        var next = 0
+        var at = root
+        while next < doubled.count {
+            let byte = bytes[at]
+            if byte == 0x22 {
+                at = stringEnd(at)
+                while next < doubled.count && doubled[next] <= at {
+                    repeating[open.last!] = true
+                    next += 1
+                }
+            } else if byte == 0x7B || byte == 0x5B {
+                open.append(at)
+            } else if byte == 0x7D || byte == 0x5D {
+                if doubled[next] == at {
+                    repeating[open.last!] = true
+                    next += 1
+                }
+
+                open.removeLast()
+            } else if byte == 0x2F && comments {
+                at = space(at) - 1
+            }
+
+            at += 1
+        }
     }
 
     // ---- Stepping over ---------------------------------------------------------
@@ -305,7 +340,7 @@ final class JsonInput {
     // object, as one at that depth, and goes round; the key is read and
     // compared where it lies. Of members of one key it is the last.
     fn find(_ text: String, in object: Int, depth: Int) -> Int {
-        if repeats {
+        if !repeating.isEmpty && repeating[object] != none {
             return findLast(text, in: object)
         }
 
@@ -332,12 +367,8 @@ final class JsonInput {
                 return -1
             }
 
-            // A key with no escape is compared byte for byte.
-            let stop = jsonStringStop(bytes, item + 1)
-            let plain = bytes[stop] == 0x22
-            let keyEnd = plain ? stop : stringEnd(item)
-            let value = space(space(keyEnd + 1) + 1)
-            if plain ? jsonBytesEqual(bytes, item + 1, keyEnd, text) : string(item) == text {
+            let (isIt, value) = compareKey(item, text)
+            if isIt {
                 markRead(item)
                 while hints.count <= slot + 1 {
                     hints.append(-1)
@@ -352,14 +383,24 @@ final class JsonInput {
         }
     }
 
+    // Whether the key that starts at 'item' is the text, one with no escape
+    // compared byte for byte where it lies, and where its value starts.
+    @inline(always)
+    fn compareKey(_ item: Int, _ text: String) -> (Bool, Int) {
+        let stop = jsonStringStop(bytes, item + 1)
+        let plain = bytes[stop] == 0x22
+        let keyEnd = plain ? stop : stringEnd(item)
+        return (plain ? jsonBytesEqual(bytes, item + 1, keyEnd, text) : string(item) == text, space(space(keyEnd + 1) + 1))
+    }
+
     // The value of the last member of the key, or -1: each is looked at, and
     // each of the key counts as read.
     fn findLast(_ text: String, in object: Int) -> Int {
         var found = -1
         var item = firstItem(object)
         while !isClose(item) {
-            let value = memberValue(item)
-            if string(item) == text {
+            let (isIt, value) = compareKey(item, text)
+            if isIt {
                 markRead(item)
                 found = value
             }
@@ -483,6 +524,17 @@ final class JsonInput {
 
         return false
     }
+}
+
+// A mark of the key that the bytes are, the same for the same key.
+@inline(always)
+fn keyMark(_ bytes: U8[:], _ start: Int, _ end: Int) -> Int {
+    var mark = 0x4BF29CE484222325
+    for i in start..<end {
+        mark = (mark ^ Int(bytes[i])) &* 0x100000001B3
+    }
+
+    return mark
 }
 
 // How deep an array or object is not noted (a flat document's never are),

@@ -440,61 +440,6 @@ extension SilGen {
         return SilBuiltins.find("cmp_eq_\(loweredType.description)") != none && SilBuiltins.hasText(loweredType)
     }
 
-    /// What 'Reflect.kind' says of a type.
-    static fn kindOf(_ type: TypeSymbol) -> String {
-        if type is OptionalTypeSymbol {
-            return "optional"
-        }
-
-        if type is TupleTypeSymbol {
-            return "tuple"
-        }
-
-        if type is ArrayTypeSymbol {
-            return "array"
-        }
-
-        if type is FunctionTypeSymbol {
-            return "function"
-        }
-
-        if type is ExistentialTypeSymbol {
-            return "existential"
-        }
-
-        if type is ReferenceTypeSymbol {
-            return "reference"
-        }
-
-        if let named = type as? NamedTypeSymbol {
-            if named.name == "Dictionary" && named.typeKind == .Struct, let owner = named.containingSymbol as? ModuleSymbol, owner.name == "Sable.Core" {
-                return "dictionary"
-            }
-
-            if named.typeKind == .Struct {
-                return "struct"
-            }
-
-            if named.typeKind == .Class {
-                return "class"
-            }
-
-            if named.typeKind == .Actor {
-                return "actor"
-            }
-
-            if named.typeKind == .Union {
-                return "union"
-            }
-
-            if named.typeKind == .Enum {
-                return "enum"
-            }
-        }
-
-        return "primitive"
-    }
-
     /// The stored fields of a struct or class, a superclass's first, with
     /// their types as this type has them.
     fn storedParts(_ named: NamedTypeSymbol) -> (fieldSymbol: FieldSymbol, type: TypeSymbol)[] {
@@ -1461,7 +1406,7 @@ extension SilGen {
                 var pieces = [opening]
                 var from = 0
                 while from < arm.parts.count {
-                    let to = (from + SilGen.describedAtOnce).min(other: arm.parts.count)
+                    let to = (from + SilGen.describedAtOnce).min(arm.parts.count)
                     let few = self.partsDescriber(type, value.type, shape, from, labeled: labeled)
                     let callee = s.emit(FunctionRefInst(few, SilGen.reflectorType("describe", value.type, none)))
                     pieces.append(s.emit(ApplyInst(callee, .string, [value, depth])))
@@ -1530,8 +1475,8 @@ extension SilGen {
     /// The parts one such function has, of one way the value can be: none
     /// where that way has fewer.
     static fn partsFrom(_ from: Int, _ arm: ReflectedArm) -> Range<Int> {
-        let start = from.min(other: arm.parts.count)
-        return start..<(from + SilGen.describedAtOnce).min(other: arm.parts.count)
+        let start = from.min(arm.parts.count)
+        return start..<(from + SilGen.describedAtOnce).min(arm.parts.count)
     }
 
     /// The function that gives what 'question' asks of some of the parts of
@@ -1647,7 +1592,7 @@ extension SilGen {
             if first == none && arm.caseName == none && arm.parts.count > SilGen.describedAtOnce && question != "names" && question != "types" {
                 var from = 0
                 while from < arm.parts.count {
-                    let to = (from + SilGen.describedAtOnce).min(other: arm.parts.count)
+                    let to = (from + SilGen.describedAtOnce).min(arm.parts.count)
                     let giver = self.partsOf(type, value.type, shape, question, from, site)
                     let given = s.emit(ApplyInst(s.emit(FunctionRefInst(giver, s.function.type)), result, [value]))
                     s.loop(given, { _, item in
@@ -1720,7 +1665,26 @@ extension SilGen {
         let s = Synthesis(function)
         var values: Dictionary<String, SilValue> = [:]
         values["name"] = s.text(type.toPlainString())
-        values["kind"] = s.text(SilGen.kindOf(type))
+
+        // The kind that the type's metadata has: TypeKind's cases are its.
+        let kindIndex = info.fieldIndex("kind")
+        if kindIndex >= 0, let kind = info.fields[kindIndex].type as? EnumType, let laidOut = lower(type) {
+            values["kind"] = s.emit(EnumInst(kind, kind.caseIndex("\(TypeMetadata.kindOf(laidOut))"), none))
+        }
+
+        values["isActor"] = s.emit(IntegerLiteralInst(.bool, type.typeKind == .Actor ? 1 : 0))
+
+        // The class itself, after those it is of from the furthest up.
+        var lineage = [type]
+        while let above = lineage[0].superclass {
+            lineage.insert(above, at: 0)
+        }
+
+        let aboveIndex = info.fieldIndex("superclass")
+        if aboveIndex >= 0, let optional = info.fields[aboveIndex].type as? EnumType {
+            let above = type.superclass.map { s.text($0.toPlainString()) }
+            values["superclass"] = s.emit(EnumInst(optional, optional.caseIndex(above == none ? "None" : "Some"), above))
+        }
 
         // Each array is filled in a slot of its own, taken out before the
         // next.
@@ -1790,41 +1754,57 @@ extension SilGen {
             return none
         }
 
-        let members = TypeSubstitution.forType(type)
-        let signatures = DeclarationText(read: { members.apply($0) })
+        var methods: FunctionSymbol[] = []
         var methodRecords: Dictionary<String, () -> SilValue>[] = []
-        for member in type.originalDefinition.members {
-            // Not what the compiler wrote, a conformance's '==' or the members of '@reflectable(callable)'.
-            guard let method = member as? FunctionSymbol, !method.isSynthesized, compilation.getDerivation(method) == none, method.functionKind == .Ordinary || method.functionKind == .Initializer || method.functionKind == .Operator else {
-                continue
-            }
-
-            var record: Dictionary<String, () -> SilValue> = [:]
-            record["name"] = { s.text(method.functionKind == .Initializer ? "init" : method.name) }
-            record["signature"] = { s.text(signatures.of(method)) }
-            record["parameterNames"] = {
-                var names: String[] = []
-                for parameter in method.parameters {
-                    names.append(parameter.name)
+        for owner in lineage {
+            let members = TypeSubstitution.forType(owner)
+            let signatures = DeclarationText(read: { members.apply($0) })
+            for member in owner.originalDefinition.members {
+                // Not what the compiler wrote, a conformance's '==' or the members of '@reflectable(callable)'.
+                guard let method = member as? FunctionSymbol, !method.isSynthesized, compilation.getDerivation(method) == none, method.functionKind == .Ordinary || method.functionKind == .Initializer || method.functionKind == .Operator else {
+                    continue
                 }
 
-                return s.strings(names)
-            }
-
-            record["parameterTypeNames"] = {
-                var names: String[] = []
-                for parameter in method.parameters {
-                    names.append(members.apply(parameter.type).toPlainString())
+                // A class has no initializer of its superclass's.
+                if !owner.equals(type) && method.functionKind == .Initializer {
+                    continue
                 }
 
-                return s.strings(names)
-            }
+                var record: Dictionary<String, () -> SilValue> = [:]
+                record["name"] = { s.text(method.functionKind == .Initializer ? "init" : method.name) }
+                record["signature"] = { s.text(signatures.of(method)) }
+                record["parameterNames"] = {
+                    var names: String[] = []
+                    for parameter in method.parameters {
+                        names.append(parameter.name)
+                    }
 
-            record["returnTypeName"] = { s.text(members.apply(method.returnType).toPlainString()) }
-            record["isStatic"] = { flag(method.isStatic) }
-            record["isPublic"] = { flag(method.declaredAccessibility == .Public) }
-            record["isMutating"] = { flag(method.isMutating) }
-            methodRecords.append(record)
+                    return s.strings(names)
+                }
+
+                record["parameterTypeNames"] = {
+                    var names: String[] = []
+                    for parameter in method.parameters {
+                        names.append(members.apply(parameter.type).toPlainString())
+                    }
+
+                    return s.strings(names)
+                }
+
+                record["returnTypeName"] = { s.text(members.apply(method.returnType).toPlainString()) }
+                record["isStatic"] = { flag(method.isStatic) }
+                record["isPublic"] = { flag(method.declaredAccessibility == .Public) }
+                record["isMutating"] = { flag(method.isMutating) }
+
+                // An override is where the method that it replaces was.
+                if let replaced = ConformanceChecker.overridden(owner.originalDefinition, method), let at = methods.firstIndex(where: { $0 === replaced }) {
+                    methods[at] = method
+                    methodRecords[at] = record
+                } else {
+                    methods.append(method)
+                    methodRecords.append(record)
+                }
+            }
         }
 
         values["methods"] = records(methodInfo, methodRecords)
@@ -1869,9 +1849,13 @@ extension SilGen {
         values["cases"] = records(caseInfo, caseRecords)
 
         var conformances: String[] = []
-        for base in type.originalDefinition.baseTypes {
-            if base.typeKind == .Protocol {
-                conformances.append(members.apply(base).toPlainString())
+        for owner in lineage {
+            let members = TypeSubstitution.forType(owner)
+            for base in owner.originalDefinition.baseTypes where base.typeKind == .Protocol {
+                let conformance = members.apply(base).toPlainString()
+                if !conformances.contains(conformance) {
+                    conformances.append(conformance)
+                }
             }
         }
 
@@ -2044,11 +2028,6 @@ extension FunctionLowering {
         if call.function.name == "typeName" {
             discard(argument)
             return emit(StringLiteralInst(type.toPlainString()))
-        }
-
-        if call.function.name == "kind" {
-            discard(argument)
-            return emit(StringLiteralInst(SilGen.kindOf(type)))
         }
 
         var question: String? = none

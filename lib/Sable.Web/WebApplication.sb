@@ -19,12 +19,44 @@ import Sable.Web.Server
 // disposed of once it is answered: the body of its response read to its end
 // or given up, and what took its connection over done.
 
+/// The way of a request: the router, and the middleware each about the rest,
+/// the last about the endpoint. None of it is one request's, so that it is
+/// made once, and then only read.
+final class Pipeline {
+    let services: ServiceProvider?
+    let router: Router
+
+    /// What is wrong with a route, which is every request's answer.
+    let failure: RouteError?
+    let run: RequestDelegate
+
+    init(_ services: ServiceProvider?, _ router: Router, _ failure: RouteError?, _ middleware: (any Middleware)[:]) {
+        self.services = services
+        self.router = router
+        self.failure = failure
+        var rest: RequestDelegate = { context in try await AppCore.terminal(context) }
+        var i = middleware.count - 1
+        while i >= 0 {
+            let each = middleware[i]
+            let next = Next(rest)
+            rest = { context in try await each.handle(context, next: next) }
+            i -= 1
+        }
+
+        run = rest
+    }
+}
+
 struct AppState {
     var middleware: (any Middleware)[] = []
     var endpoints: Endpoint[] = []
 
-    /// The router of the endpoints, made again once one is added.
-    var router: Router? = none
+    /// What the middleware and the endpoints make, made again once one of
+    /// either is added.
+    var pipeline: Pipeline? = none
+
+    /// The constraints of its own its routes may name.
+    var constraints: Dictionary<String, NamedRouteConstraint> = Dictionary()
 
     /// What was wrong with a route as it was added.
     var errors: RouteError[] = []
@@ -42,33 +74,60 @@ final class AppCore: HttpServerHandler {
         return await respond(request)
     }
 
-    /// The router of the endpoints: `Ambiguous` or `InvalidTemplate` if a
-    /// route is not one, or two cannot be told apart.
-    fn router() throws(RouteError) -> Router {
-        return try state.withLock { (all: inout AppState) throws(RouteError) in
-            if let error = all.errors.first {
-                throw error
-            }
+    /// The services whose scopes the requests have.
+    fn give(_ services: ServiceProvider?) {
+        state.withLock { all in
+            all.services = services
+            all.pipeline = none
+        }
+    }
 
+    /// The pipeline of the middleware and the endpoints; one of a failure
+    /// is made again each time, as what is wrong may be put right.
+    fn pipeline() -> Pipeline {
+        return state.withLock { all in
             // Once made it is only read, by as many requests as come.
-            if let made = all.router {
+            if let made = all.pipeline {
                 return unsafe { made }
             }
 
-            let made = Router()
-            for endpoint in all.endpoints {
-                try made.add(endpoint)
+            let router = Router()
+            var failure = all.errors.first
+            if failure == none {
+                do {
+                    for endpoint in all.endpoints {
+                        try router.add(endpoint)
+                    }
+                } catch {
+                    failure = error
+                }
             }
 
-            all.router = made
+            let made = Pipeline(all.services, router, failure, all.middleware)
+            if failure == none {
+                all.pipeline = made
+            }
+
             return unsafe { made }
         }
     }
 
+    /// The router of the endpoints: `Ambiguous` or `InvalidTemplate` if a
+    /// route is not one, or two cannot be told apart.
+    fn router() throws(RouteError) -> Router {
+        let pipeline = self.pipeline()
+        if let failure = pipeline.failure {
+            throw failure
+        }
+
+        return pipeline.router
+    }
+
     fn respond(_ request: HttpServerRequest) async -> HttpResponse {
-        let scope = state.withLock({ $0.services })?.openScope()
+        let pipeline = self.pipeline()
+        let scope = pipeline.services?.openScope()
         let context = RequestContext(request, services: scope)
-        let response = await run(request, context)
+        let response = await run(request, context, pipeline)
         if !RequestScope.handOn(scope, response, context) {
             await scope?.disposeAsync()
         }
@@ -76,28 +135,15 @@ final class AppCore: HttpServerHandler {
         return response
     }
 
-    fn run(_ request: HttpServerRequest, _ context: RequestContext) async -> HttpResponse {
+    fn run(_ request: HttpServerRequest, _ context: RequestContext, _ pipeline: Pipeline) async -> HttpResponse {
         var response = HttpResponse(.internalServerError)
         do {
-            let router = try self.router()
-            context.setItem("Sable.Web.Router", router)
-            if let found = router.match(request.method, request.path) {
-                context.endpoint = found.0
-                context.routeValues = found.1
-                request.route = found.0.template.text
+            if let failure = pipeline.failure {
+                throw failure
             }
 
-            var next: RequestDelegate = { context in try await AppCore.terminal(context, router) }
-            let middleware = state.withLock { $0.middleware }
-            var i = middleware.count - 1
-            while i >= 0 {
-                let each = middleware[i]
-                let inner = next
-                next = { context in try await each.handle(context, next: Next(inner)) }
-                i -= 1
-            }
-
-            response = try await next(context)
+            context.route(by: pipeline.router)
+            response = try await pipeline.run(context)
         } catch {
             response = AppCore.failure(error, context)
             // What is no fault of the client's is the operator's to know.
@@ -112,12 +158,12 @@ final class AppCore: HttpServerHandler {
 
     /// The endpoint's response; 405 if the path is another method's, 404
     /// if it is none's.
-    static fn terminal(_ context: RequestContext, _ router: Router) async throws -> HttpResponse {
+    static fn terminal(_ context: RequestContext) async throws -> HttpResponse {
         if let endpoint = context.endpoint {
             return try await endpoint.run(context)
         }
 
-        let allowed = router.allowed(context.request.path)
+        let allowed = context.router?.allowed(context.request.path) ?? []
         if !allowed.isEmpty {
             var response = try ProblemDetails.of(.methodNotAllowed).response(in: context)
             response.headers.add("Allow", allowed.joined(separator: ", "))
@@ -181,10 +227,14 @@ public enum WebApplicationError: Error {
     /// It was made by `WebApplication()`, with no host and no server.
     NoHost
 
+    /// It runs already, or has run: a host is run once.
+    AlreadyRun
+
     /// What went wrong.
     public fn description() -> String {
         return match self {
-            case .NoHost => "the application has no host to run it: make it by WebApplication.builder() and the builder's build()"
+            case .AlreadyRun => "the application runs already, or has run, and a host is run once: build another"
+            case .NoHost     => "the application has no host to run it: make it by WebApplication.builder() and the builder's build()"
         }
     }
 }
@@ -209,6 +259,10 @@ public final class WebApplicationBuilder {
     /// `https` one among them, are an error of `build`.
     public var server: HttpServerOptions = HttpServerOptions()
 
+    /// Whether its host has its server listen, once it runs: not where a test
+    /// starts it in memory (`TestApplication.start`).
+    let isServed: Atomic<Bool> = Atomic(true)
+
     public init(arguments: String[] = []) {
         host = ApplicationBuilder(arguments: arguments)
     }
@@ -228,8 +282,9 @@ public final class WebApplicationBuilder {
         let core = AppCore()
         let options = server
         let made = Mutex<HttpServer?>(none)
+        let isServed = self.isServed
         host.services.add("web", make: { context in
-            core.state.withLock { $0.services = context.container }
+            core.give(context.container)
             var given = options
             if given.endpoints.isEmpty {
                 given.endpoints = try WebApplicationBuilder.endpoints(context.configuration.value("urls"))
@@ -241,7 +296,7 @@ public final class WebApplicationBuilder {
 
             let server = HttpServer(options: given, app: core, clock: context.clock)
             made.withLock { $0 = server }
-            return ServerService(server, context.logging.factory)
+            return ServerService(server, context.logging.factory, isServed)
         })
 
         let built = try await host.build()
@@ -330,13 +385,19 @@ public final class WebApplicationBuilder {
 final class ServerService: HostedService {
     let server: HttpServer
     let log: LoggerFactory
+    let isServed: Atomic<Bool>
 
-    init(_ server: HttpServer, _ log: LoggerFactory) {
+    init(_ server: HttpServer, _ log: LoggerFactory, _ isServed: Atomic<Bool>) {
         self.server = server
         self.log = log
+        self.isServed = isServed
     }
 
     async fn start(cancellation: CancellationToken) throws {
+        if !isServed.load() {
+            return
+        }
+
         try await server.start(cancellation: cancellation)
         let logger = log.logger("Sable.Web")
         for address in server.addresses {
@@ -345,6 +406,11 @@ final class ServerService: HostedService {
     }
 
     async fn run(cancellation: CancellationToken) throws {
+        if !isServed.load() {
+            _ = await cancellation.cancellationRequested()
+            return
+        }
+
         try await server.run(cancellation: cancellation)
     }
 
@@ -394,7 +460,7 @@ public final class WebApplication: RouteBuilder {
     /// of the services, if it is given any.
     public convenience init(services: ServiceProvider? = none) {
         let core = AppCore()
-        core.state.withLock { $0.services = services }
+        core.give(services)
         self.init(core, none, none)
     }
 
@@ -405,7 +471,10 @@ public final class WebApplication: RouteBuilder {
 
     /// The middleware added, after those added before.
     public fn use(_ middleware: any Middleware) {
-        core.state.withLock { $0.middleware.append(middleware) }
+        core.state.withLock { all in
+            all.middleware.append(middleware)
+            all.pipeline = none
+        }
     }
 
     /// The closure added as a middleware.
@@ -413,11 +482,41 @@ public final class WebApplication: RouteBuilder {
         use(ClosureMiddleware(body))
     }
 
+    /// A constraint of the application's own, which the routes added after it
+    /// name as they do `int`: `{code:sku}`. The closure is given the value,
+    /// decoded, and says whether the route takes it; where none does, the
+    /// request is answered 404. It runs as each request is routed, on what its
+    /// client wrote, so it is to be quick for any text. A name is letters,
+    /// digits and '_', whose case counts, none of `RouteConstraint`'s and
+    /// added once.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.addRouteConstraint("sku") { value in value.count == 6 && value.hasPrefix("S") }
+    /// app.get("/parts/{code:sku}") { (code: RouteValue<String>) in code.value }
+    /// assert((try! app.routes()).match(.get, "/parts/S12345") != none)
+    /// assert((try! app.routes()).match(.get, "/parts/12345") == none)
+    /// ```
+    public fn addRouteConstraint(_ name: String, _ accepts: @escaping @Sendable (String) -> Bool) {
+        precondition(RouteTemplate.isName(name), "a route constraint's name is letters, digits and '_'")
+        precondition(name.asciiLowercased() != "regex" && (try? RouteConstraint.parse(name)) == none, "a route constraint has the name of one of the library's")
+        let isNew = core.state.withLock { all in
+            if all.constraints[name] != none {
+                return false
+            }
+
+            all.constraints[name] = NamedRouteConstraint(name, accepts)
+            return true
+        }
+
+        precondition(isNew, "a route constraint of the name is there already")
+    }
+
     public fn addEndpoint(_ methods: HttpMethod[:], _ pattern: String, _ body: @escaping @Sendable RequestDelegate) -> Endpoint {
         var template = RouteTemplate(text: pattern, segments: [.Literal(pattern)])
         var failure: RouteError? = none
         do {
-            template = try .parse(pattern)
+            template = try .parse(pattern, .Known(core.state.withLock { $0.constraints }))
         } catch {
             failure = error
         }
@@ -425,7 +524,7 @@ public final class WebApplication: RouteBuilder {
         let endpoint = Endpoint(template, methods: methods, body)
         core.state.withLock { all in
             all.endpoints.append(endpoint)
-            all.router = none
+            all.pipeline = none
             if let error = failure {
                 all.errors.append(error)
             }

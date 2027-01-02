@@ -721,7 +721,8 @@ nothing to the compiler of which type it holds. `type(of: x)` is the dynamic
 type of a value: an object's own class, what an existential holds, any
 other value's static type. A `Type` is Equatable by the type's identity,
 Hashable, so `[Type: V]` is a dictionary keyed by types, and Formattable as
-its name.
+its name. So `Int.self` is an `any Hashable` too: a metatype conforms to
+nothing itself, and is boxed there as the `Type` it converts to.
 
 Since a `Type`'s type is not known where the code is compiled, it reaches
 no static member, and a cast is never to one (S3098): a value is tested
@@ -1052,6 +1053,7 @@ The subtyping relation is deliberately small:
                                           boxes the T? it holds, and a T? where an
                                           'any P' is wanted is boxed whole)
   T.Type       <: Type                    (metatype erasure)
+  T.Type       <: any P        when Type: P  (erased to a Type, then boxed)
   T            <: A | B        when T ∈ {A, B}, or T derives from exactly one
                                           class of them   (union injection)
   A | B        <: A | B | C    each value under its own type, or the class it derives from

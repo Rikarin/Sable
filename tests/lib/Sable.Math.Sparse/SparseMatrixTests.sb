@@ -185,7 +185,7 @@ fn theDiagonalOfARowPastTheColumnsIsZero() {
 @test
 fn aProductIsTheSameBitsOnAnyNumberOfThreads() {
     let a = poisson(96)
-    require(a.rowCount >= SparseMatrix<F64>.parallelThreshold, "the parallel path is reached")
+    require(a.nonZeroCount + a.rowCount >= SparseMatrix<F64>.parallelThreshold, "the parallel path is reached")
     let x = smoothRight(a.columnCount)
     let serial = product(a, x)
     for degree in [0, 1, 2, 4, 16] {
@@ -425,4 +425,73 @@ fn roomMayBeReservedBeforeEachBatch(_ batch: Int) {
     // It is the room in all: what there is already is not added to.
     builder.reserveCapacity(builder.tripletCount)
     expect(builder.rows.capacity == last[0] && builder.values.capacity == last[2])
+}
+
+// Rows of so many entries each, at places and of values that differ.
+fn longRows(_ rows: Int, _ width: Int) -> SparseMatrix<F64> {
+    var builder = SparseMatrixBuilder<F64>(rowCount: rows, columnCount: 3 * width)
+    for i in 0..<rows {
+        for k in 0..<width {
+            builder.add(i, 3 * k + i % 3, 1 / F64(i + 7 * k + 1) - 0.01)
+        }
+    }
+
+    return builder.build()
+}
+
+// #5825: few rows, which are shared out for what they hold.
+@test
+fn aProductOfLongRowsIsTheSameBitsEitherSideOfTheThreshold() {
+    let width = 200
+    let whole = SparseMatrix<F64>.parallelThreshold / (width + 1)
+    for (rows, isShared) in [(whole, false), (whole + 1, true), (4 * whole, true)] {
+        let a = longRows(rows, width)
+        expect((a.nonZeroCount + a.rowCount >= SparseMatrix<F64>.parallelThreshold) == isShared && rows < 4096)
+        let x = smoothRight(a.columnCount)
+        let serial = product(a, x)
+        let twice = smoothRight(2 * a.columnCount)
+        let pairs = a.multiply(dense: twice, columns: 2, degree: 1)
+        let left = a.leftMultiply(dense: smoothRight(rows), rows: 1, degree: 1)
+        for (degree, grain) in [(0, 0), (2, 0), (3, 1), (16, 0), (.max, 0), (0, 5)] {
+            var y = F64[](repeating: 0, count: rows)
+            a.multiply(x, into: &y, degree: degree, grain: grain)
+            assertSameBits(y, serial)
+            assertSameBits(a.multiply(dense: twice, columns: 2, degree: degree, grain: grain), pairs)
+            assertSameBits(a.leftMultiply(dense: smoothRight(rows), rows: 1, degree: degree, grain: grain), left)
+        }
+    }
+}
+
+// #5851.
+@test
+fn aMatrixHasRoomForItsEntriesAlone() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 300, columnCount: 300)
+    for i in 0..<299 {
+        for (row, column) in [(i, i), (i + 1, i), (i, i + 1), (i + 1, i + 1)] {
+            builder.add(row, column, F64(row - column) + 2)
+        }
+    }
+
+    let a = builder.build()
+    expect(a.nonZeroCount == 898 && builder.tripletCount == 1196 && a[5, 5] == 4 && a[0, 0] == 2)
+    let b = SparseMatrix(diagonal: F64[](repeating: 1, count: 300)) + longRows(300, 100)
+    for made in [a, a + a, a - a, a + b, b - a, a.scaled(by: 2) + b] {
+        expect(made.columnIndex.capacity == made.nonZeroCount && made.value.capacity == made.nonZeroCount)
+    }
+
+    expect((a + b - b).toDense().count == 90000 && (a + b).nonZeroCount == (b + a).nonZeroCount)
+}
+
+// Two arrays of the triplets, two of the matrix's entries, the rows' two, and
+// one more where nothing is optimized.
+@test
+fn buildingAllocatesNoMoreThanItsTripletsAndItsMatrix() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 100, columnCount: 100)
+    for i in 0..<3000 {
+        builder.add(i % 100, i / 100 * 7 % 9, 1)
+    }
+
+    let before = MemoryStatistics.current().allocations
+    let a = builder.build()
+    expect(MemoryStatistics.current().allocations - before <= 7 && a.nonZeroCount == 900)
 }

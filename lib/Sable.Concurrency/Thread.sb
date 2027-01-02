@@ -29,7 +29,7 @@ import Sable.Time
 /// On a system with one thread (WASI) a spawn traps. The interpreter has one
 /// too, and runs a thread to its end as it is spawned.
 @immutable
-public final class Thread: Equatable {
+public final class Thread: Hashable {
     let handle: Int
 
     init(handle: Int) {
@@ -64,7 +64,8 @@ public final class Thread: Equatable {
     /// Starts a thread that runs the body, with a name, a stack of about so
     /// many bytes (8 MiB if none is given, at least 256 KiB) and a priority.
     /// The handle waits for it, and has what the body gives or throws. Traps
-    /// when the system cannot start one.
+    /// when the system cannot start one: `trySpawn` is for a program that can
+    /// go on without.
     ///
     /// The body runs alongside the code around it, so what it captures is
     /// Sendable, as a task's is.
@@ -74,7 +75,22 @@ public final class Thread: Equatable {
     /// assert(letters.join() == 5)
     /// ```
     public static fn spawn<T: Sendable, E: Error>(name: String? = none, stackSize: Int = 0, priority: ThreadPriority = .Normal, _ body: @Sendable () throws(E) -> T) -> JoinHandle<T, E> {
-        return JoinHandle(.made(name, stackSize, priority), body)
+        return JoinHandle(.made(name, stackSize, priority), body).orTrap()
+    }
+
+    /// As `spawn`, but none where the system cannot start one — at a
+    /// container's limit, for want of room for the stack, or as it has one
+    /// thread alone (WASI) — and the body is not run.
+    ///
+    /// ```sable
+    /// // As many helpers as there may be, and this thread besides.
+    /// let helpers = (0..<2).compactMap { i in Thread.trySpawn { i * 10 } }
+    /// let sum = helpers.map { $0.join() }.reduce(5) { $0 + $1 }
+    /// assert(sum == 15)
+    /// ```
+    public static fn trySpawn<T: Sendable, E: Error>(name: String? = none, stackSize: Int = 0, priority: ThreadPriority = .Normal, _ body: @Sendable () throws(E) -> T) -> JoinHandle<T, E>? {
+        let handle = JoinHandle(.made(name, stackSize, priority), body)
+        return handle.isRefused ? none : handle
     }
 
     static fn made(_ name: String?, _ stackSize: Int, _ priority: ThreadPriority) -> Thread {
@@ -132,7 +148,7 @@ public final class Thread: Equatable {
         let result = OnceCell<Outcome<T, E>>()
         _ = Task.spawn {
             let outcome = await typedOutcome(of: body)
-            _ = result.getOrInit { outcome }
+            result.set(outcome)
             Runtime.blockDone(block)
         }
 
@@ -169,11 +185,11 @@ public final class Thread: Equatable {
     /// As `park()`, for no longer than the duration: whether it took a token.
     ///
     /// ```sable
-    /// assert(!Thread.park(atMost: .milliseconds(1)))
+    /// assert(!Thread.park(within: .milliseconds(1)))
     /// Thread.current.unpark()
-    /// assert(Thread.park(atMost: .seconds(10)))
+    /// assert(Thread.park(within: .seconds(10)))
     /// ```
-    public static fn park(atMost duration: Duration) -> Bool {
+    public static fn park(within duration: Duration) -> Bool {
         return Runtime.threadPark(until: deadline(after: duration))
     }
 
@@ -195,6 +211,17 @@ public final class Thread: Equatable {
     /// Whether the two are one thread.
     public operator == (a: Thread, b: Thread) -> Bool {
         return a.handle == b.handle
+    }
+
+    /// Adds which thread it is to the hash: a thread may be a key.
+    ///
+    /// ```sable
+    /// var turns: [Thread: Int] = [:]
+    /// turns[.current] = 1
+    /// assert(turns[Thread.current] == 1)
+    /// ```
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(handle)
     }
 }
 

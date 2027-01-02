@@ -48,12 +48,7 @@ public struct SingularValueDecomposition<T: BinaryFloatingPoint> {
     /// assert(SingularValueDecomposition.factor(a).rank() == 1)
     /// ```
     public fn rank(tolerance: T? = none) -> Int {
-        if singularValues.isEmpty {
-            return 0
-        }
-
-        let size = u.shape[0] > vt.shape[1] ? u.shape[0] : vt.shape[1]
-        let limit = tolerance ?? singularValues[0] * T.rounding(wideValue: F64(size)) * T.epsilon
+        let limit = tolerance ?? defaultTolerance()
         var count = 0
         for s in singularValues {
             if s > limit {
@@ -62,6 +57,106 @@ public struct SingularValueDecomposition<T: BinaryFloatingPoint> {
         }
 
         return count
+    }
+
+    /// The greatest singular value times the larger dimension times the
+    /// float's epsilon.
+    fn defaultTolerance() -> T {
+        guard let greatest = singularValues.first else {
+            return T.zero
+        }
+
+        return greatest * constant(F64(u.shape[0].max(vt.shape[1]))) * T.epsilon
+    }
+
+    /// The x that makes |A x - b| least, and of those the shortest (NumPy's
+    /// `linalg.lstsq`), for a matrix of any shape and rank, each column of b
+    /// alike. Singular values no greater than the tolerance, `rank`'s unless
+    /// given, are taken as zero. Traps unless b has as many rows as the
+    /// matrix.
+    ///
+    /// ```sable
+    /// // x + y = 2, twice: the shortest answer is (1, 1).
+    /// let a = Tensor<F64>(shape: [2, 2], elements: [1, 1, 1, 1])
+    /// let x = SingularValueDecomposition.factor(a).solve(Tensor<F64>(shape: [2], elements: [2, 2]))
+    /// assert((x[0] - 1).abs() < 1e-14 && (x[1] - 1).abs() < 1e-14)
+    /// ```
+    public fn solve(_ b: Tensor<T>, tolerance: T? = none) -> Tensor<T> {
+        let (rows, columns, right) = rightHandSide(b, u.shape[0], "solve")
+        let x = self.solution(right[0...], rows, columns, tolerance)
+        let n = vt.shape[1]
+        return b.rank == 1 ? Tensor(shape: [n], elements: x) : Tensor(shape: [n, columns], elements: x)
+    }
+
+    /// The Moore-Penrose pseudoinverse, n x m (NumPy's `linalg.pinv`): the
+    /// inverse of a matrix that has one. Singular values no greater than the
+    /// tolerance, `rank`'s unless given, are taken as zero.
+    ///
+    /// ```sable
+    /// let a = Tensor<F64>(shape: [2, 1], elements: [3, 4])
+    /// let p = SingularValueDecomposition.factor(a).pseudoinverse()
+    /// assert(p.shape == [1, 2] && (p[0, 0] - 0.12).abs() < 1e-15 && (p[0, 1] - 0.16).abs() < 1e-15)
+    /// ```
+    public fn pseudoinverse(tolerance: T? = none) -> Tensor<T> {
+        let m = u.shape[0]
+        var one = T[](repeating: T.zero, count: m * m)
+        for i in 0..<m {
+            one[i * m + i] = T.one
+        }
+
+        return Tensor(shape: [vt.shape[1], m], elements: self.solution(one[0...], m, m, tolerance))
+    }
+
+    /// The greatest singular value over the least (NumPy's `linalg.cond`),
+    /// how many times a relative error in b may grow in the x of A x = b:
+    /// infinity of a matrix whose least is zero, 1 of one without elements.
+    ///
+    /// ```sable
+    /// let a = Tensor<F64>(shape: [2, 2], elements: [100, 0, 0, 1])
+    /// assert(SingularValueDecomposition.factor(a).conditionNumber == 100)
+    /// ```
+    public var conditionNumber: T {
+        get {
+            guard let greatest = singularValues.first, let least = singularValues.last else {
+                return T.one
+            }
+
+            return least == T.zero && !greatest.isNaN ? T.infinity : greatest / least
+        }
+    }
+
+    /// V Σ⁺ Uᵀ b, row-major.
+    fn solution(_ b: T[:], _ m: Int, _ columns: Int, _ tolerance: T?) -> T[] {
+        let (left, right) = (u.toArray(), vt.toArray())
+        let (k, n) = (singularValues.count, vt.shape[1])
+        let limit = tolerance ?? self.defaultTolerance()
+        var x = T[](repeating: T.zero, count: n * columns)
+        var along = T[](repeating: T.zero, count: columns)
+        for s in 0..<k where singularValues[s] > limit {
+            for c in 0..<columns {
+                along[c] = T.zero
+            }
+
+            for i in 0..<m {
+                let factor = left[i * k + s]
+                for c in 0..<columns {
+                    along[c] = along[c] + factor * b[i * columns + c]
+                }
+            }
+
+            for c in 0..<columns {
+                along[c] = along[c] / singularValues[s]
+            }
+
+            for j in 0..<n {
+                let factor = right[s * n + j]
+                for c in 0..<columns {
+                    x[j * columns + c] = x[j * columns + c] + factor * along[c]
+                }
+            }
+        }
+
+        return x
     }
 }
 

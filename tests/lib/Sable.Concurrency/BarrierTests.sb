@@ -4,6 +4,7 @@ module BarrierTests
 
 import Sable.Concurrency
 import Sable.Testing
+import Sable.Time
 
 @test
 fn aLatchAndABarrierLetThreadsGoTogether() async {
@@ -175,4 +176,173 @@ fn aBarrierWaitedAtByItsOwnClosureTraps() {
         held.withLock { $0 = barrier }
         _ = barrier.wait()
     }
+}
+
+// Every thread leaves, the last one too, and others join after (#4732).
+@test
+fn everyThreadLeavesAndOthersJoin() {
+    let barrier = Barrier(count: 3)
+    let threads = (0..<3).map { _ in
+        Thread.spawn {
+            _ = barrier.wait()
+            barrier.removeParticipants()
+        }
+    }
+
+    for thread in threads {
+        thread.join()
+    }
+
+    assertEqual(barrier.participantCount, 0)
+    assertEqual(barrier.participantsRemaining, 0)
+    // No phase ended by the leaving.
+    assertEqual(barrier.phase, 1)
+    assertEqual(barrier.addParticipants(2), 1)
+    let other = Thread.spawn { barrier.wait() }
+    let mine = barrier.wait()
+    expect(mine != other.join())
+    assertEqual(barrier.phase, 2)
+}
+
+@test
+fn aBarrierMayStartWithNoThreads() {
+    let barrier = Barrier(count: 0)
+    barrier.addParticipants()
+    expect(barrier.wait())
+    barrier.removeParticipants()
+    expectPanic("cannot be left with -1") {
+        Barrier(count: 0).removeParticipants()
+    }
+    expectPanic("cannot be left with -1") {
+        Barrier(count: 2).removeParticipants(3)
+    }
+}
+
+@test
+fn aBarrierWithNoThreadsIsNotWaitedAt() {
+    expectPanic("a barrier with no participants is waited at") {
+        _ = Barrier(count: 0).wait()
+    }
+    expectPanic("a barrier with no participants is waited at") {
+        _ = Barrier(count: 0).wait(within: .seconds(1))
+    }
+}
+
+@test
+fn aThreadThatWaitsNoLongerAtABarrierHasNotArrived() {
+    let barrier = Barrier(count: 2)
+    for limit in [Duration.zero, .min, .nanoseconds(-1), .milliseconds(1)] {
+        expect(barrier.wait(within: limit) == none)
+        assertEqual(barrier.participantsRemaining, 2)
+    }
+
+    // One that gave up comes again, and ends the phase for who waits.
+    let other = Thread.spawn { barrier.wait(within: .max) }
+    while barrier.participantsRemaining != 1 {
+        Thread.yield()
+    }
+
+    expect(barrier.wait(within: .zero) == true)
+    expect(other.join() == false)
+    assertEqual(barrier.phase, 1)
+}
+
+// Threads that give up and come again, while the closure takes longer than any
+// of them would wait: each goes through each phase once.
+@test(arguments: [1, 2, 5, 40])
+fn threadsThatGiveUpAndComeAgainMissNoPhase(_ count: Int) {
+    let ended = Atomic(0)
+    let barrier = Barrier(count: count, afterPhase: { phase in
+        if phase % 8 == 0 {
+            Thread.sleep(.microseconds(200))
+        }
+
+        ended.add(1)
+    })
+
+    let leaders = Atomic(0)
+    let wrong = Atomic(0)
+    let threads = (0..<count).map { n in
+        Thread.spawn {
+            for round in 0..<40 {
+                while true {
+                    if let isLast = barrier.wait(within: .microseconds(n * 7 % 50)) {
+                        if isLast {
+                            leaders.add(1)
+                        }
+
+                        break
+                    }
+                }
+
+                if ended.load() < round + 1 || ended.load() > round + 2 {
+                    wrong.add(1)
+                }
+            }
+        }
+    }
+
+    for thread in threads {
+        thread.join()
+    }
+
+    assertEqual(wrong.load(), 0)
+    assertEqual(leaders.load(), 40)
+    assertEqual(ended.load(), 40)
+    assertEqual(barrier.participantsRemaining, count)
+}
+
+@test
+fn aLatchIsWaitedForNoLongerThanASpan() {
+    let latch = CountdownLatch(count: 2)
+    for limit in [Duration.zero, .min, .milliseconds(1)] {
+        expect(!latch.wait(within: limit))
+    }
+
+    let waiter = Thread.spawn { latch.wait(within: .max) }
+    latch.countDown()
+    expect(!latch.wait(within: .zero))
+    latch.countDown()
+    expect(waiter.join())
+    for limit in [Duration.zero, .min, .milliseconds(1), .max] {
+        expect(latch.wait(within: limit))
+    }
+}
+
+// What the threads that count down write, in no order of its own, is seen by
+// those that find the latch at zero, and the gate set, with no lock (#4685).
+@test(arguments: [1, 3, 32])
+fn whatWasWrittenBeforeIsSeenByWhoeverPasses(_ count: Int) {
+    let wrong = Atomic(0)
+    for _ in 0..<200 {
+        let latch = CountdownLatch(count: count)
+        let gate = ManualResetEvent()
+        let written = Atomic(0)
+        let set = Atomic(0)
+        Thread.scope { s in
+            for _ in 0..<count {
+                s.spawn {
+                    written.add(1, ordering: .Relaxed)
+                    latch.countDown()
+                    gate.wait()
+                    if set.load(ordering: .Relaxed) != 7 {
+                        wrong.add(1)
+                    }
+                }
+            }
+
+            while !latch.wait(within: .zero) {
+                Thread.yield()
+            }
+
+            if written.load(ordering: .Relaxed) != count {
+                wrong.add(1)
+            }
+
+            set.store(7, ordering: .Relaxed)
+            gate.set()
+        }
+    }
+
+    assertEqual(wrong.load(), 0)
 }

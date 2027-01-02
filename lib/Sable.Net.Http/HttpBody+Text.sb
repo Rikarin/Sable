@@ -1,0 +1,117 @@
+module Sable.Net.Http
+
+import Sable.Text
+
+/// The encodings a body's `charset` may name past the legacy code pages
+/// (`CodePage`), which the Encoding Standard has too.
+enum UnicodeCharset {
+    Utf8
+    Utf16LittleEndian
+    Utf16BigEndian
+
+    /// The encoding of a label of the Encoding Standard's (§4.2), whatever its
+    /// case: "utf-16" is the little-endian one there. None for any other.
+    static fn named(_ label: String) -> UnicodeCharset? {
+        return match label.asciiLowercased() {
+            case "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8" => .Utf8
+            case "utf-16" | "utf-16le" | "unicode" | "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicodefeff"  => .Utf16LittleEndian
+            case "utf-16be" | "unicodefffe"                                                                     => .Utf16BigEndian
+            case _                                                                                              => none
+        }
+    }
+}
+
+extension HttpBody {
+    /// The text the bytes are, read in the encoding that a byte order mark at
+    /// their start says, which is not of the text, or else the `charset` of the
+    /// body's media type; in UTF-8 where neither says one. That is how a browser
+    /// reads a page (the WHATWG Encoding Standard's "decode", §6), whose labels
+    /// a `charset` is read by: "latin1", "iso-8859-1" and "us-ascii" are
+    /// windows-1252.
+    ///
+    /// `Decode` for a `charset` that is no encoding's, with its name, and for
+    /// bytes that are no text of the encoding.
+    ///
+    /// ```sable
+    /// let page = HttpBody(bytes: [0x68, 0xE9], contentType: "text/plain; charset=iso-8859-1")
+    /// assert(try! await page.text() == "hé")
+    /// let marked = HttpBody(bytes: [0xEF, 0xBB, 0xBF, 0x5B, 0x5D], contentType: "application/json")
+    /// assert(try! await marked.text() == "[]")
+    /// ```
+    public fn text(limit: Int = Int.max) async throws(HttpError) -> String {
+        return try HttpBody.text(of: try await bytes(limit: limit), contentType: contentType)
+    }
+
+    /// The bytes as text, as `text(limit:)` reads those of a body of the media
+    /// type.
+    static fn text(of bytes: U8[:], contentType: String?) throws(HttpError) -> String {
+        if bytes.count >= 2 {
+            if bytes[0] == 0xEF && bytes.count >= 3 && bytes[1] == 0xBB && bytes[2] == 0xBF {
+                return try utf8(bytes[3...])
+            }
+
+            if bytes[0] == 0xFF && bytes[1] == 0xFE {
+                return try utf16(bytes[2...], bigEndian: false)
+            }
+
+            if bytes[0] == 0xFE && bytes[1] == 0xFF {
+                return try utf16(bytes[2...], bigEndian: true)
+            }
+        }
+
+        guard let type = contentType, let given = HttpHeaders.parameter("charset", in: type) else {
+            return try utf8(bytes)
+        }
+
+        let label = given.trimmed().toString()
+        if label.isEmpty {
+            return try utf8(bytes)
+        }
+
+        if let unicode = UnicodeCharset.named(label) {
+            return match unicode {
+                case .Utf8              => try utf8(bytes)
+                case .Utf16LittleEndian => try utf16(bytes, bigEndian: false)
+                case .Utf16BigEndian    => try utf16(bytes, bigEndian: true)
+            }
+        }
+
+        guard let page = CodePage.named(label) else {
+            throw .Decode("its charset is '\(peerText(label.utf8Bytes(), most: 64))', which is not one known")
+        }
+
+        var decoder = CodePageDecoder(page)
+        let text = decoder.decode(bytes) + decoder.finish()
+        if decoder.sawInvalid {
+            throw .Decode("the body is not \(page.name)")
+        }
+
+        return text
+    }
+
+    static fn utf8(_ bytes: U8[:]) throws(HttpError) -> String {
+        guard let text = try? String.fromUtf8(bytes) else {
+            throw .Decode("the body is not UTF-8")
+        }
+
+        return text
+    }
+
+    static fn utf16(_ bytes: U8[:], bigEndian: Bool) throws(HttpError) -> String {
+        if bytes.count % 2 == 0 {
+            var units: U16[] = []
+            units.reserveCapacity(bytes.count / 2)
+            for i in 0..<bytes.count / 2 {
+                let first = U16(bytes[2 * i])
+                let second = U16(bytes[2 * i + 1])
+                units.append(bigEndian ? first << 8 | second : second << 8 | first)
+            }
+
+            if let text = try? String.fromUtf16(units) {
+                return text
+            }
+        }
+
+        throw .Decode("the body is not UTF-16")
+    }
+}

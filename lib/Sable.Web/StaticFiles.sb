@@ -20,7 +20,13 @@ import Sable.Web.Server
 /// ```
 public struct MediaTypes {
     /// The media type of the file's name; none for an extension it does not
-    /// know.
+    /// know. Those of `extra`, by extension, are before its own, an extension
+    /// written in any case, with its '.' or without.
+    ///
+    /// ```sable
+    /// assert(MediaTypes.of("talk.vtt") == "text/vtt; charset=utf-8" && MediaTypes.of("a.blend") == none)
+    /// assert(MediaTypes.of("a.blend", extra: [".BLEND": "application/x-blender"]) == "application/x-blender")
+    /// ```
     public static fn of(_ name: String, extra: Dictionary<String, String> = Dictionary<String, String>()) -> String? {
         let lowered = name.asciiLowercased()
         guard let dot = lowered.lastIndex(of: '.') else {
@@ -32,37 +38,75 @@ public struct MediaTypes {
             return found
         }
 
+        for (key, media) in extra {
+            if (key.hasPrefix(".") ? key.dropFirst(1).toString() : key).asciiLowercased() == ext {
+                return media
+            }
+        }
+
         return match ext {
             case "html" | "htm" => "text/html; charset=utf-8"
+            case "xhtml"        => "application/xhtml+xml"
             case "css"          => "text/css; charset=utf-8"
             case "js" | "mjs"   => "text/javascript; charset=utf-8"
             case "json" | "map" => "application/json"
+            case "jsonld"       => "application/ld+json"
             case "webmanifest"  => "application/manifest+json"
             case "txt"          => "text/plain; charset=utf-8"
             case "md"           => "text/markdown; charset=utf-8"
             case "csv"          => "text/csv; charset=utf-8"
             case "xml"          => "application/xml"
+            case "atom"         => "application/atom+xml"
+            case "rss"          => "application/rss+xml"
+            case "yaml" | "yml" => "application/yaml"
+            case "vtt"          => "text/vtt; charset=utf-8"
+            case "ics"          => "text/calendar; charset=utf-8"
             case "svg"          => "image/svg+xml"
             case "png"          => "image/png"
             case "jpg" | "jpeg" => "image/jpeg"
             case "gif"          => "image/gif"
             case "webp"         => "image/webp"
             case "avif"         => "image/avif"
+            case "apng"         => "image/apng"
+            case "bmp"          => "image/bmp"
+            case "tif" | "tiff" => "image/tiff"
+            case "jxl"          => "image/jxl"
+            case "heic"         => "image/heic"
             case "ico"          => "image/x-icon"
             case "woff"         => "font/woff"
             case "woff2"        => "font/woff2"
             case "ttf"          => "font/ttf"
             case "otf"          => "font/otf"
+            case "ttc"          => "font/collection"
+            case "eot"          => "application/vnd.ms-fontobject"
             case "wasm"         => "application/wasm"
             case "pdf"          => "application/pdf"
+            case "rtf"          => "application/rtf"
+            case "epub"         => "application/epub+zip"
+            case "doc"          => "application/msword"
+            case "docx"         => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            case "xls"          => "application/vnd.ms-excel"
+            case "xlsx"         => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            case "ppt"          => "application/vnd.ms-powerpoint"
+            case "pptx"         => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            case "odt"          => "application/vnd.oasis.opendocument.text"
             case "zip"          => "application/zip"
+            case "tar"          => "application/x-tar"
+            case "7z"           => "application/x-7z-compressed"
             case "gz"           => "application/gzip"
-            case "mp4"          => "video/mp4"
+            case "mp4" | "m4v"  => "video/mp4"
+            case "ogv"          => "video/ogg"
+            case "mov"          => "video/quicktime"
+            case "m3u8"         => "application/vnd.apple.mpegurl"
             case "webm"         => "video/webm"
             case "mp3"          => "audio/mpeg"
-            case "ogg"          => "audio/ogg"
-            case "wav"          => "audio/wav"
-            default             => none
+            case "m4a"          => "audio/mp4"
+            case "aac"          => "audio/aac"
+            case "flac"         => "audio/flac"
+            // RFC 7845 §9 has ".opus" be audio/ogg, as RFC 5334 §10.3 ".oga".
+            case "ogg" | "oga" | "opus" => "audio/ogg"
+            case "wav"                  => "audio/wav"
+            default                     => none
         }
     }
 }
@@ -103,7 +147,8 @@ public struct StaticFileOptions: Sendable {
     /// Whether names that begin with '.' are served.
     public var serveHiddenFiles: Bool = false
 
-    /// Media types by extension (no '.'), over the known ones.
+    /// Media types by extension, over the known ones: "vtt", ".vtt" or
+    /// "VTT" is one.
     public var contentTypes: Dictionary<String, String> = Dictionary()
 
     /// `Cache-Control` of every file; none for none, and for an asset at its
@@ -197,9 +242,7 @@ struct FileResponder {
             headers.add("ETag", tag)
         }
 
-        if let modified = file.lastModified {
-            headers.add("Last-Modified", HttpDate.format(modified))
-        }
+        headers.lastModified = file.lastModified
 
         if let cache = file.cacheControl {
             headers.add("Cache-Control", cache)
@@ -224,7 +267,7 @@ struct FileResponder {
             if !FileResponder.matches(wanted, file.etag, strongly: true) {
                 return FileResponder.empty(.preconditionFailed, headers)
             }
-        } else if let since = FileResponder.date(request.headers["If-Unmodified-Since"]) {
+        } else if let since = request.headers.ifUnmodifiedSince {
             if let modified = file.lastModified {
                 if modified.secondsSinceEpoch > since.secondsSinceEpoch {
                     return FileResponder.empty(.preconditionFailed, headers)
@@ -243,18 +286,18 @@ struct FileResponder {
             if request.method == .get && file.ranges && FileResponder.rangeStillApplies(request, file) {
                 guard let span = FileResponder.span(range, total) else {
                     headers.add("Content-Range", "bytes */\(total)")
-                    return FileResponder.empty(HttpStatus(code: 416), headers)
+                    return FileResponder.empty(.rangeNotSatisfiable, headers)
                 }
 
                 if span.0 >= 0 {
                     headers.add("Content-Range", "bytes \(span.0)-\(span.1)/\(total)")
-                    headers.add("Content-Length", "\(span.1 - span.0 + 1)")
+                    headers.contentLength = span.1 - span.0 + 1
                     return FileAnswer(status: .partialContent, headers: headers, part: (span.0, span.1 - span.0 + 1))
                 }
             }
         }
 
-        headers.add("Content-Length", "\(total)")
+        headers.contentLength = total
         return FileAnswer(status: .ok, headers: headers, part: head ? none : (0, total))
     }
 
@@ -266,7 +309,7 @@ struct FileResponder {
             return FileResponder.matches(noneMatch, etag, strongly: false)
         }
 
-        guard let since = FileResponder.date(request.headers["If-Modified-Since"]), let modified = lastModified else {
+        guard let since = request.headers.ifModifiedSince, let modified = lastModified else {
             return false
         }
 
@@ -312,15 +355,6 @@ struct FileResponder {
         return try? EntityTag.parse(given)
     }
 
-    /// An HTTP date; none for other text.
-    static fn date(_ text: String?) -> UtcDateTime? {
-        guard let given = text else {
-            return none
-        }
-
-        return HttpDate.parse(given)
-    }
-
     /// Whether If-Range lets the range be served: none, or its validator
     /// the representation's (a strong tag, or the exact date).
     ///
@@ -342,7 +376,7 @@ struct FileResponder {
             return wanted.matches(own, strongly: true)
         }
 
-        guard let at = FileResponder.date(condition), let modified = file.lastModified else {
+        guard let at = HttpDate.parse(condition), let modified = file.lastModified else {
             return false
         }
 
@@ -456,11 +490,11 @@ fn percentDecoded(_ text: String) -> String? {
                 return none
             }
 
-            guard let high = hexValue(bytes[i + 1]), let low = hexValue(bytes[i + 2]) else {
+            guard let high = bytes[i + 1].digitValue(radix: 16), let low = bytes[i + 2].digitValue(radix: 16) else {
                 return none
             }
 
-            made.append(high * 16 + low)
+            made.append(U8(high * 16 + low))
             i += 3
         } else {
             made.append(bytes[i])
@@ -469,22 +503,6 @@ fn percentDecoded(_ text: String) -> String? {
     }
 
     return .fromUtf8Lossy(made)
-}
-
-fn hexValue(_ byte: U8) -> U8? {
-    if byte >= 0x30 && byte <= 0x39 {
-        return byte - 0x30
-    }
-
-    if byte >= 0x41 && byte <= 0x46 {
-        return byte - 0x41 + 10
-    }
-
-    if byte >= 0x61 && byte <= 0x66 {
-        return byte - 0x61 + 10
-    }
-
-    return none
 }
 
 /// The root as the file system's calls take it: an empty one is the current
@@ -588,7 +606,7 @@ public final class StaticFileMiddleware: Middleware {
             // links resolve in it.
             if !request.path.hasSuffix("/") {
                 if (options.defaultFiles.contains { (try? self.files.metadata(pathInside(path, $0)))?.isFile ?? false }) || options.directoryBrowsing {
-                    return directoryRedirect(request)
+                    return directoryRedirect(context)
                 }
 
                 return try await next.run(context)
@@ -741,9 +759,9 @@ fn listingPage(_ request: HttpServerRequest, _ entries: (String, Bool)[]) -> Htt
 
 /// The answer to a directory's path without the '/' its files' relative
 /// links resolve by: the path with it.
-fn directoryRedirect(_ request: HttpServerRequest) -> HttpResponse {
+fn directoryRedirect(_ context: RequestContext) -> HttpResponse {
     var headers = HttpHeaders()
-    headers.add("Location", localUrl(request.path + "/", request.query))
+    headers.add("Location", context.pathBase + localUrl(context.request.path + "/", context.request.query))
     headers.add("Content-Length", "0")
     return HttpResponse(.movedPermanently, headers: headers)
 }
@@ -1050,7 +1068,7 @@ public final class StaticAssets: Middleware {
         }
 
         if !request.path.hasSuffix("/") {
-            return directoryRedirect(request)
+            return directoryRedirect(context)
         }
 
         guard let name = start else {

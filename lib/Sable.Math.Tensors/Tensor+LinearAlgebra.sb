@@ -2,7 +2,8 @@ module Sable.Math.Tensors
 
 import Sable.Math
 
-// NumPy's linalg on a matrix: det, inv, solve, eigvals. The determinant,
+// NumPy's linalg on a matrix: det, slogdet, inv, solve, eigvals, norm, and its
+// trace and diagonal. The determinant,
 // inverse and solve are LUFactorization's; the eigenvalues of any square
 // matrix are the matrix balanced (LAPACK's gebal), reduced to upper
 // Hessenberg form by eliminations (EISPACK's elmhes) and then to
@@ -48,6 +49,18 @@ extension Tensor where T: BinaryFloatingPoint {
 }
 
 extension Tensor where T: BinaryFloatingPoint & ElementaryFunctions {
+    /// The determinant of a square matrix as its sign and the natural
+    /// logarithm of its magnitude (NumPy's `linalg.slogdet`), by its LU
+    /// factorization: 0 and -infinity for a singular matrix. Traps unless the
+    /// tensor is a square matrix.
+    ///
+    /// ```sable
+    /// let a = Tensor<F64>(shape: [2, 2], elements: [1, 2, 3, 4])
+    /// let (sign, logarithm) = a.logDeterminant()
+    /// assert(sign == -1 && (logarithm - F64.ln2).abs() < 1e-15)
+    /// ```
+    public fn logDeterminant() -> (sign: T, logarithm: T) => LUFactorization.factor(self).logDeterminant
+
     /// The eigenvalues of a square matrix (NumPy's `linalg.eigvals`), real
     /// or in conjugate pairs, ordered by their real parts and then their
     /// imaginary parts, each from the least up; none if the QR steps do not
@@ -64,34 +77,181 @@ extension Tensor where T: BinaryFloatingPoint & ElementaryFunctions {
     /// ```
     public fn eigenvalues() -> Complex<T>[]? {
         let (n, _, elements) = matrixElements(self, square: true, "the eigenvalues")
-        var a = elements
-        if !greatestMagnitude(a).isFinite {
+        guard var values = generalEigen(elements, n, vectors: false)?.values else {
             return none
         }
 
-        // By no more than that: what great and small elements make together
-        // is seen once the matrix is balanced.
-        var power = powerIntoRange(a)
-        scale(&a, -power)
-        balance(&a, n)
-        // The steps square the elements.
-        let balanced = powerToTakeOut(a)
-        scale(&a, -balanced)
-        power += balanced
-        reduceToHessenberg(&a, n)
-        guard var values = hessenbergEigenvalues(&a, n) else {
-            return none
-        }
-
-        if power != 0 {
-            for i in 0..<n {
-                values[i] = Complex(values[i].real.scaled(byPowerOfTwo: power), values[i].imaginary.scaled(byPowerOfTwo: power))
-            }
-        }
-
-        values.sort(by: { $0.real < $1.real || ($0.real == $1.real && $0.imaginary < $1.imaginary) })
+        values.sort(by: isOrderedBefore)
         return values
     }
+}
+
+extension TensorView {
+    /// The diagonal of a matrix, a view of its elements: as many as the lesser
+    /// of its rows and columns. Traps unless the view is of rank 2.
+    public fn diagonal() -> TensorView<T> {
+        if rank != 2 {
+            preconditionFailure("the diagonal of a tensor of shape \(shape), which is not a matrix")
+        }
+
+        return TensorView(storage: storage, offset: offset, shape: [shape[0].min(shape[1])], strides: [strides[0] + strides[1]])
+    }
+}
+
+extension Tensor {
+    /// The diagonal of a matrix, a view of its elements: as many as the lesser
+    /// of its rows and columns. Traps unless the tensor is of rank 2.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
+    /// assert(t.diagonal().toArray() == [1, 5])
+    /// ```
+    public fn diagonal() -> TensorView<T> => self.view.diagonal()
+}
+
+extension TensorView where T: Numeric {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> T => self.diagonal().sum()
+}
+
+extension TensorView where T: SIMDScalar & BinaryFloatingPoint {
+    /// The square root of the sum of the elements' squares: a vector's length,
+    /// a matrix's Frobenius norm (NumPy's `linalg.norm`), by
+    /// `TensorPrimitives.norm`, so right wherever it fits the type.
+    public fn norm() -> T => TensorPrimitives.norm(contiguousElements ?? toArray()[0...])
+}
+
+extension TensorView where T == F32 {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> F32 => self.diagonal().sum()
+
+    /// The square root of the sum of the elements' squares: a vector's length,
+    /// a matrix's Frobenius norm (NumPy's `linalg.norm`), by
+    /// `TensorPrimitives.norm`, so right wherever it fits the type.
+    public fn norm() -> F32 => TensorPrimitives.norm(contiguousElements ?? toArray()[0...])
+}
+
+extension TensorView where T == F64 {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> F64 => self.diagonal().sum()
+
+    /// The square root of the sum of the elements' squares: a vector's length,
+    /// a matrix's Frobenius norm (NumPy's `linalg.norm`), by
+    /// `TensorPrimitives.norm`, so right wherever it fits the type.
+    public fn norm() -> F64 => TensorPrimitives.norm(contiguousElements ?? toArray()[0...])
+}
+
+extension TensorView where T == F16 {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> F16 => self.diagonal().sum()
+}
+
+extension TensorView where T == BF16 {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> BF16 => self.diagonal().sum()
+}
+
+extension Tensor where T: Numeric {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    ///
+    /// ```sable
+    /// assert(Tensor(shape: [2, 2], elements: [1, 2, 3, 4]).trace() == 5)
+    /// ```
+    public fn trace() -> T => self.diagonal().sum()
+}
+
+extension Tensor where T: SIMDScalar & BinaryFloatingPoint {
+    /// The square root of the sum of the elements' squares: a vector's length,
+    /// a matrix's Frobenius norm (NumPy's `linalg.norm`), by
+    /// `TensorPrimitives.norm`, so right wherever it fits the type.
+    ///
+    /// ```sable
+    /// let t = Tensor<F32>(shape: [2, 2], elements: [1e30, 1e30, 1e30, 1e30])
+    /// assert(t.norm() == 2e30)
+    /// ```
+    public fn norm() -> T => TensorPrimitives.norm(elements)
+}
+
+extension Tensor where T == F32 {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> F32 => self.diagonal().sum()
+
+    /// The square root of the sum of the elements' squares: a vector's length,
+    /// a matrix's Frobenius norm (NumPy's `linalg.norm`), by
+    /// `TensorPrimitives.norm`, so right wherever it fits the type.
+    public fn norm() -> F32 => TensorPrimitives.norm(elements)
+}
+
+extension Tensor where T == F64 {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> F64 => self.diagonal().sum()
+
+    /// The square root of the sum of the elements' squares: a vector's length,
+    /// a matrix's Frobenius norm (NumPy's `linalg.norm`), by
+    /// `TensorPrimitives.norm`, so right wherever it fits the type.
+    public fn norm() -> F64 => TensorPrimitives.norm(elements)
+}
+
+extension Tensor where T == F16 {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> F16 => self.diagonal().sum()
+}
+
+extension Tensor where T == BF16 {
+    /// The sum of the diagonal of a matrix. Traps unless it is of rank 2.
+    public fn trace() -> BF16 => self.diagonal().sum()
+}
+
+/// The order of eigenvalues: by the real parts, then the imaginary ones.
+fn isOrderedBefore<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: Complex<T>, _ b: Complex<T>) -> Bool {
+    return a.real < b.real || (a.real == b.real && a.imaginary < b.imaginary)
+}
+
+/// The eigenvalues of an n x n matrix, as the QR steps come by them, and if
+/// asked for the vectors as they pack them (`triangularVectors`) with the
+/// power of two each row of them is to be taken by; none if the steps do not
+/// settle or an element is infinite or NaN.
+fn generalEigen<T: BinaryFloatingPoint & ElementaryFunctions>(_ elements: T[], _ n: Int, vectors: Bool) -> (values: Complex<T>[], vectors: T[], powers: Int[])? {
+    var a = elements
+    if !greatestMagnitude(a).isFinite {
+        return none
+    }
+
+    var z: T[] = []
+    var powers: Int[] = []
+    if vectors {
+        z = T[](repeating: T.zero, count: n * n)
+        powers = Int[](repeating: 0, count: n)
+        for i in 0..<n {
+            z[i * n + i] = T.one
+        }
+    }
+
+    // By no more than that: what great and small elements make together
+    // is seen once the matrix is balanced.
+    var power = powerIntoRange(a)
+    scale(&a, -power)
+    balance(&a, n, &powers)
+    // The steps square the elements.
+    let balanced = powerToTakeOut(a)
+    scale(&a, -balanced)
+    power += balanced
+    reduceToHessenberg(&a, n, &z)
+    guard var values = hessenbergEigenvalues(&a, n, &z) else {
+        return none
+    }
+
+    if vectors {
+        triangularVectors(&a, n, values, &z)
+    }
+
+    if power != 0 {
+        for i in 0..<n {
+            values[i] = Complex(values[i].real.scaled(byPowerOfTwo: power), values[i].imaginary.scaled(byPowerOfTwo: power))
+        }
+    }
+
+    return (values: values, vectors: z, powers: powers)
 }
 
 /// The greatest magnitude of the elements; NaN if one is.
@@ -138,8 +298,10 @@ fn scale<T: BinaryFloatingPoint>(_ elements: inout T[], _ power: Int) {
 
 /// Scales rows and columns by powers of two until each row and its column
 /// are of a size, which leaves the eigenvalues and makes them better found
-/// (Numerical Recipes' balanc).
-fn balance<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int) {
+/// (Numerical Recipes' balanc). Each column's power of two is added to its
+/// place of the powers, unless they are empty: an eigenvector's element there
+/// is to be taken by it.
+fn balance<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int, _ powers: inout Int[]) {
     let radix = constant(2.0) as T
     let square = radix * radix
     var done = false
@@ -176,6 +338,10 @@ fn balance<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int) {
             if (c + r) / f < constant(0.95) * s {
                 done = false
                 let shrink = T.one / f
+                if !powers.isEmpty {
+                    powers[i] += f.exponent
+                }
+
                 for j in 0..<n {
                     a[i * n + j] = a[i * n + j] * shrink
                 }
@@ -191,8 +357,9 @@ fn balance<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int) {
 /// Reduces the matrix to upper Hessenberg form, zeros below the
 /// subdiagonal, by eliminations with pivoting (Numerical Recipes' elmhes):
 /// the same eigenvalues. What is below the subdiagonal afterwards is the
-/// multipliers, which the QR steps do not read.
-fn reduceToHessenberg<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int) {
+/// multipliers, which the QR steps do not read. What is done to the columns
+/// is done to z's, unless it is empty.
+fn reduceToHessenberg<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int, _ z: inout T[]) {
     var m = 1
     while m < n - 1 {
         var x = T.zero
@@ -212,6 +379,12 @@ fn reduceToHessenberg<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int) {
             for j in 0..<n {
                 a.swapAt(j * n + pivot, j * n + m)
             }
+
+            if !z.isEmpty {
+                for j in 0..<n {
+                    z.swapAt(j * n + pivot, j * n + m)
+                }
+            }
         }
 
         if x != T.zero {
@@ -227,6 +400,12 @@ fn reduceToHessenberg<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int) {
                     for j in 0..<n {
                         a[j * n + m] = a[j * n + m] + y * a[j * n + i]
                     }
+
+                    if !z.isEmpty {
+                        for j in 0..<n {
+                            z[j * n + m] = z[j * n + m] + y * z[j * n + i]
+                        }
+                    }
                 }
             }
         }
@@ -237,8 +416,11 @@ fn reduceToHessenberg<T: BinaryFloatingPoint>(_ a: inout T[], _ n: Int) {
 
 /// The eigenvalues of an upper Hessenberg matrix by Francis' double-shift
 /// QR steps (Numerical Recipes' hqr, indices from 1 as there); none if one
-/// takes more than 60 steps.
-fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inout T[], _ n: Int) -> Complex<T>[]? {
+/// takes more than 60 steps. Unless z, n x n, is empty, the steps go over the
+/// whole of the matrix, which is left quasi-triangular (a block of two for a
+/// pair of conjugates), and what is done to the columns is done to z's
+/// (EISPACK's hqr2).
+fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inout T[], _ n: Int, _ vectors: inout T[]) -> Complex<T>[]? {
     @inline(always)
     fn at(_ i: Int, _ j: Int) -> Int => (i - 1) * n + (j - 1)
 
@@ -246,6 +428,7 @@ fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inou
         return []
     }
 
+    let whole = !vectors.isEmpty
     var wr = T[](repeating: T.zero, count: n + 1)
     var wi = T[](repeating: T.zero, count: n + 1)
     let half = constant(0.5) as T
@@ -286,6 +469,7 @@ fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inou
                 // One root.
                 wr[nn] = x + t
                 wi[nn] = T.zero
+                a[at(nn, nn)] = wr[nn]
                 nn -= 1
             } else {
                 y = a[at(nn - 1, nn - 1)]
@@ -296,6 +480,8 @@ fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inou
                     q = p * p + w
                     z = q.abs().squareRoot()
                     x = x + t
+                    a[at(nn, nn)] = x
+                    a[at(nn - 1, nn - 1)] = y + t
                     if q >= T.zero {
                         z = p + (p >= T.zero ? z : -z)
                         wr[nn - 1] = x + z
@@ -306,6 +492,9 @@ fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inou
 
                         wi[nn - 1] = T.zero
                         wi[nn] = T.zero
+                        if whole {
+                            splitBlock(&a, n, nn - 2, z, &vectors)
+                        }
                     } else {
                         wr[nn - 1] = x + p
                         wr[nn] = x + p
@@ -406,7 +595,7 @@ fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inou
                             q = q / p
                             r = r / p
                             var j = k
-                            while j <= nn {
+                            while j <= (whole ? n : nn) {
                                 p = a[at(k, j)] + q * a[at(k + 1, j)]
                                 if k != nn - 1 {
                                     p = p + r * a[at(k + 2, j)]
@@ -419,7 +608,7 @@ fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inou
                             }
 
                             let last = nn < k + 3 ? nn : k + 3
-                            var row = l
+                            var row = whole ? 1 : l
                             while row <= last {
                                 p = x * a[at(row, k)] + y * a[at(row, k + 1)]
                                 if k != nn - 1 {
@@ -430,6 +619,19 @@ fn hessenbergEigenvalues<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: inou
                                 a[at(row, k + 1)] = a[at(row, k + 1)] - p * q
                                 a[at(row, k)] = a[at(row, k)] - p
                                 row += 1
+                            }
+
+                            if whole {
+                                for i in 1...n {
+                                    p = x * vectors[at(i, k)] + y * vectors[at(i, k + 1)]
+                                    if k != nn - 1 {
+                                        p = p + z * vectors[at(i, k + 2)]
+                                        vectors[at(i, k + 2)] = vectors[at(i, k + 2)] - p * r
+                                    }
+
+                                    vectors[at(i, k + 1)] = vectors[at(i, k + 1)] - p * q
+                                    vectors[at(i, k)] = vectors[at(i, k)] - p
+                                }
                             }
                         }
 

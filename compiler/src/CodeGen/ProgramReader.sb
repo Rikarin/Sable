@@ -1,0 +1,114 @@
+module Compiler.CodeGen
+
+// What a program this command runs writes, read until the program has ended,
+// and not until the last process that has its streams has: one it started and
+// left running has them still, a test's server or a daemon, and may never end
+// (#6819).
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Time
+
+/// A program's output or errors, as they come, read in a task that
+/// 'whileRunning' cancels some time after the program's end: a stream that
+/// nothing else has is read to its own end before that. A canceled task reads
+/// on for as long as there is something to read, and ends where it would wait.
+public struct ProgramReader {
+    /// How much is read after the program's end: more than a pipe holds, so
+    /// all the program wrote, and a bound for what it left running, which may
+    /// go on writing without end.
+    public static let mostLeft: Int = 2 * 1024 * 1024
+
+    /// How long the streams have to come to their end once the program has:
+    /// waited out only where something it left running has them still. On
+    /// Windows a read does not always find what a program that has just ended
+    /// wrote last: of 8,800 programs run sixteen and more at a time, the end
+    /// of 15 was lost without it, and a test that had passed was a failure.
+    static let grace: Duration = .seconds(2)
+
+    let stream: ChildOutput
+    var left: Int = ProgramReader.mostLeft
+
+    public init(_ stream: ChildOutput) {
+        self.stream = stream
+    }
+
+    /// What has come, waiting for it; empty at the end.
+    public mutating fn next() async -> U8[] {
+        while left > 0 {
+            // A wait ended by the cancellation says nothing of what came
+            // just before it: that is asked once more.
+            let isLast = Task.isCanceled
+            do {
+                let bytes = try await stream.read(upTo: 65536)
+                if isLast {
+                    left -= bytes.count
+                }
+
+                return bytes
+            } catch .Canceled {
+                if isLast {
+                    return []
+                }
+            } catch {
+                return []
+            }
+        }
+
+        return []
+    }
+
+    /// What is left of it, as one.
+    public mutating fn all() async -> U8[] {
+        var all: U8[] = []
+        while true {
+            let bytes = await next()
+            if bytes.isEmpty {
+                return all
+            }
+
+            all.append(contentsOf: bytes)
+        }
+    }
+
+    /// Runs 'body', which reads what the program writes, in a task canceled
+    /// 'grace' after the program has ended.
+    public static fn whileRunning<T: Sendable>(_ child: Child, _ body: @Sendable async () -> T) async -> T {
+        let reading = Task.spawn { await body() }
+        let ending = Task.spawn {
+            _ = try? await child.wait()
+            try? await Task.sleep(for: ProgramReader.grace)
+            reading.cancel()
+        }
+
+        let read = await reading.value
+        ending.cancel()
+        await ending.value
+        return read
+    }
+
+    /// Runs a program to its end, as 'Command.output' does, but for what it
+    /// leaves running, which is not waited for: how it ended, and what it
+    /// wrote to the streams the command says nothing of.
+    public static fn run(_ command: Command) async throws(ProcessError) -> (status: ExitStatus, output: U8[], errors: U8[]) {
+        let child = try command.spawn()
+        let output = Task.spawn { await ProgramReader.all(child.stdout, of: child) }
+        let errors = Task.spawn { await ProgramReader.all(child.stderr, of: child) }
+        let (written, said) = (await output.value, await errors.value)
+        return (status: try await child.wait(), output: written, errors: said)
+    }
+
+    /// All a program writes to one of its streams; nothing of one that is not
+    /// piped.
+    public static fn all(_ stream: ChildOutput?, of child: Child) async -> U8[] {
+        guard let stream else {
+            return []
+        }
+
+        return await ProgramReader.whileRunning(child) {
+            var reader = ProgramReader(stream)
+            return await reader.all()
+        }
+    }
+}

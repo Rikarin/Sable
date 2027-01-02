@@ -1,0 +1,167 @@
+module JsonPatchTests
+
+// JSON Patch (RFC 6902), what is inserted and removed by a JSON Pointer, and
+// the patches made of two documents, of Sable.Serialize.Json. Run with
+//     tools/stdlib-coverage.sh Sable.Serialize.Json
+
+import Sable.Serialize.Json
+import Sable.Testing
+
+fn parsed(_ text: String) -> JsonValue => require(try? JsonValue.parse(text))
+
+// RFC 6902, appendix A, but for A.13, which is a key given twice, and others.
+@test(arguments: [
+    (#"{"foo":"bar"}"#, #"[{"op":"add","path":"/baz","value":"qux"}]"#, #"{"foo":"bar","baz":"qux"}"#),
+    (#"{"foo":["bar","baz"]}"#, #"[{"op":"add","path":"/foo/1","value":"qux"}]"#, #"{"foo":["bar","qux","baz"]}"#),
+    (#"{"baz":"qux","foo":"bar"}"#, #"[{"op":"remove","path":"/baz"}]"#, #"{"foo":"bar"}"#),
+    (#"{"foo":["bar","qux","baz"]}"#, #"[{"op":"remove","path":"/foo/1"}]"#, #"{"foo":["bar","baz"]}"#),
+    (#"{"baz":"qux","foo":"bar"}"#, #"[{"op":"replace","path":"/baz","value":"boo"}]"#, #"{"baz":"boo","foo":"bar"}"#),
+    (#"{"foo":{"bar":"baz","waldo":"fred"},"qux":{"corge":"grault"}}"#, #"[{"op":"move","from":"/foo/waldo","path":"/qux/thud"}]"#, #"{"foo":{"bar":"baz"},"qux":{"corge":"grault","thud":"fred"}}"#),
+    (#"{"foo":["all","grass","cows","eat"]}"#, #"[{"op":"move","from":"/foo/1","path":"/foo/3"}]"#, #"{"foo":["all","cows","eat","grass"]}"#),
+    (#"{"baz":"qux","foo":["a",2,"c"]}"#, #"[{"op":"test","path":"/baz","value":"qux"},{"op":"test","path":"/foo/1","value":2}]"#, #"{"baz":"qux","foo":["a",2,"c"]}"#),
+    (#"{"foo":"bar"}"#, #"[{"op":"add","path":"/child","value":{"grandchild":{}}}]"#, #"{"foo":"bar","child":{"grandchild":{}}}"#),
+    (#"{"foo":"bar"}"#, #"[{"op":"add","path":"/baz","value":"qux","xyz":123}]"#, #"{"foo":"bar","baz":"qux"}"#),
+    (#"{"/":9,"~1":10}"#, #"[{"op":"test","path":"/~01","value":10}]"#, #"{"/":9,"~1":10}"#),
+    (#"{"foo":["bar"]}"#, #"[{"op":"add","path":"/foo/-","value":["abc","def"]}]"#, #"{"foo":["bar",["abc","def"]]}"#),
+    (#"{"a":1}"#, #"[{"op":"copy","from":"","path":"/b"},{"op":"replace","path":"/a","value":2}]"#, #"{"a":2,"b":{"a":1}}"#),
+    (#"{"a":1}"#, #"[{"op":"move","from":"/a","path":"/a"},{"op":"move","from":"/a","path":""}]"#, "1"),
+    (#"{"a":1}"#, #"[{"op":"replace","path":"","value":[]},{"op":"add","path":"/0","value":3},{"op":"remove","path":""}]"#, "null"),
+    ("{}", "[]", "{}"),
+])
+fn aPatchMakesTheDocument(_ document: String, _ patch: String, _ made: String) throws {
+    let read = try JsonPatch(parsed(patch))
+    assertEqual(try read.apply(to: parsed(document)).text(), made)
+    expect(try JsonPatch(read.toJson()) == read)
+}
+
+@test(arguments: [
+    (#"[{"op":"add","path":"/baz/bat","value":1}]"#, "operation 0: '/baz/bat' finds nothing at '/baz'"),
+    (#"[{"op":"test","path":"/a/0","value":1},{"op":"remove","path":"/a/3"}]"#, "operation 1: '/a/3' finds nothing at '/a/3'"),
+    (#"[{"op":"remove","path":"/a/-"}]"#, "operation 0: '/a/-' finds nothing at '/a/-'"),
+    (#"[{"op":"add","path":"/a/3","value":1}]"#, "operation 0: '/a/3' finds nothing at '/a/3'"),
+    (#"[{"op":"replace","path":"/z","value":1}]"#, "operation 0: '/z' finds nothing at '/z'"),
+    (#"[{"op":"replace","path":"/a/2","value":1}]"#, "operation 0: '/a/2' finds nothing at '/a/2'"),
+    (#"[{"op":"remove","path":"/z"}]"#, "operation 0: '/z' finds nothing at '/z'"),
+    (#"[{"op":"add","path":"/n/x","value":1}]"#, "operation 0: '/n/x' finds nothing at '/n/x'"),
+    (#"[{"op":"copy","from":"/z","path":"/y"}]"#, "operation 0: '/z' finds nothing at '/z'"),
+    (#"[{"op":"test","path":"/a","value":[1]}]"#, "operation 0: the value at '/a' is not the one tested for"),
+    (#"[{"op":"move","from":"/a","path":"/a/0"}]"#, "operation 0: '/a' is moved into itself"),
+])
+fn whatCannotBeDoneIsSaid(_ patch: String, _ error: String) throws {
+    let read = try JsonPatch(parsed(patch))
+    let thrown = expectThrows(JsonPatchError.self) { _ = try read.apply(to: parsed(#"{"a": [1, 2], "n": 3}"#)) }
+    assertEqual(thrown?.description(), error)
+}
+
+@test(arguments: [
+    ("{}", "a patch is an array, and this is an object"), ("[1]", "operation 0: an operation is an object, and this is a number"),
+    ("[{}]", "operation 0: it has no 'op'"), (#"[{"op":1}]"#, "operation 0: its 'op' is a number"),
+    (#"[{"op":"spam","path":""}]"#, "operation 0: 'spam' is no operation"), (#"[{"op":"add","value":1}]"#, "operation 0: it has no 'path'"),
+    (#"[{"op":"remove","path":""},{"op":"add","path":""}]"#, "operation 1: it has no 'value'"),
+    (#"[{"op":"copy","path":""}]"#, "operation 0: it has no 'from'"), (#"[{"op":"remove","path":"a"}]"#, "operation 0: 'a' is not a JSON pointer"),
+])
+fn whatIsNoPatchIsSaid(_ patch: String, _ error: String) {
+    let thrown = expectThrows(JsonPatchError.self) { _ = try JsonPatch(parsed(patch)) }
+    assertEqual(thrown?.description(), error)
+}
+
+/// Each copies the whole into itself, which doubles it.
+@test
+fn copiesOfCopiesHaveALimit() throws {
+    var operations: JsonPatchOperation[] = [.Add(path: "/a", value: .Array(items: [])), .Add(path: "/a/-", value: .Null)]
+    for _ in 0..<200 {
+        operations.append(.Copy(from: "/a", path: "/a/-"))
+    }
+
+    let bomb = JsonPatch(operations: operations)
+    expectThrows(JsonPatchError.TooManyValues(operation: 20, limit: 1_000_000)) { _ = try bomb.apply(to: parsed("{}"), maxPlaced: 1_000_000) }
+    expectThrows(JsonPatchError.self) { _ = try bomb.apply(to: parsed("{}")) }
+    let wrap = JsonPatch(operations: JsonPatchOperation[](repeating: .Copy(from: "", path: "/0"), count: 9))
+    expectThrows(JsonPatchError.TooDeep(operation: 4, limit: 5)) { _ = try wrap.apply(to: parsed("[1]"), maxDepth: 5) }
+    let long = JsonPatch(operations: [.Copy(from: "/0", path: "/-")])
+    let text = JsonValue.Array(items: [.Text(value: "x".repeated(6_400))])
+    expectThrows(JsonPatchError.TooManyValues(operation: 0, limit: 100)) { _ = try long.apply(to: text, maxPlaced: 100) }
+    expect(try long.apply(to: text, maxPlaced: 101).count == 2)
+    expect(try long.apply(to: text, maxPlaced: none).count == 2)
+}
+
+@test(arguments: [
+    ("/a/0", #"{"a":[2]}"#, #"{"a":[0,1,2]}"#), ("/a", "{}", #"{"a":0}"#), ("", "null", "0"),
+])
+fn aPointerTakesOutAndPutsIn(_ pointer: String, _ without: String, _ with: String) throws {
+    let document = parsed(#"{"a":[1,2]}"#)
+    assertEqual(try removing(document, pointer).text(), without)
+    assertEqual(try inserting(document, pointer, .integer(0)).text(), with)
+    assertEqual(document.text(), #"{"a":[1,2]}"#)
+}
+
+@test
+fn aKeyGivenTwiceIsRemovedWhole() throws {
+    assertEqual(try removing(parsed(#"{"a":1,"b":2,"a":3}"#), "/a").text(), #"{"b":2}"#)
+    assertEqual(try inserting(parsed(#"{"a":1,"b":2,"a":3}"#), "/a", .Null).text(), #"{"a":1,"b":2,"a":null}"#)
+    expectThrows(PointerError.NotFound(pointer: "/c", at: "/c")) { _ = try removing(parsed("{}"), "/c") }
+}
+
+// Small documents, their keys few, so that two have much in common.
+fn document(_ choices: Choices, _ depth: Int) -> JsonValue {
+    let kind = choices.below(depth == 0 ? 3 : 5)
+    if kind < 3 {
+        return kind == 0 ? .Null : kind == 1 ? .integer(Int(choices.below(3))) : .Text(value: choices.below(2) == 0 ? "x" : "y")
+    }
+
+    if kind == 3 {
+        return .Array(items: (0..<Int(choices.below(5))).map({ _ in document(choices, depth - 1) }).toArray())
+    }
+
+    var members: Member[] = []
+    for key in ["a", "b/c", "d~", ""] {
+        if choices.below(2) == 0 {
+            members.append(Member(key, document(choices, depth - 1)))
+        }
+    }
+
+    return .Object(members: members)
+}
+
+fn hasNullMember(_ value: JsonValue) -> Bool {
+    return match value {
+        case .Object(let members) => members.contains(where: { $0.value == .Null || hasNullMember($0.value) })
+        default                   => false
+    }
+}
+
+@test
+fn aPatchOfTwoDocumentsMakesTheSecondOfTheFirst() {
+    forAll(Gen({ choices in (document(choices, 3), document(choices, 3)) }), cases: 400) { (source, target) in
+        let patch = JsonPatch(from: source, to: target)
+        expect(patch.operations.isEmpty == (source == target))
+        expect(try patch.apply(to: source) == target, "\(patch.toJson())")
+        if let merge = mergePatch(from: source, to: target) {
+            expect(mergePatch(source, merge) == target, "\(merge)")
+        } else {
+            expect(hasNullMember(target))
+        }
+    }
+}
+
+@test(arguments: [
+    ("[1,2,3,4]", "[1,9,2,3,4]", #"[{"op":"add","path":"/1","value":9}]"#),
+    ("[1,2,3,4]", "[1,4]", #"[{"op":"remove","path":"/2"},{"op":"remove","path":"/1"}]"#),
+    (#"{"a/b":{"c":1,"d":2},"e":3}"#, #"{"a/b":{"c":1,"d":4},"f":5}"#, #"[{"op":"remove","path":"/e"},{"op":"replace","path":"/a~1b/d","value":4},{"op":"add","path":"/f","value":5}]"#),
+    (#"{"a":1,"a":2}"#, #"{"a":2}"#, #"[{"op":"replace","path":"","value":{"a":2}}]"#),
+    ("1", "1", "[]"),
+])
+fn aPatchSaysOnlyWhatDiffers(_ source: String, _ target: String, _ patch: String) {
+    assertEqual(JsonPatch(from: parsed(source), to: parsed(target)).toJson().text(), patch)
+}
+
+@test
+fn aMergePatchIsMadeOfTwoDocuments() {
+    // RFC 7396, §3.
+    let source = parsed(#"{"title":"Goodbye!","author":{"givenName":"John","familyName":"Doe"},"tags":["example","sample"],"content":"c"}"#)
+    let target = parsed(#"{"title":"Hello!","author":{"givenName":"John"},"tags":["example"],"content":"c","phoneNumber":"+01-123-456-7890"}"#)
+    assertEqual(mergePatch(from: source, to: target)?.text(), #"{"title":"Hello!","author":{"familyName":null},"tags":["example"],"phoneNumber":"+01-123-456-7890"}"#)
+    assertEqual(mergePatch(from: source, to: source)?.text(), "{}")
+    assertEqual(mergePatch(from: source, to: parsed("[null]"))?.text(), "[null]")
+    expect(mergePatch(from: source, to: parsed(#"{"title":null}"#)) == none)
+}

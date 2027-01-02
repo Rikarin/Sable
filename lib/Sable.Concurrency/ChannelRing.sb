@@ -4,7 +4,11 @@ module Sable.Concurrency
 // which doubles as it fills. Its head is four words of raw memory too, so
 // that a channel, which is shared, changes it in place under its lock: where
 // the values are, how many there is room for less one (a power of two less
-// one, or -1), the place of the first, and how many there are.
+// one, or -1), the place of the first, and how many there are. Emptied, it
+// keeps what room it has up to a size, so that a steady load makes none again
+// and again, and gives back more: what a burst took is not held for as long as
+// the channel lives, and the next of that size takes it again, a small part of
+// the work of sending so many.
 struct ChannelRing<Element> {
     let words: RawPtr<Int>
 
@@ -67,16 +71,51 @@ struct ChannelRing<Element> {
 
     unsafe fn removeFirst() -> Element {
         let first = words.load(at: ringFirst)
+        let left = words.load(at: ringCount) - 1
         words.store((first + 1) & words.load(at: ringMask), at: ringFirst)
-        words.store(words.load(at: ringCount) - 1, at: ringCount)
-        return RawPtr<Element>(address: words.load(at: ringValues)).move(at: first)
+        words.store(left, at: ringCount)
+        let value = RawPtr<Element>(address: words.load(at: ringValues)).move(at: first)
+        if left == 0 {
+            giveBackRoom()
+        }
+
+        return value
     }
 
     unsafe fn removeLast() -> Element {
         let count = words.load(at: ringCount) - 1
         words.store(count, at: ringCount)
         let at = (words.load(at: ringFirst) + count) & words.load(at: ringMask)
-        return RawPtr<Element>(address: words.load(at: ringValues)).move(at: at)
+        let value = RawPtr<Element>(address: words.load(at: ringValues)).move(at: at)
+        if count == 0 {
+            giveBackRoom()
+        }
+
+        return value
+    }
+
+    // Every value, added to the array in order.
+    unsafe fn moveAll(to array: inout Element[]) {
+        let values = RawPtr<Element>(address: words.load(at: ringValues))
+        let (first, mask) = (words.load(at: ringFirst), words.load(at: ringMask))
+        for i in 0..<count() {
+            array.append(values.move(at: (first + i) & mask))
+        }
+
+        words.store(0, at: ringCount)
+    }
+
+    // Empty: its room let go of, where that is more than it keeps.
+    unsafe fn giveBackRoom() {
+        let mask = words.load(at: ringMask)
+        if (mask + 1) * MemoryLayout<Element>.stride <= ringKept {
+            return
+        }
+
+        RawPtr<Element>(address: words.load(at: ringValues)).deallocate()
+        words.store(0, at: ringValues)
+        words.store(-1, at: ringMask)
+        words.store(0, at: ringFirst)
     }
 
     // Room for twice as many, the values at the start of it.
@@ -113,3 +152,6 @@ const ringMask = 1
 const ringFirst = 2
 const ringCount = 3
 const ringPadding = 16
+
+// How many bytes of room an empty ring keeps.
+const ringKept = 4 * 1_048_576

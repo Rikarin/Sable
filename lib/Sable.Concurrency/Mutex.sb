@@ -1,7 +1,11 @@
 module Sable.Concurrency
 
-// A lock that guards a value owns it, in raw memory of its own, and hands
-// it out only while held: there is no way to the value without the lock.
+import Sable.Time
+
+// A lock that guards a value owns it, in raw memory, and hands it out only
+// while held: there is no way to the value without the lock. A value small
+// enough is in the room before the lock (Runtime.lockRoom), on the cache line
+// whoever takes the lock has already; a larger one has memory of its own.
 // The value is made shareable as it goes in (Runtime.share), its objects
 // counted atomically, since every thread holding the lock reaches them.
 // A thread that waits blocks, as .NET's Monitor and Rust's Mutex do; a
@@ -27,10 +31,13 @@ public final class Mutex<Value> {
         lock = Runtime.lockNew()
         Runtime.share(value)
         unsafe {
-            cell = .allocate(count: 1)
+            cell = Mutex.isInRoom ? RawPtr(address: lock - Runtime.lockRoom) : .allocate(count: 1)
             cell.initialize(to: value)
         }
     }
+
+    // Whether the value is in the room before the lock.
+    static var isInRoom: Bool => MemoryLayout<Value>.size <= Runtime.lockRoom && MemoryLayout<Value>.alignment <= MemoryLayout<Int>.alignment
 
     deinit {
         // Held still, a panic in what had it was caught (Task.catchingPanic),
@@ -42,7 +49,9 @@ public final class Mutex<Value> {
         Runtime.lockRelease(lock)
         unsafe {
             cell.deinitialize()
-            cell.deallocate()
+            if !Mutex.isInRoom {
+                cell.deallocate()
+            }
         }
 
         Runtime.lockFree(lock)
@@ -71,18 +80,18 @@ public final class Mutex<Value> {
         return try held(body)
     }
 
-    /// As 'withLock', if the lock is had within so many nanoseconds: none,
-    /// the closure not run, if another holds it all that time. A thread
-    /// waiting sleeps — .NET's `Monitor.TryEnter(object, TimeSpan)`, C++'s
+    /// As 'withLock', if the lock is had within the duration: none, the
+    /// closure not run, if another holds it all that time. A thread waiting
+    /// sleeps — .NET's `Monitor.TryEnter(object, TimeSpan)`, C++'s
     /// `timed_mutex::try_lock_for`. No time or less only tries, as
     /// 'withLockIfAvailable'.
     ///
     /// ```sable
     /// let n = Mutex(1)
-    /// assert(n.withLock(within: 1_000_000) { $0 + 1 } == 2)
+    /// assert(n.withLock(within: .milliseconds(1)) { $0 + 1 } == 2)
     /// ```
-    public fn withLock<R, E: Error>(within nanoseconds: Int, _ body: (inout Value) throws(E) -> R) throws(E) -> R? {
-        if !Runtime.lockAcquire(lock, within: nanoseconds) {
+    public fn withLock<R, E: Error>(within duration: Duration, _ body: (inout Value) throws(E) -> R) throws(E) -> R? {
+        if !Runtime.lockAcquire(lock, within: duration.totalNanoseconds) {
             return none
         }
 
@@ -111,8 +120,8 @@ public final class Mutex<Value> {
         return try held(body)
     }
 
-    /// As 'withLock(when:)', waiting no longer than so many nanoseconds, for
-    /// the lock and for the value together: none, the closure not run, if
+    /// As 'withLock(when:)', waiting no longer than the duration, for the
+    /// lock and for the value together: none, the closure not run, if
     /// another holds the lock all that time, or the value is still not ready
     /// by then. Each time the condition is notified the lock is taken again,
     /// which is waited for however long another holds it.
@@ -121,11 +130,11 @@ public final class Mutex<Value> {
     /// let n = Mutex(1)
     /// let changed = Condition()
     /// assert(n.withLock(when: changed, within: .max, { $0 > 0 }) { $0 } == 1)
-    /// assert(n.withLock(when: changed, within: 1_000, { $0 > 1 }) { $0 } == none)
+    /// assert(n.withLock(when: changed, within: .microseconds(1), { $0 > 1 }) { $0 } == none)
     /// ```
-    public fn withLock<R, E: Error>(when condition: Condition, within nanoseconds: Int, _ isReady: (Value) -> Bool, _ body: (inout Value) throws(E) -> R) throws(E) -> R? {
-        let deadline = deadline(after: nanoseconds)
-        if !Runtime.lockAcquire(lock, within: nanoseconds) {
+    public fn withLock<R, E: Error>(when condition: Condition, within duration: Duration, _ isReady: (Value) -> Bool, _ body: (inout Value) throws(E) -> R) throws(E) -> R? {
+        let deadline = deadline(after: duration)
+        if !Runtime.lockAcquire(lock, within: duration.totalNanoseconds) {
             return none
         }
 

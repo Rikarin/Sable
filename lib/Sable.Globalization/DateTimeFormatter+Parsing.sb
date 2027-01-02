@@ -50,7 +50,7 @@ extension DateTimeFormatter {
     /// offset the pattern has is passed over, or may be left off, and the
     /// comma or the brackets it stands in with it: one as the locale writes
     /// it ("GMT+1"), or as ISO 8601 does ("+01:00", "Z"). Another word there
-    /// is an error.
+    /// is an error. `parseOffsetDateTime(_:)` keeps it.
     ///
     /// ```sable
     /// let czech = DateTimeFormatter(date: .Short, time: .Short, locale: Locale.of("cs")!)
@@ -62,10 +62,31 @@ extension DateTimeFormatter {
         return LocalDateTime(date: try fields.date(calendar), time: try fields.time())
     }
 
+    /// The moment the text writes as the locale does, its whole, at the
+    /// offset it says: as `parseDateTime(_:)` reads it, but the offset must
+    /// be there. A pattern with no field of one (`time: .Medium` and
+    /// `.Short`) reads none, and every text is an error.
+    ///
+    /// ```sable
+    /// let french = DateTimeFormatter(date: .Short, time: .Long, locale: Locale.of("fr")!)
+    /// let read = try! french.parseOffsetDateTime("17/11/2026 09:05:03 UTC+1")
+    /// assert(read == (try! OffsetDateTime.parse("2026-11-17T09:05:03+01:00")))
+    /// assert((try? french.parseOffsetDateTime("17/11/2026 09:05:03")) == none)
+    /// ```
+    public fn parseOffsetDateTime(_ text: String) throws(ParseError) -> OffsetDateTime {
+        let fields = try read(text)
+        guard let offset = fields.offset else {
+            throw fields.invalid(fields.offsetAt ?? text.utf8.count)
+        }
+
+        let local = LocalDateTime(date: try fields.date(calendar), time: try fields.time())
+        return OffsetDateTime(local: local, offset: offset)
+    }
+
     fn read(_ text: String) throws(ParseError) -> DateFields {
         let data = locale.data
-        var reader = DateReader(text, digits)
-        var fields = DateFields()
+        var reader = DateReader(text)
+        var fields = DateFields(text)
         reader.skipSpaces()
         if reader.atEnd {
             throw .Empty
@@ -81,7 +102,8 @@ extension DateTimeFormatter {
         var lead = ""
         for token in tokens {
             let n = token.count
-            let start = reader.position
+            let start = reader.at
+            let digits = self.digits[index]
             // A number directly before another takes only its own digits.
             let packed = index + 1 < tokens.count && isNumeric(tokens[index + 1])
             index += 1
@@ -104,17 +126,16 @@ extension DateTimeFormatter {
                 }
                 case 'G' => {
                     if calendar.isChinese {
-                        fields.era = try reader.number(4)
+                        fields.era = try reader.number(4, digits)
                     } else {
-                        let place = try reader.name([eraNames(data, calendar, "era"), eraNames(data, calendar, "era.wide"), eraNames(data, calendar, "era.narrow")])
+                        let place = try reader.name(readNames(data, calendar, .Eras)).0
                         fields.era = calendar == .Japanese && place >= 2 ? place + 230 : place
                     }
                 }
                 case 'y', 'u' => {
                     let system = systems[index - 1]
                     let isNegative = reader.sign()
-                    let before = reader.at
-                    var year = try reader.number(packed && n > 1 ? n : 6, system)
+                    var year = try reader.number(packed && n > 1 ? n : 6, digits, system)
                     if isNegative {
                         year = 0 - year
                     } else if system == "hebr" && year > 0 && year < 1000 {
@@ -129,7 +150,7 @@ extension DateTimeFormatter {
 
                     // Two digits are a year cut short where two are written,
                     // and where nothing says of which era they are.
-                    let shortened = system.isEmpty && token.letter == 'y' && (n == 2 || n == 1 && !hasEra) && !isNegative && reader.at - before == 2 && !calendar.isChinese && calendar != .Japanese
+                    let shortened = system.isEmpty && token.letter == 'y' && (n == 2 || n == 1 && !hasEra) && !isNegative && reader.digitCount == 2 && !calendar.isChinese && calendar != .Japanese
                     fields.year = shortened && !hasEra && calendar == .Gregorian ? year + (year < 50 ? 2000 : 1900) : year
                     fields.twoDigits = shortened && calendar != .Gregorian
                     fields.yearAt = start
@@ -137,18 +158,18 @@ extension DateTimeFormatter {
                 }
                 case 'r' => {
                     let isNegative = reader.sign()
-                    let year = try reader.number(packed && n > 1 ? n : 6)
+                    let year = try reader.number(packed && n > 1 ? n : 6, digits)
                     fields.relatedYear = isNegative ? 0 - year : year
                     fields.relatedAt = start
                 }
                 case 'U' => {
                     if calendar.isChinese {
-                        let names = calendarItems(data, calendar, "years")
-                        fields.cyclicYear = names.isEmpty ? try reader.number(2) : try reader.name([names, calendarItems(data, calendar, "years.wide")]) + 1
+                        let names = readNames(data, calendar, .Years)
+                        fields.cyclicYear = names.isEmpty ? try reader.number(2, digits) : try reader.name(names).0 + 1
                         fields.yearAt = start
                     } else {
                         let isNegative = reader.sign()
-                        let year = try reader.number(6)
+                        let year = try reader.number(6, digits)
                         fields.year = isNegative ? 0 - year : year
                         fields.yearAt = start
                     }
@@ -170,27 +191,12 @@ extension DateTimeFormatter {
                         }
 
                         fields.isLeapMonth = !before.isEmpty && reader.optional(before)
-                        fields.month = try reader.number(2)
+                        fields.month = try reader.number(2, digits)
                         fields.isLeapMonth = fields.isLeapMonth || (!after.isEmpty && reader.optional(after))
                         fields.ordinalMonth = true
                     } else {
-                        var lists = [calendarItems(data, calendar, "months"), calendarItems(data, calendar, "months.alone"), calendarItems(data, calendar, "months.short"), calendarItems(data, calendar, "months.alone.short")]
-                        let plain = lists.count
-                        if calendar.isChinese {
-                            // The leap months, after the plain ones.
-                            let leap = calendarItems(data, calendar, "leap")
-                            for i in 0..<plain {
-                                var named: String[] = []
-                                for name in lists[i] {
-                                    named.append(leap[i == 2 ? 1 : (i == 3 ? 4 : (i == 1 ? 3 : 0))].replacing("{0}", with: name))
-                                }
-
-                                lists.append(named)
-                            }
-                        }
-
-                        let (month, list) = try reader.namePlace(lists)
-                        fields.isLeapMonth = list >= plain
+                        let (month, isLeap) = try reader.name(readNames(data, calendar, .Months))
+                        fields.isLeapMonth = isLeap
                         // Adar II, after Elul.
                         fields.month = calendar == .Hebrew && month == 13 ? 7 : month + 1
                     }
@@ -198,54 +204,50 @@ extension DateTimeFormatter {
                     fields.monthAt = start
                 }
                 case 'd' => {
-                    fields.day = try reader.number(2, systems[index - 1])
+                    fields.day = try reader.number(2, digits, systems[index - 1])
                     fields.dayAt = start
                 }
                 case 'D' => {
-                    fields.dayOfYear = try reader.number(3)
+                    fields.dayOfYear = try reader.number(3, digits)
                     fields.dayAt = start
                 }
                 case 'E', 'e', 'c' => {
                     if token.letter != 'E' && n <= 2 {
-                        let number = try reader.number(1)
+                        let number = try reader.number(1, digits)
                         if number < 1 || number > 7 {
-                            throw .Invalid(at: start)
+                            throw reader.invalid(start)
                         }
 
                         fields.weekday = locale.firstDayOfWeek.adding(number - 1).number
                     } else {
-                        fields.weekday = try reader.name([data.items("days"), data.items("days.alone"), data.items("days.short"), data.items("days.alone.short"),
-                            weekdayItems(data, "days.shorter"), weekdayItems(data, "days.alone.shorter")]) + 1
+                        fields.weekday = try reader.name(readNames(data, .Gregorian, .Weekdays)).0 + 1
                     }
 
                     fields.weekdayAt = start
                 }
                 case 'B' where data.fields["parts"] != none => {
-                    let part = try reader.name([data.items("parts")])
-                    fields.partOfDay = data.items("parts")[part]
-                    fields.parts = data.items("parts")
+                    fields.partOfDay = try reader.name(readNames(data, .Gregorian, .Parts)).0
+                    fields.parts = names[index - 1]
                 }
                 case 'a', 'b', 'B' => {
-                    let half = try reader.name([data.items("ampm"), ["AM", "PM"]])
-                    fields.afternoon = half == 1
+                    fields.afternoon = try reader.name(readNames(data, .Gregorian, .Halves)).0 == 1
                 }
                 case 'h', 'K', 'H', 'k' => {
-                    fields.hour = try reader.number(2)
+                    fields.hour = try reader.number(2, digits)
                     fields.hourLetter = token.letter
                     fields.hourAt = start
                 }
                 case 'm' => {
-                    fields.minute = try reader.number(2)
+                    fields.minute = try reader.number(2, digits)
                     fields.minuteAt = start
                 }
                 case 's' => {
-                    fields.second = try reader.number(2)
+                    fields.second = try reader.number(2, digits)
                     fields.secondAt = start
                 }
                 case 'S' => {
-                    let before = reader.at
-                    var value = try reader.number(n > 9 ? 9 : n)
-                    var places = reader.at - before
+                    var value = try reader.number(n > 9 ? 9 : n, digits)
+                    var places = reader.digitCount
                     while places < 9 {
                         value *= 10
                         places += 1
@@ -254,7 +256,10 @@ extension DateTimeFormatter {
                     fields.nanosecond = value
                 }
                 case _ => {
-                    skipped = !reader.offset(after: lead, data.items("gmt"))
+                    let offset = reader.offset(after: lead, names[index - 1], digits)
+                    skipped = offset == none
+                    fields.offset = offset ?? fields.offset
+                    fields.offsetAt = start
                     lead = ""
                     continue
                 }
@@ -265,7 +270,7 @@ extension DateTimeFormatter {
 
         reader.skipSpaces()
         if !reader.atEnd {
-            throw .Invalid(at: reader.position)
+            throw reader.invalid(reader.at)
         }
 
         return fields
@@ -287,8 +292,10 @@ extension DateTimeFormatter {
     }
 }
 
-/// What the text's fields said.
+/// What the text's fields said, and where in its bytes each is.
 struct DateFields {
+    let text: String
+
     /// The year, or none where the text has no field of it.
     var year: Int? = none
     var yearAt: Int = 0
@@ -327,8 +334,9 @@ struct DateFields {
     var hourAt: Int = 0
     var afternoon: Bool? = none
 
-    /// The part of the day named, and what each hour's is.
-    var partOfDay: String = ""
+    /// The first hour whose part of the day is the one named, and what each
+    /// hour's is.
+    var partOfDay: Int? = none
     var parts: String[] = []
     var minute: Int = 0
     var minuteAt: Int = 0
@@ -336,27 +344,39 @@ struct DateFields {
     var secondAt: Int = 0
     var nanosecond: Int = 0
 
-    init() { }
+    /// The offset, and where its field is; none where the text or the
+    /// pattern has none.
+    var offset: UtcOffset? = none
+    var offsetAt: Int? = none
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    /// Invalid where the byte is.
+    fn invalid(_ byte: Int) -> ParseError {
+        return .Invalid(at: Runtime.countScalars(text, 0, byte))
+    }
 
     fn date(_ calendar: Calendar) throws(ParseError) -> Date {
         let y = try countedYear(calendar)
         guard let date = calendar == .Gregorian ? try gregorianDate(y) : otherDate(calendar, y) else {
-            throw .Invalid(at: dayAt)
+            throw invalid(dayAt)
         }
 
         if weekday != 0 && date.weekday.number != weekday {
-            throw .Invalid(at: weekdayAt)
+            throw invalid(weekdayAt)
         }
 
         if let related = relatedYear {
             // Beside another year it must be that one's.
             let counted = calendar.date(date)
             if counted.relatedYear != related {
-                throw .Invalid(at: relatedAt)
+                throw invalid(relatedAt)
             }
 
             if cyclicYear != none && counted.year != cyclicYear! {
-                throw .Invalid(at: yearAt)
+                throw invalid(yearAt)
             }
         }
 
@@ -371,7 +391,7 @@ struct DateFields {
             }
 
             guard let cyclic = cyclicYear, cyclic >= 1 && cyclic <= 60 else {
-                throw .Invalid(at: yearAt)
+                throw invalid(yearAt)
             }
 
             // Of the cycle of 1984 to 2043.
@@ -381,7 +401,7 @@ struct DateFields {
         if year == none {
             if let related = relatedYear {
                 guard let counted = calendar.extendedYear(related: related) else {
-                    throw .Invalid(at: relatedAt)
+                    throw invalid(relatedAt)
                 }
 
                 return counted
@@ -406,7 +426,7 @@ struct DateFields {
         // An era's year after it ended, as in "Heisei 31" of December 2019,
         // is one that is written.
         guard let counted = calendar.extendedYear(era ?? latestEra(calendar), y) else {
-            throw .Invalid(at: yearAt)
+            throw invalid(yearAt)
         }
 
         return counted
@@ -414,7 +434,7 @@ struct DateFields {
 
     fn gregorianDate(_ y: Int) throws(ParseError) -> Date? {
         if month < 1 || month > 12 {
-            throw .Invalid(at: monthAt)
+            throw invalid(monthAt)
         }
 
         if let place = dayOfYear {
@@ -444,23 +464,23 @@ struct DateFields {
         var h = hour
         if hourLetter == 'h' {
             if h < 1 || h > 12 {
-                throw .Invalid(at: hourAt)
+                throw invalid(hourAt)
             }
 
             h = h % 12
         } else if hourLetter == 'K' && h > 11 || hourLetter == 'k' && (h < 1 || h > 24) {
-            throw .Invalid(at: hourAt)
+            throw invalid(hourAt)
         } else if hourLetter == 'k' {
             h = h % 24
         }
 
         if hourLetter == 'h' || hourLetter == 'K' {
             h += afternoon ?? false ? 12 : 0
-            if !partOfDay.isEmpty && parts[h] != partOfDay {
+            if let part = partOfDay, parts[h] != parts[part] {
                 // The hour of the other half, where the text did not say
                 // which half it is.
-                if afternoon != none || parts[h + 12] != partOfDay {
-                    throw .Invalid(at: hourAt)
+                if afternoon != none || parts[h + 12] != parts[part] {
+                    throw invalid(hourAt)
                 }
 
                 h += 12
@@ -468,130 +488,164 @@ struct DateFields {
         }
 
         if minute > 59 {
-            throw .Invalid(at: minuteAt)
+            throw invalid(minuteAt)
         }
 
         if second > 59 {
-            throw .Invalid(at: secondAt)
+            throw invalid(secondAt)
         }
 
         guard let time = TimeOfDay.of(hour: h, minute: minute, second: second, nanosecond: nanosecond) else {
-            throw .Invalid(at: hourAt)
+            throw invalid(hourAt)
         }
 
         return time
     }
 }
 
-/// A text being read from its start.
+/// A text being read from its start, its characters as `plainChar` has them,
+/// one at a time: nothing is made of it.
 struct DateReader {
-    let chars: ReadChar[]
-    var digits: Char[]
-    let length: Int
+    let text: String
+    let bytes: Utf8View
+    let count: Int
+
+    /// The byte of the character that is next: never of a mark that is left
+    /// out.
     var at: Int = 0
 
-    init(_ text: String, _ digits: Char[]) {
-        self.chars = readable(text)
-        self.digits = digits
-        self.length = text.count
+    /// That character and its bytes; U+0000 and none at the end.
+    var next: Char = '\0'
+    var width: Int = 0
+
+    /// How many digits the last number had.
+    var digitCount: Int = 0
+
+    init(_ text: String) {
+        self.text = text
+        self.bytes = text.utf8
+        self.count = text.utf8.count
+        move(to: 0)
     }
 
-    var atEnd: Bool => at >= chars.count
+    var atEnd: Bool => at >= count
 
-    /// Where in the text it is.
-    var position: Int => at < chars.count ? chars[at].at : length
+    /// Invalid where the byte is, as the text's characters count.
+    fn invalid(_ byte: Int) -> ParseError {
+        return .Invalid(at: Runtime.countScalars(text, 0, byte))
+    }
+
+    /// Goes to the character at the byte, or the first after it that is
+    /// read.
+    mutating fn move(to byte: Int) {
+        at = byte
+        while at < count {
+            let lead = bytes[at]
+            width = lead < 0x80 ? 1 : (lead < 0xE0 ? 2 : (lead < 0xF0 ? 3 : 4))
+            if let plain = plainChar(text[String.Index(utf8Offset: at)]) {
+                next = plain
+                return
+            }
+
+            at += width
+        }
+
+        at = count
+        next = '\0'
+        width = 0
+    }
+
+    mutating fn advance() {
+        move(to: at + width)
+    }
 
     mutating fn skipSpaces() {
-        while at < chars.count && chars[at].char == ' ' {
-            at += 1
+        while next == ' ' {
+            advance()
         }
     }
 
     /// The pattern's own text: white space as any or none of it, and the
     /// rest as it is written.
     mutating fn literal(_ text: String) throws(ParseError) {
-        for wanted in readable(text) {
-            if wanted.char == ' ' {
-                skipSpaces()
+        if !take(text) {
+            throw invalid(at)
+        }
+    }
+
+    /// Whether the text comes next, read as far as it does.
+    mutating fn take(_ text: String) -> Bool {
+        for c in text {
+            guard let wanted = plainChar(c) else {
                 continue
             }
 
             skipSpaces()
-            if at >= chars.count || chars[at].char != wanted.char {
-                throw .Invalid(at: position)
+            if wanted == ' ' {
+                continue
             }
 
-            at += 1
+            if atEnd || next != wanted {
+                return false
+            }
+
+            advance()
         }
+
+        return true
     }
 
     /// Whether the text comes next, read if it does.
     mutating fn optional(_ text: String) -> Bool {
         let saved = at
-        if (try? literal(text)) != none {
+        if take(text) {
             return true
         }
 
-        at = saved
+        move(to: saved)
         return false
     }
 
     /// Whether a minus sign comes next, read if it does.
     mutating fn sign() -> Bool {
         skipSpaces()
-        if at < chars.count && chars[at].char == '-' {
-            at += 1
+        if next == '-' {
+            advance()
             return true
         }
 
         return false
     }
 
-    /// A number of at most so many digits, or written in the numbering
-    /// system a pattern says for its field: Hebrew letters ("hebr"), the
-    /// Chinese calendar's days ("hanidays"), or another system's digits.
-    mutating fn number(_ most: Int, _ system: String) throws(ParseError) -> Int {
+    /// A number of at most so many digits, of those given or ASCII's, or
+    /// written in the numbering system a pattern says for its field: Hebrew
+    /// letters ("hebr"), or the Chinese calendar's days ("hanidays").
+    mutating fn number(_ most: Int, _ digits: Char[], _ system: String) throws(ParseError) -> Int {
+        if system.isEmpty {
+            return try number(most, digits)
+        }
+
         if system == "hebr" {
-            return try hebrew()
+            return try hebrew(digits)
         }
 
         if system == "jpanyear" && optional("元") {
             // The first year of an era.
+            digitCount = 1
             return 1
         }
 
-        if system == "hanidays" {
-            var days: String[] = []
-            for day in 1...30 {
-                days.append(haniDay(day))
-            }
-
-            return try name([days]) + 1
-        }
-
-        guard let own = listed(numberingSystems, system) else {
-            return try number(most)
-        }
-
-        let saved = digits
-        digits = own.toArray()
-        let value = try? number(most)
-        digits = saved
-        guard let found = value else {
-            throw .InvalidDigit(at: position)
-        }
-
-        return found
+        return system == "hanidays" ? try name(haniDayNames).0 + 1 : try number(most, digits)
     }
 
     /// A number in Hebrew letters, as `hebrewNumeral` writes it: those before
     /// a geresh with letters after it are thousands, and its other marks are
     /// passed over; or in digits. As any other number, it has six digits at most: letters
     /// that would make it more, or a second group of thousands, are none of it.
-    mutating fn hebrew() throws(ParseError) -> Int {
+    mutating fn hebrew(_ digits: Char[]) throws(ParseError) -> Int {
         skipSpaces()
-        if at < chars.count && digit(chars[at].char) >= 0 {
-            return try number(6)
+        if digit(next, digits) >= 0 {
+            return try number(6, digits)
         }
 
         if optional(hebrewTwoThousand) {
@@ -607,12 +661,12 @@ struct DateReader {
         var value = 0
         var count = 0
         var afterGeresh = false
-        let start = position
-        while at < chars.count {
-            let c = chars[at].char
+        let start = at
+        while !atEnd {
+            let c = next
             if c == '\u{5F3}' || c == '\u{5F4}' || c == '"' || c == '\'' {
                 afterGeresh = c == '\u{5F3}' || c == '\''
-                at += 1
+                advance()
                 continue
             }
 
@@ -632,7 +686,7 @@ struct DateReader {
 
             if afterGeresh {
                 if thousands > 0 || value > 999 {
-                    throw .InvalidDigit(at: position)
+                    throw noDigit(at)
                 }
 
                 thousands = value * 1000
@@ -642,209 +696,225 @@ struct DateReader {
 
             value += place < 9 ? place + 1 : (place < 18 ? (place - 8) * 10 : (place - 17) * 100)
             count += 1
-            at += 1
+            advance()
         }
 
         if count == 0 {
-            throw .InvalidDigit(at: position)
+            throw noDigit(at)
         }
 
         skipSpaces()
-        let after = position
+        let after = at
         if optional(hebrewThousands) {
             if thousands > 0 || value > 999 {
-                throw .InvalidDigit(at: after)
+                throw noDigit(after)
             }
 
             return value * 1000
         }
 
         if value > 999_999 - thousands {
-            throw .InvalidDigit(at: start)
+            throw noDigit(start)
         }
 
         return thousands + value
     }
 
-    /// What the digit is worth, of the locale's or ASCII's, or -1.
-    fn digit(_ c: Char) -> Int {
-        return c >= '0' && c <= '9' ? c.codePoint - 48 : digits.firstIndex(of: c) ?? -1
+    /// InvalidDigit where the byte is.
+    fn noDigit(_ byte: Int) -> ParseError {
+        return .InvalidDigit(at: Runtime.countScalars(text, 0, byte))
+    }
+
+    /// What the digit is worth, of those given or ASCII's, or -1.
+    fn digit(_ c: Char, _ digits: Char[]) -> Int {
+        if c.codePoint < 128 {
+            return c >= '0' && c <= '9' ? c.codePoint - 48 : -1
+        }
+
+        return digits.firstIndex(of: c) ?? -1
     }
 
     /// A number of at most so many digits.
-    mutating fn number(_ most: Int) throws(ParseError) -> Int {
+    mutating fn number(_ most: Int, _ digits: Char[]) throws(ParseError) -> Int {
         skipSpaces()
         var value = 0
-        var count = 0
-        while at < chars.count && count < most {
-            let next = digit(chars[at].char)
-            if next < 0 {
+        digitCount = 0
+        while digitCount < most {
+            let worth = digit(next, digits)
+            if worth < 0 {
                 break
             }
 
-            value = value * 10 + next
-            count += 1
-            at += 1
+            value = value * 10 + worth
+            digitCount += 1
+            advance()
         }
 
-        if count == 0 {
-            throw .InvalidDigit(at: position)
+        if digitCount == 0 {
+            throw noDigit(at)
         }
 
         return value
     }
 
-    /// The place in its list of the longest name that comes next.
-    mutating fn name(_ lists: String[][]) throws(ParseError) -> Int {
-        return try namePlace(lists).0
-    }
-
-    /// The place in its list of the longest name that comes next, and the
-    /// place of the list.
-    mutating fn namePlace(_ lists: String[][]) throws(ParseError) -> (Int, Int) {
+    /// The place in its list of the longest name that comes next, in any
+    /// case, the first of two as long; and whether it is a leap month's.
+    mutating fn name(_ names: ReadNames) throws(ParseError) -> (Int, Bool) {
         skipSpaces()
+        let start = at
+        let first = next.caseFolded
         var best = -1
-        var bestList = 0
         var longest = 0
-        var l = 0
-        for names in lists {
-            var i = 0
-            for name in names {
-                let wanted = readable(name)
-                if wanted.count > longest && at + wanted.count <= chars.count && matches(wanted) {
-                    best = i
-                    bestList = l
-                    longest = wanted.count
-                }
-
-                i += 1
+        var end = start
+        for i in 0..<names.places.count {
+            let from = names.starts[i]
+            let length = names.starts[i + 1] - from
+            if length <= longest || names.letters[from] != first {
+                continue
             }
 
-            l += 1
+            var read = 0
+            while read < length && !atEnd && next.caseFolded == names.letters[from + read] {
+                read += 1
+                advance()
+            }
+
+            if read == length {
+                best = i
+                longest = length
+                end = at
+            }
+
+            move(to: start)
         }
 
         if best < 0 {
-            throw .Invalid(at: position)
+            throw invalid(start)
         }
 
-        at += longest
-        return (best, bestList)
+        move(to: end)
+        return (names.places[best], best >= names.plain)
     }
 
-    fn matches(_ wanted: ReadChar[]) -> Bool {
-        var i = 0
-        while i < wanted.count {
-            let a = chars[at + i].char
-            let b = wanted[i].char
-            if a != b && String.fromChar(a).caseFolded() != String.fromChar(b).caseFolded() {
-                return false
-            }
-
-            i += 1
-        }
-
-        return true
-    }
-
-    /// Reads the text and an offset after it, by the locale's forms ('gmt':
-    /// the offset's place, that of none, and hours and minutes) or ISO 8601's:
-    /// the longest that comes next. Where none does, nothing is read.
-    mutating fn offset(after lead: String, _ forms: String[]) -> Bool {
+    /// The offset after the text, by the locale's forms ('gmt': the offset's
+    /// place, that of none, and hours and minutes) or ISO 8601's: the longest
+    /// that comes next. Where none does, nothing is read.
+    mutating fn offset(after lead: String, _ forms: String[], _ digits: Char[]) -> UtcOffset? {
         let start = at
         guard optional(lead) else {
-            return false
+            return none
         }
 
         let from = at
         var end = -1
+        var seconds = 0
         for form in [forms[1], "Z"] {
-            at = from
+            move(to: from)
             if word(form) && at > end {
                 end = at
             }
         }
 
         if let (before, after) = forms[0].splitOnce("{0}") {
-            at = from
-            if word(before.toString()) && hoursAndMinutes(forms[2], least: 1) && word(after.toString()) && at > end {
-                end = at
+            move(to: from)
+            if word(before.toString()) {
+                if let read = hoursAndMinutes(forms[2], least: 1, digits) {
+                    if word(after.toString()) && at > end {
+                        end = at
+                        seconds = read
+                    }
+                }
             }
         }
 
-        at = from
-        if hoursAndMinutes(forms[2], least: 2) && at > end {
-            end = at
+        move(to: from)
+        if let read = hoursAndMinutes(forms[2], least: 2, digits) {
+            if at > end {
+                end = at
+                seconds = read
+            }
         }
 
-        at = end < 0 ? start : end
-        return end >= 0
+        move(to: end < 0 ? start : end)
+        return end < 0 ? none : .of(seconds: seconds)
     }
 
     /// Whether the text comes next, in any case and with any white space,
-    /// read if it does.
+    /// read as far as it does.
     mutating fn word(_ text: String) -> Bool {
-        for wanted in readable(text) {
-            skipSpaces()
-            if wanted.char == ' ' {
+        for c in text {
+            guard let wanted = plainChar(c) else {
                 continue
             }
 
-            if at >= chars.count || !matches([wanted]) {
+            skipSpaces()
+            if wanted == ' ' {
+                continue
+            }
+
+            if atEnd || next.caseFolded != wanted.caseFolded {
                 return false
             }
 
-            at += 1
+            advance()
         }
 
         return true
     }
 
-    /// Whether a sign and hours come next, of so many digits at least, and
+    /// The seconds of a sign and hours, of so many digits at least, and of
     /// minutes after them where there are any, and seconds after those: two
     /// digits, after a colon or what the locale has between them ("+HH.mm"),
-    /// or straight after two of the hours'.
-    mutating fn hoursAndMinutes(_ forms: String, least: Int) -> Bool {
+    /// or straight after two of the hours'. None where they do not come next.
+    mutating fn hoursAndMinutes(_ forms: String, least: Int, _ digits: Char[]) -> Int? {
         skipSpaces()
-        if at >= chars.count || chars[at].char != '+' && chars[at].char != '-' {
-            return false
+        if next != '+' && next != '-' {
+            return none
         }
 
-        at += 1
-        let from = at
-        guard let hours = try? number(2) else {
-            return false
+        let sign = next == '-' ? -1 : 1
+        advance()
+        guard let hours = try? number(2, digits) else {
+            return none
         }
 
-        let count = at - from
+        let count = digitCount
         if hours > 25 || count < least {
-            return false
+            return none
         }
 
+        var seconds = hours * 3600
         let between = forms.indexOf('m').map { forms.slice(from: $0 - 1, to: $0) } ?? ":"
         // The minutes, and then the seconds as the minutes are written.
         var separated = false
         for part in 0..<2 {
-            var i = at
-            let isSeparated = i < chars.count && (chars[i].char == ':' || .fromChar(chars[i].char) == between)
+            let before = at
+            let isSeparated = next == ':' || !atEnd && .fromChar(next) == between
             if isSeparated {
-                i += 1
+                advance()
             } else if count < 2 {
-                return true
+                break
             }
 
-            if part == 1 && isSeparated != separated || i + 1 >= chars.count || digit(chars[i].char) < 0 || digit(chars[i + 1].char) < 0 {
-                return true
+            let tens = digit(next, digits)
+            advance()
+            let ones = digit(next, digits)
+            if part == 1 && isSeparated != separated || tens < 0 || ones < 0 {
+                // None of the offset.
+                move(to: before)
+                break
             }
 
-            if digit(chars[i].char) > 5 {
-                return false
+            if tens > 5 {
+                return none
             }
 
+            advance()
+            seconds += (tens * 10 + ones) * (part == 0 ? 60 : 1)
             separated = isSeparated
-            at = i + 2
         }
 
-        return true
+        return sign * seconds
     }
 }
 

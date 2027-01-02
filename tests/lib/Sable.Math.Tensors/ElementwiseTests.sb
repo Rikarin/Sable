@@ -5,6 +5,7 @@ module ElementwiseTests
 // case of broadcasting and of a view's strides; layouts kept; a tensor's
 // elements written over only where nothing else holds them.
 
+import Sable.Math
 import Sable.Math.Tensors
 import Sable.Testing
 
@@ -715,4 +716,78 @@ fn negatingAZeroTurnsItsSign(_ count: Int) {
     expect((-narrow).toArray().allSatisfy { $0.bits == (-0.0 as F32).bits })
     let everyOther = Tensor<F64>(shape: [count, 2], repeating: 0)[.step(1), .range(0..<1)]
     expect((-everyOther).toArray().allSatisfy { $0.bits == (-0.0 as F64).bits })
+}
+
+// #5864: a product made in blocks is the sum of the same terms in the same
+// order: whole blocks and tiles, and what is left over of each.
+@test(arguments: [(m: 37, k: 301, n: 1001), (m: 139, k: 515, n: 530), (m: 16, k: 70, n: 4111), (m: 2003, k: 140, n: 16)])
+fn aProductInBlocksIsTheSameToTheBit(_ size: (m: Int, k: Int, n: Int)) {
+    let (m, k, n) = size
+    let a = Tensor<F32>(shape: [m, k]) { F32(($0[0] * 7919 + $0[1] * 104729) % 9973) / 977 - 5 }
+    let b = Tensor<F32>(shape: [k, n]) { F32(($0[0] * 15485863 + $0[1] * 611953) % 9967) / 991 - 5 }
+    var wanted = F32[](repeating: 0, count: m * n)
+    for i in 0..<m {
+        for p in 0..<k {
+            let x = a[i, p]
+            for j in 0..<n {
+                wanted[i * n + j] = x.fusedMultiplyAdd(b[p, j], wanted[i * n + j])
+            }
+        }
+    }
+
+    expect(Tensor.matmul(a, b).toArray() == wanted)
+    let (wideA, wideB) = (a.map { F64($0) * 1.1 }, b.map { F64($0) * 0.9 })
+    let wide = Tensor.matmul(wideA, wideB)
+    for (i, j) in [(0, 0), (m - 1, n - 1), (m / 2, n - 3), (m - 2, n / 2), (1, 9)] {
+        var total = 0.0
+        for p in 0..<k {
+            total = wideA[i, p].fusedMultiplyAdd(wideB[p, j], total)
+        }
+
+        expect(wide[i, j] == total)
+    }
+}
+
+// #5865: one dot product of the same numbers.
+@test
+fn theDotProductIsThatOfTensorPrimitives() {
+    let x = Tensor<F32>(shape: [100_003]) { F32($0[0] * 7 % 1013) }
+    let y = x.map { $0 * 0.37 + 1 }
+    expect(Tensor.dot(x, y) == TensorPrimitives.dot(x.elements, y.elements))
+    let (wideX, wideY) = (x.map { F64($0) }, y.map { F64($0) })
+    expect(Tensor.dot(wideX, wideY) == TensorPrimitives.dot(wideX.elements, wideY.elements))
+    let (halfX, halfY) = (x.map { F16($0) }, y.map { F16($0) / 1000 })
+    expect(Tensor.dot(halfX, halfY) == TensorPrimitives.dot(halfX.elements, halfY.elements))
+    let (briefX, briefY) = (x.map { BF16($0) }, y.map { BF16($0) })
+    expect(Tensor.dot(briefX, briefY) == TensorPrimitives.dot(briefX.elements, briefY.elements))
+    let (steppedX, steppedY) = (wideX[.step(-3)], wideY[.step(-3)])
+    expect(Tensor.dot(steppedX, steppedY) == TensorPrimitives.dot(steppedX.toArray(), steppedY.toArray()))
+    expect(Tensor.dot(x[.step(2)], x[.step(2)]) == TensorPrimitives.dot(x[.step(2)].toArray(), x[.step(2)].toArray()))
+}
+
+// #5870: views are multiplied where they lie.
+@test
+fn viewsAreMultipliedAndNotCopiedWhereContiguous() {
+    let a = Tensor<F32>(shape: [2, 8, 32]) { F32($0[0] * 31 + $0[1] * 5 - $0[2]) }
+    let b = Tensor<F32>(shape: [2, 32, 8]) { F32($0[0] * 3 - $0[1] + $0[2] * 7) }
+    let (x, y) = (a[.At(1)], b[.At(0)])
+    let wanted = Tensor.matmul(x.toTensor(), y.toTensor())
+    expect(Tensor.matmul(x, y) == wanted)
+    expect(Tensor.matmul(y.transposed(), x.transposed()) == wanted.transposed())
+    let (wholeX, wholeY) = (x.toTensor(), y.toTensor())
+    let ofTensors = allocations(during: { _ = Tensor.matmul(wholeX, wholeY) })
+    let ofViews = allocations(during: { _ = Tensor.matmul(x, y) })
+    expect(ofViews <= ofTensors, "\(ofViews) allocations for views and \(ofTensors) for tensors")
+    let (row, column) = (a[.At(0), .At(3)], b[.At(0), .At(5)])
+    expect(Tensor.dot(row[.range(0..<8)], column) == Tensor.dot(row[.range(0..<8)].toTensor(), column.toTensor()))
+    expect(allocations(during: { _ = Tensor.dot(row, row) }) == 0)
+    let (wide, whole) = (a.map { F64($0) }, a.map { Int($0) })
+    expect(Tensor.matmul(wide[.At(1)], wide[.At(0)].transposed()).toArray() == Tensor.matmul(whole[.At(1)], whole[.At(0)].transposed()).toArray().map { F64($0) })
+    expect(Tensor.dot(whole[.At(0), .All, .At(2)], whole[.At(1), .All, .At(0)]) == (0..<8).map { ($0 * 5 - 2) * (31 + $0 * 5) }.sum())
+}
+
+@test(traps: "the dot product of shapes [2] and [3], which are not vectors of one length")
+fn viewsOfOtherLengthsHaveNoDotProduct() {
+    let t = Tensor<F32>(shape: [3], elements: [1, 2, 3])
+    _ = Tensor.dot(t[.range(0..<2)], t.view)
 }

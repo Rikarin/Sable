@@ -46,7 +46,25 @@ fn localUrl(_ path: String, _ query: String) -> String {
 public final class RequestContext {
     /// The request; a middleware may hand on another in its place
     /// (`HttpServerRequest.replacing`), whose query and form are then what
-    /// `query` and `form` read.
+    /// `query` and `form` read. One of another path or method is routed
+    /// again: `endpoint` and `routeValues` are its own from there on, and what
+    /// was checked before (authorization, an antiforgery token, a rate limit,
+    /// a time limit) was checked of the path it had: an endpoint that requires
+    /// it is not run, and the request is answered 500 (`EndpointError`). So
+    /// what writes a path anew comes before the middleware that check.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.use { context, next in
+    ///     if context.request.path == "/old" {
+    ///         context.request = context.request.replacing(target: "/new")
+    ///     }
+    ///
+    ///     return try await next.run(context)
+    /// }
+    /// app.get("/new") { () in "moved in" }
+    /// assert(try! await (await app.handle(HttpServerRequest(.get, "/old"))).body.text() == "moved in")
+    /// ```
     public var request: HttpServerRequest {
         get => heldRequest
         set {
@@ -56,11 +74,54 @@ public final class RequestContext {
                 formCache = none
             }
 
+            let before = heldRequest
             heldRequest = newValue
+            if let router = router, before.path != newValue.path || before.method != newValue.method {
+                endpoint = none
+                routeValues = Dictionary()
+                heldRequest.route = none
+                route(by: router)
+                // What was checked before was another path's: of the same
+                // endpoint, it may have been for another of its values.
+                if !items.isEmpty {
+                    for key in RequestContext.checks {
+                        items.remove(key)
+                    }
+                }
+            }
         }
     }
 
     private var heldRequest: HttpServerRequest
+
+    /// What the client's path began with before the application's own
+    /// (`request.path`), where a proxy or a server of many serves it under a
+    /// prefix ("/shop"); "" for none. `PathBaseMiddleware` and
+    /// `ForwardedHeadersMiddleware` find it. What the application says of
+    /// itself begins with it: `url(name:)`, the redirects of its middleware
+    /// and sign-ins, and the paths of its cookies. A handler that writes a
+    /// path of its own puts it before. Set, it is one '/' and then its
+    /// segments, percent-encoded, with none at its end, so that no path that
+    /// begins with it is another host's. ASP.NET Core's
+    /// `HttpRequest.PathBase`.
+    ///
+    /// ```sable
+    /// let context = RequestContext(HttpServerRequest(.get, "/cart"))
+    /// assert(context.pathBase == "")
+    /// context.pathBase = "//shop/"
+    /// assert(context.pathBase == "/shop")
+    /// ```
+    public var pathBase: String {
+        get => heldBase
+        set { heldBase = RequestContext.base(newValue) }
+    }
+
+    private var heldBase = ""
+
+    static fn base(_ text: String) -> String {
+        let path = RouteTemplate.trimmed(text)
+        return path.isEmpty ? "" : "/" + encodedPath(path)
+    }
 
     /// The values of the route's parameters, by name: percent-decoded, but
     /// for an encoded '/' or '\\' ("%2F", "%5C"), which is left as it was
@@ -103,6 +164,9 @@ public final class RequestContext {
     /// it: Sable.Localization's `RequestLocalizationMiddleware`.
     public var locale: Locale? = none
 
+    /// The routes of the application whose request it is.
+    var router: Router? = none
+
     var items: Dictionary<String, any Any> = Dictionary()
     var queryCache: QueryItem[]? = none
     var formCache: ReadForm? = none
@@ -137,6 +201,26 @@ public final class RequestContext {
         cancellation = request.aborted
     }
 
+    /// What the middleware that check what an endpoint requires leave, each
+    /// of the path the request had.
+    static let checks: String[] = [
+        AuthorizationMiddleware.itemKey, VersionedActions.itemKey, AntiforgeryMiddleware.itemKey, RateLimitingMiddleware.itemKey,
+        RequestTimeoutMiddleware.itemKey,
+    ]
+
+    /// The endpoint that answers the request, and its route's values: by the
+    /// router, which stays the context's.
+    fn route(by router: Router) {
+        self.router = router
+        guard let (found, values) = router.match(heldRequest.method, heldRequest.path) else {
+            return
+        }
+
+        endpoint = found
+        routeValues = values
+        heldRequest.route = found.template.text
+    }
+
     /// The scope of services left to what runs on beside the response, by
     /// itself: whether there was one.
     fn partWithServices() -> Bool {
@@ -156,6 +240,8 @@ public final class RequestContext {
         let copy = RequestContext(request, services: services)
         copy.routeValues = routeValues
         copy.endpoint = endpoint
+        copy.router = router
+        copy.pathBase = pathBase
         copy.locale = locale
         copy.items = items
         copy.queryCache = queryCache
@@ -260,13 +346,32 @@ public final class RequestContext {
     /// assert(context.responseHeaders.values(for: "Set-Cookie")[1] == "theme=; Path=/; Max-Age=0; SameSite=Lax")
     /// ```
     public fn setCookie(_ cookie: CookieOptions, _ value: String) {
-        responseHeaders.add("Set-Cookie", cookie.setCookie(value, secure: request.scheme == "https"))
+        responseHeaders.add("Set-Cookie", based(cookie).setCookie(value, secure: request.scheme == "https"))
     }
 
     /// The cookie of the options removed by the response: a `Set-Cookie`
     /// of it empty, expired.
     public fn removeCookie(_ cookie: CookieOptions) {
-        responseHeaders.add("Set-Cookie", cookie.expired(secure: request.scheme == "https"))
+        responseHeaders.add("Set-Cookie", based(cookie).expired(secure: request.scheme == "https"))
+    }
+
+    /// The cookie with its path, which is the application's, as the browser
+    /// knows it: after the path base. One named "__Host-" is of every path,
+    /// or no browser takes it (RFC 6265bis §4.1.3.2).
+    fn based(_ cookie: CookieOptions) -> CookieOptions {
+        if pathBase.isEmpty || cookie.name.hasPrefix("__Host-") {
+            return cookie
+        }
+
+        var made = cookie
+        made.path = cookie.path == "/" ? pathBase : pathBase + cookie.path
+        return made
+    }
+
+    /// The application's path as the browser knows it, after the path base;
+    /// another site's URL as it is.
+    fn local(_ url: String) -> String {
+        return TypedResults.isLocalUrl(url) ? pathBase + url : url
     }
 
     /// The fields that are a content's: how it may be kept, for how long,
@@ -470,13 +575,14 @@ public final class RequestContext {
         return items.contains(key)
     }
 
-    /// The path of the endpoint of the name, of the values.
+    /// The path of the endpoint of the name, of the values, after the path
+    /// base (`pathBase`).
     public fn url(name: String, _ values: Dictionary<String, String> = Dictionary<String, String>()) -> String? {
-        guard let app = item("Sable.Web.Router", as: Router.self) else {
+        guard let path = router?.url(name: name, values) else {
             return none
         }
 
-        return app.url(name: name, values)
+        return pathBase + path
     }
 }
 

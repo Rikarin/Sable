@@ -8,9 +8,11 @@ extension WebApplication {
     /// The endpoint of the pattern that answers GET with a page that
     /// explores the OpenAPI document at the URL (`mapOpenApi`'s): each
     /// operation, its parameters and body, and a form that sends it and
-    /// shows the response. The page is the library's own, of no other
-    /// script, and is left out of the document: Swagger UI's and Scalar's
-    /// place.
+    /// shows the response. A field for each of the document's security
+    /// schemes, a bearer token or a key, is sent with the operations that ask
+    /// for it, and kept nowhere but in the page. The page is the library's
+    /// own, of no other script, and is left out of the document: Swagger
+    /// UI's and Scalar's place.
     ///
     /// ```sable
     /// let app = WebApplication()
@@ -23,8 +25,9 @@ extension WebApplication {
     @discardable
     public fn mapApiExplorer(_ pattern: String = "/docs", document: String = "/openapi.json") -> Endpoint {
         let page = ApiExplorer.page(document)
-        return get(pattern) { () in
-            return HttpResponse(.ok, body: HttpBody(text: page, contentType: "text/html; charset=utf-8"))
+        return get(pattern) { (context: RequestContext) in
+            let text = context.pathBase.isEmpty ? page : ApiExplorer.page(context.local(document))
+            return HttpResponse(.ok, body: HttpBody(text: text, contentType: "text/html; charset=utf-8"))
         }.excludeFromDescription()
     }
 }
@@ -59,6 +62,7 @@ struct ApiExplorer {
         <body>
         <h1 id="title">API explorer</h1>
         <p class="about" id="about"></p>
+        <div id="credentials"></div>
         <div id="operations"></div>
         <script>
 
@@ -66,35 +70,174 @@ struct ApiExplorer {
 
     static let script = """
         const verbs = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
+        let api = {};
+        let base = "";
+        // The fields of the security schemes, by their names.
+        const credentials = new Map();
         function element(name, text, className) {
             const made = document.createElement(name);
             if (text !== undefined) made.textContent = text;
             if (className) made.className = className;
             return made;
         }
-        function operationOf(path, verb, operation) {
+        function field(box, text, input) {
+            const label = element("label", text);
+            label.append(input);
+            box.append(label);
+            return input;
+        }
+        // What the object is, or the component that its $ref names.
+        function resolved(object) {
+            for (let depth = 0; object && object.$ref && depth < 16; depth++) {
+                let at = api;
+                if (!object.$ref.startsWith("#/")) return {};
+                for (const key of object.$ref.slice(2).split("/")) at = at && at[key.replaceAll("~1", "/").replaceAll("~0", "~")];
+                object = at;
+            }
+            return object || {};
+        }
+        function typeOf(schema) {
+            return Array.isArray(schema.type) ? schema.type.find((type) => type !== "null") : schema.type;
+        }
+        // The schema's properties, and those of the ones it is made of.
+        function propertiesOf(given, depth = 0) {
+            const schema = resolved(given);
+            const all = {};
+            if (depth < 8) for (const part of schema.allOf || []) Object.assign(all, propertiesOf(part, depth + 1));
+            return Object.assign(all, schema.properties);
+        }
+        // A value of the schema, to begin a body with.
+        function sample(given, depth = 0) {
+            const schema = resolved(given);
+            if (schema.example !== undefined) return schema.example;
+            if (schema.examples && schema.examples.length > 0) return schema.examples[0];
+            if (schema.default !== undefined) return schema.default;
+            if (schema.const !== undefined) return schema.const;
+            if (schema.enum && schema.enum.length > 0) return schema.enum[0];
+            const choice = (schema.oneOf || schema.anyOf || []).find((each) => typeOf(resolved(each)) !== "null");
+            if (choice) return depth < 8 ? sample(choice, depth + 1) : null;
+            const type = typeOf(schema);
+            if (type === "array") return schema.items && depth < 4 ? [sample(schema.items, depth + 1)] : [];
+            if (type === "string") return "";
+            if (type === "integer" || type === "number") return schema.minimum || 0;
+            if (type === "boolean") return false;
+            if (type === "null") return null;
+            const made = {};
+            if (depth < 4) for (const [name, property] of Object.entries(propertiesOf(schema))) made[name] = sample(property, depth + 1);
+            return made;
+        }
+        function isBinary(given) {
+            const schema = resolved(given);
+            return typeOf(schema) === "string" && (schema.format === "binary" || (schema.contentMediaType !== undefined && schema.contentEncoding === undefined));
+        }
+        // The inputs of a form's schema in the box: what gives its names and values.
+        function formOf(box, schema, takesFiles) {
+            const inputs = [];
+            for (const [name, given] of Object.entries(propertiesOf(schema))) {
+                const property = resolved(given);
+                const many = typeOf(property) === "array" && isBinary(property.items || {});
+                const input = element("input");
+                if (takesFiles && (many || isBinary(property))) {
+                    input.type = "file";
+                    input.multiple = many;
+                }
+                field(box, name, input);
+                inputs.push([name, input]);
+            }
+            let more = null, fileName = null, files = null;
+            if (inputs.length === 0) {
+                // A form the document says no names of.
+                more = field(box, "fields, a name=value on each line", element("textarea"));
+                if (takesFiles) {
+                    fileName = field(box, "name of the files' field", element("input"));
+                    fileName.value = "file";
+                    files = element("input");
+                    files.type = "file";
+                    files.multiple = true;
+                    field(box, "files", files);
+                }
+            }
+            return () => {
+                const values = [];
+                for (const [name, input] of inputs) {
+                    if (input.type === "file") for (const file of input.files) values.push([name, file]);
+                    else if (input.value !== "") values.push([name, input.value]);
+                }
+                for (const line of more ? more.value.split(String.fromCharCode(10)) : []) {
+                    const at = line.indexOf("=");
+                    if (at > 0) values.push([line.slice(0, at), line.slice(at + 1)]);
+                }
+                for (const file of files ? files.files : []) values.push([fileName.value, file]);
+                return values;
+            };
+        }
+        // A field for each security scheme a script can answer: a cookie is the
+        // browser's to send, and a client's certificate too.
+        function addCredentials(box) {
+            for (const [name, given] of Object.entries((api.components || {}).securitySchemes || {})) {
+                const scheme = resolved(given);
+                const isBasic = scheme.type === "http" && (scheme.scheme || "").toLowerCase() === "basic";
+                let about = null;
+                if (scheme.type === "apiKey") about = scheme.in === "cookie" ? null : "the key, sent in " + scheme.in + " " + scheme.name;
+                else if (isBasic) about = "user:password";
+                else if (scheme.type === "http" || scheme.type === "oauth2" || scheme.type === "openIdConnect") about = "the token";
+                if (about === null) continue;
+                const input = element("input");
+                input.type = "password";
+                input.autocomplete = "off";
+                field(box, name + " (" + about + ")", input);
+                credentials.set(name, { scheme, input, isBasic });
+            }
+        }
+        // What the operation's security asks for put in the request: of the first
+        // of its alternatives all of whose fields are filled.
+        function addSecurity(operation, headers, query) {
+            for (const needed of operation.security || api.security || []) {
+                const names = Object.keys(needed).filter((name) => credentials.has(name));
+                if (names.length === 0 || names.some((name) => credentials.get(name).input.value === "")) continue;
+                for (const name of names) {
+                    const { scheme, input, isBasic } = credentials.get(name);
+                    if (scheme.type === "apiKey" && scheme.in === "query") query.append(scheme.name, input.value);
+                    else if (scheme.type === "apiKey") headers[scheme.name] = input.value;
+                    else if (isBasic) headers["Authorization"] = "Basic " + btoa(String.fromCharCode(...new TextEncoder().encode(input.value)));
+                    else headers["Authorization"] = (scheme.type === "http" && scheme.scheme.toLowerCase() !== "bearer" ? scheme.scheme : "Bearer") + " " + input.value;
+                }
+                return;
+            }
+        }
+        // Where the paths are: the first server's URL, which may be relative to the
+        // document's, its variables their defaults.
+        function baseOf() {
+            const server = (api.servers || [])[0] || { url: "/" };
+            let url = server.url;
+            for (const [name, variable] of Object.entries(server.variables || {})) url = url.replaceAll("{" + name + "}", variable.default);
+            url = new URL(url, new URL(documentUrl, location.href)).href;
+            return url.endsWith("/") ? url.slice(0, -1) : url;
+        }
+        function operationOf(path, verb, item) {
+            const operation = item[verb];
             const box = element("details");
             const summary = element("summary");
             summary.append(element("span", verb, "verb"), path + (operation.summary ? " — " + operation.summary : ""));
             box.append(summary);
             if (operation.description) box.append(element("p", operation.description));
             const inputs = [];
-            for (const parameter of operation.parameters || []) {
-                const label = element("label", parameter.name + " (" + parameter.in + (parameter.required ? ", required" : "") + ")");
-                const input = element("input");
-                label.append(input);
-                box.append(label);
+            for (const given of (item.parameters || []).concat(operation.parameters || [])) {
+                const parameter = resolved(given);
+                const input = field(box, parameter.name + " (" + parameter.in + (parameter.required ? ", required" : "") + ")", element("input"));
                 inputs.push([parameter, input]);
             }
-            let body = null;
-            const content = operation.requestBody && operation.requestBody.content;
+            const content = resolved(operation.requestBody).content;
             const mediaType = content ? Object.keys(content)[0] : null;
-            if (mediaType) {
-                const label = element("label", "body (" + mediaType + ")");
-                body = element("textarea");
-                body.value = mediaType.endsWith("json") ? "{}" : "";
-                label.append(body);
-                box.append(label);
+            const isMultipart = mediaType === "multipart/form-data";
+            let body = null, form = null;
+            if (isMultipart || mediaType === "application/x-www-form-urlencoded") {
+                box.append(element("p", "body (" + mediaType + ")"));
+                form = formOf(box, content[mediaType].schema, isMultipart);
+            } else if (mediaType) {
+                body = field(box, "body (" + mediaType + ")", element("textarea"));
+                const media = content[mediaType];
+                if (mediaType.endsWith("json")) body.value = JSON.stringify(media.example !== undefined ? media.example : sample(media.schema), null, 2);
             }
             const send = element("button", "Send");
             const answer = element("pre");
@@ -108,9 +251,17 @@ struct ApiExplorer {
                     else if (parameter.in === "query") query.append(parameter.name, input.value);
                     else if (parameter.in === "header") headers[parameter.name] = input.value;
                 }
+                addSecurity(operation, headers, query);
                 const search = query.toString();
                 const init = { method: verb.toUpperCase(), headers };
-                if (body) { init.body = body.value; headers["Content-Type"] = mediaType; }
+                if (form) {
+                    // The browser says the type of either, with its boundary.
+                    init.body = isMultipart ? new FormData() : new URLSearchParams();
+                    for (const [name, value] of form()) init.body.append(name, value);
+                } else if (body) {
+                    init.body = body.value;
+                    headers["Content-Type"] = mediaType;
+                }
                 answer.textContent = "…";
                 try {
                     const response = await fetch(base + target + (search ? "?" + search : ""), init);
@@ -122,16 +273,17 @@ struct ApiExplorer {
             box.append(send, answer);
             return box;
         }
-        let base = "";
-        fetch(documentUrl).then((response) => response.json()).then((api) => {
+        fetch(documentUrl).then((response) => response.json()).then((read) => {
+            api = read;
             const info = api.info || {};
             document.getElementById("title").textContent = (info.title || "API") + " " + (info.version || "");
             document.getElementById("about").textContent = info.description || "";
-            if (api.servers && api.servers.length > 0 && api.servers[0].url.startsWith("http")) { base = api.servers[0].url; if (base.endsWith("/")) base = base.slice(0, -1); }
+            base = baseOf();
+            addCredentials(document.getElementById("credentials"));
             const list = document.getElementById("operations");
             for (const [path, item] of Object.entries(api.paths || {})) {
                 for (const verb of verbs) {
-                    if (item[verb]) list.append(operationOf(path, verb, item[verb]));
+                    if (item[verb]) list.append(operationOf(path, verb, item));
                 }
             }
         }).catch((error) => {

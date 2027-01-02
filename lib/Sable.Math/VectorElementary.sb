@@ -56,18 +56,19 @@ fn sineCosineTurned<N: Int>(_ z: SIMD<F64, N>, _ q: SIMD<F64, N>) -> (sin: SIMD<
     return (sin: .select(sineNegative, -sine, sine), cos: .select(cosineNegative, -cosine, cosine))
 }
 
-/// x less q quarter-turns, q the whole number nearest to x / (π/2) and below
-/// 2^26: within two units in the last place of what is left, however little,
+/// The whole number of quarter-turns nearest to each x, q, below 2^26, and x
+/// less them: within two units in the last place of what is left, however little,
 /// and for lanes that were F32s ('narrow'), of which none is that near to a
 /// multiple, far within an F32's.
 @inline(always)
-fn lessQuarterTurns<N: Int>(_ x: SIMD<F64, N>, _ q: SIMD<F64, N>, narrow: Bool) -> SIMD<F64, N> {
+fn quarterTurns<N: Int>(_ x: SIMD<F64, N>, narrow: Bool) -> (turns: SIMD<F64, N>, rest: SIMD<F64, N>) {
+    let q = (x * 0.63661977236758134308).roundedToNearestOrEven()
     // The two parts are of 23 and of 21 bits, so both products are exact, and
     // both differences are, as x is near the multiple.
     let part = (x - q * 1.57079625129699707031) - q * 7.54978941586159635335e-8
     let z = part - q * 5.39030285815811905290e-15
     if narrow {
-        return z
+        return (turns: q, rest: z)
     }
 
     // The third part is π/2's to 2^-101, so what is left is off by about
@@ -78,18 +79,17 @@ fn lessQuarterTurns<N: Int>(_ x: SIMD<F64, N>, _ q: SIMD<F64, N>, narrow: Bool) 
     if unlikely(near.anyTrue) {
         // The third part in three, the first two of 26 and of 20 bits.
         let rest = (part - q * 5.39030284759512e-15) - q * 1.056299898220315e-23
-        return .select(near, rest - q * 8.4784276603689e-32, z)
+        return (turns: q, rest: .select(near, rest - q * 8.4784276603689e-32, z))
     }
 
-    return z
+    return (turns: q, rest: z)
 }
 
 /// The sine and cosine of each lane, an angle in radians: NaN of an
 /// infinity or a NaN, and a zero's sine the zero.
 @inline(always)
 fn sineCosine<N: Int>(_ x: SIMD<F64, N>, narrow: Bool = false) -> (sin: SIMD<F64, N>, cos: SIMD<F64, N>) {
-    let q = (x * 0.63661977236758134308).roundedToNearestOrEven()
-    let z = lessQuarterTurns(x, q, narrow: narrow)
+    let (q, z) = quarterTurns(x, narrow: narrow)
     var (s, c) = sineCosineTurned(z, q)
     s = .select(x.lanesEqual(SIMD()), x, s)
     // Past 10^8 the multiple of π/2 is not taken off exactly: libm's.
@@ -109,8 +109,7 @@ fn sineCosine<N: Int>(_ x: SIMD<F64, N>, narrow: Bool = false) -> (sin: SIMD<F64
 /// The tangent of each lane, an angle in radians.
 @inline(always)
 fn tangent<N: Int>(_ x: SIMD<F64, N>, narrow: Bool = false) -> SIMD<F64, N> {
-    let q = (x * 0.63661977236758134308).roundedToNearestOrEven()
-    let z = lessQuarterTurns(x, q, narrow: narrow)
+    let (q, z) = quarterTurns(x, narrow: narrow)
     let (s, c) = sineCosineNear(z)
     let odd = (q - (q * 0.5).floor() * 2.0).lanesEqual(SIMD(repeating: 1.0))
     var t = SIMD.select(odd, -c / s, s / c)
@@ -194,11 +193,13 @@ fn exponentialLessOne<N: Int>(_ x: SIMD<F64, N>) -> SIMD<F64, N> {
     return .select(x.lanesEqual(SIMD()), x, result)
 }
 
-/// Each lane as 2^e m, m from √½ to √2, and ln m: the exponent and the
-/// logarithm of what is left, apart, so that the exponent is not rounded
-/// into it. A lane that is 0, less, +inf or NaN is the caller's to mend.
+/// Each lane as 2^e (1 + m), 1 + m from √½ to √2, and ln(1 + m) in three
+/// parts, 'fraction + (tail - half)', m itself the first, m² / 2 the last:
+/// apart, so that the exponent is not rounded into them, and a base's own
+/// logarithm adds them up in the order that loses least. A lane that is 0,
+/// less, +inf or NaN is the caller's to mend.
 @inline(always)
-fn logarithmParts<N: Int>(_ lanes: SIMD<F64, N>) -> (exponent: SIMD<F64, N>, rest: SIMD<F64, N>) {
+fn logarithmParts<N: Int>(_ lanes: SIMD<F64, N>) -> (exponent: SIMD<F64, N>, fraction: SIMD<F64, N>, tail: SIMD<F64, N>, half: SIMD<F64, N>) {
     let zero = SIMD<F64, N>()
     let tiny = lanes.lanesLess(than: SIMD(repeating: 2.2250738585072014e-308))
     let x = SIMD.select(tiny, lanes * 4503599627370496.0, lanes)
@@ -219,8 +220,7 @@ fn logarithmParts<N: Int>(_ lanes: SIMD<F64, N>) -> (exponent: SIMD<F64, N>, res
     q = q * m + 8.29875266912776603211e1
     q = q * m + 7.11544750618563894466e1
     q = q * m + 2.31251620126765340583e1
-    let y = m * (z * p / q) - z * 0.5
-    return (exponent: e, rest: m + y)
+    return (exponent: e, fraction: m, tail: m * (z * p / q), half: z * 0.5)
 }
 
 /// The logarithm's special lanes mended: -inf of ±0, NaN below 0, and +inf
@@ -237,14 +237,16 @@ fn mendedLogarithm<N: Int>(_ lanes: SIMD<F64, N>, _ result: SIMD<F64, N>) -> SIM
 /// The base-2 logarithm of each lane: exact for a power of 2.
 @inline(always)
 fn logarithm2<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
-    let (e, rest) = logarithmParts(lanes)
+    let (e, fraction, tail, half) = logarithmParts(lanes)
+    let rest = fraction + (tail - half)
     return mendedLogarithm(lanes, e + rest * 1.4426950408889634)
 }
 
 /// The base-10 logarithm of each lane.
 @inline(always)
 fn logarithm10<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
-    let (e, rest) = logarithmParts(lanes)
+    let (e, fraction, tail, half) = logarithmParts(lanes)
+    let rest = fraction + (tail - half)
     return mendedLogarithm(lanes, e * 0.3010299955494702 + (e * 1.1451100898021838e-10 + rest * 0.4342944819032518))
 }
 
@@ -253,7 +255,8 @@ fn logarithm10<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
 @inline(always)
 fn logarithmOnePlus<N: Int>(_ x: SIMD<F64, N>) -> SIMD<F64, N> {
     let u = x + 1.0
-    let (e, rest) = logarithmParts(u)
+    let (e, fraction, tail, half) = logarithmParts(u)
+    let rest = fraction + (tail - half)
     let ln = e * 1.9082149292705877e-10 + rest + e * 0.6931471803691238
     let corrected = mendedLogarithm(u, ln - ((u - 1.0) - x) / u)
     // A zero keeps its sign, and +inf is its own.

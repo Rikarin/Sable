@@ -404,14 +404,22 @@ fn datagramsGoWhenBothEndsTakeThem() throws {
     expect(pair.client.receiveDatagram() == [4])
     // The largest grows as the path's MTU is found; one past it is refused.
     let now = require(pair.client.maxDatagramPayload)
-    expect(same(expectThrows(QuicError.self) { try pair.client.sendDatagram(pattern(now + 1)) }, .Closed))
+    expect(same(expectThrows(QuicError.self) { try pair.client.sendDatagram(pattern(now + 1)) }, .DatagramTooLarge(max: now)))
+    expect(!pair.client.isClosing)
+    // Nothing but what ended the connection is said once it is over.
+    pair.client.close(errorCode: 7, reason: "", now: pair.now)
+    expect(same(expectThrows(QuicError.self) { try pair.client.sendDatagram(pattern(now + 1)) }, .Application(7, reason: "", byPeer: false)))
 }
 
 @test
 fn datagramsAreRefusedWhenThePeerTakesNone() {
     var pair = QuicPair(QuicTestIdentity())
     expect(pair.client.maxDatagramPayload == none)
-    expect(same(expectThrows(QuicError.self) { try pair.client.sendDatagram([1]) }, .Closed))
+    let error = expectThrows(QuicError.self) { try pair.client.sendDatagram([1]) }
+    expect(same(error, .DatagramsNotSupported))
+    guard case .Unsupported(_) = error!.asIoError else {
+        fail("\(error:?)")
+    }
 }
 
 @test
@@ -972,4 +980,33 @@ fn aConnectionWithFewerUsesThanNoneIsNotKept() {
     pair.client.useCount = -1
     pair.advance(.seconds(31))
     expect(pair.client.isClosed && same(pair.client.error, .IdleTimeout))
+}
+
+@test(arguments: [0, 15, 40])
+fn aClientGivesUpAHandshakeThatTakesTooLong(seconds: Int) throws {
+    // 0 leaves it to the idle timeout, of 30 s, as does any longer.
+    var options = QuicTestIdentity().clientOptions()
+    expect(options.handshakeTimeout == .seconds(15))
+    options.handshakeTimeout = .seconds(seconds)
+    var now = Instant.origin
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: options, now: now)
+    while !client.isClosed {
+        while client.poll(now: now) != none { }
+        now = try require(client.nextTimeout)
+        client.handleTimeout(now: now)
+    }
+
+    expect(same(client.error, .IdleTimeout))
+    expect(now == Instant.origin + Duration.seconds(seconds == 15 ? 15 : 30))
+}
+
+@test
+fn aClientWhoseHandshakeIsOverInTimeIsNotGivenUp() {
+    let identity = QuicTestIdentity()
+    var options = identity.clientOptions()
+    options.handshakeTimeout = .seconds(1)
+    var pair = QuicPair(clientOptions: options, serverOptions: identity.serverOptions())
+    pair.exchange()
+    pair.advance(.seconds(20))
+    expect(pair.client.isEstablished && !pair.client.isClosing)
 }

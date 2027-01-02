@@ -13,12 +13,66 @@ of the static table and 257 codes, the last EOS's, of 30 bits.
   at position 0.
 - hpackHuffmanCodes: each symbol's code, aligned to the least significant
   bit; hpackHuffmanLengths: its length in bits. Symbol 256 is EOS.
+- hpackHuffmanShort, hpackHuffmanLong, hpackHuffmanSorted: what decoding
+  looks a code up in (decoding_tables).
 """
 
 import argparse
 import os
 import re
 import sys
+
+
+def decoding_tables(codes):
+    """The lines of the tables that decode the codes, each (symbol, code,
+    length): that they are canonical, those of a length one after another in
+    their symbols' order and after all shorter ones, is checked."""
+    ordered = sorted(codes, key=lambda c: (c[2], c[0]))
+    code, length = 0, ordered[0][2]
+    for symbol, value, bits in ordered:
+        code <<= bits - length
+        length = bits
+        if value != code:
+            sys.exit(f"the code of symbol {symbol} is not canonical")
+        code += 1
+
+    short = [0] * 256
+    for symbol, value, bits in codes:
+        if bits <= 8:
+            first = value << 8 - bits
+            for i in range(first, first + (1 << 8 - bits)):
+                short[i] = bits << 8 | symbol
+
+    rows = []
+    for bits in sorted({c[2] for c in codes if c[2] > 8}):
+        at = [i for i, c in enumerate(ordered) if c[2] == bits]
+        first = ordered[at[0]][1]
+        rows.append((bits, first + len(at) << 32 - bits, at[0] - first))
+
+    out = []
+    out.append("/// What the next eight bits begin with: a code of up to eight, its length in")
+    out.append("/// the high byte and its symbol in the low one; 0 for a longer one.")
+    out.append("let hpackHuffmanShort: U16[] = [")
+    for i in range(0, 256, 16):
+        out.append("    " + " ".join(f"{n}," for n in short[i:i + 16]))
+    out.append("]")
+    out.append("")
+    out.append("/// For each length of the longer codes, the shortest first, three numbers: the")
+    out.append("/// length; what the next 32 bits are below, where they begin with a code no")
+    out.append("/// longer; and what a code of it is added to for its place in")
+    out.append("/// `hpackHuffmanSorted`.")
+    out.append("let hpackHuffmanLong: Int[] = [")
+    for bits, limit, delta in rows:
+        out.append(f"    {bits}, 0x{limit:x}, {delta},")
+    out.append("]")
+    out.append("")
+    out.append("/// The symbols in their codes' order.")
+    out.append("let hpackHuffmanSorted: U16[] = [")
+    for i in range(0, 257, 16):
+        out.append("    " + " ".join(f"{s}," for s, _, _ in ordered[i:i + 16]))
+    out.append("]")
+    out.append("")
+    return out
 
 
 def main():
@@ -76,6 +130,7 @@ def main():
         out.append("    " + " ".join(f"{n}," for _, _, n in codes[i:i + 16]))
     out.append("]")
     out.append("")
+    out += decoding_tables(codes)
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     path = os.path.join(root, "lib", "Sable.Net.Http", "HpackTables.sb")

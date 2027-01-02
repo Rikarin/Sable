@@ -340,14 +340,14 @@ public struct TlsServerConnection: Sendable {
 
                 transcript.append(contentsOf: message)
                 if certificates.isEmpty {
-                    if case .Required(_) = options.clientAuthentication {
+                    if options.clientAuthentication.isRequired {
                         throw .Failed(.certificateRequired, reason: "a client with no certificate")
                     }
 
                     state = .WaitFinished
                 } else {
                     do {
-                        _ = try options.clientAuthentication.verifier!.verify(certificates[0], intermediates: certificates[1..<certificates.count], purpose: .clientAuth, at: time)
+                        try options.clientAuthentication.checkTrust(certificates, host: serverName ?? "", at: time)
                     } catch {
                         throw .UntrustedCertificate(error)
                     }
@@ -406,8 +406,16 @@ public struct TlsServerConnection: Sendable {
     }
 
     /// The highest version the client and the options both speak; TLS 1.3
-    /// again after a HelloRetryRequest.
+    /// again after a HelloRetryRequest. A client that fell back from a
+    /// version the options speak is refused.
     fn chosenVersion(_ hello: ClientHello) throws(TlsError) -> TlsVersion {
+        // A client that says it tries again with an older version than it
+        // has (TLS_FALLBACK_SCSV), where this end speaks a newer one than it
+        // offers: someone made its first try fail (RFC 7507 §3).
+        if hello.cipherSuites.contains(0x5600) && !hello.versions.contains(speaks(.Tls13) ? 0x0304 : 0x0303) {
+            throw .Failed(.inappropriateFallback, reason: "a client that fell back to an older version than the server speaks")
+        }
+
         if speaks(.Tls13) && hello.versions.contains(0x0304) {
             if hello.offersCompression {
                 throw .Failed(.illegalParameter, reason: "a ClientHello of TLS 1.3 with compression")
@@ -500,7 +508,7 @@ public struct TlsServerConnection: Sendable {
                 continue
             }
 
-            if case .Required(_) = options.clientAuthentication, ticket.clientCertificates.isEmpty {
+            if ticket.clientCertificates.isEmpty && options.clientAuthentication.isRequired {
                 continue
             }
 
@@ -522,19 +530,11 @@ public struct TlsServerConnection: Sendable {
     }
 
     /// Whether a session's certificates of the client are taken now, at
-    /// this time and by the options' verifier: none always are here, and
+    /// this time and by the options' verifier and check: none always are here, and
     /// any are not where no certificate is asked for, as nothing there says
     /// whose are believed.
     fn stillTakes(_ certificates: Certificate[]) -> Bool {
-        if certificates.isEmpty {
-            return true
-        }
-
-        guard let verifier = options.clientAuthentication.verifier else {
-            return false
-        }
-
-        return (try? verifier.verify(certificates[0], intermediates: certificates[1..<certificates.count], purpose: .clientAuth, at: time)) != none
+        return certificates.isEmpty || (try? options.clientAuthentication.checkTrust(certificates, host: serverName ?? "", at: time)) != none
     }
 
     /// Whether the early data the hello offers is taken (RFC 8446 §4.2.10,
@@ -629,12 +629,13 @@ public struct TlsServerConnection: Sendable {
             key = named.privateKey
         }
 
-        guard let scheme = TlsServerConnection.signatureScheme(for: key!, offered: hello.signatureSchemes) else {
-            throw .Failed(.handshakeFailure, reason: "the client takes no signature the server's key makes")
-        }
-
         if chain.isEmpty {
             throw .Failed(.internalError, reason: "a server with no certificate")
+        }
+
+        try TlsServerConnection.checkSigns(key!)
+        guard let scheme = TlsServerConnection.signatureScheme(for: key!, offered: hello.signatureSchemes) else {
+            throw .Failed(.handshakeFailure, reason: "the client takes no signature the server's key makes")
         }
 
         if retriedGroup != 0 && suite != retriedSuite {
@@ -935,26 +936,39 @@ public struct TlsServerConnection: Sendable {
     }
 
     /// The scheme the key signs with that the client takes (RFC 8446
-    /// §4.2.3); none if there is none. In TLS 1.2 an ECDSA key may sign
-    /// with the other curve's hash, and an RSA key with PKCS #1 v1.5 where
-    /// the client takes no PSS (RFC 5246 §7.4.1.4.1). A scheme the RSA key
-    /// is too short for is as one the client does not take.
+    /// §4.2.3); none if there is none. A scheme the RSA key is too short
+    /// for is as one the client does not take.
     static fn signatureScheme(for key: PrivateKey, offered: Int[], tls12: Bool = false) -> Int? {
-        let schemes = match key {
-            case .P256(_)    => tls12 ? [0x0403, 0x0503] : [0x0403]
-            case .P384(_)    => tls12 ? [0x0503, 0x0403] : [0x0503]
-            case .Ed25519(_) => [0x0807]
-            case .Rsa(_)     => tls12 ? [0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] : [0x0804, 0x0805, 0x0806]
-            default          => []
-        }
-
-        for scheme in schemes {
+        for scheme in TlsServerConnection.schemes(of: key, tls12: tls12) {
             if offered.contains(scheme) && TlsServerConnection.hasRoom(key, for: scheme) {
                 return scheme
             }
         }
 
         return none
+    }
+
+    /// The schemes a key of the kind signs with, the one preferred first;
+    /// none for a kind TLS has none for. In TLS 1.2 an ECDSA key may sign
+    /// with another curve's hash, and an RSA key with PKCS #1 v1.5 where the
+    /// other end takes no PSS (RFC 5246 §7.4.1.4.1).
+    static fn schemes(of key: PrivateKey, tls12: Bool) -> Int[] {
+        return match key {
+            case .P256(_)    => tls12 ? [0x0403, 0x0503, 0x0603] : [0x0403]
+            case .P384(_)    => tls12 ? [0x0503, 0x0603, 0x0403] : [0x0503]
+            case .P521(_)    => tls12 ? [0x0603, 0x0503, 0x0403] : [0x0603]
+            case .Ed25519(_) => [0x0807]
+            case .Rsa(_)     => tls12 ? [0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] : [0x0804, 0x0805, 0x0806]
+            default          => []
+        }
+    }
+
+    /// Throws for a key of a kind no handshake is signed with, whoever the
+    /// other end is.
+    static fn checkSigns(_ key: PrivateKey) throws(TlsError) {
+        if TlsServerConnection.schemes(of: key, tls12: false).isEmpty {
+            throw .Failed(.internalError, reason: "a \(key.debugDescription()) does not sign TLS, and one of P-256, P-384, P-521, Ed25519 or RSA does")
+        }
     }
 
     /// Whether the key's signatures have room for the scheme's padding: an
@@ -976,11 +990,21 @@ public struct TlsServerConnection: Sendable {
     /// The key's signature of the content by the scheme.
     static fn sign(_ content: U8[:], scheme: Int, key: PrivateKey) -> U8[] {
         return match key {
-            case .P256(let own)    => own.sign(content, hash: scheme == 0x0503 ? .Sha384 : .Sha256).der
-            case .P384(let own)    => own.sign(content, hash: scheme == 0x0403 ? .Sha256 : .Sha384).der
+            case .P256(let own)    => own.sign(content, hash: TlsServerConnection.ecdsaHash(scheme)).der
+            case .P384(let own)    => own.sign(content, hash: TlsServerConnection.ecdsaHash(scheme)).der
+            case .P521(let own)    => own.sign(content, hash: TlsServerConnection.ecdsaHash(scheme)).der
             case .Ed25519(let own) => own.sign(content)
             case .Rsa(let own)     => own.sign(content, padding: TlsServerConnection.rsaPadding(scheme))
             default                => []
+        }
+    }
+
+    /// The hash of a scheme of ECDSA's.
+    static fn ecdsaHash(_ scheme: Int) -> HashAlgorithm {
+        return match scheme {
+            case 0x0503 => .Sha384
+            case 0x0603 => .Sha512
+            default     => .Sha256
         }
     }
 

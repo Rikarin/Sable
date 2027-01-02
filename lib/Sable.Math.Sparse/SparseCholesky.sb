@@ -1,5 +1,7 @@
 module Sable.Math.Sparse
 
+import Sable.Math
+
 /// Which factorization `SparseCholesky` makes.
 ///
 /// ```sable
@@ -50,7 +52,7 @@ public enum CholeskyForm {
 /// again.solve([3, 2, 3], into: &x)
 /// assert((x[1] - 0.5).abs() < 1e-15)
 /// ```
-public final class SparseCholesky {
+public struct SparseCholesky: Sendable {
     /// The analysis of the pattern factored.
     public let symbolic: SymbolicFactorization
 
@@ -124,6 +126,43 @@ public final class SparseCholesky {
         }
     }
 
+    /// The determinant of the matrix, the product of the pivots: 1 of a matrix
+    /// of no rows.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [4, 2, 2, -5])
+    /// assert(SparseCholesky.factor(a)!.determinant == -24)
+    /// ```
+    public var determinant: F64 => pivots().value
+
+    /// The determinant as its sign, 1 or -1, and the natural logarithm of its
+    /// magnitude: within range where the determinant is not.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(diagonal: F64[](repeating: 100, count: 300))
+    /// let (sign, logarithm) = SparseCholesky.factor(a)!.logDeterminant
+    /// assert(sign == 1 && (logarithm - 600 * F64.ln10).abs() < 1e-12)
+    /// ```
+    public var logDeterminant: (sign: F64, logarithm: F64) => pivots().logarithm
+
+    /// The product of the pivots, read where they are.
+    fn pivots() -> ScaledProduct<F64> {
+        let s = symbolic
+        var product = ScaledProduct<F64>()
+        for node in 0..<s.supernodeCount {
+            let height = s.superRowStart[node + 1] - s.superRowStart[node]
+            for k in 0..<(s.superStart[node + 1] - s.superStart[node]) {
+                let pivot = value[s.valueStart[node] + k * height + k]
+                product.multiply(by: pivot)
+                if form == .LLT {
+                    product.multiply(by: pivot)
+                }
+            }
+        }
+
+        return product
+    }
+
     /// `L`, in the factor's order (`PAPᵀ = LLᵀ` or `LDLᵀ`): every entry
     /// stored, zeros among them (those of the fill and those the supernodes
     /// keep), and for `LDLᵀ` its diagonal of ones.
@@ -152,6 +191,23 @@ public final class SparseCholesky {
     public fn solve(_ right: F64[:], into x: inout F64[:]) {
         var work = zeros(symbolic.size)
         solve(right, into: &x, with: &work)
+    }
+
+    /// `A⁻¹B`, where `B` is a dense matrix of the matrix's size of rows and
+    /// `columns` columns, row by row, as `SparseMatrix.multiply(dense:columns:)`
+    /// has them: a dense matrix of its shape. Each column is the bits that
+    /// solving for it alone gives.
+    ///
+    /// ```sable
+    /// let cholesky = SparseCholesky.factor(SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 1, 1, 1]))!
+    /// assert(cholesky.solve(dense: [1, 0, 0, 1], columns: 2) == [1, -1, -1, 2])
+    /// ```
+    public fn solve(dense right: F64[:], columns: Int) -> F64[] {
+        let n = symbolic.size
+        precondition(columns >= 0 && right.count == n * columns, "a dense matrix of \(right.count) values for \(n) rows of \(columns)")
+        var work = rowsPermuted(right, columns, by: symbolic.order)
+        substituteSupernodes(symbolic, value, form == .LLT, &work, columns)
+        return rowsPutBack(work, columns, to: symbolic.order)
     }
 
     // The same with room to work in, of the matrix's size, that is given: for
@@ -427,6 +483,85 @@ fn substituteSupernodes(_ s: SymbolicFactorization, _ values: F64[:], _ rooted: 
 
         node -= 1
     }
+}
+
+// The same of many right-hand sides, the rows of `work` having one number for
+// each: the same steps for every one of them.
+fn substituteSupernodes(_ s: SymbolicFactorization, _ values: F64[:], _ rooted: Bool, _ work: inout F64[], _ columns: Int) {
+    let count = s.supernodeCount
+    var solved = zeros(columns)
+    for node in 0..<count {
+        let first = s.superStart[node]
+        let rowsAt = s.superRowStart[node]
+        let height = s.superRowStart[node + 1] - rowsAt
+        for k in 0..<(s.superStart[node + 1] - first) {
+            let column = s.valueStart[node] + k * height
+            let here = rowRange(first + k, columns)
+            if rooted {
+                divide(&work[here], by: values[column + k])
+            }
+
+            copy(work[here], into: &solved)
+            for p in (k + 1)..<height {
+                subtractScaled(&work[rowRange(s.superRows[rowsAt + p], columns)], values[column + p], solved)
+            }
+        }
+    }
+
+    if !rooted {
+        for node in 0..<count {
+            let first = s.superStart[node]
+            let height = s.superRowStart[node + 1] - s.superRowStart[node]
+            for k in 0..<(s.superStart[node + 1] - first) {
+                divide(&work[rowRange(first + k, columns)], by: values[s.valueStart[node] + k * height + k])
+            }
+        }
+    }
+
+    var node = count - 1
+    while node >= 0 {
+        let first = s.superStart[node]
+        let rowsAt = s.superRowStart[node]
+        let height = s.superRowStart[node + 1] - rowsAt
+        var k = s.superStart[node + 1] - first - 1
+        while k >= 0 {
+            let column = s.valueStart[node] + k * height
+            let here = rowRange(first + k, columns)
+            copy(work[here], into: &solved)
+            for p in (k + 1)..<height {
+                subtractScaled(&solved, values[column + p], work[rowRange(s.superRows[rowsAt + p], columns)])
+            }
+
+            if rooted {
+                divide(&solved, by: values[column + k])
+            }
+
+            copy(solved, into: &work[here])
+            k -= 1
+        }
+
+        node -= 1
+    }
+}
+
+// The rows of a dense matrix in an order: row k is row `order[k]` of it.
+fn rowsPermuted(_ rows: F64[:], _ columns: Int, by order: Int[:]) -> F64[] {
+    var result = F64[](capacity: rows.count)
+    for row in order {
+        result.append(contentsOf: rows[rowRange(row, columns)])
+    }
+
+    return result
+}
+
+// The rows of a dense matrix put back: row `order[k]` is row k of it.
+fn rowsPutBack(_ rows: F64[:], _ columns: Int, to order: Int[:]) -> F64[] {
+    var result = zeros(rows.count)
+    for k in 0..<order.count {
+        copy(rows[rowRange(k, columns)], into: &result[rowRange(order[k], columns)])
+    }
+
+    return result
 }
 
 extension SparseMatrix where T == F64 {

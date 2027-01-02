@@ -6,6 +6,7 @@ module QuicCongestionTests
 //     tools/stdlib-coverage.sh Sable.Net.Quic
 
 import QuicSupport
+import Sable.Math
 import Sable.Net
 import Sable.Net.Quic
 import Sable.Testing
@@ -307,4 +308,194 @@ fn noMoreIsInFlightThanTheWindow() throws {
     expect(least == 2400, "\(least)")
     let more = unacknowledged(&pair)
     expect(more <= least && more > 0, "\(more) of \(least)")
+}
+
+// ---- The formulas (RFC 9002 §7.3.3, RFC 9438 §4) on a path of the test's own ---------
+
+/// A client that always has more to send than its window lets go, and a
+/// path on which each datagram comes a round trip after it went and its
+/// acknowledgment at once: time goes on by a twentieth of a round trip.
+struct Path {
+    var pair: QuicPair
+    let roundTrip: Duration
+    let id: Int
+    var way: (Instant, U8[])[] = []
+    var wayHead = 0
+    var written = 0
+    var read = 0
+
+    /// Whether the next datagram is lost.
+    var loses = false
+
+    /// A connection whose window slow start took past so many datagrams of
+    /// the size the path was found to carry.
+    init(_ algorithm: QuicCongestionControl, datagrams: Int, roundTrip: Duration, mtu: Int = 1452) throws {
+        let identity = QuicTestIdentity()
+        var clientOptions = identity.clientOptions()
+        clientOptions.connection.congestionControl = algorithm
+        clientOptions.connection.maxUdpPayloadSize = mtu
+        clientOptions.connection.streamSendBuffer = 1 << 26
+        var serverOptions = identity.serverOptions()
+        serverOptions.connection.maxUdpPayloadSize = mtu
+        serverOptions.connection.streamReceiveWindow = 1 << 26
+        serverOptions.connection.connectionReceiveWindow = 1 << 26
+        pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+        pair.exchange()
+        pair.advance(.seconds(5))
+        self.roundTrip = roundTrip
+        id = try require(pair.client.openStream(bidirectional: false))
+        while window <= datagrams * size {
+            try tick()
+        }
+    }
+
+    var window: Int => pair.client.congestionWindow
+    var size: Int => pair.client.maxDatagramSize
+
+    /// The window in datagrams.
+    var datagrams: F64 => F64(window) / F64(size)
+
+    mutating fn tick() throws {
+        pair.now = pair.now + Duration.nanoseconds(roundTrip.totalNanoseconds / 20)
+        while wayHead < way.count && !(pair.now < way[wayHead].0) {
+            pair.server.receive(way[wayHead].1, from: clientAddress, now: pair.now)
+            way[wayHead].1 = []
+            wayHead += 1
+            while let datagram = pair.server.poll(now: pair.now) {
+                pair.client.receive(datagram, from: serverAddress, now: pair.now)
+            }
+        }
+
+        if wayHead == way.count {
+            way.removeAll(keepingCapacity: true)
+            wayHead = 0
+        }
+
+        read += try pair.server.read(id, upTo: 1 << 26).count
+        pair.fire()
+        while let datagram = pair.server.poll(now: pair.now) {
+            pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        }
+
+        if written - read < 3 * window {
+            try pair.client.write(id, pattern(2 * window))
+            written += 2 * window
+        }
+
+        while let datagram = pair.client.poll(now: pair.now) {
+            if loses && datagram.count == size {
+                loses = false
+            } else {
+                way.append((pair.now + roundTrip, datagram))
+            }
+        }
+    }
+
+    /// So many round trips gone by.
+    mutating fn turns(_ count: Int) throws {
+        for _ in 0..<20 * count {
+            try tick()
+        }
+    }
+
+    /// A datagram lost, and the time gone on till the window was cut for it
+    /// to the part of it, and what was in flight then has come: what the
+    /// window was before, in datagrams.
+    mutating fn lose(to part: F64 = 0.7) throws -> F64 {
+        loses = true
+        var before = window
+        while window >= before {
+            before = window
+            try tick()
+        }
+
+        let cut = window
+        for _ in 0..<60 where window == cut {
+            try tick()
+        }
+
+        // It grew on till the loss was seen, among the last tick's.
+        let whole = F64(cut) / part
+        require(whole >= F64(before) - 2.0 && whole < F64(before) * 1.1, "\(before) cut to \(cut)")
+        return whole / F64(size)
+    }
+}
+
+/// W_cubic so many seconds into its epoch (§4.2), all in datagrams.
+fn cubic(_ seconds: F64, from start: F64, toward most: F64) -> F64 {
+    let after = seconds - F64.cbrt((most - start) / 0.4)
+    return 0.4 * after * after * after + most
+}
+
+@test
+fn cubicsWindowFollowsItsCurve() throws {
+    // §4.2: 200 datagrams and more cut to 0.7 of them, back in
+    // K = cbrt(0.3 * 200 / 0.4) = 5.3 s, and then faster and faster.
+    var path = try Path(.Cubic, datagrams: 200, roundTrip: .milliseconds(100))
+    let most = try path.lose()
+    let least = most * 0.7
+    let start = path.pair.now
+    for _ in 0..<90 {
+        try path.turns(1)
+        // The target is a round trip ahead (§4.4) and come to in one.
+        let t = F64((path.pair.now - start).totalNanoseconds) / 1e9
+        let (low, high) = (cubic(t - 0.1, from: least, toward: most), cubic(t + 0.2, from: least, toward: most))
+        let window = path.datagrams
+        expect(window > low - 2.0 && window < high + 2.0, "\(window) at \(t), from \(low) to \(high)")
+    }
+
+    let last = path.datagrams
+    expect(last > most + 2.0, "\(most) to \(last)")
+}
+
+@test
+fn aWindowCutAgainBeforeItWasBackLeavesRoomForOthers() throws {
+    // §4.7: W_max is then (1 + 0.7) / 2 of the window, and the curve is flat
+    // there, not at the window.
+    var path = try Path(.Cubic, datagrams: 200, roundTrip: .milliseconds(100))
+    let first = try path.lose()
+    try path.turns(10)
+    let second = try path.lose()
+    expect(second < first)
+    let most = second * 0.85
+    try path.turns(Int(F64.cbrt((most - second * 0.7) / 0.4) * 10.0))
+    let window = path.datagrams
+    expect(window > most - 4.0 && window < most + 4.0, "\(window), of \(second) and \(most)")
+}
+
+// A window of 1,000 datagrams is one in which an acknowledgment is worth less
+// than a byte of the growth.
+@test(arguments: [60, 1000])
+fn cubicGrowsNoSlowerThanRenoWould(_ datagrams: Int) throws {
+    // §4.3: on a short round trip by 9/17 of a datagram each, which makes up
+    // for the smaller cut, and from the window before the cut on by one.
+    var path = try Path(.Cubic, datagrams: datagrams, roundTrip: .milliseconds(2))
+    let most = try path.lose()
+    let least = path.datagrams
+    try path.turns(20)
+    let slow = (path.datagrams - least) / 20.0
+    expect(slow > 0.45 && slow < 0.60, "\(slow) a round trip")
+    if datagrams == 60 {
+        while path.datagrams < most + 1.0 {
+            try path.turns(1)
+        }
+
+        let back = path.datagrams
+        try path.turns(20)
+        let fast = (path.datagrams - back) / 20.0
+        expect(fast > 0.85 && fast < 1.15, "\(fast) a round trip")
+    }
+}
+
+@test(arguments: [1200, 1452, 9000])
+fn aWindowGrowsByTheDatagramsThePathWasFoundToCarry(_ mtu: Int) throws {
+    // RFC 9002 §7.3.3, §B.2 (#5142): by one of them each round trip.
+    var path = try Path(.NewReno, datagrams: 40, roundTrip: .milliseconds(20), mtu: mtu)
+    let size = path.size
+    expect(size > mtu - 16 && size <= mtu)
+    _ = try path.lose(to: 0.5)
+    let least = path.window
+    try path.turns(20)
+    let each = F64(path.window - least) / 20.0
+    expect(each > 0.85 * F64(size) && each < 1.15 * F64(size), "\(each) a round trip, of \(size)")
 }

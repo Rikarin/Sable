@@ -133,58 +133,66 @@ public struct TensorPrimitives {
     /// Writes each 'x[i] + y[i]' to 'destination[i]'. Traps unless x and y
     /// are the same length and the destination at least as long.
     ///
+    /// The destination of this and of every kernel is an array or a part of
+    /// one. One that is also an operand is copied first, as the operand keeps
+    /// the elements it has: 'add(&x, y)' writes over x and copies nothing.
+    ///
     /// ```sable
     /// var result: F32[] = [0, 0, 0]
     /// TensorPrimitives.add([1, 2, 3], [10, 20, 30], into: &result)
     /// assert(result == [11, 22, 33])
+    ///
+    /// var rows: F32[] = [0, 0, 0, 0]
+    /// TensorPrimitives.add([1, 2], 10, into: &rows[2..<4])
+    /// assert(rows == [0, 0, 11, 12])
     /// ```
     @vectorized
-    public static fn add(_ x: F32[:], _ y: F32[:], into destination: inout F32[]) {
+    public static fn add(_ x: F32[:], _ y: F32[:], into destination: inout F32[:]) {
         elementwise(x, y, &destination, SIMD<F32, f32Step>(), .Add)
     }
 
     /// Writes each 'x[i] + y[i]' to 'destination[i]'.
     @vectorized
-    public static fn add(_ x: F64[:], _ y: F64[:], into destination: inout F64[]) {
+    public static fn add(_ x: F64[:], _ y: F64[:], into destination: inout F64[:]) {
         elementwise(x, y, &destination, SIMD<F64, f64Step>(), .Add)
     }
 
     /// Writes each 'x[i] - y[i]' to 'destination[i]'. Traps unless x and y
     /// are the same length and the destination at least as long.
     @vectorized
-    public static fn subtract(_ x: F32[:], _ y: F32[:], into destination: inout F32[]) {
+    public static fn subtract(_ x: F32[:], _ y: F32[:], into destination: inout F32[:]) {
         elementwise(x, y, &destination, SIMD<F32, f32Step>(), .Subtract)
     }
 
     /// Writes each 'x[i] - y[i]' to 'destination[i]'.
     @vectorized
-    public static fn subtract(_ x: F64[:], _ y: F64[:], into destination: inout F64[]) {
+    public static fn subtract(_ x: F64[:], _ y: F64[:], into destination: inout F64[:]) {
         elementwise(x, y, &destination, SIMD<F64, f64Step>(), .Subtract)
     }
 
     /// Writes each 'x[i] × y[i]' to 'destination[i]'. Traps unless x and y
     /// are the same length and the destination at least as long.
     @vectorized
-    public static fn multiply(_ x: F32[:], _ y: F32[:], into destination: inout F32[]) {
+    public static fn multiply(_ x: F32[:], _ y: F32[:], into destination: inout F32[:]) {
         elementwise(x, y, &destination, SIMD<F32, f32Step>(), .Multiply)
     }
 
     /// Writes each 'x[i] × y[i]' to 'destination[i]'.
     @vectorized
-    public static fn multiply(_ x: F64[:], _ y: F64[:], into destination: inout F64[]) {
+    public static fn multiply(_ x: F64[:], _ y: F64[:], into destination: inout F64[:]) {
         elementwise(x, y, &destination, SIMD<F64, f64Step>(), .Multiply)
     }
 
     /// Writes each 'x[i] / y[i]' to 'destination[i]'. Traps unless x and y
     /// are the same length and the destination at least as long.
     @vectorized
-    public static fn divide(_ x: F32[:], _ y: F32[:], into destination: inout F32[]) {
+    public static fn divide(_ x: F32[:], _ y: F32[:], into destination: inout F32[:]) {
         elementwise(x, y, &destination, SIMD<F32, f32Step>(), .Divide)
     }
 
     /// Writes each 'x[i] / y[i]' to 'destination[i]'.
     @vectorized
-    public static fn divide(_ x: F64[:], _ y: F64[:], into destination: inout F64[]) {
+    public static fn divide(_ x: F64[:], _ y: F64[:], into destination: inout F64[:]) {
         elementwise(x, y, &destination, SIMD<F64, f64Step>(), .Divide)
     }
 
@@ -201,20 +209,12 @@ public struct TensorPrimitives {
     /// assert(result == [0.5, 0.5])
     /// ```
     @vectorized
-    public static fn softmax(_ x: F32[:], into destination: inout F32[]) {
-        checkRoom(destination.count, x.count)
-        let greatest = extremeOf(x, SIMD<F32, f32Step>(), least: false)
-        divideBy(fillExponentials(x, greatest, &destination), &destination, x.count, SIMD<F32, f32Step>())
-    }
+    public static fn softmax(_ x: F32[:], into destination: inout F32[:]) => softmaxOf(x, &destination, SIMD<F32, f32Step>())
 
     /// Writes the softmax of x to the destination. Traps on no elements, or a
     /// destination shorter than x.
     @vectorized
-    public static fn softmax(_ x: F64[:], into destination: inout F64[]) {
-        checkRoom(destination.count, x.count)
-        let greatest = extremeOf(x, SIMD<F64, f64Step>(), least: false)
-        divideBy(fillExponentials(x, greatest, &destination), &destination, x.count, SIMD<F64, f64Step>())
-    }
+    public static fn softmax(_ x: F64[:], into destination: inout F64[:]) => softmaxOf(x, &destination, SIMD<F64, f64Step>())
 }
 
 // ---- The kernels, generic over the lanes and the width ----
@@ -407,7 +407,7 @@ package enum Elementwise {
 }
 
 @inline(always)
-fn elementwise<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ y: T[:], _ destination: inout T[], _ _zero: SIMD<T, N>, _ op: Elementwise) {
+fn elementwise<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ y: T[:], _ destination: inout T[:], _ _zero: SIMD<T, N>, _ op: Elementwise) {
     let count = x.count
     let room = destination.count
     if count != y.count {
@@ -445,67 +445,41 @@ fn elementwise<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ y: T[:]
 }
 
 /// Writes e to each element less the greatest to the destination, and adds
-/// them up: an element is the same whichever lane it is worked out in.
+/// them up: an element is the same whichever lane it is worked out in. The
+/// elements are the destination's 'own', or x's.
 @inline(always)
-fn fillExponentials(_ x: F32[:], _ greatest: F32, _ destination: inout F32[]) -> F32 {
-    let count = x.count
-    let shift = SIMD<F32, f32Step>(repeating: greatest)
-    var sums = SIMD<F32, f32Step>()
+fn fillExponentials<T: VectorFloat, N: Int>(_ x: T[:], _ greatest: T, _ destination: inout T[:], _ count: Int, _ zero: SIMD<T, N>, own: Bool) -> T {
+    let shift = SIMD<T, N>(repeating: greatest)
+    var sums = zero
     var i = 0
-    while i + f32Step <= count {
-        let e = exponential(SIMD<F32, f32Step>.load(from: x, at: i) - shift)
+    while i + N <= count {
+        let lanes: SIMD<T, N> = own ? .load(from: destination, at: i) : .load(from: x, at: i)
+        let e = T.exponentials(lanes - shift)
         destination.store(e, at: i)
         sums = sums + e
-        i += f32Step
+        i += N
     }
 
     var total = sums.reduceAdd()
     if i < count {
-        var rest = F32[](repeating: greatest, count: f32Step)
+        let lanes: SIMD<T, N> = own ? lanesFrom(destination, i, count) : lanesFrom(x, i, count)
+        let e = T.exponentials(lanes - shift)
         for j in i..<count {
-            rest[j - i] = x[j]
-        }
-
-        let e = exponential(SIMD<F32, f32Step>.load(from: rest, at: 0) - shift)
-        while i < count {
-            destination[i] = e[i % f32Step]
-            total = total + destination[i]
-            i += 1
+            destination[j] = e[j - i]
+            total = total + e[j - i]
         }
     }
 
     return total
 }
 
+/// The softmax of x, or of the destination's own elements, in the destination.
 @inline(always)
-fn fillExponentials(_ x: F64[:], _ greatest: F64, _ destination: inout F64[]) -> F64 {
-    let count = x.count
-    let shift = SIMD<F64, f64Step>(repeating: greatest)
-    var sums = SIMD<F64, f64Step>()
-    var i = 0
-    while i + f64Step <= count {
-        let e = exponential(SIMD<F64, f64Step>.load(from: x, at: i) - shift)
-        destination.store(e, at: i)
-        sums = sums + e
-        i += f64Step
-    }
-
-    var total = sums.reduceAdd()
-    if i < count {
-        var rest = F64[](repeating: greatest, count: f64Step)
-        for j in i..<count {
-            rest[j - i] = x[j]
-        }
-
-        let e = exponential(SIMD<F64, f64Step>.load(from: rest, at: 0) - shift)
-        while i < count {
-            destination[i] = e[i % f64Step]
-            total = total + destination[i]
-            i += 1
-        }
-    }
-
-    return total
+fn softmaxOf<T: VectorFloat, N: Int>(_ x: T[:], _ destination: inout T[:], _ zero: SIMD<T, N>, own: Bool = false) {
+    let count = own ? destination.count : x.count
+    checkRoom(destination.count, count)
+    let greatest = own ? extremeOf(destination, zero, least: false) : extremeOf(x, zero, least: false)
+    divideBy(fillExponentials(x, greatest, &destination, count, zero, own: own), &destination, count, zero)
 }
 
 fn checkRoom(_ room: Int, _ count: Int) {
@@ -516,7 +490,7 @@ fn checkRoom(_ room: Int, _ count: Int) {
 
 /// Divides the first elements by the number.
 @inline(always)
-fn divideBy<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ total: T, _ destination: inout T[], _ count: Int, _ _zero: SIMD<T, N>) {
+fn divideBy<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ total: T, _ destination: inout T[:], _ count: Int, _ _zero: SIMD<T, N>) {
     let scale = SIMD<T, N>(repeating: total)
     var i = 0
     while i + N <= count {

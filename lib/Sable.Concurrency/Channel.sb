@@ -72,7 +72,7 @@ public alias Channel<Element: Sendable> = ThrowingChannel<Element, Never>
 public final class ThrowingChannel<Element: Sendable, Failure: Error>: AsyncSequence {
     public alias Iter = ChannelIterator<Element, Failure>
 
-    // The senders' lock guards 'back', 'flags' and 'failure'; the
+    // The senders' lock guards 'back', 'flags' and 'ending'; the
     // receivers', taken first where both are, 'front'.
     let sendLock: Int
     let receiveLock: Int
@@ -83,7 +83,7 @@ public final class ThrowingChannel<Element: Sendable, Failure: Error>: AsyncSequ
     // parked, or about to be: each a word, in the room on the senders' lock's
     // cache line, whose holder alone reads them.
     let flags: RawPtr<Int>
-    let failure: RawPtr<Failure?>
+    let ending: RawPtr<ChannelEnding<Failure>>
     let receivers: WaitList
     let senders: WaitList
 
@@ -117,8 +117,8 @@ public final class ThrowingChannel<Element: Sendable, Failure: Error>: AsyncSequ
             front = .make()
             flags = RawPtr(address: sendLock - Runtime.lockRoom)
             flags.initialize(repeating: 0, count: channelFlags)
-            failure = .allocate(count: 1)
-            failure.initialize(to: none)
+            ending = .allocate(count: 1)
+            ending.initialize(to: ChannelEnding<Failure> { failure: none, closing: none })
         }
     }
 
@@ -126,8 +126,8 @@ public final class ThrowingChannel<Element: Sendable, Failure: Error>: AsyncSequ
         unsafe {
             back.destroy()
             front.destroy()
-            failure.deinitialize()
-            failure.deallocate()
+            ending.deinitialize()
+            ending.deallocate()
         }
 
         Runtime.lockFree(sendLock)
@@ -360,7 +360,7 @@ public final class ThrowingChannel<Element: Sendable, Failure: Error>: AsyncSequ
     fn nothing(_ waiting: Bool) -> ChannelPoll<Element, Failure> {
         unsafe {
             if flags.load(at: channelClosed) != 0 {
-                if let error = failure.load() {
+                if let error = ending.load().failure {
                     return .Failed(error)
                 }
 
@@ -375,33 +375,143 @@ public final class ThrowingChannel<Element: Sendable, Failure: Error>: AsyncSequ
         return .Empty(receivers.ticket)
     }
 
+    /// Every value it holds now, the oldest first, waiting for none; senders
+    /// that wait for room have it then.
+    ///
+    /// ```sable
+    /// let channel = Channel<Int>()
+    /// for i in 1...3 {
+    ///     await channel.send(i)
+    /// }
+    /// assert(channel.drain() == [1, 2, 3] && channel.isEmpty)
+    /// ```
+    public fn drain() -> Element[] {
+        var taken: Element[] = []
+        unsafe {
+            // Taken out with their room, as only the locks' holder moves them
+            // in the rings, and moved on with the locks let go.
+            let older = ChannelRing<Element>.make()
+            let newer = ChannelRing<Element>.make()
+            Runtime.lockAcquire(receiveLock)
+            Runtime.lockAcquireLater(sendLock)
+            if front.count() > 0 {
+                older.swap(with: front)
+            }
+
+            if back.count() > 0 {
+                newer.swap(with: back)
+            }
+
+            let waiting = flags.load(at: channelSenders)
+            flags.store(0, at: channelSenders)
+            Runtime.lockRelease(sendLock)
+            Runtime.lockRelease(receiveLock)
+            if waiting > 0 {
+                senders.wakeAll()
+            }
+
+            taken.reserveCapacity(older.count() + newer.count())
+            older.moveAll(to: &taken)
+            newer.moveAll(to: &taken)
+            older.destroy()
+            newer.destroy()
+        }
+
+        return taken
+    }
+
     /// No more values will come: sends from now on are `.Closed`, those
     /// waiting for room among them, and receivers get what the channel
-    /// holds, then none. Closing it again does nothing.
-    public fn close() {
-        end(none)
+    /// holds, then none. Whether this closed it: false, and nothing done, where
+    /// it was closed already.
+    @discardable
+    public fn close() -> Bool {
+        return end(none)
     }
 
     /// Closed with an error: receivers get what the channel holds, then the
-    /// error, thrown — .NET's `Complete(exception)`. Closing it again, with
-    /// or without an error, does nothing.
-    public fn close(error: Failure) {
-        end(error)
+    /// error, thrown — .NET's `TryComplete(exception)`. Whether this closed it:
+    /// where it was closed already, with or without an error, that stays, and
+    /// nobody gets this one.
+    ///
+    /// ```sable
+    /// let lines = ThrowingChannel<String, ParseError>()
+    /// assert(lines.close(error: .Empty))
+    /// assert(!lines.close())
+    /// ```
+    @discardable
+    public fn close(error: Failure) -> Bool {
+        return end(error)
     }
 
-    fn end(_ error: Failure?) {
+    fn end(_ error: Failure?) -> Bool {
         Runtime.share(error)
+        var closing: WaitList? = none
         Runtime.lockAcquire(sendLock)
         unsafe {
-            if flags.load(at: channelClosed) == 0 {
-                flags.store(1, at: channelClosed)
-                failure.store(error)
+            if flags.load(at: channelClosed) != 0 {
+                Runtime.lockRelease(sendLock)
+                return false
             }
+
+            flags.store(1, at: channelClosed)
+            closing = ending.load().closing
+            ending.store(ChannelEnding<Failure> { failure: error, closing: none })
         }
 
         Runtime.lockRelease(sendLock)
         receivers.wakeAll()
         senders.wakeAll()
+        closing?.wakeAll()
+        return true
+    }
+
+    /// Waits until it is closed, for a sender with nothing to send now: true,
+    /// at once where it is closed already; false if the task was canceled
+    /// first. It may still hold values to receive.
+    ///
+    /// ```sable
+    /// let wanted = Channel<Int>()
+    /// let watcher = Task.spawn { await wanted.closed() }
+    /// wanted.close()
+    /// assert(await watcher.value)
+    /// ```
+    public fn closed() async -> Bool {
+        while true {
+            guard let (list, ticket) = closingTicket() else {
+                return true
+            }
+
+            if Task.isCanceled {
+                return false
+            }
+
+            await list.parkCancellably(since: ticket)
+        }
+    }
+
+    // The list that is woken as the channel closes, made by the first to wait
+    // on it, and its ticket; none once the channel is closed.
+    fn closingTicket() -> (WaitList, Int)? {
+        Runtime.lockAcquire(sendLock)
+        defer {
+            Runtime.lockRelease(sendLock)
+        }
+
+        unsafe {
+            if flags.load(at: channelClosed) != 0 {
+                return none
+            }
+
+            if let list = ending.load().closing {
+                return (list, list.ticket)
+            }
+
+            let list = WaitList()
+            Runtime.share(list)
+            ending.store(ChannelEnding<Failure> { failure: none, closing: list })
+            return (list, list.ticket)
+        }
     }
 
     /// Whether it has been closed; it may still hold values to receive.
@@ -441,6 +551,13 @@ public final class ThrowingChannel<Element: Sendable, Failure: Error>: AsyncSequ
     public fn makeAsyncIterator() -> ChannelIterator<Element, Failure> {
         return ChannelIterator<Element, Failure> { channel: self, done: false }
     }
+}
+
+// What a channel ended with, if an error, and the list of those who wait for it
+// to end, while there are any.
+struct ChannelEnding<Failure: Error> {
+    let failure: Failure?
+    let closing: WaitList?
 }
 
 // A channel's flags, by their words.

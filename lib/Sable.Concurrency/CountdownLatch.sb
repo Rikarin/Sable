@@ -1,5 +1,12 @@
 module Sable.Concurrency
 
+import Sable.Time
+
+// The count changes under the lock alone, and is stored with release, so that
+// a thread that finds it at zero with an acquiring look, and takes no lock,
+// sees what each that counted down wrote before it did: each took the lock
+// after the one before let it go, and the last stored the zero.
+
 /// A count that threads take down and others wait to see reach zero:
 /// .NET's `CountdownEvent`, Java's `CountDownLatch`. Once at zero it stays
 /// there, until it is reset.
@@ -81,7 +88,7 @@ public final class CountdownLatch {
         }
 
         let start = initial.load(ordering: .Relaxed)
-        remaining.store(start, ordering: .Relaxed)
+        remaining.store(start, ordering: .Release)
         if start == 0 {
             reachedZero.notifyAll()
         }
@@ -95,7 +102,7 @@ public final class CountdownLatch {
         Runtime.lockAcquire(lock)
         let left = remaining.load(ordering: .Relaxed)
         if left > 0 {
-            remaining.store(left > count ? left - count : 0, ordering: .Relaxed)
+            remaining.store(left > count ? left - count : 0, ordering: .Release)
             if left <= count {
                 reachedZero.notifyAll()
             }
@@ -108,20 +115,55 @@ public final class CountdownLatch {
     /// already, it stays there.
     public fn countDown() {
         Runtime.lockAcquire(lock)
-        if remaining.load(ordering: .Relaxed) > 0 && remaining.subtract(1, ordering: .Relaxed) == 1 {
+        if remaining.load(ordering: .Relaxed) > 0 && remaining.subtract(1, ordering: .Release) == 1 {
             reachedZero.notifyAll()
         }
 
         Runtime.lockRelease(lock)
     }
 
-    /// Waits until the count reaches zero.
+    /// Waits until the count reaches zero. It costs no more than a look at the
+    /// count where it has, however many threads come at once.
     public fn wait() {
+        if remaining.load(ordering: .Acquire) == 0 {
+            return
+        }
+
         Runtime.lockAcquire(lock)
         while remaining.load(ordering: .Relaxed) > 0 {
             Runtime.conditionWait(reachedZero.handle, lock, until: -1)
         }
 
         Runtime.lockRelease(lock)
+    }
+
+    /// As `wait()`, waiting no longer than the duration: whether the count
+    /// reached zero. No time or less only looks. .NET's
+    /// `CountdownEvent.Wait(TimeSpan)`.
+    ///
+    /// ```sable
+    /// let done = CountdownLatch(count: 1)
+    /// assert(!done.wait(within: .milliseconds(1)))
+    /// done.countDown()
+    /// assert(done.wait(within: .zero))
+    /// ```
+    public fn wait(within duration: Duration) -> Bool {
+        if remaining.load(ordering: .Acquire) == 0 {
+            return true
+        }
+
+        let deadline = deadline(after: duration)
+        Runtime.lockAcquire(lock)
+        while remaining.load(ordering: .Relaxed) > 0 {
+            if Runtime.monotonicNanoseconds() >= deadline {
+                Runtime.lockRelease(lock)
+                return false
+            }
+
+            Runtime.conditionWait(reachedZero.handle, lock, until: deadline)
+        }
+
+        Runtime.lockRelease(lock)
+        return true
     }
 }

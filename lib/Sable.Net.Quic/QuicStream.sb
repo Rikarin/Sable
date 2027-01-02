@@ -214,6 +214,65 @@ public final class QuicStream: AsyncReader, AsyncWriter {
         }
     }
 
+    /// Waits until the peer has asked this end to stop sending, and gives
+    /// its code; none once it has acknowledged everything written, and the
+    /// end. Nothing need be written for it: a task that works on an answer
+    /// learns this way that it is not wanted. Disconnected where this end
+    /// aborted the stream (`abortWrite`), or the connection ends first.
+    /// .NET's `WritesClosed`.
+    ///
+    /// ```sable
+    /// /// The work's outcome sent, or the work canceled as the peer gives
+    /// /// it up.
+    /// fn answer(_ stream: QuicStream, _ work: Task<U8[]>) async throws {
+    ///     let watching = Task.spawn {
+    ///         if (try? await stream.stopped()) != none {
+    ///             work.cancel()
+    ///         }
+    ///     }
+    ///
+    ///     defer {
+    ///         watching.cancel()
+    ///     }
+    ///
+    ///     try await stream.write(await work.value)
+    ///     stream.finishWriting()
+    /// }
+    /// ```
+    public fn stopped() async throws(IoError) -> Int? {
+        let id = self.id
+        do {
+            return try await connection.waitUntil(.Write(id)) { (engine: inout QuicEngine) throws(QuicError) in try engine.sendOutcome(id) }.code
+        } catch {
+            throw fail(error)
+        }
+    }
+
+    /// Waits until the peer has reset the stream, and gives its code; none
+    /// once all of it has come. Nothing is read: what comes waits for a
+    /// read, and once the window is full of it nothing more does.
+    /// Disconnected where this end stopped reading (`abortRead`), or the
+    /// connection ends first. .NET's `ReadsClosed`.
+    public fn wasReset() async throws(IoError) -> Int? {
+        let (id, failure) = (self.id, self.failure)
+        do {
+            return try await connection.waitUntil(.Read(id)) { (engine: inout QuicEngine) throws(QuicError) in
+                // A read was told of it, and the stream may be over since.
+                if let code = failure.withLock({ $0.cut }) {
+                    if code < 0 {
+                        throw .Closed
+                    }
+
+                    return QuicStreamOutcome { code: code }
+                }
+
+                return try engine.receiveOutcome(id)
+            }.code
+        } catch {
+            throw fail(error)
+        }
+    }
+
     /// What is still to be written is abandoned: the peer is told, with the
     /// application's code (RESET_STREAM), which must be from 0 to
     /// `QuicVarint.max`.

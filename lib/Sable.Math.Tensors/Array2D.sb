@@ -41,6 +41,43 @@ public struct Array2D<T> {
         storage = elements.toArray()
     }
 
+    /// A grid of the size with each element what the closure gives for its row
+    /// and column, row by row.
+    ///
+    /// ```sable
+    /// let board = Array2D<Int>(rows: 2, columns: 3) { row, column in row * 10 + column }
+    /// assert(board.elements == [0, 1, 2, 10, 11, 12])
+    /// ```
+    public init(rows: Int, columns: Int, _ element: (Int, Int) -> T) {
+        if rows < 0 || columns < 0 {
+            preconditionFailure("a grid of \(rows) by \(columns)")
+        }
+
+        var made: T[] = []
+        made.reserveCapacity(rows * columns)
+        for row in 0..<rows {
+            for column in 0..<columns {
+                made.append(element(row, column))
+            }
+        }
+
+        self.rows = rows
+        self.columns = columns
+        storage = made
+    }
+
+    /// A tensor of shape [rows, columns] as a grid: the way back from
+    /// `toTensor()`. One of another rank traps.
+    public init(_ tensor: Tensor<T>) {
+        if tensor.rank != 2 {
+            preconditionFailure("a grid of a tensor of shape \(tensor.shape)")
+        }
+
+        rows = tensor.shape[0]
+        columns = tensor.shape[1]
+        storage = tensor.toArray()
+    }
+
     /// How many elements it has.
     public var count: Int => storage.count
 
@@ -50,9 +87,27 @@ public struct Array2D<T> {
         set { storage[self.place(row, column)] = newValue }
     }
 
+    /// Whether it has a place at the row and the column.
+    ///
+    /// ```sable
+    /// let grid = Array2D(rows: 2, columns: 3, repeating: 0)
+    /// assert(grid.contains(row: 1, column: 2) && !grid.contains(row: -1, column: 0))
+    /// ```
+    public fn contains(row: Int, column: Int) -> Bool => row >= 0 && row < rows && column >= 0 && column < columns
+
+    /// The row and column of each element, row by row.
+    ///
+    /// ```sable
+    /// let grid = Array2D(rows: 2, columns: 2, elements: [0, 7, 0, 7])
+    /// for (row, column) in grid.places where grid[row, column] == 7 {
+    ///     assert(column == 1)
+    /// }
+    /// ```
+    public var places: Array2DPlacesSequence => Array2DPlacesSequence { rows: rows, columns: columns }
+
     @inline(always)
     fn place(_ row: Int, _ column: Int) -> Int {
-        if row < 0 || row >= rows || column < 0 || column >= columns {
+        if !self.contains(row: row, column: column) {
             preconditionFailure("(\(row), \(column)) is outside a grid of \(rows) by \(columns)")
         }
 
@@ -89,6 +144,7 @@ public struct Array2D<T> {
         }
 
         var result: T[] = []
+        result.reserveCapacity(rows)
         var r = 0
         while r < rows {
             result.append(storage[r * columns + column])
@@ -101,12 +157,48 @@ public struct Array2D<T> {
     /// Every element, row by row.
     public var elements: T[:] => storage
 
-    /// Each element made into another, in a grid of the size.
-    public fn map<R>(_ transform: (T) -> R) -> Array2D<R> {
+    /// Lends every element, row by row, to be written where it lies for as
+    /// long as the body runs. An error that the body throws is thrown on, what
+    /// was written before it kept.
+    ///
+    /// ```sable
+    /// var grid = Array2D(rows: 2, columns: 3, repeating: 0)
+    /// grid.withMutableElements { $0.sort() }
+    /// grid.withMutableElements { $0[5] = 1 }
+    /// assert(grid[1, 2] == 1)
+    /// ```
+    public mutating fn withMutableElements<R, E: Error>(_ body: (inout T[:]) throws(E) -> R) throws(E) -> R {
+        return try body(&storage[0..<storage.count])
+    }
+
+    /// Lends a row's elements, to be written where they lie for as long as the
+    /// body runs.
+    ///
+    /// ```sable
+    /// var grid = Array2D(rows: 2, columns: 3, repeating: 0)
+    /// grid.withMutableRow(1) { $0 = [7, 8, 9] }
+    /// assert(grid.elements == [0, 0, 0, 7, 8, 9])
+    /// ```
+    public mutating fn withMutableRow<R, E: Error>(_ row: Int, _ body: (inout T[:]) throws(E) -> R) throws(E) -> R {
+        if row < 0 || row >= rows {
+            preconditionFailure("row \(row) is outside a grid of \(rows) rows")
+        }
+
+        return try body(&storage[row * columns..<(row + 1) * columns])
+    }
+
+    /// Each element made into another, in a grid of the size. An error that the
+    /// closure throws is thrown on.
+    ///
+    /// ```sable
+    /// let grid = Array2D(rows: 1, columns: 2, elements: [1, 2])
+    /// assert(grid.map { $0 * 2 }.elements == [2, 4])
+    /// ```
+    public fn map<R, E: Error>(_ transform: (T) throws(E) -> R) throws(E) -> Array2D<R> {
         var made: R[] = []
         made.reserveCapacity(storage.count)
         for element in storage {
-            made.append(transform(element))
+            made.append(try transform(element))
         }
 
         return Array2D(rows: rows, columns: columns, elements: made)
@@ -138,5 +230,49 @@ extension Array2D: Equatable where T: Equatable {
     /// The same size and elements.
     public operator == (lhs: Array2D<T>, rhs: Array2D<T>) -> Bool {
         return lhs.rows == rhs.rows && lhs.columns == rhs.columns && lhs.storage == rhs.storage
+    }
+}
+
+extension Array2D: Hashable where T: Hashable {
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(rows)
+        hasher.combine(columns)
+        hasher.combine(storage)
+    }
+}
+
+/// The row and column of each of a grid's elements, row by row: what
+/// `Array2D.places` gives.
+public struct Array2DPlacesSequence: Sequence {
+    let rows: Int
+    let columns: Int
+
+    public fn makeIterator() -> Array2DPlacesIterator => Array2DPlacesIterator { rows: columns > 0 ? rows : 0, columns: columns, row: 0, column: 0 }
+
+    /// How many places there are.
+    public var underestimatedCount: Int => rows * columns
+}
+
+/// Gives the row and column of each of a grid's elements, row by row.
+public struct Array2DPlacesIterator: Iterator {
+    let rows: Int
+    let columns: Int
+    var row: Int
+    var column: Int
+
+    /// The next place, or none past the last.
+    public mutating fn next() -> (row: Int, column: Int)? {
+        if row == rows {
+            return none
+        }
+
+        let place = (row: row, column: column)
+        column += 1
+        if column == columns {
+            column = 0
+            row += 1
+        }
+
+        return place
     }
 }

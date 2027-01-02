@@ -277,16 +277,24 @@ void sable_time_sleep(int64_t nanoseconds);
 // for work on a condition. A mutex and a condition are the system's own:
 // pthread's here (and on WASI with threads), a slim reader/writer lock and
 // a condition variable on Windows, and on WASI, with its one thread, a flag
-// each. Each is set up once, by its init, before any thread uses it.
+// each. Each is set up once, before any thread uses it: by its init, or, a
+// static one, by its initializer. One waited on until a time of the clock
+// needs the init, which chooses the clock.
 #ifdef _WIN32
 typedef SRWLOCK PlatformMutex;
 typedef CONDITION_VARIABLE PlatformCondition;
+#define MUTEX_INITIALIZER SRWLOCK_INIT
+#define CONDITION_INITIALIZER CONDITION_VARIABLE_INIT
 #elif defined(__wasi__) && !SABLE_WASI_THREADS
 typedef struct { int held; } PlatformMutex;
 typedef struct { int signaled; } PlatformCondition;
+#define MUTEX_INITIALIZER { 0 }
+#define CONDITION_INITIALIZER { 0 }
 #else
 typedef pthread_mutex_t PlatformMutex;
 typedef pthread_cond_t PlatformCondition;
+#define MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#define CONDITION_INITIALIZER PTHREAD_COND_INITIALIZER
 #endif
 
 static void mutex_init(PlatformMutex *mutex);
@@ -557,14 +565,18 @@ typedef struct PlatformAddress {
 // earlier one is still closing on, and never one another listens on.
 // REUSE_PORT has several sockets share a port, which the system divides
 // connections and datagrams among.
-enum { NET_REUSE_ADDRESS = 1, NET_REUSE_PORT = 2, NET_DUAL_STACK = 4, NET_REPLACE = 8 };
+// NET_MODE has a Unix domain socket's file be of the mode in the bits from
+// NET_MODE_SHIFT on before the socket listens.
+enum { NET_REUSE_ADDRESS = 1, NET_REUSE_PORT = 2, NET_DUAL_STACK = 4, NET_REPLACE = 8, NET_MODE = 16, NET_MODE_SHIFT = 8 };
 
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags);
 // A connection taken from the listener, nonblocking; or IO_WOULD_BLOCK, IO_FAILED.
 static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *peer);
 // A connection begun: writable once made, when socket_connected says how it
-// went. IO_FAILED when it cannot begin.
-static PlatformSocket socket_connect(const PlatformAddress *address);
+// went. IO_FAILED when it cannot begin. From the local address, of the same
+// family, or where that is NULL from one the system picks; a local port of 0
+// is the system's choice.
+static PlatformSocket socket_connect(const PlatformAddress *address, const PlatformAddress *from);
 // 0 once the connection is made, IO_WOULD_BLOCK before, IO_FAILED if it
 // could not be.
 static int socket_connected(PlatformSocket socket);
@@ -575,6 +587,16 @@ static int socket_connect_datagram(PlatformSocket socket, const PlatformAddress 
 // Bytes read (0 at the end), or written; or IO_WOULD_BLOCK, IO_FAILED.
 static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size);
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size);
+// As socket_read, but the bytes are left to be read.
+static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size);
+// As socket_write, of the bytes at 'count' places, 1 to NET_PARTS_MOST, one
+// after the other: no more than INT32_MAX in all.
+enum { NET_PARTS_MOST = 64 };
+typedef struct NetPart {
+    int64_t address;
+    int64_t size;
+} NetPart;
+static int64_t socket_write_parts(PlatformSocket socket, const NetPart *parts, int count);
 // A datagram sent, to the one it is connected to for a family of NET_NONE;
 // or received, no more of it than 'size'.
 // 'ecn' is what NET_OPTION_ECN set: 4 and the codepoint sent, 0 if it was
@@ -932,7 +954,7 @@ static PlatformSocket socket_adopt(int descriptor, int kind);
 // many as fit in 2,048 bytes (MCLBYTES), which ROOM is enough for.
 enum { NET_DESCRIPTORS_MOST = 253, NET_DESCRIPTORS_ROOM = 512 };
 static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count);
-static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost);
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost, PlatformAddress *from, bool *truncated);
 // The bytes put in a file of memory that no one can change any more, and that
 // file's descriptor sent to the address in a datagram with no bytes, which is
 // how systemd's journal is sent what no datagram holds: how many bytes the file

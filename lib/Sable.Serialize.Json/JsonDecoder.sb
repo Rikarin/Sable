@@ -152,8 +152,7 @@ public struct JsonDecoder: Decoder {
             input.consumed = U64[](repeating: 0, count: (bytes.count + 63) / 64)
         }
 
-        input.endKeys()
-        input.root = input.space(reader.markEnd)
+        input.endKeys(input.space(reader.markEnd))
         return JsonDecoder(input, input.root, depth: 0)
     }
 
@@ -200,7 +199,7 @@ public struct JsonDecoder: Decoder {
                 try requireRead(element)
             } catch {
                 // Of a key given twice nothing reads the value passed over.
-                if bracket != 0x7B || !input.repeats {
+                if bracket != 0x7B || input.repeating[value] == none {
                     throw error
                 }
 
@@ -449,44 +448,18 @@ public struct JsonDecoder: Decoder {
     /// left off).
     public fn decodeBytes() throws(SerializeError) -> U8[] {
         try expect(0x22, "a base64 string")
-        let text = input.string(at)
-        let digits = text.utf8
-        var count = text.utf8Count
-        while count > 0 && digits[count - 1] == 0x3D {
-            count -= 1
-        }
-
-        // All the padding, or none.
-        let padding = text.utf8Count - count
-        if count % 4 == 1 || padding > 0 && (padding > 2 || text.utf8Count % 4 != 0) {
-            throw invalid("'\(text)' is not base64")
-        }
-
-        var bytes: U8[] = []
-        var group = 0
-        var bits = 0
-        var i = 0
-        while i < count {
-            guard let value = base64Value(digits[i]) else {
-                throw invalid("'\(text)' is not base64")
+        // Digits with no escape are read where they lie. The bits past the
+        // last byte are no one's: some there are refused, as by Base64.
+        let end = input.stringEnd(at)
+        if jsonStringStop(input.bytes, at + 1) == end {
+            if let bytes = try? Base64.decode(bytes: input.bytes[(at + 1)..<end]) {
+                return bytes
             }
-
-            group = (group << 6 | value) & 0xFFFF
-            bits += 6
-            if bits >= 8 {
-                bits -= 8
-                bytes.append(.truncating(group >> bits & 255))
-            }
-
-            i += 1
+        } else if let bytes = try? Base64.decode(input.string(at)) {
+            return bytes
         }
 
-        // The bits past the last byte are no one's.
-        if (group & ((1 << bits) - 1)) != 0 {
-            throw invalid("'\(text)' is not base64")
-        }
-
-        return bytes
+        throw invalid("'\(input.string(at))' is not base64")
     }
 
     // ---- Sequences -----------------------------------------------------------
@@ -651,32 +624,6 @@ public struct JsonDecoder: Decoder {
 
         return missing(key: none, index: -1)
     }
-}
-
-// A base64 digit's value of six bits; none for a byte that is not one.
-fn base64Value(_ byte: U8) -> Int? {
-    let c = Int(byte)
-    if c >= 0x41 && c <= 0x5A {
-        return c - 0x41
-    }
-
-    if c >= 0x61 && c <= 0x7A {
-        return c - 0x61 + 26
-    }
-
-    if c >= 0x30 && c <= 0x39 {
-        return c - 0x30 + 52
-    }
-
-    if c == 0x2B {
-        return 62
-    }
-
-    if c == 0x2F {
-        return 63
-    }
-
-    return none
 }
 
 // What a value is, by its first byte.

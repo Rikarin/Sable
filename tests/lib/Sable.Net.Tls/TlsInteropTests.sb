@@ -30,6 +30,16 @@ fn hasOpenssl() async -> Bool {
     }
 }
 
+/// A key of the kind, for a server's certificate.
+fn key(_ kind: String) -> PrivateKey {
+    return match kind {
+        case "p256"    => EcdsaPrivateKey<P256>.generate().anyKey
+        case "p521"    => EcdsaPrivateKey<P521>.generate().anyKey
+        case "ed25519" => .Ed25519(.generate())
+        default        => .Rsa(.generate(bits: 2048))
+    }
+}
+
 /// The CA, the server's certificate and its key, as PEM files in a new
 /// temporary directory.
 fn written(_ pki: TestPki) throws(IoError) -> TempDirectory {
@@ -78,11 +88,10 @@ fn acceptedPort(_ lines: inout ChildLinesIterator) async throws -> Int? {
 
 /// A server of P-256 alone asks the client, which offers a share of X25519,
 /// for one of P-256 with a HelloRetryRequest.
-@test(arguments: [("p256", "X25519"), ("ed25519", "P-256")])
+@test(arguments: [("p256", "X25519"), ("ed25519", "P-256"), ("p521", "P-521")])
 fn theClientTalksToOpensslsServer(_ kind: String, _ group: String) async throws {
     try skip(if: !(await hasOpenssl()), "no OpenSSL openssl program (LibreSSL lacks options these use)")
-    let key = kind == "p256" ? EcdsaPrivateKey<P256>.generate().anyKey : .Ed25519(.generate())
-    let pki = TestPki(key: key)
+    let pki = TestPki(key: key(kind))
     let directory = try written(pki)
     // -rev: an echo of each line reversed, and no reading of stdin, whose end would close the connection.
     let child = try Command("openssl")
@@ -183,16 +192,11 @@ fn pongOnce(_ listener: TcpListener, _ options: TlsServerOptions) async throws -
     ("X25519", "TLS_AES_128_GCM_SHA256", "p256"),
     ("P-256", "TLS_CHACHA20_POLY1305_SHA256", "ed25519"),
     ("X25519", "TLS_AES_256_GCM_SHA384", "rsa"),
+    ("P-521", "TLS_AES_256_GCM_SHA384", "p521"),
 ])
 fn opensslsClientTalksToTheServer(_ group: String, _ suite: String, _ kind: String) async throws {
     try skip(if: !(await hasOpenssl()), "no OpenSSL openssl program (LibreSSL lacks options these use)")
-    let key = match kind {
-        case "p256"    => EcdsaPrivateKey<P256>.generate().anyKey
-        case "ed25519" => .Ed25519(.generate())
-        default        => .Rsa(.generate(bits: 2048))
-    }
-
-    let pki = TestPki(key: key)
+    let pki = TestPki(key: key(kind))
     let directory = try written(pki)
     let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
     var options = pki.serverOptions()
@@ -423,7 +427,7 @@ fn opensslsClientResumesASessionOfTheServer() async throws {
     let directory = try written(pki)
     let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
     var options = pki.serverOptions()
-    options.time = pki.clientOptions().time
+    options.setClock(TestClock(at: pki.now))
     let serving = options
     let server = Task.spawn { await pongEach(listener, serving, 2) }
     let (first, firstWell) = try await sClient(directory, listener.port, ["-sess_out", "session.pem"])
@@ -512,10 +516,11 @@ fn theServerAsksOpensslsClientForAnotherShare(_ offered: String, _ taken: String
     ("p256", "ECDHE-ECDSA-AES128-GCM-SHA256", "X25519", TlsCipherSuite.EcdheEcdsaAes128GcmSha256),
     ("p256", "ECDHE-ECDSA-CHACHA20-POLY1305", "P-384", TlsCipherSuite.EcdheEcdsaChaCha20Poly1305Sha256),
     ("rsa", "ECDHE-RSA-AES256-GCM-SHA384", "P-256", TlsCipherSuite.EcdheRsaAes256GcmSha384),
+    ("p521", "ECDHE-ECDSA-AES256-GCM-SHA384", "P-521", TlsCipherSuite.EcdheEcdsaAes256GcmSha384),
 ])
 fn theClientTalksTls12ToOpensslsServer(_ kind: String, _ cipher: String, _ group: String, _ suite: TlsCipherSuite) async throws {
     try skip(if: !(await hasOpenssl()), "no OpenSSL openssl program (LibreSSL lacks options these use)")
-    let pki = TestPki(key: kind == "p256" ? EcdsaPrivateKey<P256>.generate().anyKey : .Rsa(.generate(bits: 2048)))
+    let pki = TestPki(key: key(kind))
     let directory = try written(pki)
     guard let (child, start, port) = try await sServer(directory, 1, ["-cipher", cipher, "-groups", group, "-alpn", "h2"], version: "-tls1_2") else {
         expect(false, "s_server said no port")
@@ -540,16 +545,11 @@ fn theClientTalksTls12ToOpensslsServer(_ kind: String, _ cipher: String, _ group
     ("X25519:P-256", "ECDHE-ECDSA-AES256-GCM-SHA384", "p256"),
     ("P-384", "ECDHE-ECDSA-AES128-GCM-SHA256", "ed25519"),
     ("P-256", "ECDHE-RSA-CHACHA20-POLY1305", "rsa"),
+    ("X25519:P-521", "ECDHE-ECDSA-AES256-GCM-SHA384", "p521"),
 ])
 fn opensslsClientTalksTls12ToTheServer(_ group: String, _ cipher: String, _ kind: String) async throws {
     try skip(if: !(await hasOpenssl()), "no OpenSSL openssl program (LibreSSL lacks options these use)")
-    let key = match kind {
-        case "p256"    => EcdsaPrivateKey<P256>.generate().anyKey
-        case "ed25519" => .Ed25519(.generate())
-        default        => .Rsa(.generate(bits: 2048))
-    }
-
-    let pki = TestPki(key: key)
+    let pki = TestPki(key: key(kind))
     let directory = try written(pki)
     let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
     let serving = pki.serverOptions()

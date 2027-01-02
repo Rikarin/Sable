@@ -123,6 +123,79 @@ extension CreatedResult: Debug {
     }
 }
 
+/// 202 with the location of what says how far the work is, and a value as
+/// JSON, written as `JsonBody` writes it: ASP.NET Core's
+/// `Accepted<TValue>`. Made by `TypedResults.accepted`.
+///
+/// ```sable
+/// let context = RequestContext(HttpServerRequest(.post, "/exports"))
+/// let response = try! AcceptedResult("/exports/7", JsonBody(["state": "queued"])).response(in: context)
+/// assert(response.status == .accepted && response.headers["Location"] == "/exports/7")
+/// assert(try! await response.body.text() == "{\"state\":\"queued\"}")
+/// ```
+public struct AcceptedResult<T: Serializable>: WebResult {
+    public var location: String
+    public var body: JsonBody<T>
+
+    public init(_ location: String, _ body: JsonBody<T>) {
+        self.location = location
+        self.body = body
+        self.body.status = .accepted
+    }
+
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        var response = try body.response(in: context)
+        response.headers.add("Location", location)
+        return response
+    }
+}
+
+extension AcceptedResult: Debug {
+    /// The location as `Url.redact` has it, and the body.
+    public fn debugDescription() -> String {
+        return "AcceptedResult(location: \(Url.redact(location):?), body: \(body:?))"
+    }
+}
+
+/// A redirect to the endpoint of a name, of the values of its route: ASP.NET
+/// Core's `RedirectToRoute`. Made by `TypedResults.redirect(toRoute:)`. Its
+/// location is the context's `url(name:)`; `RouteError.NoRoute`, answered 500,
+/// where there is none.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.get("/orders/{id}") { (id: RouteValue<String>) in id.value }.named("order")
+/// app.post("/orders") { () in RouteRedirect("order", ["id": "7"], status: .seeOther) }
+/// let response = await app.handle(HttpServerRequest(.post, "/orders"))
+/// assert(response.status == .seeOther && response.headers["Location"] == "/orders/7")
+/// ```
+public struct RouteRedirect: WebResult {
+    public var name: String
+    public var values: Dictionary<String, String>
+    public var status: HttpStatus
+
+    public init(_ name: String, _ values: Dictionary<String, String> = [:], status: HttpStatus = .found) {
+        self.name = name
+        self.values = values
+        self.status = status
+    }
+
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        guard let location = context.url(name: name, values) else {
+            throw RouteError.NoRoute(name)
+        }
+
+        return TypedResults.redirect(location, status)
+    }
+}
+
+extension RouteRedirect: Debug {
+    /// The name and the status: a value may be one that is not to be told.
+    public fn debugDescription() -> String {
+        return "RouteRedirect(name: \(name:?), status: \(status:?))"
+    }
+}
+
 /// Which media types a request's `Accept` takes (RFC 9110 §12.5.1).
 ///
 /// ```sable
@@ -299,6 +372,35 @@ public struct TypedResults {
         return CreatedResult(location, value)
     }
 
+    /// 202: the request is taken, and is done later; with the location of
+    /// what says how far it is, if there is one.
+    ///
+    /// ```sable
+    /// assert(TypedResults.accepted().status == .accepted && TypedResults.accepted().headers["Location"] == none)
+    /// assert(TypedResults.accepted("/exports/7").headers["Location"] == "/exports/7")
+    /// ```
+    public static fn accepted(_ location: String? = none) -> HttpResponse {
+        var headers = HttpHeaders()
+        if let at = location {
+            headers.add("Location", at)
+        }
+
+        headers.add("Content-Length", "0")
+        return HttpResponse(.accepted, headers: headers)
+    }
+
+    /// 202 with the location of what says how far it is, and a value as
+    /// JSON.
+    ///
+    /// ```sable
+    /// let context = RequestContext(HttpServerRequest(.post, "/exports"))
+    /// let response = try! TypedResults.accepted("/exports/7", JsonBody(7)).response(in: context)
+    /// assert(response.status == .accepted && try! await response.body.text() == "7")
+    /// ```
+    public static fn accepted<T: Serializable>(_ location: String, _ value: JsonBody<T>) -> AcceptedResult<T> {
+        return AcceptedResult(location, value)
+    }
+
     public static fn noContent() -> HttpStatus {
         return .noContent
     }
@@ -315,17 +417,85 @@ public struct TypedResults {
         return .of(.conflict, detail: detail)
     }
 
+    /// 422: the request is well formed, and cannot be done as it is.
+    ///
+    /// ```sable
+    /// assert(TypedResults.unprocessableContent("no stock").status == 422)
+    /// ```
+    public static fn unprocessableContent(_ detail: String? = none) -> ProblemDetails {
+        return .of(.unprocessableContent, detail: detail)
+    }
+
+    /// 500. The client reads the detail: why it went wrong is the log's.
+    ///
+    /// ```sable
+    /// assert(TypedResults.internalServerError().title == "Internal Server Error")
+    /// ```
+    public static fn internalServerError(_ detail: String? = none) -> ProblemDetails {
+        return .of(.internalServerError, detail: detail)
+    }
+
+    /// 400 with what broke the rules, each message under its path: what a
+    /// handler's parameter that breaks its own is answered with, for what a
+    /// handler checks itself.
+    ///
+    /// ```sable
+    /// import Sable.Validation
+    ///
+    /// let result = ValidationResult([ValidationFailure(path: "age", message: "Too young.")])
+    /// let problem = TypedResults.validationProblem(result)
+    /// assert(problem.status == 400 && problem.errors == ["age": ["Too young."]])
+    /// ```
+    public static fn validationProblem(_ result: ValidationResult) -> ProblemDetails {
+        return result.problemDetails()
+    }
+
     /// A problem of the status.
     public static fn problem(_ status: HttpStatus, detail: String? = none) -> ProblemDetails {
         return .of(status, detail: detail)
     }
 
-    /// 302, or 301 if it is for good, to the location.
-    public static fn redirect(_ location: String, permanent: Bool = false) -> HttpResponse {
+    /// 302, or 301 if it is for good, to the location, where browsers send a
+    /// GET whatever the request was; 307 or 308 where the method and the body
+    /// are to be sent again (RFC 9110 §15.4).
+    ///
+    /// ```sable
+    /// assert(TypedResults.redirect("/new").status == .found)
+    /// assert(TypedResults.redirect("/new", permanent: true).status == .movedPermanently)
+    /// assert(TypedResults.redirect("/new", preserveMethod: true).status == .temporaryRedirect)
+    /// assert(TypedResults.redirect("/new", permanent: true, preserveMethod: true).status == .permanentRedirect)
+    /// ```
+    public static fn redirect(_ location: String, permanent: Bool = false, preserveMethod: Bool = false) -> HttpResponse {
+        return redirect(location, redirectStatus(permanent, preserveMethod))
+    }
+
+    /// As `redirect`, to the endpoint of the name, of the values of its
+    /// route.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.get("/orders/{id}") { (id: RouteValue<String>) in id.value }.named("order")
+    /// app.get("/o/{id}") { (id: RouteValue<String>) in TypedResults.redirect(toRoute: "order", ["id": id.value], permanent: true) }
+    /// let response = await app.handle(HttpServerRequest(.get, "/o/7"))
+    /// assert(response.status == .movedPermanently && response.headers["Location"] == "/orders/7")
+    /// ```
+    public static fn redirect(toRoute name: String, _ values: Dictionary<String, String> = [:], permanent: Bool = false, preserveMethod: Bool = false) -> RouteRedirect {
+        return RouteRedirect(name, values, status: redirectStatus(permanent, preserveMethod))
+    }
+
+    static fn redirectStatus(_ permanent: Bool, _ preserveMethod: Bool) -> HttpStatus {
+        if preserveMethod {
+            return permanent ? .permanentRedirect : .temporaryRedirect
+        }
+
+        return permanent ? .movedPermanently : .found
+    }
+
+    static fn redirect(_ location: String, _ status: HttpStatus) -> HttpResponse {
         var headers = HttpHeaders()
         headers.add("Location", location)
         headers.add("Content-Length", "0")
-        return HttpResponse(permanent ? .movedPermanently : .found, headers: headers)
+        return HttpResponse(status, headers: headers)
     }
 
     /// The text, of the media type.

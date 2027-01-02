@@ -54,6 +54,81 @@ public struct AccessToken: Debug, Sendable {
     public fn debugDescription() -> String => "AccessToken(value: \"***\", expiresIn: \(expiresIn:?))"
 }
 
+/// Why there is no token to send: the token endpoint refused to give
+/// `RefreshingTokenSource.clientCredentials` one. The request that wanted it
+/// fails with `HttpError.Rejected` of this, as it was not sent.
+///
+/// Its text has the endpoint's own `error` and `error_description` (RFC 6749
+/// §5.2), and `***` in them for the client's secret; where the endpoint gave
+/// none, the response's status.
+///
+/// ```sable
+/// let server = FakeHttpHandler()
+/// server.respond(.badRequest, text: "{\"error\":\"invalid_scope\",\"error_description\":\"no such scope\"}")
+/// let tokens = RefreshingTokenSource.clientCredentials(HttpClient(server), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s3cret")
+/// do {
+///     _ = try await tokens.token(after: none)
+/// } catch .Rejected(let why) {
+///     let refusal = why as? TokenRefusal
+///     assert(refusal?.code == "invalid_scope" && refusal?.status == .badRequest)
+///     assert(why.description() == "the token endpoint refused: invalid_scope (no such scope)")
+/// } catch {
+///     assert(false)
+/// }
+/// ```
+public struct TokenRefusal: Error {
+    /// The response's status, and its fields, which may say when to ask again
+    /// (`Retry-After`).
+    public let status: HttpStatus
+    public let headers: HttpHeaders
+
+    /// The endpoint's `error`: "invalid_client", "invalid_scope"; none where
+    /// it gave none.
+    public let code: String?
+
+    /// Its `error_description`, for whoever reads the error.
+    public let explanation: String?
+
+    /// How much of a token endpoint's response is read.
+    static var longestBody: Int => 1 << 20
+
+    init(_ status: HttpStatus, headers: HttpHeaders, body: String, hiding secrets: String[]) {
+        let root = try? JsonDecoder.parse(body)
+        let said = { (name: String, most: Int) -> String? in
+            guard let root, root.hasField(name), var text = try? root.field(name).decodeString() else {
+                return none
+            }
+
+            for secret in secrets {
+                if !secret.isEmpty {
+                    text = text.replacing(secret, with: "***")
+                }
+            }
+
+            let shown = peerText(text.utf8Bytes(), most: most)
+            return shown.isEmpty ? none : shown
+        }
+
+        self.status = status
+        self.headers = headers
+        self.code = said("error", 64)
+        self.explanation = said("error_description", 256)
+    }
+
+    public fn description() -> String {
+        let why = match (code, explanation) {
+            case (.Some(let code), .Some(let text)) => "\(code) (\(text))"
+            case (.Some(let code), .None)           => code
+            case (.None, .Some(let text))           => "\(status) (\(text))"
+            case (.None, .None)                     => "\(status)"
+        }
+
+        return "the token endpoint refused: \(why)"
+    }
+
+    public fn debugDescription() -> String => description()
+}
+
 struct CachedToken {
     var value: String
     var expires: Duration?
@@ -91,27 +166,26 @@ struct TokenState {
 @immutable
 public final class RefreshingTokenSource: AccessTokenSource {
     let fetch: @Sendable async () throws -> AccessToken
-    let elapsed: @Sendable () -> Duration
+    let clock: ElapsedClock
     let state: Mutex<TokenState> = Mutex(TokenState())
 
     /// How long before it expires a token is fetched again: half its life at
     /// most, so that one that lasts less than this is still used.
     public let refreshBefore: Duration
 
-    public init<C: Clock>(clock: C, refreshBefore: Duration = Duration.seconds(30), _ fetch: @escaping @Sendable async () throws -> AccessToken) {
-        let start = clock.now()
-        self.elapsed = { clock.now().durationSince(start) }
+    public init<C: Clock>(refreshBefore: Duration = Duration.seconds(30), clock: C, _ fetch: @escaping @Sendable async () throws -> AccessToken) {
+        self.clock = ElapsedClock(clock)
         self.refreshBefore = refreshBefore
         self.fetch = fetch
     }
 
     /// Tokens whose lifetimes are on the monotonic clock.
     public convenience init(refreshBefore: Duration = Duration.seconds(30), _ fetch: @escaping @Sendable async () throws -> AccessToken) {
-        self.init(clock: MonotonicClock(), refreshBefore: refreshBefore, fetch)
+        self.init(refreshBefore: refreshBefore, clock: MonotonicClock(), fetch)
     }
 
     public fn token(after refused: String?) async throws(HttpError) -> String {
-        let now = elapsed()
+        let now = clock.elapsed
         // Who is canceled already starts no fetch.
         let mayStart = !Task.isCanceled
         let (kept, joined, isOwn) = state.withLock { held -> (String?, (SharedFlight<String>, Oneshot<Outcome<String, any Error>>)?, Bool) in
@@ -220,12 +294,23 @@ public final class RefreshingTokenSource: AccessTokenSource {
         request.headers.authorization = try .basic(user: written(clientId), password: written(clientSecret))
         request.headers["Accept"] = "application/json"
         let response = try await client.send(request)
-        if !response.status.isSuccess {
-            try await response.body.discard()
-            throw HttpError.Status(response.status, headers: response.headers)
+        let isSuccess = response.status.isSuccess
+        var text = ""
+        do {
+            text = try await response.body.text(limit: TokenRefusal.longestBody)
+        } catch {
+            // What refuses in no text refuses all the same.
+            if isSuccess || Task.isCanceled {
+                throw error
+            }
         }
 
-        let root = try JsonDecoder.parse(try await response.body.text())
+        if !isSuccess {
+            let secrets = [request.headers.authorization!.token68 ?? "", written(clientSecret), clientSecret]
+            throw TokenRefusal(response.status, headers: response.headers, body: text, hiding: secrets)
+        }
+
+        let root = try JsonDecoder.parse(text)
         let value = try root.field("access_token").decodeString()
         let lasts = root.hasField("expires_in") ? RefreshingTokenSource.lifetime(root.field("expires_in")) : none
         return AccessToken(value, expiresIn: lasts)
@@ -239,7 +324,8 @@ public final class RefreshingTokenSource: AccessTokenSource {
     /// form-encoded first, as §2.3.1 says: an id with a colon, and
     /// a secret with '%' or '+', come through whole. For a server that does
     /// not decode them, `encodesCredentials` false sends them as they are; no
-    /// token can then be asked for with an id that has a colon.
+    /// token can then be asked for with an id that has a colon. An endpoint
+    /// that refuses fails the request with its `TokenRefusal`.
     ///
     /// ```sable
     /// let server = FakeHttpHandler()
@@ -508,17 +594,17 @@ public final class HttpLoggingHandler: HttpHandler {
     public let inner: any HttpHandler
     public let options: HttpLoggingOptions
     let logger: Mutex<Logger>
-    let clock: FactoryClock
+    let clock: ElapsedClock
 
     public init<C: Clock>(_ inner: any HttpHandler, logger: Logger, options: HttpLoggingOptions = HttpLoggingOptions(), clock: C) {
         self.inner = inner
         self.logger = Mutex(logger)
         self.options = options
-        self.clock = FactoryClock(clock)
+        self.clock = ElapsedClock(clock)
     }
 
     /// One of the handlers of a named client, all writing to one logger.
-    init(_ inner: any HttpHandler, shared: Mutex<Logger>, options: HttpLoggingOptions, clock: FactoryClock) {
+    init(_ inner: any HttpHandler, shared: Mutex<Logger>, options: HttpLoggingOptions, clock: ElapsedClock) {
         self.inner = inner
         self.logger = shared
         self.options = options
@@ -530,7 +616,7 @@ public final class HttpLoggingHandler: HttpHandler {
     }
 
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        let start = clock.elapsed()
+        let start = clock.elapsed
         let url = request.url
         let shown = url.protocolText + "//" + url.hostAndPort + url.path + (options.logQuery ? url.search : "")
         var fields = [field("method", request.method.name), field("url", shown)]
@@ -539,7 +625,7 @@ public final class HttpLoggingHandler: HttpHandler {
         do {
             response = try await inner.send(request)
         } catch {
-            fields.append(field("duration_ms", (clock.elapsed() - start).inMilliseconds))
+            fields.append(field("duration_ms", (clock.elapsed - start).inMilliseconds))
             fields.append(field("error", error.description()))
             write(.Error, fields)
             throw error
@@ -547,7 +633,7 @@ public final class HttpLoggingHandler: HttpHandler {
 
         fields.append(field("status", response.status.code))
         fields.append(contentsOf: options.fields(of: response.headers, named: "response", showing: options.responseHeaders, secret: request.secretHeaders))
-        fields.append(field("duration_ms", (clock.elapsed() - start).inMilliseconds))
+        fields.append(field("duration_ms", (clock.elapsed - start).inMilliseconds))
         write(options.level, fields)
         return response
     }

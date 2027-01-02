@@ -16,6 +16,9 @@ module Sable.Concurrency
 // so that whatever feeds the pipeline stops rather than waits for ever. Once
 // a source has faulted its link waits for nothing more, a link to take an
 // item or room in a target: what cannot be given at once is dropped.
+// A link is taken away by its handle, whatever its task waits for. Where that is
+// room in the link's target, the task is canceled, which ends the wait, and
+// another goes on from there (DispatchRest).
 // A block's work runs with the task-locals of the code that made it
 // (TaskLocals), as a child task of that code would: a pipeline made where
 // a principal, a logger's scope or baggage is current works with it.
@@ -58,6 +61,40 @@ public protocol DataflowTarget {
 struct DataflowLinkOptions: Sendable {
     let propagateCompletion: Bool
     let maxMessages: Int?
+}
+
+/// A link from a source block to a target, to take away while items go by it:
+/// what the sources' `link(to:)` gives. Let go of, the link stays.
+///
+/// ```sable
+/// let numbers = BroadcastBlock<Int>()
+/// let watched = BufferBlock<Int>(capacity: 1)
+/// let all = BufferBlock<Int>()
+/// let watching = numbers.link(to: watched)
+/// numbers.link(to: all)
+/// await numbers.send(1)
+/// await numbers.send(2)          // 'watched' is full: nothing goes on
+/// assert(try! await all.receive() == 1)
+/// watching.unlink()
+/// assert(try! await all.receive() == 2)
+/// ```
+public struct DataflowLinkHandle: Sendable {
+    let source: any DataflowLinks
+    let number: Int
+
+    /// The link taken away: whether it was still there, false once its source
+    /// or its target has ended, or `maxMessages` items have gone by it. No item
+    /// goes by it from now on, but one being given to the target now may still
+    /// arrive. One that waits for room in the target does so no longer: it goes
+    /// by another link, or stays in the source. The target is not completed,
+    /// whatever `propagateCompletion` says.
+    @discardable
+    public fn unlink() -> Bool => source.unlink(number)
+}
+
+// What a link's handle holds: a source's outlet, whatever it gives.
+protocol DataflowLinks: Sendable {
+    fn unlink(_ number: Int) -> Bool
 }
 
 /// Gives a source block's items, each once, for 'for try await': what it
@@ -106,6 +143,8 @@ final class DataflowLink<T: Sendable> {
     let failure: @Sendable () -> (any Error)?
     let accepts: @Sendable (T) -> Bool
     let options: DataflowLinkOptions
+
+    // How many items have gone by it; below 0, once it is taken away.
     let given: Atomic<Int>
 
     init<Target: DataflowTarget>(_ target: Target, _ options: DataflowLinkOptions, _ accepts: @escaping @Sendable (T) -> Bool) where Target.Input == T, Target: Sendable {
@@ -125,24 +164,42 @@ final class DataflowLink<T: Sendable> {
 
     // Whether the item is this link's to take.
     fn takes(_ item: T) -> Bool {
-        if let limit = options.maxMessages {
-            if given.load() >= limit {
-                return false
-            }
+        let gone = given.load(ordering: .Acquire)
+        if gone < 0 {
+            return false
+        }
+
+        if let limit = options.maxMessages, gone >= limit {
+            return false
         }
 
         return accepts(item)
     }
 }
 
+// A link, and which of its source's it is.
+struct NumberedLink<T: Sendable> {
+    let link: DataflowLink<T>
+    let number: Int
+}
+
 struct OutletLinks<T: Sendable> {
-    var links: DataflowLink<T>[] = []
+    var links: NumberedLink<T>[] = []
+
+    // How many there have been: the last one's number.
+    var linked: Int = 0
 
     // Whether a task gives items to the links, which it does while there are
     // any, how many such tasks there were, and the task, once it is known.
     var dispatching: Bool = false
     var dispatches: Int = 0
     var dispatcher: Task<Void>? = none
+
+    // The number of the link whose target that task waits for room in, or 0;
+    // and whether that link was taken away since, and the task, which is
+    // canceled for it, is to let another go on.
+    var waitingFor: Int = 0
+    var handsOver: Bool = false
 
     // What the block faulted with: the buffer may have been closed before.
     var failure: (any Error)? = none
@@ -171,6 +228,19 @@ extension OutletLinks {
         refused = false
         return wasRefused
     }
+
+    // The link of this number taken out: whether it was there.
+    mutating fn remove(_ number: Int) -> Bool {
+        for (i, entry) in links.enumerated() {
+            if entry.number == number {
+                entry.link.given.store(.min, ordering: .Release)
+                links.remove(at: i)
+                return true
+            }
+        }
+
+        return false
+    }
 }
 
 // What a receiver finds: an item, the end, nothing yet, with the ticket to
@@ -191,13 +261,45 @@ union OutletLook<T: Sendable> {
     Unlinked
 }
 
+// An item that a broadcast has given to some of the links it found, and is yet
+// to offer to those from 'next' on: what a links' task that is canceled, as a
+// link it waited for was taken away, leaves to the next.
+struct DispatchRest<T: Sendable> {
+    let item: T
+    let links: NumberedLink<T>[]
+    let next: Int
+    let given: Bool
+}
+
+// How a links' task ends: done, or with another to go on in its place, whose
+// number this is, from the middle of an item or not.
+union DispatchEnd<T: Sendable> {
+    Over
+    HandedOver(Int, DispatchRest<T>?)
+}
+
+// What became of an item offered to the links: in the buffer still, as each
+// refused it; done with; or this task is to hand over.
+union DataflowOffer<T: Sendable> {
+    Refused
+    Done
+    HandOver(Int, DispatchRest<T>?)
+}
+
+// What became of an item sent to one link: whether it took it, and the number
+// of the task to hand over to, or 0.
+struct DataflowDelivery {
+    let isGiven: Bool
+    let handOver: Int
+}
+
 // What a source block has made and not yet given: a bounded buffer, and
 // its links, which a task gives the items to. That task looks at the head of
 // the buffer and takes it only for a link that does; one they all refuse
 // stays there, for 'receive', until it is taken or another link comes. A
 // broadcast's is dropped, and so is one nobody is left to 'receive'.
 @immutable
-final class BlockOutlet<T: Sendable> {
+final class BlockOutlet<T: Sendable>: DataflowLinks {
     let buffer: ThrowingChannel<T, any Error>
     let links: Mutex<OutletLinks<T>>
 
@@ -398,66 +500,112 @@ final class BlockOutlet<T: Sendable> {
     // A link added; the task that gives items to the links started where
     // there was none. 'fault' faults the block, when a target that propagates
     // completion has faulted.
-    fn link(_ link: DataflowLink<T>, fault: @escaping @Sendable (any Error) -> Void) {
-        let start = links.withLock { (state: inout OutletLinks<T>) in
-            state.links.append(link)
+    fn link(_ link: DataflowLink<T>, fault: @escaping @Sendable (any Error) -> Void) -> DataflowLinkHandle {
+        let (number, start) = links.withLock { (state: inout OutletLinks<T>) -> (Int, Int?) in
+            state.linked += 1
+            state.links.append(NumberedLink { link: link, number: state.linked })
             _ = state.moved()
             if state.dispatching {
-                return none as Int?
+                return (state.linked, none)
             }
 
             state.dispatching = true
             state.dispatches += 1
-            return state.dispatches
+            return (state.linked, state.dispatches)
         }
 
         changed.wakeAll()
-        if let number = start {
-            let outlet = self
-            let task = Task.detached {
-                await outlet.dispatch(fault)
-                if outlet.links.withLock({ $0.isUnread }) {
-                    outlet.abandon()
+        if let task = start {
+            self.start(task, from: none, fault)
+        }
+
+        return DataflowLinkHandle { source: self, number: number }
+    }
+
+    // The links' task of this number, which is the one there is now.
+    fn start(_ number: Int, from rest: DispatchRest<T>?, _ fault: @escaping @Sendable (any Error) -> Void) {
+        let outlet = self
+        let task = Task.detached {
+            match await outlet.dispatch(from: rest, fault) {
+                case .HandedOver(let next, let rest) => {
+                    outlet.start(next, from: rest, fault)
+                }
+                case .Over => {
+                    if outlet.links.withLock({ $0.isUnread }) {
+                        outlet.abandon()
+                    }
                 }
             }
+        }
 
-            // Kept to be canceled if the block faults, unless it has.
-            let hasFailed = links.withLock { (state: inout OutletLinks<T>) in
-                if state.dispatching && state.dispatches == number {
-                    state.dispatcher = task
-                }
-
-                return state.failure != none
+        // Kept to be canceled if the block faults, or a link it waits for is
+        // taken away, unless that has been.
+        let isCanceled = links.withLock { (state: inout OutletLinks<T>) in
+            let isCurrent = state.dispatching && state.dispatches == number
+            if isCurrent && !state.handsOver {
+                state.dispatcher = task
             }
 
-            if hasFailed {
-                task.cancel()
-            }
+            return state.failure != none || isCurrent && state.handsOver
+        }
+
+        if isCanceled {
+            task.cancel()
         }
     }
 
-    fn unlink(_ gone: DataflowLink<T>) {
-        links.withLock { (state: inout OutletLinks<T>) in
-            var kept: DataflowLink<T>[] = []
-            for link in state.links {
-                if link !== gone {
-                    kept.append(link)
-                }
+    fn unlink(_ number: Int) -> Bool {
+        let (wasThere, waiting) = links.withLock { (state: inout OutletLinks<T>) -> (Bool, Task<Void>?) in
+            if !state.remove(number) {
+                return (false, none)
             }
 
-            state.links = kept
+            _ = state.moved()
+            if state.waitingFor != number {
+                return (true, none)
+            }
+
+            let task = state.dispatcher
+            state.waitingFor = 0
+            state.handsOver = true
+            state.dispatcher = none
+            return (true, task)
         }
+
+        waiting?.cancel()
+        if wasThere {
+            // With no link left the task ends, and the items are 'receive's.
+            wakeReceivers()
+        }
+
+        return wasThere
     }
 
     // Each item to the links, until the buffer ends: then the links that
     // propagate completion are completed, or faulted if the block has. A
     // fault cancels the task, which then waits for nothing. With the last
     // link gone it takes no item more, and ends: they are 'receive's.
-    fn dispatch(_ fault: (any Error) -> Void) async {
+    fn dispatch(from rest: DispatchRest<T>?, _ fault: (any Error) -> Void) async -> DispatchEnd<T> {
+        if let left = rest {
+            if case .HandOver(let next, let rest) = await giveToEach(left.item, left.links, from: left, 0, fault) {
+                return .HandedOver(next, rest)
+            }
+        }
+
         while true {
             match look() {
                 case .Item(let item, let at) => {
-                    let isRefused = !(await offer(item, at, fault))
+                    var isRefused = false
+                    match await offer(item, at, fault) {
+                        case .HandOver(let next, let rest) => {
+                            return .HandedOver(next, rest)
+                        }
+                        case .Refused => {
+                            isRefused = true
+                        }
+                        case .Done => { }
+                    }
+
                     if failure != none {
                         // One refused is dropped, not kept, by a block that
                         // faulted.
@@ -470,7 +618,7 @@ final class BlockOutlet<T: Sendable> {
 
                     if Task.isCanceled {
                         // The program is ending.
-                        return
+                        return .Over
                     }
 
                     if !isRefused {
@@ -487,7 +635,7 @@ final class BlockOutlet<T: Sendable> {
                     if !Task.isCanceled {
                         await buffer.receivers.parkCancellably(since: ticket)
                     } else if failure == none {
-                        return
+                        return .Over
                     } else {
                         break
                     }
@@ -495,7 +643,7 @@ final class BlockOutlet<T: Sendable> {
                 case .Unlinked => {
                     wakeReceivers()
                     tookLast()
-                    return
+                    return .Over
                 }
                 case .Ended => {
                     break
@@ -513,7 +661,8 @@ final class BlockOutlet<T: Sendable> {
             return ending
         }
 
-        for link in last {
+        for entry in last {
+            let link = entry.link
             if link.options.propagateCompletion {
                 if let failure = error {
                     link.fault(failure)
@@ -525,6 +674,7 @@ final class BlockOutlet<T: Sendable> {
 
         drained.succeed(true)
         wakeReceivers()
+        return .Over
     }
 
     // The head of the buffer; with no link left, the task that asks ends.
@@ -604,95 +754,179 @@ final class BlockOutlet<T: Sendable> {
     // The item given to the first link that takes it and has room, or else
     // to the first that takes it, once it has room; to every one that takes
     // it, for a broadcast. Before the first is given it, it is taken from the
-    // buffer. False if every link refused it, and it is in the buffer still.
-    fn offer(_ item: T, _ at: Int, _ fault: (any Error) -> Void) async -> Bool {
-        var first: DataflowLink<T>? = none
+    // buffer. Refused, if every link refused it, it is in the buffer still.
+    fn offer(_ item: T, _ at: Int, _ fault: (any Error) -> Void) async -> DataflowOffer<T> {
+        let links = self.links.withLock { $0.links }
+        if toEvery {
+            return await giveToEach(item, links, from: none, at, fault)
+        }
+
+        var first: NumberedLink<T>? = none
         var isTaken = false
-        var given = false
-        for link in links.withLock({ $0.links }) {
-            if !link.takes(item) {
+        for entry in links {
+            if !entry.link.takes(item) {
                 continue
             }
 
             if !isTaken {
                 if !claim(at) {
-                    return true
+                    return .Done
                 }
 
                 isTaken = true
             }
 
-            if toEvery {
-                if await deliver(item, link, fault) {
-                    given = true
-                }
-
-                continue
-            }
-
-            match link.trySend(item) {
+            match entry.link.trySend(item) {
                 case .Sent => {
-                    counted(link)
-                    return true
+                    counted(entry)
+                    return .Done
                 }
                 case .Full => {
                     if first == none {
-                        first = link
+                        first = entry
                     }
                 }
                 case _ => {
-                    if !gone(link, fault) {
-                        return true
+                    if !gone(entry, fault) {
+                        return .Done
                     }
                 }
             }
         }
 
         if !isTaken {
-            return false
+            return .Refused
         }
 
-        if !given, let waitFor = first {
-            given = await deliver(item, waitFor, fault)
+        var handOver = 0
+        if let waitFor = first {
+            let delivery = await deliver(item, waitFor, fault)
+            if delivery.isGiven {
+                return delivery.handOver == 0 ? .Done : .HandOver(delivery.handOver, none)
+            }
+
+            handOver = delivery.handOver
         }
 
-        // The targets have ended without it. A block that faulted drops it.
+        // The targets have ended without it, or the link it waited for was
+        // taken away. A block that faulted drops it.
+        if failure == none {
+            giveBack(item)
+        }
+
+        return handOver == 0 ? .Done : .HandOver(handOver, none)
+    }
+
+    // A broadcast's item given to each link that takes it, or to the rest of
+    // them.
+    fn giveToEach(_ item: T, _ links: NumberedLink<T>[], from rest: DispatchRest<T>?, _ at: Int, _ fault: (any Error) -> Void) async -> DataflowOffer<T> {
+        var isTaken = rest != none
+        var given = rest?.given ?? false
+        for i in (rest?.next ?? 0)..<links.count {
+            let entry = links[i]
+            if !entry.link.takes(item) {
+                continue
+            }
+
+            if !isTaken {
+                if !claim(at) {
+                    return .Done
+                }
+
+                isTaken = true
+            }
+
+            let delivery = await deliver(item, entry, fault)
+            if delivery.isGiven {
+                given = true
+            }
+
+            if delivery.handOver != 0 {
+                return .HandOver(delivery.handOver, DispatchRest { item: item, links: links, next: i + 1, given: given })
+            }
+        }
+
+        if !isTaken {
+            return .Refused
+        }
+
         if !given && failure == none {
             giveBack(item)
         }
 
-        return true
+        return .Done
     }
 
-    // The item sent to the link, waiting for room: whether it took it.
-    fn deliver(_ item: T, _ link: DataflowLink<T>, _ fault: (any Error) -> Void) async -> Bool {
-        match await link.send(item) {
+    // The item sent to the link, waiting for room: whether it took it, and
+    // whether this task is canceled, as the link was taken away meanwhile.
+    fn deliver(_ item: T, _ entry: NumberedLink<T>, _ fault: (any Error) -> Void) async -> DataflowDelivery {
+        var result = entry.link.trySend(item)
+        var handOver = 0
+        if result == .Full {
+            if !waits(for: entry) {
+                return DataflowDelivery { isGiven: false, handOver: 0 }
+            }
+
+            result = await entry.link.send(item)
+            handOver = waited()
+        }
+
+        match result {
             case .Sent => {
-                counted(link)
-                return true
+                counted(entry)
+                return DataflowDelivery { isGiven: true, handOver: handOver }
             }
-            case .Canceled => {
-                return false
-            }
+            case .Canceled => { }
             case _ => {
-                _ = gone(link, fault)
+                _ = gone(entry, fault)
+            }
+        }
+
+        return DataflowDelivery { isGiven: false, handOver: handOver }
+    }
+
+    // This task is about to wait for room in the link's target: false if the
+    // link was taken away first.
+    fn waits(for entry: NumberedLink<T>) -> Bool {
+        return links.withLock { (state: inout OutletLinks<T>) in
+            if entry.link.given.load(ordering: .Relaxed) < 0 {
                 return false
             }
+
+            state.waitingFor = entry.number
+            return true
         }
     }
 
-    fn counted(_ link: DataflowLink<T>) {
-        if let limit = link.options.maxMessages {
-            if link.given.add(1) + 1 >= limit {
-                unlink(link)
+    // It waits no longer: the number of the task to go on in its place, where
+    // the link was taken away meanwhile, or 0. This one is canceled then,
+    // perhaps only later, and gives nothing more.
+    fn waited() -> Int {
+        return links.withLock { (state: inout OutletLinks<T>) in
+            state.waitingFor = 0
+            if !state.handsOver {
+                return 0
+            }
+
+            state.handsOver = false
+            state.dispatches += 1
+            return state.dispatches
+        }
+    }
+
+    fn counted(_ entry: NumberedLink<T>) {
+        if let limit = entry.link.options.maxMessages {
+            if entry.link.given.add(1) + 1 >= limit {
+                links.withLock { _ = $0.remove(entry.number) }
             }
         }
     }
 
     // A target that takes nothing more is let go; one that faulted, and
     // propagates completion, faults this block. Whether to go on.
-    fn gone(_ link: DataflowLink<T>, _ fault: (any Error) -> Void) -> Bool {
-        unlink(link)
+    fn gone(_ entry: NumberedLink<T>, _ fault: (any Error) -> Void) -> Bool {
+        let link = entry.link
+        links.withLock { _ = $0.remove(entry.number) }
         if link.options.propagateCompletion {
             if let error = link.failure() {
                 fault(error)

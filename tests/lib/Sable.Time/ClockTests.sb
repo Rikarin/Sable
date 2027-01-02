@@ -84,10 +84,10 @@ fn measuringIsOnTheClock() async {
         _ = 1
     }), .seconds(1))
     assertEqual(await clock.measure { await Task.yield() }, .seconds(1))
-    assertEqual(measure(clock: clock, {
+    assertEqual(clock.measure({
         _ = 1
     }), .seconds(1))
-    assertEqual(await measure(clock: clock) { await Task.yield() }, .seconds(1))
+    assertEqual(await clock.measure { await Task.yield() }, .seconds(1))
     expect(measure { Runtime.sleep(nanoseconds: 1_000_000) } >= Duration.milliseconds(1))
     expect(await measure { try! await MonotonicClock().sleep(for: Duration.milliseconds(1)) } >= Duration.milliseconds(1))
 }
@@ -123,7 +123,7 @@ fn instantsOfASuspendingClockAreCompared() {
 @test
 fn instantsOfTheWallClockAreCompared() {
     let moment = UtcDateTime.unixEpoch
-    assertEqual(moment.saturatingAdding(.days(1)).iso8601(), "1970-01-02T00:00:00Z")
+    assertEqual(moment.saturatingAdding(.days(1)).truncated(to: .seconds(1)).toString(), "1970-01-02T00:00:00Z")
     let last = UtcDateTime.fromUnix(.max).adding(.nanoseconds(999_999_999))
     let first = UtcDateTime.fromUnix(.min)
     assertEqual(UtcDateTime.fromUnix(Int.max - 1).saturatingAdding(.seconds(1)), .fromUnix(.max))
@@ -149,4 +149,77 @@ struct Tick: ClockInstant {
 @test
 fn anInstantWithoutALastOneAddsAsItIs() {
     expect(Tick { number: 2 }.saturatingAdding(.seconds(3)) == Tick { number: 5 })
+}
+
+#if os(macOS)
+// #1842: the clock is finer than the microseconds of `CLOCK_MONOTONIC`.
+@test
+fn instantsLessThanAMicrosecondApartAreToldApart() {
+    var found = false
+    for _ in 0..<100_000 {
+        let first = Instant.now()
+        let apart = Instant.now() - first
+        if apart > .zero && apart < .microseconds(1) {
+            found = true
+            break
+        }
+    }
+
+    expect(found, "no two readings less than a microsecond apart differ")
+}
+#endif
+
+// ElapsedClock: another clock's time since it was wrapped, a sleep on it that
+// clock's own, and no closure for the monotonic clock.
+
+@test
+fn anElapsedClockTellsTheTimeSinceItWasMade() async throws {
+    let steps = StepClock(steps: Atomic(100))
+    let clock = ElapsedClock(steps)
+    expect(clock.elapsed == .seconds(1))
+    expect(clock.now() == clock.start + .seconds(2))
+
+    try await clock.sleep(until: clock.start + .seconds(40))
+    expect(clock.elapsed == .seconds(40))
+    try await clock.sleep(for: .seconds(9))
+    expect(clock.elapsed == .seconds(50))
+}
+
+@test
+fn anElapsedClockOfAnotherOneIsAsFar() async throws {
+    let clock = ElapsedClock(ElapsedClock(StepClock(steps: Atomic(0))))
+    try await clock.sleep(until: clock.start + .hours(1))
+    expect(clock.elapsed >= .hours(1))
+}
+
+@test
+fn anElapsedClockOfTheMonotonicOneIsOneObject() async throws {
+    let clock = ElapsedClock(MonotonicClock())
+    expect(clock.elapsed < .minutes(1))
+    try await clock.sleep(until: clock.start + .milliseconds(2))
+    expect(clock.elapsed >= .milliseconds(2))
+    let before = clock.elapsed
+    try await clock.sleep(for: .milliseconds(2))
+    expect(clock.elapsed - before >= .milliseconds(2))
+
+    let made = allocations(during: { _ = ElapsedClock(MonotonicClock()) })
+    expect(made <= 1)
+    assertNoAllocations { _ = clock.elapsed }
+}
+
+@test
+fn aCanceledSleepOfAnElapsedClockThrows() async {
+    let own = ElapsedClock(MonotonicClock())
+    let other = ElapsedClock(SuspendingClock())
+    let sleepers = [
+        Task.spawn { (try? await own.sleep(for: .max)) == none },
+        Task.spawn { (try? await own.sleep(until: own.start + .hours(1))) == none },
+        Task.spawn { (try? await other.sleep(for: .max)) == none },
+        Task.spawn { (try? await other.sleep(until: other.start + .hours(1))) == none },
+    ]
+    await Task.settle()
+    for sleeper in sleepers {
+        sleeper.cancel()
+        expect(await sleeper.value)
+    }
 }

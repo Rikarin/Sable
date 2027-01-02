@@ -33,6 +33,7 @@ fn main() async {
 }
 //=== a-misuse-traps-1
 //@ run: run
+//@ stderr: grep ^fatal error:
 //@ agree: interpret
 module P
 import Sable.Concurrency
@@ -42,6 +43,7 @@ fn main() {
 }
 //=== a-misuse-traps-2
 //@ run: run
+//@ stderr: grep ^fatal error:
 //@ agree: interpret
 module P
 import Sable.Concurrency
@@ -52,6 +54,7 @@ fn main() {
 }
 //=== a-misuse-traps-3
 //@ run: run
+//@ stderr: grep ^fatal error:
 //@ agree: interpret
 module P
 import Sable.Concurrency
@@ -63,6 +66,7 @@ fn main() {
 }
 //=== a-misuse-traps-4
 //@ run: run
+//@ stderr: grep ^fatal error:
 //@ agree: interpret
 module P
 import Sable.Concurrency
@@ -74,6 +78,7 @@ fn main() {
 }
 //=== a-misuse-traps-5
 //@ run: run
+//@ stderr: grep ^fatal error:
 //@ agree: interpret
 module P
 import Sable.Concurrency
@@ -158,7 +163,7 @@ fn main() async {
 
     Thread.current.unpark()
     Thread.park()
-    print(Thread.park(atMost: Duration.milliseconds(1)))
+    print(Thread.park(within: Duration.milliseconds(1)))
 
     let xs = (0..<1000).toArray()
     print(xs.parallel.map { $0 * 2 }.parallel.filter { $0 % 100 == 0 }.count)
@@ -187,6 +192,7 @@ fn main() async {
 }
 //=== the-interpreter-traps-on-a-park-no-other-thread-could-end
 //@ run: interpret --steps 10000000
+//@ stderr: grep ^fatal error:
 module P
 import Sable.Concurrency
 @main
@@ -195,6 +201,7 @@ fn main() {
 }
 //=== the-interpreter-traps-where-a-task-blocks-the-thread-that-runs-it
 //@ run: interpret --steps 10000000
+//@ stderr: grep ^fatal error:
 module P
 import Sable.Concurrency
 @main
@@ -406,13 +413,13 @@ fn waited(_ least: Duration, _ body: () -> Bool) -> String {
 
 @main
 fn main() {
-    print(waited(.milliseconds(300)) { Thread.park(atMost: .milliseconds(300)) })
+    print(waited(.milliseconds(300)) { Thread.park(within: .milliseconds(300)) })
     let manual = ManualResetEvent()
-    print(waited(.milliseconds(300)) { manual.wait(within: 300_000_000) })
+    print(waited(.milliseconds(300)) { manual.wait(within: .milliseconds(300)) })
     let automatic = AutoResetEvent()
-    print(waited(.milliseconds(300)) { automatic.wait(within: 300_000_000) })
+    print(waited(.milliseconds(300)) { automatic.wait(within: .milliseconds(300)) })
     let gate = Semaphore(0)
-    print(waited(.milliseconds(300)) { gate.acquire(within: 300_000_000) })
+    print(waited(.milliseconds(300)) { gate.acquire(within: .milliseconds(300)) })
 
     // A thread waits for the main one, which does not end meanwhile.
     let main = Runtime.threadCurrent()
@@ -422,9 +429,9 @@ fn main() {
     print(joined.join())
 
     Thread.current.unpark()
-    print(Thread.park(atMost: .hours(24)))
+    print(Thread.park(within: .hours(24)))
     manual.set()
-    print(manual.wait(within: 86_400_000_000_000))
+    print(manual.wait(within: .hours(24)))
 }
 //=== a-job-objects-cap-of-the-processors-time-is-counted
 //@ run: run
@@ -498,4 +505,187 @@ fn main() {
         print(TaskLocals.capture().run { "\(a.value) \(b.value)" })
         print(everywhere.withValue(8) { TaskLocals.capture() }.run { everywhere.value })
     }
+}
+//=== a-lock-takes-a-small-block-of-its-own-and-a-small-value-is-in-it
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: stdout
+//@ stderr: none
+// (#1851) What a lock takes besides its object, counted: one block of raw
+// memory, of 128 bytes for a mutex with a small value, however many there are,
+// and no two locks on one run of 128 bytes.
+module Main
+
+import Sable.Concurrency
+
+@extern("c", "sable_memory_statistic")
+unsafe fn statistic(_ which: Int) -> Int
+
+// Blocks and bytes of raw memory so far.
+fn native() -> (Int, Int) {
+    unsafe {
+        return (statistic(8), statistic(9))
+    }
+}
+
+struct Wide {
+    var a = 0
+    var b = 0
+    var c = 0
+    var d = 0
+}
+
+fn main() {
+    let (blocks, bytes) = native()
+    let small = (0..<100).map { Mutex($0) }
+    let (blocks2, bytes2) = native()
+    print("a small value: \((blocks2 - blocks) / 100) block, \((bytes2 - bytes) / 100) bytes")
+    let text = (0..<100).map { Mutex("\($0)") }
+    let (blocks3, bytes3) = native()
+    print("a string: \((blocks3 - blocks2) / 100) block, \((bytes3 - bytes2) / 100) bytes")
+    let wide = (0..<100).map { _ in Mutex(Wide()) }
+    print("a large value: \((native().0 - blocks3) / 100) blocks")
+
+    var lines: [Int: Int] = [:]
+    for _ in 0..<1000 {
+        let lock = Runtime.lockNew()
+        let start = lock - Runtime.lockRoom
+        lines[start / 128, default: 0] += start % 128 == 0 ? 1 : 2
+        // Every other one let go of, and its block given to another.
+        if lines.count % 2 == 0 {
+            Runtime.lockFree(lock)
+            lines[start / 128] = 0
+        }
+    }
+
+    print("most on a line: \(lines.values.max()!)")
+    print("\(small.map { $0.withLock { $0 } }.sum()) \(text[7].withLock { $0 }) \(wide[3].withLock { $0.d })")
+}
+//=== sharing-what-an-array-holds-takes-no-memory-for-each-element
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: stdout
+//@ stderr: none
+// (#1994) What a task is given is walked, and marked as reached by another
+// thread: an array of many objects, of their strings and arrays, with no list
+// of them; and a list as long, which is no deep recursion.
+module Main
+
+import Sable.Concurrency
+
+@extern("c", "sable_memory_statistic")
+unsafe fn statistic(_ which: Int) -> Int
+
+@immutable
+final class Node {
+    let name: String
+    let values: Int[]
+    init(_ i: Int) {
+        name = "a name long enough to be an object, \(i)"
+        values = [i]
+    }
+}
+
+@immutable
+final class Link {
+    let next: Link?
+    init(_ next: Link?) { self.next = next }
+}
+
+// What sharing the value took of raw memory: whether any at all, or much.
+fn shared<T>(_ value: T) -> String {
+    unsafe {
+        let before = statistic(9)
+        Runtime.share(value)
+        let bytes = statistic(9) - before
+        return bytes == 0 ? "none" : bytes < 4096 ? "a little" : "\(bytes) bytes"
+    }
+}
+
+fn main() async {
+    print("leaves: \(shared((0..<100_000).map { "a string long enough to be an object, \($0)" }))")
+    let nodes = (0..<100_000).map { Node($0) }
+    print("nodes: \(shared(nodes))")
+    var list: Link? = none
+    for _ in 0..<100_000 {
+        list = Link(list)
+    }
+
+    print("a long list: \(shared(list))")
+    print(await Task.detached { nodes.map { $0.values[0] + $0.name.count }.sum() > 0 }.value)
+}
+
+//=== a-channel-emptied-after-a-burst-gives-its-room-back
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: stdout
+//@ stderr: none
+// (#4737) The blocks of raw memory a channel takes as it is filled and emptied
+// again and again: none for what a steady load needs, and its room anew after a
+// burst that took more than it keeps, which it gave back.
+module Main
+
+import Sable.Concurrency
+
+@extern("c", "sable_memory_statistic")
+unsafe fn statistic(_ which: Int) -> Int
+
+fn blocks() -> Int {
+    unsafe {
+        return statistic(8)
+    }
+}
+
+fn burst(_ channel: Channel<Int>, _ count: Int) -> Int {
+    let before = blocks()
+    for i in 0..<count {
+        channel.trySend(i)
+    }
+
+    while channel.tryReceive() != none { }
+    return blocks() - before
+}
+
+fn report(_ name: String, _ channel: Channel<Int>) {
+    // Twice, as an unbounded channel has two rings.
+    _ = burst(channel, 100_000)
+    _ = burst(channel, 100_000)
+    print("\(name), steady: \(burst(channel, 100_000) + burst(channel, 100_000)) blocks")
+    _ = burst(channel, 1_000_000)
+    _ = burst(channel, 1_000_000)
+    print("\(name), after bursts: \(burst(channel, 100_000) + burst(channel, 100_000)) blocks")
+}
+
+fn main() {
+    report("unbounded", Channel<Int>())
+    report("bounded", Channel<Int>(capacity: 2_000_000))
+}
+
+//=== a-program-that-was-refused-a-thread-ends
+//@ run: run
+//@ view: stdout
+//@ stderr: none
+// (#1818) A thread that was not started is not waited for as the program ends,
+// and keeps nothing it captured; nor do those refused count as threads.
+module Main
+
+import Sable.Concurrency
+
+@immutable
+final class Held {
+    deinit {
+        print("let go of")
+    }
+}
+
+fn refused() -> Bool {
+    let held = Atomic(0)
+    let witness = Lazy { Held() }
+    _ = witness.value
+    return Thread.trySpawn(stackSize: 1 << 50) { held.add(witness.isMade ? 1 : 0) } == none
+}
+
+fn main() {
+    print("refused: \(refused())")
+    print("another: \(Thread.trySpawn { 5 }?.join() ?? 0)")
 }

@@ -408,19 +408,19 @@ final class ConnectionPool {
     let idleTimeout: Duration
     let lifetime: Duration?
     let maxPerOrigin: Int
-    let now: @Sendable () -> Duration
-    let sleep: @Sendable async (Duration) throws -> ()
+    let clock: ElapsedClock
 
     init(
-        idleTimeout: Duration, lifetime: Duration?, maxPerOrigin: Int, now: @escaping @Sendable () -> Duration, sleep: @escaping @Sendable async (Duration) throws -> ()
+        idleTimeout: Duration, lifetime: Duration?, maxPerOrigin: Int, clock: ElapsedClock
     ) {
         precondition(maxPerOrigin > 0, "HttpConnectionOptions.maxConnectionsPerServer is \(maxPerOrigin): it is 1 or more, or none for no limit")
         self.idleTimeout = idleTimeout
         self.lifetime = lifetime
         self.maxPerOrigin = maxPerOrigin
-        self.now = now
-        self.sleep = sleep
+        self.clock = clock
     }
+
+    fn now() -> Duration => clock.elapsed
 
     /// Whether a connection made then has lived its lifetime by now.
     fn hasOutlived(_ openedAt: Duration, _ at: Duration) -> Bool {
@@ -473,9 +473,9 @@ final class ConnectionPool {
     /// The sweeper's sleep.
     fn pause(for wait: Duration) async throws {
         if ProgramEnd.hasBegun {
-            try await sleep(wait)
+            try await clock.sleep(for: wait)
         } else {
-            try await ProgramEnd.waiting { try await sleep(wait) }
+            try await ProgramEnd.waiting { try await clock.sleep(for: wait) }
         }
     }
 
@@ -970,7 +970,7 @@ final class ConnectionPool {
 
             all.attempts[key] = Task.detached {
                 do {
-                    let made = try await within(limit, { try await pool.pause(for: $0) }, { _ in .Io(.TimedOut) }, connect)
+                    let made = try await within(limit, PausingClock(pool: pool), { _ in .Io(.TimedOut) }, connect)
                     if !pool.adoptHttp3(key, made, fromAttempt: true) {
                         Http3ClientConnection.closeLater(made)
                     }
@@ -1172,6 +1172,21 @@ final class ConnectionPool {
             }
 
             all.origins = kept
+        }
+    }
+}
+
+/// The pool's clock, a sleep on which keeps no program going.
+struct PausingClock: Clock {
+    let pool: ConnectionPool
+
+    fn now() -> Instant => pool.clock.now()
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        do {
+            try await pool.pause(for: deadline - now())
+        } catch {
+            throw CancellationError()
         }
     }
 }

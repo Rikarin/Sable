@@ -175,9 +175,10 @@ fn whatIsNoQueryIsRefusedWhereItIs(_ query: String, _ why: String) {
 
 @test
 fn anErrorIsEquatable() {
-    let error = JsonPathError(at: 1, "x")
-    expect(error == JsonPathError(at: 1, "x"))
-    expect(error != JsonPathError(at: 2, "x"))
+    let error = JsonPathError.Syntax(reason: "x", at: 1)
+    expect(error == .Syntax(reason: "x", at: 1))
+    expect(error != .Syntax(reason: "x", at: 2))
+    expect(error != .TooManyNodes(limit: 1))
 }
 
 // Numbers are compared exactly, neighbors past 2^53 and those past an F64's
@@ -234,11 +235,15 @@ fn aQueryNestsOnlySoDeep(open: String, inner: String, close: String, width: Int)
             _ = try JsonPath("$[?" + open.repeated(depth) + inner + close.repeated(depth) + "]")
             fail("a query nested \(depth) deep was read")
         } catch {
-            assertEqual(error.reason, "the query nests more than 200 deep")
+            guard case .Syntax(let reason, let offset) = error else {
+                fail("\(error)")
+            }
+
+            assertEqual(reason, "the query nests more than 200 deep")
             // The 199th inside the outermost filter is the last there is
             // room for, or the 99th of two that nest.
             let last = open.hasPrefix("value") ? 99 : 199
-            expect(error.offset >= 3 + last * width && error.offset < 3 + (last + 1) * width, error.description())
+            expect(offset >= 3 + last * width && offset < 3 + (last + 1) * width, error.description())
         }
     }
 }
@@ -321,4 +326,103 @@ fn aPatternOfManyGroupsEnds() throws {
     let deep = "(".repeated(200_000)
     assertEqual(try found("match", deep, ["a"]), [])
     assertEqual(try found("match", deep + ")".repeated(200_001), ["a"]), [])
+}
+
+/// The documents and queries below select, or go through, more nodes by far
+/// than the document has: 111 characters 4 million of 60 bytes (#5206). The
+/// limit counts nodes and not time, in filters and in what they compare too.
+@test(arguments: [
+    ("[0,0]".repeated(40), "[".repeated(41) + "]".repeated(41)),
+    ("..*".repeated(40), "[".repeated(41) + "]".repeated(41)),
+    ("..[0]".repeated(40), "[".repeated(41) + "]".repeated(41)),
+    ("[?" + "$[?".repeated(40) + "1 == 2" + "]".repeated(41), "[1,2,3,4,5,6,7,8]"),
+    ("[?!" + "$[?!".repeated(40) + "(@ == 0)" + "]".repeated(41), "[1,2,3,4,5,6,7,8]"),
+    ("[?" + "count($[?".repeated(40) + "@" + "]) < 0".repeated(40) + "]", "[1,2,3,4,5,6,7,8]"),
+    ("[*][?$ == $]", "[" + "[1,2,3,4,5,6,7,8],".repeated(50) + "0]"),
+    ("[?@ <= $[0]]", "[" + ("\"" + "a".repeated(6400) + "\",").repeated(50) + "0]"),
+    ("[?search($[0], 'b')]", "[" + ("\"" + "a".repeated(6400) + "\",").repeated(50) + "0]"),
+    ("[?length($[0]) == 1]", "[" + ("\"" + "a".repeated(6400) + "\",").repeated(50) + "0]"),
+    ("[*]['x','y']", "[" + ("{" + (0..<300).toArray().map({ "\"\($0)\":0" }).joined(separator: ",") + "},").repeated(50) + "0]"),
+])
+fn aRunLooksAtNoMoreNodesThanItsLimit(_ query: String, _ text: String) throws {
+    let document = try JsonValue.parse(text)
+    let path = try JsonPath("$" + query, nodeLimit: 1000)
+    expectThrows(JsonPathError.TooManyNodes(limit: 1000)) { _ = try path.query(document) }
+    expectThrows(JsonPathError.TooManyNodes(limit: 1000)) { _ = try path.locate(document) }
+    expectThrows(JsonPathError.TooManyNodes(limit: 1000)) { _ = try path.removing(from: document) }
+}
+
+@test
+fn aQueryHasALimitUnlessItIsGivenNone() throws {
+    let document = try JsonValue.parse("[".repeated(41) + "]".repeated(41))
+    assertEqual(try JsonPath("$").nodeLimit, 10_000_000)
+    expectThrows(JsonPathError.TooManyNodes(limit: 10_000_000)) { _ = try JsonPath("$" + "[0,0]".repeated(40)).query(document) }
+    // 1 + 2 + 4 + … nodes, and one fewer.
+    let doubling = "$" + "[0,0]".repeated(8)
+    assertEqual(try JsonPath(doubling, nodeLimit: 510).query(document).count, 256)
+    expectThrows(JsonPathError.TooManyNodes(limit: 509)) { _ = try JsonPath(doubling, nodeLimit: 509).query(document) }
+    assertEqual(try JsonPath(doubling, nodeLimit: none).query(document).count, 256)
+    expectThrows(JsonPathError.TooManyNodes(limit: -5)) { _ = try JsonPath("$[0]", nodeLimit: -5).query(document) }
+    assertEqual(try JsonPath("$", nodeLimit: 0).query(document).count, 1)
+    expect(try JsonPath("$.a") == JsonPath("$.a"))
+    expect(try JsonPath("$.a") != JsonPath("$.a", nodeLimit: 1))
+    expect(try JsonPath("$.a") != JsonPath("$['a']"))
+}
+
+/// `first` and a test of existence stop at the first node, `value` at the
+/// second (#5204): what is after it is not counted.
+@test(arguments: [
+    ("$[*]", 1), ("$..[0]", 2), ("$..*", 2), ("$[?@]", 2), ("$[?$.*]", 3), ("$[?$..*]", 4), ("$[?value($.*) == 0]", 300), ("$[?$[7] == 7]", 3),
+])
+fn theFirstNodeIsFoundWithNoOtherLookedAt(_ query: String, _ nodes: Int) throws {
+    let document = JsonValue.Array(items: (0..<100).toArray().map({ JsonValue.integer($0) }))
+    let wanted = try JsonPath(query).query(document).first
+    assertEqual(try JsonPath(query, nodeLimit: nodes).first(document), wanted)
+    expectThrows(JsonPathError.TooManyNodes(limit: nodes - 1)) { _ = try JsonPath(query, nodeLimit: nodes - 1).first(document) }
+}
+
+/// A pattern from the document is another one from element to element, or the
+/// same again, in two calls at once (#5205).
+@test
+fn aPatternOfTheDocumentIsTheElementsOwn() throws {
+    let document = try JsonValue.parse(#"{"q": "^.$", "v": [{"p": "a+", "s": "aa"}, {"p": "a+", "s": "b"}, {"p": "b", "s": "b"}, {"p": "(", "s": "("}, {"p": "b", "s": "a"}, {"s": "a"}, {"p": "a+", "s": "a"}]}"#)
+    assertEqual(selected("$.v[?match(@.s, @.p)].s", document), #"["aa","b","a"]"#)
+    assertEqual(selected("$.v[?match(@.s, @.p) && search(@.s, $.q)].s", document), #"["b","a"]"#)
+    assertEqual(selected("$.v[?search(@.s, $.q) && match(@.s, @.p)].s", document), #"["b","a"]"#)
+}
+
+/// What is located is the same place by JSON Pointer (#5215).
+@test
+fn aNodesPointerFindsIt() throws {
+    let document = try JsonValue.parse(#"{"a/b": [{"~": 1}, {"": [2]}], "it's \\ \"": {"\u0001\n\t\u007f": 3}, "~1": {"0": 4, "é😀": 5}, "$['x']": 6}"#)
+    let nodes = try JsonPath("$..*").locate(document)
+    assertEqual(nodes.count, 12)
+    for node in nodes {
+        assertEqual(try resolve(document, node.pointer), node.value, node.path)
+        assertEqual(try JsonPath(node.path).locate(document), [node], node.path)
+    }
+
+    assertEqual(nodes.map({ $0.pointer })[0..<4].toArray(), ["/a~1b", "/it's \\ \"", "/~01", "/$['x']"])
+    assertEqual(try JsonPath("$").locate(document)[0].pointer, "")
+}
+
+// Each is put in an array of its own, those in others first, and each once.
+@test(arguments: [
+    ("$..*", #"{"a":[[[[[1]]],[2],[3]]],"b":[{"c":[3]}]}"#, "{}"),
+    ("$.a[0, -1, 0]", #"{"a":[[[1]],2,[3]],"b":{"c":3}}"#, #"{"a":[2],"b":{"c":3}}"#),
+    ("$.a[0][0,0]", #"{"a":[[[1]],2,3],"b":{"c":3}}"#, #"{"a":[[],2,3],"b":{"c":3}}"#),
+    ("$", #"[{"a":[[1],2,3],"b":{"c":3}}]"#, "null"),
+    ("$..c", #"{"a":[[1],2,3],"b":{"c":[3]}}"#, #"{"a":[[1],2,3],"b":{}}"#),
+    ("$.x", #"{"a":[[1],2,3],"b":{"c":3}}"#, #"{"a":[[1],2,3],"b":{"c":3}}"#),
+])
+fn whatIsSelectedIsReplacedOrRemoved(_ query: String, _ replaced: String, _ left: String) throws {
+    let document = try JsonValue.parse(#"{"a":[[1],2,3],"b":{"c":3}}"#)
+    let path = try JsonPath(query)
+    assertEqual(try path.replacing(in: document, { JsonValue.Array(items: [$0]) }).text(), replaced)
+    assertEqual(try path.removing(from: document).text(), left)
+}
+
+@test
+fn anErrorOfARunNamesItsLimit() {
+    assertEqual(JsonPathError.TooManyNodes(limit: 1000).description(), "the query looks at more than 1000 nodes")
 }

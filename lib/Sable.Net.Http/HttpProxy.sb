@@ -42,7 +42,9 @@ public struct HttpProxy: Sendable {
 
     /// The hosts reached directly: a name and the names under it (a
     /// leading '.' is the same), an address, IPv6's with or without
-    /// brackets, or "*" for every host.
+    /// brackets, the addresses of a network ("10.0.0.0/8", "fd00::/8"), or "*"
+    /// for every host. A name is not looked up, so that only a URL whose host is
+    /// written as an address is in a network.
     public var bypass: String[]
 
     public init(_ url: Url, bypass: String[:] = []) {
@@ -134,6 +136,7 @@ public struct HttpProxy: Sendable {
             return true
         }
 
+        let address = host.ipAddress
         let name = target.hostname.asciiLowercased()
         for entry in bypass {
             var rule = entry.asciiLowercased()
@@ -141,8 +144,9 @@ public struct HttpProxy: Sendable {
                 return true
             }
 
-            if let address = HttpProxy.ipv6(rule) {
-                if case .Ipv6(let pieces) = host, pieces == address {
+            if let address {
+                // An address is its own, or a network's, and under no name.
+                if HttpProxy.names(rule, address) {
                     return true
                 }
 
@@ -151,9 +155,7 @@ public struct HttpProxy: Sendable {
 
             // A port given with an entry is not told apart.
             if let colon = rule.lastIndex(of: ':') {
-                if !rule.hasPrefix("[") {
-                    rule = rule[..<colon].toString()
-                }
+                rule = rule[..<colon].toString()
             }
 
             if rule.hasPrefix("*.") {
@@ -172,54 +174,38 @@ public struct HttpProxy: Sendable {
         return false
     }
 
-    /// The IPv6 address an entry is, in brackets, with a port after them
-    /// perhaps, or without; none for any other.
-    static fn ipv6(_ entry: String) -> Int[]? {
+    /// Whether an entry of the bypass list is the address, IPv6's in brackets or
+    /// not, and a port after it perhaps; or a network it is in, whose address
+    /// may have bits past the prefix, as curl and Go take one.
+    static fn names(_ entry: String, _ address: IpAddress) -> Bool {
+        if let slash = entry.firstIndex(of: '/') {
+            guard let first = try? IpAddress.parse(entry[..<slash]), let length = try? Int.parse(entry[slash...].dropFirst(1)) else {
+                return false
+            }
+
+            return length >= 0 && length <= (first.isV4 ? 32 : 128) && IpNetwork(containing: first, prefixLength: length).contains(address)
+        }
+
         var text = entry
         if entry.hasPrefix("[") {
             guard let end = entry.firstIndex(of: ']') else {
-                return none
+                return false
             }
 
             text = entry[..<end].dropFirst(1).toString()
+        } else if let colon = entry.firstIndex(of: ':'), colon == entry.lastIndex(of: ':') {
+            text = entry[..<colon].toString()
         }
 
-        if !text.contains(":") {
-            return none
-        }
-
-        guard case .Some(.Ipv6(let pieces)) = Host.parse("[" + text + "]", special: true) else {
-            return none
-        }
-
-        return pieces
+        return (try? IpAddress.parse(text))?.canonical == address.canonical
     }
 
     fn isLoopback(_ host: Host) -> Bool {
-        match host {
-            case .Domain(let name) => {
-                return name == "localhost" || name.hasSuffix(".localhost")
-            }
-            case .Ipv4(let address) => {
-                return address >> 24 == 127
-            }
-            case .Ipv6(let pieces) => {
-                if pieces.count != 8 || pieces[7] != 1 {
-                    return false
-                }
-
-                for i in 0..<7 {
-                    if pieces[i] != 0 {
-                        return false
-                    }
-                }
-
-                return true
-            }
-            default => {
-                return false
-            }
+        if case .Domain(let name) = host {
+            return name == "localhost" || name.hasSuffix(".localhost")
         }
+
+        return host.ipAddress?.isLoopback ?? false
     }
 
     /// The `Proxy-Authorization` value of the URL's user and password,

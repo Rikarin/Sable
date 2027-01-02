@@ -1,0 +1,339 @@
+module Sable.Math.Tensors
+
+import Sable.Math
+
+// Reductions along an axis besides the sums and extremes: products, running
+// sums and the spread; and the sums, means and extremes along several axes at
+// once, which are those along one: the axes' places seen as one axis.
+
+extension TensorView {
+    /// The view with the axes as one, its last, which goes over their places
+    /// row-major: of the same elements where their strides let it, else of a
+    /// copy.
+    fn merging(_ axes: Int[:]) -> TensorView<T> {
+        var isMerged = Bool[](repeating: false, count: rank)
+        for axis in axes {
+            let at = normalizedAxis(axis, rank: rank)
+            if isMerged[at] {
+                preconditionFailure("axis \(axis) is given twice in \(axes)")
+            }
+
+            isMerged[at] = true
+        }
+
+        let rest = (0..<rank).filter { !isMerged[$0] }
+        var order = rest
+        order.append(contentsOf: (0..<rank).filter { isMerged[$0] })
+        var moved = self.permuted(order)
+        let length = elementCount(moved.shape[rest.count...])
+        if !moved.hasOneStep(from: rest.count) {
+            moved = moved.toTensor().view
+        }
+
+        var step = 1
+        for axis in rest.count..<rank where moved.shape[axis] != 1 {
+            step = moved.strides[axis]
+        }
+
+        var (shape, strides) = (moved.shape[..<rest.count].toArray(), moved.strides[..<rest.count].toArray())
+        shape.append(length)
+        strides.append(step)
+        return TensorView(storage: moved.storage, offset: moved.offset, shape: shape, strides: strides)
+    }
+
+    /// Whether the places of the dimensions from one on are a step apart each.
+    fn hasOneStep(from first: Int) -> Bool {
+        var next: Int? = none
+        for axis in (first..<rank).reversed() where shape[axis] != 1 {
+            if let wanted = next {
+                if strides[axis] != wanted {
+                    return false
+                }
+            }
+
+            next = strides[axis] * shape[axis]
+        }
+
+        return true
+    }
+
+    /// What a reduction along the last axis makes of the view with the axes as
+    /// one, their dimensions kept, of length 1, where asked.
+    fn reduced<R>(axes: Int[:], keepingDimensions: Bool, _ reduce: (TensorView<T>) -> Tensor<R>) -> Tensor<R> {
+        let made = reduce(self.merging(axes))
+        if !keepingDimensions {
+            return made
+        }
+
+        var kept = shape
+        for axis in axes {
+            kept[normalizedAxis(axis, rank: rank)] = 1
+        }
+
+        return Tensor(storage: made.storage, shape: kept, layout: .RowMajor)
+    }
+
+    /// The elements of each run along the axis made one, by a closure given them
+    /// as a slice: the storage's own where the axis is the contiguous one.
+    fn reducedRuns<R>(axis: Int, keepingDimension: Bool, _ reduce: (T[:]) -> R) -> Tensor<R> {
+        var run: T[] = []
+        return self.reduced(axis: axis, keepingDimension: keepingDimension) { storage, start, step, count in
+            if step == 1 || count == 0 {
+                return reduce(storage[start..<start + count])
+            }
+
+            run.removeAll(keepingCapacity: true)
+            run.reserveCapacity(count)
+            for i in 0..<count {
+                run.append(storage[start + i * step])
+            }
+
+            return reduce(run)
+        }
+    }
+}
+
+/// The running sums of a contiguous tensor's elements along an axis, in place.
+@inline(always)
+fn accumulate<T: Numeric>(_ tensor: consuming Tensor<T>, axis: Int) -> Tensor<T> {
+    let at = normalizedAxis(axis, rank: tensor.rank)
+    let (shape, layout, step) = (tensor.shape, tensor.layout, tensor.strides[at])
+    var made = tensor.storage
+    // A block is the axis and the dimensions that move faster.
+    let block = shape[at] * step
+    if block > 0 {
+        for start in stride(from: 0, to: made.count, by: block) {
+            for i in start + step..<start + block {
+                made[i] = made[i] + made[i - step]
+            }
+        }
+    }
+
+    return Tensor(storage: made, shape: shape, layout: layout)
+}
+
+fn varianceOf<T>(_ run: T[:], _ kind: VarianceKind) -> T where T: FloatingPoint, T: Measurable => variance(run, kind)
+
+fn deviationOf<T>(_ run: T[:], _ kind: VarianceKind) -> T where T: FloatingPoint, T: Measurable => standardDeviation(run, kind)
+
+extension TensorView where T: Numeric {
+    /// The products along the axis: 1 for a run of nothing.
+    public fn product(axis: Int, keepingDimension: Bool = false) -> Tensor<T> => folded(self, axis: axis, keepingDimension: keepingDimension, from: T.one) { $0 * $1 }
+
+    /// The sums along several axes at once, each counted in this shape: along
+    /// all of them one number, and along none the elements.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<T> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.sum(axis: -1) }
+
+    /// The running sums along the axis, added one element after another: at
+    /// each place the sum of the elements up to it, in a tensor of this
+    /// shape.
+    public fn cumulativeSum(axis: Int) -> Tensor<T> => accumulate(mapped(self, layout: none) { $0 }, axis: axis)
+}
+
+extension Tensor where T: Numeric {
+    /// The products along the axis: 1 for a run of nothing.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
+    /// assert(t.product(axis: 1).toArray() == [6, 120])
+    /// ```
+    public fn product(axis: Int, keepingDimension: Bool = false) -> Tensor<T> => self.view.product(axis: axis, keepingDimension: keepingDimension)
+
+    /// The sums along several axes at once, each counted in this shape: along
+    /// all of them one number, and along none the elements.
+    ///
+    /// ```sable
+    /// let images = Tensor<Int>(shape: [2, 2, 3]) { $0[0] * 100 + $0[1] * 10 + $0[2] }
+    /// assert(images.sum(axes: [1, 2]).toArray() == [36, 636])
+    /// assert(images.sum(axes: [0, 2], keepingDimensions: true).shape == [1, 2, 1])
+    /// ```
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<T> => self.view.sum(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The running sums along the axis, added one element after another: at
+    /// each place the sum of the elements up to it, in a tensor of this
+    /// shape.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
+    /// assert(t.cumulativeSum(axis: 1).toArray() == [1, 3, 6, 4, 9, 15])
+    /// assert(t.cumulativeSum(axis: 0).toArray() == [1, 2, 3, 5, 7, 9])
+    /// ```
+    public fn cumulativeSum(axis: Int) -> Tensor<T> => accumulate(self, axis: axis)
+}
+
+extension TensorView where T: FloatingPoint {
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<T> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.mean(axis: -1) }
+}
+
+extension Tensor where T: FloatingPoint {
+    /// The means along several axes at once.
+    ///
+    /// ```sable
+    /// let t = Tensor<F32>(shape: [2, 2, 2]) { F32($0[0] * 4 + $0[1] * 2 + $0[2]) }
+    /// assert(t.mean(axes: [1, 2]).toArray() == [1.5, 5.5])
+    /// ```
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<T> => self.view.mean(axes: axes, keepingDimensions: keepingDimensions)
+}
+
+extension TensorView where T: FloatingPoint & Measurable {
+    /// The variances along the axis, of a sample (over n - 1) or of the whole
+    /// population (over n): of each run what Sable.Math's `variance` is, so
+    /// NaN for a run of too few.
+    public fn variance(axis: Int, _ kind: VarianceKind = .Sample, keepingDimension: Bool = false) -> Tensor<T> => self.reducedRuns(axis: axis, keepingDimension: keepingDimension) { varianceOf($0, kind) }
+
+    /// The standard deviations along the axis: the square roots of the
+    /// variances, right also where a variance overflows.
+    public fn standardDeviation(axis: Int, _ kind: VarianceKind = .Sample, keepingDimension: Bool = false) -> Tensor<T> => self.reducedRuns(axis: axis, keepingDimension: keepingDimension) { deviationOf($0, kind) }
+}
+
+extension Tensor where T: FloatingPoint & Measurable {
+    /// The variances along the axis, of a sample (over n - 1) or of the whole
+    /// population (over n): of each run what Sable.Math's `variance` is, so
+    /// NaN for a run of too few.
+    ///
+    /// ```sable
+    /// import Sable.Math
+    ///
+    /// let t = Tensor<F64>(shape: [2, 2], elements: [1, 3, 5, 5])
+    /// assert(t.variance(axis: 1).toArray() == [2, 0])
+    /// assert(t.variance(axis: 0, .Population).toArray() == [4, 1])
+    /// ```
+    public fn variance(axis: Int, _ kind: VarianceKind = .Sample, keepingDimension: Bool = false) -> Tensor<T> => self.view.variance(axis: axis, kind, keepingDimension: keepingDimension)
+
+    /// The standard deviations along the axis: the square roots of the
+    /// variances, right also where a variance overflows.
+    ///
+    /// ```sable
+    /// import Sable.Math
+    ///
+    /// let t = Tensor<F64>(shape: [2, 2], elements: [1, 3, 5, 5])
+    /// assert(t.standardDeviation(axis: 0, .Population).toArray() == [2, 1])
+    /// ```
+    public fn standardDeviation(axis: Int, _ kind: VarianceKind = .Sample, keepingDimension: Bool = false) -> Tensor<T> => self.view.standardDeviation(axis: axis, kind, keepingDimension: keepingDimension)
+}
+
+extension TensorView where T: Comparable {
+    /// The least elements along several axes at once, as `min(axis:)` has
+    /// them.
+    public fn min(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<T> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.min(axis: -1) }
+
+    /// The greatest elements along several axes at once, as `max(axis:)` has
+    /// them.
+    public fn max(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<T> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.max(axis: -1) }
+}
+
+extension Tensor where T: Comparable {
+    /// The least elements along several axes at once, as `min(axis:)` has
+    /// them.
+    ///
+    /// ```sable
+    /// let t = Tensor<Int>(shape: [2, 2, 2]) { $0[0] * 4 + $0[1] * 2 + $0[2] }
+    /// assert(t.min(axes: [0, 1]).toArray() == [0, 1] && t.max(axes: [0, 1]).toArray() == [6, 7])
+    /// ```
+    public fn min(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<T> => self.view.min(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The greatest elements along several axes at once, as `max(axis:)` has
+    /// them.
+    public fn max(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<T> => self.view.max(axes: axes, keepingDimensions: keepingDimensions)
+}
+
+extension TensorView where T == F32 {
+    /// The sums along several axes at once.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F32> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.sum(axis: -1) }
+
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F32> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.mean(axis: -1) }
+
+    /// The least elements along several axes at once.
+    public fn min(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F32> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.min(axis: -1) }
+
+    /// The greatest elements along several axes at once.
+    public fn max(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F32> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.max(axis: -1) }
+}
+
+extension Tensor where T == F32 {
+    /// The sums along several axes at once.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F32> => self.view.sum(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F32> => self.view.mean(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The least elements along several axes at once.
+    public fn min(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F32> => self.view.min(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The greatest elements along several axes at once.
+    public fn max(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F32> => self.view.max(axes: axes, keepingDimensions: keepingDimensions)
+}
+
+extension TensorView where T == F64 {
+    /// The sums along several axes at once.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F64> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.sum(axis: -1) }
+
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F64> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.mean(axis: -1) }
+
+    /// The least elements along several axes at once.
+    public fn min(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F64> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.min(axis: -1) }
+
+    /// The greatest elements along several axes at once.
+    public fn max(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F64> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.max(axis: -1) }
+}
+
+extension Tensor where T == F64 {
+    /// The sums along several axes at once.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F64> => self.view.sum(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F64> => self.view.mean(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The least elements along several axes at once.
+    public fn min(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F64> => self.view.min(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The greatest elements along several axes at once.
+    public fn max(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F64> => self.view.max(axes: axes, keepingDimensions: keepingDimensions)
+}
+
+extension TensorView where T == F16 {
+    /// The sums along several axes at once.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F16> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.sum(axis: -1) }
+
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F16> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.mean(axis: -1) }
+
+    /// The running sums along the axis, added in F32 and each rounded once.
+    public fn cumulativeSum(axis: Int) -> Tensor<F16> => self.map { F32($0) }.cumulativeSum(axis: axis).map { F16($0) }
+}
+
+extension Tensor where T == F16 {
+    /// The sums along several axes at once.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F16> => self.view.sum(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<F16> => self.view.mean(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The running sums along the axis, added in F32 and each rounded once.
+    public fn cumulativeSum(axis: Int) -> Tensor<F16> => self.view.cumulativeSum(axis: axis)
+}
+
+extension TensorView where T == BF16 {
+    /// The sums along several axes at once.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<BF16> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.sum(axis: -1) }
+
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<BF16> => self.reduced(axes: axes, keepingDimensions: keepingDimensions) { $0.mean(axis: -1) }
+
+    /// The running sums along the axis, added in F32 and each rounded once.
+    public fn cumulativeSum(axis: Int) -> Tensor<BF16> => self.map { F32($0) }.cumulativeSum(axis: axis).map { BF16($0) }
+}
+
+extension Tensor where T == BF16 {
+    /// The sums along several axes at once.
+    public fn sum(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<BF16> => self.view.sum(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The means along several axes at once.
+    public fn mean(axes: Int[:], keepingDimensions: Bool = false) -> Tensor<BF16> => self.view.mean(axes: axes, keepingDimensions: keepingDimensions)
+
+    /// The running sums along the axis, added in F32 and each rounded once.
+    public fn cumulativeSum(axis: Int) -> Tensor<BF16> => self.view.cumulativeSum(axis: axis)
+}

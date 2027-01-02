@@ -1375,13 +1375,19 @@ static int64_t hardware_counter(bool cycles) {
 
 // ---- Time (Sable.Time's floor) ------------------------------------------
 
+// macOS has CLOCK_MONOTONIC in whole microseconds, and CLOCK_MONOTONIC_RAW,
+// which counts through a sleep as it does, as fine as the processor's counter.
 int64_t sable_time_monotonic(void) {
+#if defined(__APPLE__)
+    return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+#else
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+#endif
 }
 
-// macOS counts CLOCK_MONOTONIC through a sleep, and CLOCK_UPTIME_RAW not;
+// macOS counts CLOCK_MONOTONIC_RAW through a sleep, and CLOCK_UPTIME_RAW not;
 // Linux's CLOCK_MONOTONIC already stops while the machine is suspended (its
 // CLOCK_BOOTTIME is the one that does not).
 int64_t sable_time_suspending(void) {
@@ -2934,6 +2940,32 @@ static bool socket_bind(int fd, const PlatformAddress *address, int flags) {
     return bind(fd, (struct sockaddr *)&at, length) == 0;
 }
 
+// The bound socket's file given the mode the flags have, if they have one:
+// while it does not listen yet, so that no one connects under another. One
+// that cannot be is removed again. A name of Linux's abstract space has no
+// file, and so no mode.
+static bool socket_set_mode(const PlatformAddress *address, int flags) {
+    if (address->family != NET_UNIX || !(flags & NET_MODE)) {
+        return true;
+    }
+
+    struct sockaddr_storage at;
+    if (socket_address(address, &at) == 0 || address->path[0] == '\0') {
+        errno = EINVAL;
+        return false;
+    }
+
+    const char *path = ((struct sockaddr_un *)&at)->sun_path;
+    if (chmod(path, (mode_t)(flags >> NET_MODE_SHIFT & 07777)) == 0) {
+        return true;
+    }
+
+    int code = errno;
+    unlink(path);
+    errno = code;
+    return false;
+}
+
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
     int fd = socket_open(address, SOCK_STREAM);
     if (fd < 0) {
@@ -2943,7 +2975,7 @@ static PlatformSocket socket_listen(const PlatformAddress *address, int backlog,
     // SO_REUSEADDR here lets a server take its port again while connections
     // of its last run are in TIME_WAIT; it lets no two listen at once.
     if (!socket_before_bind(fd, address, flags | (address->family == NET_UNIX ? 0 : NET_REUSE_ADDRESS)) || !socket_bind(fd, address, flags)
-        || listen(fd, backlog) != 0) {
+        || !socket_set_mode(address, flags) || listen(fd, backlog) != 0) {
         return socket_give_up(fd);
     }
 
@@ -3014,7 +3046,12 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
     }
 }
 
-static PlatformSocket socket_connect(const PlatformAddress *address) {
+#if defined(__linux__)
+// IP_BIND_ADDRESS_NO_PORT (4.2 and later), named here for older headers.
+#define SOCKET_BIND_NO_PORT 24
+#endif
+
+static PlatformSocket socket_connect(const PlatformAddress *address, const PlatformAddress *from) {
     struct sockaddr_storage to;
     socklen_t length = socket_address(address, &to);
     if (length == 0) {
@@ -3024,6 +3061,19 @@ static PlatformSocket socket_connect(const PlatformAddress *address) {
     int fd = socket_open(address, SOCK_STREAM);
     if (fd < 0) {
         return socket_fail();
+    }
+
+    if (from != NULL) {
+#if defined(__linux__)
+        // The port is picked as the connection begins, where its other end is
+        // known too, and so may be one that others use to other ends.
+        if (from->port == 0) {
+            socket_set(fd, SOL_IP, SOCKET_BIND_NO_PORT, 1);
+        }
+#endif
+        if (!socket_bind(fd, from, 0)) {
+            return socket_give_up(fd);
+        }
     }
 
     if (connect(fd, (struct sockaddr *)&to, length) != 0 && errno != EINPROGRESS && errno != EINTR) {
@@ -3107,7 +3157,7 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
     // macOS's leaves them open, with no one to know of them.
     int none;
     bool lost;
-    return socket_read_descriptors(socket, bytes, size, NULL, 0, &none, &lost);
+    return socket_read_descriptors(socket, bytes, size, NULL, 0, &none, &lost, NULL, NULL);
 #else
     for (;;) {
         ssize_t got = recv((int)socket, bytes, (size_t)size, 0);
@@ -3125,6 +3175,41 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size) {
     for (;;) {
         ssize_t sent = send((int)socket, bytes, (size_t)size, SOCKET_SEND_FLAGS);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+    }
+}
+
+static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size) {
+    for (;;) {
+        ssize_t got = recv((int)socket, bytes, (size_t)size, MSG_PEEK);
+        if (got >= 0) {
+            return got;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+    }
+}
+
+static int64_t socket_write_parts(PlatformSocket socket, const NetPart *parts, int count) {
+    struct iovec at[NET_PARTS_MOST];
+    for (int i = 0; i < count; i++) {
+        at[i].iov_base = (void *)(intptr_t)parts[i].address;
+        at[i].iov_len = (size_t)parts[i].size;
+    }
+
+    struct msghdr message = { 0 };
+    message.msg_iov = at;
+    message.msg_iovlen = count;
+    for (;;) {
+        ssize_t sent = sendmsg((int)socket, &message, SOCKET_SEND_FLAGS);
         if (sent >= 0) {
             return sent;
         }
@@ -3187,7 +3272,7 @@ static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes
 #define SOCKET_RECEIVE_CLOEXEC 0
 #endif
 
-static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost, PlatformAddress *from, bool *truncated) {
     *count = 0;
     *lost = false;
     for (;;) {
@@ -3200,6 +3285,13 @@ static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64
             struct cmsghdr align;
             char bytes[CMSG_SPACE(sizeof(int32_t) * NET_DESCRIPTORS_ROOM)];
         } control;
+        struct sockaddr_storage address;
+        if (from != NULL) {
+            memset(&address, 0, sizeof address);
+            message.msg_name = &address;
+            message.msg_namelen = sizeof address;
+        }
+
         message.msg_iov = &part;
         message.msg_iovlen = 1;
         message.msg_control = control.bytes;
@@ -3211,6 +3303,11 @@ static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64
             }
 
             return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+
+        if (from != NULL) {
+            socket_address_from(&address, message.msg_namelen, from);
+            *truncated = (message.msg_flags & MSG_TRUNC) != 0;
         }
 
         *lost = (message.msg_flags & MSG_CTRUNC) != 0;

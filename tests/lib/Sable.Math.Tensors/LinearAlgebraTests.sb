@@ -135,11 +135,11 @@ fn eigenvaluesOfTriangularAndDiagonalMatrices() {
 fn theShapesEachTrapsOn() {
     let wide = Tensor<F64>(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
     let vector = Tensor<F64>(shape: [3], elements: [1, 2, 3])
-    _ = expectPanic { _ = wide.determinant() }
-    _ = expectPanic { _ = vector.inverse() }
-    _ = expectPanic { _ = Tensor.solve(identity(2), vector) }
-    _ = expectPanic { _ = QRFactorization.factor(wide).solve(Tensor(shape: [2], elements: [1, 2])) }
-    _ = expectPanic { _ = wide.eigenvalues() }
+    expectPanic { _ = wide.determinant() }
+    expectPanic { _ = vector.inverse() }
+    expectPanic { _ = Tensor.solve(identity(2), vector) }
+    expectPanic { _ = QRFactorization.factor(wide).solve(Tensor(shape: [2], elements: [1, 2])) }
+    expectPanic { _ = wide.eigenvalues() }
 }
 
 /// How far a matrix's columns are from orthonormal: the worst of UᵀU − I.
@@ -301,7 +301,7 @@ fn eigenvaluesOfAColumnWhoseSumIsInfinite() {
 fn errors<T: BinaryFloatingPoint>(_ a: Tensor<T>, _ wide: (T) -> F64) -> (F64, F64) {
     let qr = QRFactorization.factor(a)
     let (m, n) = (a.shape[0], a.shape[1])
-    let k = m.min(other: n)
+    let k = m.min(n)
     let (q, r) = (qr.q, qr.r)
     var fromOrthonormal = 0.0
     for i in 0..<k {
@@ -382,4 +382,241 @@ fn aHugeColumnHasItsReflectionAndATinyOneBesideIt() {
     expect((huge.r[0, 0] / 1.2e308 + 2 * half).abs() < 1e-15)
     let a = Tensor(shape: [3, 2], elements: [1.5e308, 1e-310, 1e308, 3e-310, -1e308, 2e-310])
     expect(errors(a) { $0 }.0 < 2e-15)
+}
+
+fn randomMatrix(_ rows: Int, _ columns: Int, seed: U64) -> Tensor<F64> {
+    var random = SeededRandomNumberGenerator(seed: seed)
+    return Tensor(shape: [rows, columns], elements: (0..<(rows * columns)).map { _ in F64(random.next() >> 11) / 9007199254740992.0 - 0.5 })
+}
+
+// The first columns of a matrix.
+fn firstColumns(_ a: Tensor<F64>, _ count: Int) -> Tensor<F64> => Tensor(shape: [a.shape[0], count], layout: .RowMajor) { at in a[at[0], at[1]] }
+
+fn sameBits(_ a: Tensor<F64>, _ b: Tensor<F64>) -> Bool => a.shape == b.shape && a.toArray().map { $0.bits } == b.toArray().map { $0.bits }
+
+// #5852, #5860: many columns go a row at a time, and one by its numbers.
+@test(arguments: [1, 2, 5, 17, 40])
+fn manyRightHandSidesHaveTheBitsOfEachAlone(_ n: Int) {
+    let square = randomMatrix(n, n, seed: 5)
+    let definite = Tensor(shape: [n, n], layout: .RowMajor) { at in at[0] == at[1] ? F64(n) : square[at[0].max(at[1]), at[0].min(at[1])] }
+    let cholesky = CholeskyFactorization.factor(definite)!
+    let lu = LUFactorization.factor(square)
+    let qr = QRFactorization.factor(randomMatrix(n + 3, n, seed: 6))
+    for columns in [2, 3, 4, 9] {
+        let b = randomMatrix(n + 3, columns, seed: 7)
+        let short = Tensor(shape: [n, columns], layout: .RowMajor) { at in b[at[0], at[1]] }
+        let together = [cholesky.solve(short), lu.solve(short)!, qr.solve(b)!]
+        for column in 0..<columns {
+            let one = Tensor<F64>(shape: [n], elements: (0..<n).map { short[$0, column] })
+            let long = Tensor<F64>(shape: [n + 3], elements: (0..<(n + 3)).map { b[$0, column] })
+            let alone = [cholesky.solve(one), lu.solve(one)!, qr.solve(long)!]
+            for k in 0..<3 {
+                expect((0..<n).allSatisfy { together[k][$0, column].bits == alone[k][$0].bits }, "\(n) rows, \(columns) columns, \(k)")
+            }
+        }
+    }
+}
+
+@test
+fn theFactorsOfTheFirstColumnsAreTheFirstOfTheFactors() {
+    // What is right of a column changes nothing in it, whether the reflections
+    // take the columns apart or the rows.
+    let a = randomMatrix(30, 20, seed: 8)
+    let whole = QRFactorization.factor(a)
+    for columns in [1, 2, 3, 4, 5, 12] {
+        let first = QRFactorization.factor(firstColumns(a, columns))
+        expect(sameBits(first.r, Tensor(shape: [columns, columns], layout: .RowMajor) { at in whole.r[at[0], at[1]] }), "\(columns)")
+        expect(close(Tensor.matmul(first.q, first.r).toArray(), firstColumns(a, columns).toArray()))
+    }
+}
+
+@test
+fn aBlockHasItsEigenvectorsInsideAMatrixOfZeros() {
+    let block = randomMatrix(9, 9, seed: 9)
+    let small = SymmetricEigendecomposition.factor(block)
+    // Each rotation is of the block's, and of rows of twenty numbers, not nine.
+    let large = SymmetricEigendecomposition.factor(Tensor(shape: [20, 20], layout: .RowMajor) { at in at[0] < 9 && at[1] < 9 ? block[at[0], at[1]] : 0.0 })
+    for (k, value) in small.values.enumerated() {
+        let at = large.values.firstIndex(of: value)
+        require(at != none, "the eigenvalue \(value)")
+        expect((0..<9).allSatisfy { large.vectors[$0, at!].bits == small.vectors[$0, k].bits })
+    }
+
+    expect(large.values.count { $0 == 0 } == 11)
+}
+
+// #5853.
+@test
+fn theLogarithmOfADeterminantIsWithinRangeWhereItIsNot() {
+    let great = Tensor(shape: [200, 200], layout: .RowMajor) { at in at[0] == at[1] ? 100.0 : 0.0 }
+    expect(great.determinant() == F64.infinity)
+    expect(CholeskyFactorization.factor(great)!.determinant == F64.infinity)
+    for (sign, logarithm) in [great.logDeterminant(), CholeskyFactorization.factor(great)!.logDeterminant] {
+        expect(sign == 1 && (logarithm - 400 * F64.ln10).abs() < 1e-12)
+    }
+
+    let (sign, logarithm) = great.map { F32($0) / -10000 }.logDeterminant()
+    expect(sign == 1 && (logarithm + 400 * F32.ln10).abs() < 1e-3)
+}
+
+@test
+fn aLogDeterminantHasTheSignOfTheDeterminant() {
+    for seed in 1 as U64..<20 {
+        let n = Int(seed)
+        let a = randomMatrix(n, n, seed: seed)
+        let (sign, logarithm) = a.logDeterminant()
+        let determinant = a.determinant()
+        expect((sign * F64.exp(logarithm) - determinant).abs() <= 1e-13 * determinant.abs())
+        // A Cholesky factorization's is that of the matrix's LU.
+        let product = Tensor.matmul(a, a.transposed())
+        let cholesky = CholeskyFactorization.factor(product)!
+        expect((cholesky.determinant / determinant / determinant - 1).abs() < 1e-6)
+        expect(cholesky.logDeterminant.sign == 1)
+        expect((cholesky.logDeterminant.logarithm - 2 * logarithm).abs() < 1e-6)
+    }
+}
+
+@test
+fn theLogDeterminantOfWhatHasNone() {
+    let singular = Tensor<F64>(shape: [2, 2], elements: [1, 2, 2, 4]).logDeterminant()
+    expect(singular.sign == 0 && singular.logarithm == -F64.infinity)
+    let empty = Tensor<F64>(shape: [0, 0], elements: [])
+    expect(empty.logDeterminant() == (1, 0) && empty.determinant() == 1)
+    expect(CholeskyFactorization.factor(empty)!.logDeterminant == (1, 0) && CholeskyFactorization.factor(empty)!.determinant == 1)
+    let nothing = Tensor<F64>(shape: [1, 1], elements: [.nan]).logDeterminant()
+    expect(nothing.sign.isNaN && nothing.logarithm.isNaN)
+    expect(Tensor<F64>(shape: [1, 1], elements: [-F64.infinity]).logDeterminant() == (-1, F64.infinity))
+    expectPanic("which is not square") { _ = Tensor<F64>.zeros(shape: [2, 3]).logDeterminant() }
+}
+
+// ---- #5862: logarithms of determinants, least norms, eigenvectors ----
+
+@test
+fn theLogarithmOfADeterminantPastTheRange() {
+    for (element, size) in [(10.0, 400), (-1e-3, 301), (1e300, 7)] {
+        let a = Tensor<F64>(shape: [size, size]) { $0[0] == $0[1] ? element : $0[0] == $0[1] + 1 ? element / 2 : 0 }
+        let (sign, logarithm) = LUFactorization.factor(a).logDeterminant
+        let wanted = F64(size) * F64.log(element.abs())
+        expect(sign == (element < 0 ? -1 : 1) && (logarithm - wanted).abs() < 1e-12 * wanted.abs(), "\(sign) \(logarithm), not \(wanted)")
+    }
+
+    let positive = Tensor<F64>(shape: [400, 400]) { $0[0] == $0[1] ? 1e-3 : 0 }
+    expect((CholeskyFactorization.factor(positive)!.logDeterminant.logarithm - 400 * F64.log(1e-3)).abs() < 1e-9)
+    let swapped = LUFactorization.factor(Tensor<F32>(shape: [2, 2], elements: [0, 1, 1, 0])).logDeterminant
+    expect(swapped.sign == -1 && swapped.logarithm == 0)
+}
+
+@test
+fn theLogarithmOfADeterminantOfZeroNaNAndNothing() {
+    let singular = LUFactorization.factor(Tensor<F64>(shape: [2, 2], elements: [1, 2, 2, 4])).logDeterminant
+    expect(singular.sign == 0 && singular.logarithm == -.infinity)
+    let unknown = LUFactorization.factor(Tensor<F64>(shape: [1, 1], elements: [.nan])).logDeterminant
+    expect(unknown.sign.isNaN && unknown.logarithm.isNaN)
+    let infinite = LUFactorization.factor(Tensor(shape: [1, 1], elements: [-F64.infinity])).logDeterminant
+    expect(infinite.sign == -1 && infinite.logarithm == .infinity)
+    let empty = LUFactorization.factor(Tensor<F64>(shape: [0, 0], elements: [])).logDeterminant
+    expect(empty.sign == 1 && empty.logarithm == 0)
+    expect(CholeskyFactorization.factor(Tensor<F64>(shape: [0, 0], elements: []))!.logDeterminant == (1, 0))
+}
+
+@test
+fn theShortestOfTheLeastSquares() {
+    // Two equal columns, and a row too few: QR has no answer for either.
+    let a = Tensor<F64>(shape: [3, 2], elements: [1, 1, 2, 2, 3, 3])
+    let b = Tensor<F64>(shape: [3], elements: [2, 4, 6])
+    let svd = SingularValueDecomposition.factor(a)
+    expect(close(svd.solve(b).toArray(), [1, 1]) && svd.conditionNumber > 1e14)
+    let wide = SingularValueDecomposition.factor(Tensor<F64>(shape: [1, 2], elements: [3, 4]))
+    expect(close(wide.solve(Tensor(shape: [1], elements: [25])).toArray(), [3, 4]))
+    let scaled = SingularValueDecomposition.factor(Tensor(shape: [2, 2], elements: [2, 0, 0, 1e-3]))
+    expect(close(scaled.solve(Tensor(shape: [2], elements: [2, 1]), tolerance: 0.01).toArray(), [1, 0]))
+    expect(close(scaled.pseudoinverse(tolerance: 0.01).toArray(), [0.5, 0, 0, 0]) && close(scaled.pseudoinverse().toArray(), [0.5, 0, 0, 1000], 1e-9))
+}
+
+@test
+fn theDecompositionsOfZeroAndOfNothing() {
+    let zero = SingularValueDecomposition.factor(Tensor<F64>(shape: [2, 3], repeating: 0))
+    expect(zero.conditionNumber == .infinity && zero.pseudoinverse() == Tensor(shape: [3, 2], repeating: 0))
+    expect(zero.solve(Tensor(shape: [2], elements: [1, 2])).toArray() == [0, 0, 0])
+    let empty = SingularValueDecomposition.factor(Tensor<F64>(shape: [0, 2], elements: []))
+    expect(empty.conditionNumber == 1 && empty.pseudoinverse().shape == [2, 0] && empty.solve(Tensor(shape: [0], elements: [])).toArray() == [0, 0])
+    let nothing = Eigendecomposition.factor(Tensor<F64>(shape: [0, 0], elements: []))!
+    expect(nothing.values.isEmpty && nothing.vectors.shape == [0, 0])
+    let still = Eigendecomposition.factor(Tensor<F64>(shape: [2, 2], repeating: 0))!
+    expect(still.values == [.zero, .zero] && still.vectors.toArray() == [.one, .zero, .zero, .one])
+    expect(Eigendecomposition.factor(Tensor<F64>(shape: [1, 1], elements: [.nan])) == none)
+}
+
+/// How far A V is from V Λ and V's columns from length 1, of the greatest element.
+fn fromEigenvectors(_ a: Tensor<F64>, _ e: Eigendecomposition<F64>) -> F64 {
+    let (n, size) = (a.shape[0], a.norm() == 0 ? 1 : a.norm())
+    var worst = 0.0
+    for j in 0..<n {
+        var length = 0.0
+        for i in 0..<n {
+            var sum = Complex<F64>.zero
+            for k in 0..<n {
+                sum = sum + Complex(a[i, k], 0) * e.vectors[k, j]
+            }
+
+            worst = worst.maximum((sum - e.values[j] * e.vectors[i, j]).magnitude / size)
+            length += (e.vectors[i, j] * e.vectors[i, j].conjugate).real
+        }
+
+        worst = worst.maximum((length - 1).abs())
+    }
+
+    return worst
+}
+
+@test
+fn eachEigenvalueHasItsVector() {
+    forAll { (seed: U32) in
+        let n = Int(seed % 13) + 1
+        var generator = SeededRandomNumberGenerator(seed: U64(seed))
+        // Of every other matrix half the elements are zero, which makes blocks
+        // and equal values.
+        let a = Tensor<F64>(shape: [n, n]) { _ in
+            let x = F64.random(in: -1..<1, using: &generator)
+            return seed % 2 == 0 && x > 0 ? 0 : x
+        }
+
+        let e = Eigendecomposition.factor(a)!
+        expect(e.values == a.eigenvalues()!)
+        expect(fromEigenvectors(a, e) < 1e-12, "\(fromEigenvectors(a, e)) of \(a)")
+    }
+}
+
+@test(arguments: [1, 1e160, 1e-170, 1e300, 1e-300])
+fn eigenvectorsOfAScaledMatrix(_ scale: F64) {
+    let a = Tensor(shape: [4, 4], elements: [1, 2e3, 0, 1, 0, 3, -1e-3, 2, 1e-3, 1, 3, 2e2, 0.5, 0, -2e-2, 1]).map { $0 * scale }
+    expect(fromEigenvectors(a, Eigendecomposition.factor(a)!) < 1e-13)
+}
+
+@test
+fn eigenvectorsOfEqualValues() {
+    // A matrix with one vector for its two values has it twice, nearly.
+    let jordan = Eigendecomposition.factor(Tensor<F64>(shape: [2, 2], elements: [3, 1, 0, 3]))!
+    expect(jordan.values == [Complex(3, 0), Complex(3, 0)])
+    expect(fromEigenvectors(Tensor(shape: [2, 2], elements: [3, 1, 0, 3]), jordan) < 1e-14)
+    // Two equal pairs, in blocks that are joined.
+    let pairs = Tensor<F64>(shape: [4, 4], elements: [0, -1, 1, 0, 1, 0, 0, 1, 0, 0, 0, -1, 0, 0, 1, 0])
+    expect(fromEigenvectors(pairs, Eigendecomposition.factor(pairs)!) < 1e-7)
+}
+
+@test
+fn normsTracesAndDiagonalsOfEachFloatAndOfViews() {
+    let t = Tensor(shape: [3, 4], layout: .ColumnMajor) { F64($0[0] * 4 + $0[1]) }
+    expect(t.diagonal().toArray() == [0, 5, 10] && t.trace() == 15 && t[.reversed, .step(2)].diagonal().toArray() == [8, 6])
+    expect(t.norm() == (506.0).squareRoot() && t[.At(0), .step(2)].norm() == 2 && t[.step(2), .At(0)].norm() == 8)
+    expect(Tensor<F16>(shape: [2, 2], elements: [300, 400, 0, 1]).norm() == 500 && Tensor<BF16>(shape: [2], elements: [3, 4]).norm() == 5)
+    expect(Tensor<F16>(shape: [2, 2], elements: [3, 4, 0, 0]).view.norm() == 5 && Tensor<F32>(shape: [1, 2], elements: [3, 4]).view.norm() == 5)
+    expect(Tensor<BF16>(shape: [300, 300], repeating: 1).trace() == 300 && Tensor<F16>(shape: [2, 2], repeating: 2).view.trace() == 4)
+    expect(Tensor(shape: [2, 2], elements: [1, 2, 3, 4]).view.trace() == 5 && Tensor<F32>(shape: [2, 2], repeating: 2).trace() == 4)
+    expect(Tensor<Int>(shape: [0, 3], elements: []).diagonal().count == 0)
+}
+
+@test(traps: "the diagonal of a tensor of shape [3], which is not a matrix")
+fn aVectorHasNoDiagonal() {
+    _ = Tensor(shape: [3], elements: [1, 2, 3]).trace()
 }

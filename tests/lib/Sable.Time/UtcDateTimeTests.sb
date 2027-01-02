@@ -15,7 +15,7 @@ fn aUtcDateTimeHasItsCalendarFields() {
     assertEqual(moment.weekday, .Tuesday)
     assertEqual(moment.dayOfYear, 321)
     assertEqual(moment.date, Date.of(year: 2026, month: 11, day: 17)!)
-    assertEqual(moment.timeOfDay, TimeOfDay.of(hour: 9, minute: 5, second: 3, nanosecond: 250000000)!)
+    assertEqual(moment.time, TimeOfDay.of(hour: 9, minute: 5, second: 3, nanosecond: 250000000)!)
     assertEqual(moment.local.toString(), "2026-11-17T09:05:03.25")
     expect(UtcDateTime.of(year: 2026, month: 11, day: 31, hour: 0, minute: 0, second: 0) == none)
     assertEqual(.unixEpoch, UtcDateTime.fromUnix(0))
@@ -32,14 +32,14 @@ fn aUtcDateTimeCountsMilliseconds() {
 fn aUtcDateTimeWritesItsForms() {
     let moment = UtcDateTime.of(year: 2026, month: 11, day: 7, hour: 9, minute: 5, second: 3)!
     assertEqual(moment.toString(), "2026-11-07T09:05:03Z")
-    assertEqual(moment.rfc3339(), "2026-11-07T09:05:03Z")
+    assertEqual(moment.toString(), "2026-11-07T09:05:03Z")
     assertEqual(moment.rfc2822(), "Sat, 7 Nov 2026 09:05:03 +0000")
     assertEqual(moment.debugDescription(), "2026-11-07T09:05:03Z")
     assertEqual(moment.format(pattern: "o"), "2026-11-07T09:05:03.0000000Z")
     assertEqual(moment.format(pattern: "zzz z"), "+00:00 +0")
     assertEqual(moment.format(pattern: "r"), "Sat, 07 Nov 2026 09:05:03 GMT")
-    assertEqual(moment.withOffset(.hours(-10)).toString(), "2026-11-06T23:05:03-10:00")
-    assertEqual(moment.zoned(in: .utc).toString(), "2026-11-07T09:05:03+00:00[UTC]")
+    assertEqual(moment.to(.hours(-10)).toString(), "2026-11-06T23:05:03-10:00")
+    assertEqual(moment.to(TimeZone.utc).toString(), "2026-11-07T09:05:03+00:00[UTC]")
 }
 
 @test
@@ -56,4 +56,58 @@ fn nowIsAfterTheIssueWasWritten() {
     expect(LocalDateTime.now().year >= 2026)
     expect(OffsetDateTime.now().year >= 2026)
     expect(ZonedDateTime.now().year >= 2026)
+}
+
+@test(arguments: [(-1, false), (0, true), (999_999_999, true), (1_000_000_000, false), (Int.min, false), (Int.max, false)])
+fn aNanosecondPastItsSecondMakesNoMoment(_ nanosecond: Int, _ isMoment: Bool) {
+    for seconds in [Int.min, -1, 0, 1, Int.max] {
+        let made = UtcDateTime.fromUnix(seconds, nanosecond: nanosecond)
+        assertEqual(made.map { $0.secondsSinceEpoch }, isMoment ? seconds : none)
+        assertEqual(made.map { $0.nanosecond }, isMoment ? nanosecond : none)
+    }
+}
+
+// #4852: the units a moment is counted in since 1970.
+@test
+fn aMomentGoesToItsUnitsAndBack() {
+    forAll(Gen.number(in: Int.min...Int.max), cases: 300) { n in
+        let moment = UtcDateTime.fromUnixNanoseconds(n)
+        expect(moment.saturatingUnixNanoseconds == n)
+        assertEqual(moment.millisecond, moment.nanosecond / 1_000_000)
+        let micro = UtcDateTime.fromUnixMicroseconds(n)
+        expect(micro.unixMicroseconds == n && micro.nanosecond % 1000 == 0)
+        // Rounded towards the past, as milliseconds are.
+        expect(UtcDateTime.fromUnixMicroseconds(moment.unixMicroseconds) <= moment)
+        expect(moment < UtcDateTime.fromUnixMicroseconds(moment.unixMicroseconds + 1))
+    }
+
+    assertEqual(UtcDateTime.fromUnixNanoseconds(-1_500).unixMicroseconds, -2)
+    assertEqual(UtcDateTime.fromUnixMicroseconds(-1).toString(), "1969-12-31T23:59:59.999999Z")
+}
+
+@test
+fn theFirstMomentAndTheLastAreThoseOfASaturatedSum() {
+    assertEqual(UtcDateTime.unixEpoch.saturatingAdding(.max).saturatingAdding(.max).year, 2554)
+    assertEqual(UtcDateTime.max.saturatingAdding(.nanoseconds(1)), .max)
+    assertEqual(UtcDateTime.min.saturatingAdding(.nanoseconds(-1)), .min)
+    assertEqual(UtcDateTime.max.toString(), "+292277026596-12-04T15:30:07.999999999Z")
+    assertEqual(UtcDateTime.min.toString(), "-292277022657-01-27T08:29:52Z")
+    expectPanic("more than Int.max microseconds") { print(UtcDateTime.max.unixMicroseconds) }
+}
+
+// #4843: an instant of any clock has the operators.
+fn halfWay<I: ClockInstant>(_ a: I, _ b: I) -> I {
+    return a + (b - a) / 2
+}
+
+@test
+fn everyClocksInstantsHaveTheOperators() {
+    assertEqual(halfWay(UtcDateTime.fromUnix(10), .fromUnix(20)), .fromUnix(15))
+    assertEqual(halfWay(Instant.origin, Instant.origin + .seconds(3)) - .origin, .milliseconds(1500))
+    assertEqual(UtcDateTime.fromUnix(10) - Duration.seconds(11), .fromUnix(-1))
+    let now = SuspendingInstant.now()
+    assertEqual(now + .seconds(1) - .seconds(1) - now, .zero)
+    // The longest way back has no opposite.
+    assertEqual(Instant.origin - .seconds(1) - Duration.min, Instant.origin + .max - Duration.nanoseconds(999_999_999))
+    assertEqual(UtcDateTime.unixEpoch - Duration.min, UtcDateTime.unixEpoch + .max + .nanoseconds(1))
 }

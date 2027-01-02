@@ -150,12 +150,11 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         deltas = MetricDeltas(start: start)
         let queues = (0..<3).map { _ in Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize) }.toArray()
         let counts = OtlpCounts()
-        let client = HttpClient(RetryHandler(pipeline, clock: clock, within: timeout, random: random, policy: retry), timeout: timeout, clock: clock)
-        let began = clock.now()
+        let client = HttpClient(RetryHandler(pipeline, within: timeout, clock: clock, random: random, policy: retry), timeout: timeout, clock: clock)
         let calls = OtlpGrpcCalls(
             grpc ? [self.tracesEndpoint, self.metricsEndpoint, self.logsEndpoint] : [], pipeline,
             GrpcCallOptions(timeout: timeout, metadata: headers, compressed: compression == .Gzip), timeout, grpcRetry,
-            elapsed: { clock.now().durationSince(began) }, sleep: { delay in try await clock.sleep(for: delay) }, random: random
+            clock: ElapsedClock(clock), random: random
         )
         let ended = Oneshot<Bool>()
         endedWithin = { limit in
@@ -851,17 +850,16 @@ final class OtlpGrpcCalls: Sendable {
     let timeout: Duration
     let retry: @Sendable (Int, GrpcStatus) -> RetryDecision
 
-    // The time on the exporter's clock, since any moment, and a wait on it.
-    let elapsed: @Sendable () -> Duration
-    let sleep: @Sendable async (Duration) throws -> ()
+    // The exporter's.
+    let clock: ElapsedClock
 
     // A number in 0..<1.
     let random: @Sendable () -> F64
 
     init(
         _ endpoints: String[], _ pipeline: any HttpHandler, _ options: GrpcCallOptions, _ timeout: Duration,
-        _ retry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision, elapsed: @escaping @Sendable () -> Duration,
-        sleep: @escaping @Sendable async (Duration) throws -> (), random: @escaping @Sendable () -> F64
+        _ retry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision, clock: ElapsedClock,
+        random: @escaping @Sendable () -> F64
     ) {
         let channels = endpoints.map { try? GrpcChannel($0, over: pipeline) }.toArray()
         self.channels = channels
@@ -869,8 +867,7 @@ final class OtlpGrpcCalls: Sendable {
         self.options = options
         self.timeout = timeout
         self.retry = retry
-        self.elapsed = elapsed
-        self.sleep = sleep
+        self.clock = clock
         self.random = random
     }
 
@@ -884,7 +881,7 @@ final class OtlpGrpcCalls: Sendable {
             return .Unsent("the endpoint is no address of a gRPC server")
         }
 
-        let start = elapsed()
+        let start = clock.elapsed
         var left = timeout
         var attempt = 1
         while true {
@@ -898,12 +895,12 @@ final class OtlpGrpcCalls: Sendable {
                 }
 
                 // One past the end is not waited for: it has failed.
-                left = timeout - (elapsed() - start)
-                if delay >= left || (try? await sleep(delay)) == none {
+                left = timeout - (clock.elapsed - start)
+                if delay >= left || (try? await clock.sleep(for: delay)) == none {
                     return .Unsent(reason)
                 }
 
-                left = timeout - (elapsed() - start)
+                left = timeout - (clock.elapsed - start)
                 if left <= .zero {
                     return .Unsent(reason)
                 }

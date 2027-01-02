@@ -45,23 +45,29 @@ public final class JaegerRemoteSampler: Sampler {
 
     let source: JaegerSource
     let strategy: Mutex<JaegerStrategy>
-    let now: @Sendable () -> Int
+    let clock: ElapsedClock
 
     /// A sampler of the service, asking the endpoint every interval once
     /// `start`ed, through the pipeline; the initial sampler deciding until
-    /// told. 'now' is the monotonic clock in nanoseconds, which a rate
-    /// limit is kept by: a test's own.
-    public init(
+    /// told. The interval and a rate limit are kept by the clock.
+    public init<C: Clock>(
         serviceName: String, endpoint: String = "http://localhost:5778/sampling", pollingInterval: Duration = Duration.seconds(60),
-        initialSampler: any Sampler = TraceIdRatioSampler(0.001), pipeline: any HttpHandler = Resource.directHandler(),
-        now: @escaping @Sendable () -> Int = Runtime.monotonicNanoseconds
+        initialSampler: any Sampler = TraceIdRatioSampler(0.001), pipeline: any HttpHandler = Resource.directHandler(), clock: C
     ) {
         self.serviceName = serviceName
         self.endpoint = endpoint
         self.pollingInterval = pollingInterval < .milliseconds(1) ? .milliseconds(1) : pollingInterval
-        self.now = now
+        self.clock = ElapsedClock(clock)
         source = .Http(HttpClient(pipeline, timeout: .seconds(10)))
         strategy = Mutex(.Initial(initialSampler))
+    }
+
+    /// The same by the monotonic clock.
+    public convenience init(
+        serviceName: String, endpoint: String = "http://localhost:5778/sampling", pollingInterval: Duration = Duration.seconds(60),
+        initialSampler: any Sampler = TraceIdRatioSampler(0.001), pipeline: any HttpHandler = Resource.directHandler()
+    ) {
+        self.init(serviceName: serviceName, endpoint: endpoint, pollingInterval: pollingInterval, initialSampler: initialSampler, pipeline: pipeline, clock: MonotonicClock())
     }
 
     /// A sampler of the service asking Jaeger's SamplingManager over the
@@ -74,17 +80,27 @@ public final class JaegerRemoteSampler: Sampler {
     /// assert(sampler.endpoint == "http://localhost:14250/")
     /// assert(sampler.description == "JaegerRemoteSampler{AlwaysOnSampler}")
     /// ```
-    public init(
+    public convenience init(
+        serviceName: String, channel: GrpcChannel, pollingInterval: Duration = Duration.seconds(60), initialSampler: any Sampler = TraceIdRatioSampler(0.001)
+    ) {
+        self.init(serviceName: serviceName, channel: channel, pollingInterval: pollingInterval, initialSampler: initialSampler, clock: MonotonicClock())
+    }
+
+    /// The same by the clock given.
+    public init<C: Clock>(
         serviceName: String, channel: GrpcChannel, pollingInterval: Duration = Duration.seconds(60), initialSampler: any Sampler = TraceIdRatioSampler(0.001),
-        now: @escaping @Sendable () -> Int = { Runtime.monotonicNanoseconds() }
+        clock: C
     ) {
         self.serviceName = serviceName
         endpoint = channel.address.href
         self.pollingInterval = pollingInterval < .milliseconds(1) ? .milliseconds(1) : pollingInterval
-        self.now = now
+        self.clock = ElapsedClock(clock)
         source = .Grpc(OtlpProto.SamplingManagerClient(channel, options: GrpcCallOptions(timeout: .seconds(10))))
         strategy = Mutex(.Initial(initialSampler))
     }
+
+    // The time on its clock, in nanoseconds since it was made.
+    fn now() -> Int => clock.elapsed.totalNanoseconds
 
     public fn shouldSample(traceId: TraceId, parent: SpanContext?, name: String, kind: SpanKind) -> SamplingDecision {
         let current = strategy.withLock { $0 }
@@ -236,7 +252,7 @@ public final class JaegerRemoteSampler: Sampler {
             while !Task.isCanceled && !ProgramEnd.hasBegun {
                 await self.poll()
                 do {
-                    try await ProgramEnd.waiting { () throws(CancellationError) in try await Task.sleep(nanoseconds: interval.totalNanoseconds) }
+                    try await ProgramEnd.waiting { () throws(CancellationError) in try await clock.sleep(for: interval) }
                 } catch {
                     return
                 }

@@ -35,8 +35,20 @@ static bool linked_images;
 // Readers take no lock. In a program that may load an image as it runs they
 // pin the thread's epoch, between registry_enter and registry_leave; any
 // other program's records never change, and it pays a test of a flag.
+//
+// A record of a type has the type's metadata after the number. Those are
+// found by a hash table of the records' block, by the types' names, made the
+// first time the block is asked for a type (registry_index).
+typedef struct SableRecordIndex {
+    int64_t count;                  // the block's first so many are in it
+    struct SableRecordIndex *older; // what it took the place of, freed with the block
+    size_t mask;
+    int32_t slots[]; // a record's place and 1, or 0
+} SableRecordIndex;
+
 typedef struct SableRecords {
     int64_t count, capacity;
+    SableRecordIndex *index;
     int64_t epoch;             // once replaced: when, and the one replaced before
     struct SableRecords *next;
 } SableRecords; // and the records after it
@@ -84,14 +96,24 @@ static SableRecords *records_make(const SableRegistry *registry, int64_t capacit
 
     made->count = 0;
     made->capacity = capacity;
+    made->index = NULL;
     return made;
+}
+
+static void records_free(SableRecords *records) {
+    for (SableRecordIndex *at = records == NULL ? NULL : records->index, *older; at != NULL; at = older) {
+        older = at->older;
+        free(at);
+    }
+
+    free(records);
 }
 
 static void registry_replace(SableRegistry *registry, SableRecords *with) {
     SableRecords *old = registry->records;
     __atomic_store_n(&registry->records, with, __ATOMIC_RELEASE);
     if (old == NULL || !__atomic_load_n(&several_images, __ATOMIC_RELAXED)) {
-        free(old); // before another image came, nothing reads as something registers
+        records_free(old); // before another image came, nothing reads as something registers
         return;
     }
 
@@ -107,7 +129,7 @@ static void registries_collect(void) {
         SableRecords *old = *link;
         if (epoch - old->epoch >= 2) {
             *link = old->next;
-            free(old);
+            records_free(old);
         } else {
             link = &old->next;
         }
@@ -310,6 +332,7 @@ enum {
     SABLE_TYPE_WIDE_TAG = 1024,  // with SABLE_TYPE_SPARE_TAG: the tag is four bytes, not one
     SABLE_TYPE_SENDABLE = 2048,  // its values may cross an isolation boundary
     SABLE_TYPE_PLAIN = 4096,     // a value is its bytes and nothing else: PlainData; never said of a generic type laid out here
+    SABLE_TYPE_MADE = 8192,      // the record of a SableAggregateInstance (metadata.c), made as the program runs
 };
 
 // The first value a tag with SABLE_TYPE_SPARE_TAG never takes.
@@ -791,6 +814,112 @@ static const void *entry_made_for_equal(const SableTypeMetadata *type, int64_t k
     return NULL;
 }
 
+// ---- Records of types ------------------------------------------------------------
+
+// What a record of a type begins with.
+typedef struct SableTypeHead {
+    int64_t image;
+    const SableTypeMetadata *type; // null: of what serves every type made as the program runs
+} SableTypeHead;
+
+static inline const SableTypeHead *type_record(const SableRegistry *registry, const SableRecords *records, int64_t i) {
+    return (const SableTypeHead *)(const void *)((const char *)(records + 1) + (size_t)i * registry->size);
+}
+
+static SpinLock record_index_lock;
+
+// The block's index, of every record but a few added since: one that has more
+// than so many is made again, so that a plugin's are soon in it.
+enum { RECORDS_PAST_INDEX = 16 };
+
+static const SableRecordIndex *registry_index(const SableRegistry *registry, SableRecords *records, int64_t count) {
+    SableRecordIndex *known = __atomic_load_n(&records->index, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(known != NULL && count - known->count <= RECORDS_PAST_INDEX, 1)) {
+        return known;
+    }
+
+    spin_lock(&record_index_lock);
+    known = records->index;
+    if (known == NULL || count - known->count > RECORDS_PAST_INDEX) {
+        size_t size = 16;
+        while (size < (size_t)count * 2) {
+            size *= 2;
+        }
+
+        SableRecordIndex *made = calloc(1, sizeof *made + size * sizeof made->slots[0]);
+        if (made == NULL) {
+            sable_trap("out of memory");
+        }
+
+        made->count = count;
+        made->older = known;
+        made->mask = size - 1;
+        for (int64_t i = 0; i < count; i++) {
+            const SableTypeMetadata *type = type_record(registry, records, i)->type;
+            size_t slot = (size_t)(type == NULL ? 0 : metadata_name_hash(type)) & made->mask;
+            while (made->slots[slot] != 0) {
+                slot = (slot + 1) & made->mask;
+            }
+
+            made->slots[slot] = (int32_t)i + 1;
+        }
+
+        __atomic_store_n(&records->index, made, __ATOMIC_RELEASE);
+        known = made;
+    }
+
+    spin_unlock(&record_index_lock);
+    return known;
+}
+
+// How many records of other types were looked at for one that was asked for,
+// by function_for and sable_class_type: what 'SABLE_STATS=1' says, for a test
+// that no lookup goes through all there are.
+static int64_t records_passed;
+
+static inline void records_pass(int64_t count) {
+    if (__builtin_expect(count != 0, 0)) {
+        __atomic_fetch_add(&records_passed, count, __ATOMIC_RELAXED);
+    }
+}
+
+// A walk over the records that may be of a type, in the order they were
+// added: those its name's hash leads to, then the few past the index.
+typedef struct SableTypeWalk {
+    const SableRegistry *registry;
+    const SableRecords *records; // null: there are none
+    const SableRecordIndex *index;
+    size_t slot;
+    int64_t count, past;
+} SableTypeWalk;
+
+static SableTypeWalk walk_type(const SableRegistry *registry, const SableTypeMetadata *type) {
+    SableTypeWalk walk = { .registry = registry, .records = __atomic_load_n(&registry->records, __ATOMIC_ACQUIRE) };
+    if (walk.records != NULL) {
+        walk.count = __atomic_load_n(&walk.records->count, __ATOMIC_ACQUIRE);
+        walk.index = registry_index(registry, (SableRecords *)walk.records, walk.count);
+        walk.slot = (size_t)(type == NULL ? 0 : sable_metadata_hash(type)) & walk.index->mask;
+        walk.past = walk.index->count;
+    }
+
+    return walk;
+}
+
+// The next record whose type may be the one walked for, or null.
+static inline const void *walk_next(SableTypeWalk *walk) {
+    if (walk->records == NULL) {
+        return NULL;
+    }
+
+    int32_t at = walk->index->slots[walk->slot];
+    if (at != 0) {
+        walk->slot = (walk->slot + 1) & walk->index->mask;
+        return type_record(walk->registry, walk->records, at - 1);
+    }
+
+    return walk->past < walk->count ? type_record(walk->registry, walk->records, walk->past++) : NULL;
+}
+
 void sable_register_witness_table(const SableTypeMetadata *type, const SableWitnessTable *table) {
     registry_add(&registered_tables, &(SableTableRecord){ .type = type, .table = table });
 }
@@ -801,11 +930,10 @@ static const SableWitnessTable *registered_table(const SableTypeMetadata *type, 
         return own;
     }
 
-    int64_t count;
-    const SableTableRecord *all = registry_read(&registered_tables, &count);
-    for (int64_t i = 0; i < count; i++) {
-        if (all[i].type == type && same_protocol(table_protocol(all[i].table), protocol)) {
-            return all[i].table;
+    SableTypeWalk walk = walk_type(&registered_tables, type);
+    for (const SableTableRecord *at; (at = walk_next(&walk)) != NULL;) {
+        if (at->type == type && same_protocol(table_protocol(at->table), protocol)) {
+            return at->table;
         }
     }
 
@@ -814,11 +942,10 @@ static const SableWitnessTable *registered_table(const SableTypeMetadata *type, 
 
 // The table registered for a type the program names, for the same type made as it runs.
 static const SableWitnessTable *registered_for_equal(const SableTypeMetadata *type, const SableProtocol *protocol) {
-    int64_t count;
-    const SableTableRecord *all = registry_read(&registered_tables, &count);
-    for (int64_t i = 0; i < count; i++) {
-        if (same_protocol(table_protocol(all[i].table), protocol) && sable_metadata_equal(all[i].type, type)) {
-            return all[i].table;
+    SableTypeWalk walk = walk_type(&registered_tables, type);
+    for (const SableTableRecord *at; (at = walk_next(&walk)) != NULL;) {
+        if (same_protocol(table_protocol(at->table), protocol) && sable_metadata_equal(at->type, type)) {
+            return at->table;
         }
     }
 
@@ -1606,6 +1733,7 @@ SABLE_AT_EXIT(sable_report) {
         fprintf(stderr, "sable: slabs %lld held, %lld at most, %lld given back\n",
             (long long)__atomic_load_n(&slabs_held, __ATOMIC_RELAXED), (long long)__atomic_load_n(&slabs_most, __ATOMIC_RELAXED),
             (long long)__atomic_load_n(&slabs_returned, __ATOMIC_RELAXED));
+        fprintf(stderr, "sable: type records passed over %lld\n", (long long)__atomic_load_n(&records_passed, __ATOMIC_RELAXED));
         report_tasks();
         report_frames();
         report_epochs();

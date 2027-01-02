@@ -12,10 +12,37 @@
 // different locks would still pass it between their cores. Before the mutex,
 // on the same line, is room for what it guards, the maker's to use
 // (Runtime.lockRoom): whoever takes the lock has that line already.
+//
+// The memory is a small block, which is aligned so (SLAB_LINES): malloc would
+// take twice a lock's size to align it.
 enum { LOCK_ALIGNMENT = 128, LOCK_ROOM = 24 };
+_Static_assert(SLAB_LINES % LOCK_ALIGNMENT == 0, "a small block of a lock's size is aligned as a lock is");
+
+static inline int64_t lock_size(size_t size) {
+    return ((int64_t)size + LOCK_ALIGNMENT - 1) / LOCK_ALIGNMENT * LOCK_ALIGNMENT;
+}
 
 static void *lock_memory(size_t size) {
-    return sable_raw_alloc(((int64_t)size + LOCK_ALIGNMENT - 1) / LOCK_ALIGNMENT * LOCK_ALIGNMENT, LOCK_ALIGNMENT);
+    int64_t whole = lock_size(size);
+    unsigned class = small_class(whole);
+    if (class == 0 || small_sizes[class] % LOCK_ALIGNMENT != 0) {
+        return sable_raw_alloc(whole, LOCK_ALIGNMENT);
+    }
+
+    if (__builtin_expect(sable_counting, 0)) {
+        count_native(small_sizes[class]);
+    }
+
+    return small_alloc(current_thread(), class);
+}
+
+static void lock_memory_free(void *memory, size_t size) {
+    unsigned class = small_class(lock_size(size));
+    if (class == 0 || small_sizes[class] % LOCK_ALIGNMENT != 0) {
+        sable_raw_free(memory);
+    } else {
+        small_release(current_thread(), memory, class);
+    }
 }
 
 // A timed acquire (sable_lock_acquire_within): glibc's mutex waits until a
@@ -56,8 +83,10 @@ static inline TimedWaiters **timed_slot(void *mutex) {
     return (TimedWaiters **)((char *)mutex + TIMED_OFFSET);
 }
 
+#define LOCK_BYTES (LOCK_ROOM + TIMED_OFFSET + sizeof(TimedWaiters *))
+
 void *sable_lock_new(void) {
-    char *room = lock_memory(LOCK_ROOM + TIMED_OFFSET + sizeof(TimedWaiters *));
+    char *room = lock_memory(LOCK_BYTES);
     mutex_init((PlatformMutex *)(room + LOCK_ROOM));
     *timed_slot(room + LOCK_ROOM) = NULL;
     return room + LOCK_ROOM;
@@ -79,7 +108,7 @@ static void timed_free(void *mutex) {
 void sable_lock_free(void *mutex) {
     timed_free(mutex);
     mutex_destroy(mutex);
-    sable_raw_free((char *)mutex - LOCK_ROOM);
+    lock_memory_free((char *)mutex - LOCK_ROOM, LOCK_BYTES);
 }
 
 // The mutex let go: a thread waiting for it with a deadline is woken. A lock
@@ -320,7 +349,7 @@ void sable_rwlock_free(void *pointer) {
     condition_destroy(&lock->readers_go);
     condition_destroy(&lock->writer_goes);
     mutex_destroy(&lock->exclusive);
-    sable_raw_free(lock);
+    lock_memory_free(lock, sizeof(SableRwLock));
 }
 
 // The wait before a thread looks again at what it waits for: twice as long

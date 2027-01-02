@@ -7,8 +7,10 @@ import Sable.Text
 /// of records; a record, where the dialect has a header, a struct (or a
 /// map) of the fields it names, and a sequence of its fields either way; a
 /// field a scalar, read from its text — an integer, a float, `true` or
-/// `false`, a case's name, bytes as base64 — and null when it is empty,
-/// which an optional reads as none. Each at a path (`$[3].name`) that every
+/// `false`, a case's name, bytes as base64 — and null when it is empty and
+/// not quoted, which an optional reads as none. A record of one field is read as that
+/// field where a scalar is asked for, and a text of one record as that record
+/// where a struct or a map is. Each at a path (`$[3].name`) that every
 /// error names. What `Csv.decode` uses.
 ///
 /// ```sable
@@ -22,7 +24,8 @@ public struct CsvDecoder: Decoder {
     let table: CsvTable
 
     // The record, or -1 for the whole text; the field, or -1 for the whole
-    // record, or -2 for one that is not there.
+    // record, -2 for one that is not there, or -3 for the record's only one,
+    // whose path is the record's.
     let row: Int
     let column: Int
     let key: String?
@@ -123,16 +126,51 @@ public struct CsvDecoder: Decoder {
     var text: String => table.text(span)
 
     // Where it is in the table: only of a field.
-    var span: CsvSpan => table.field(row, column)
+    var span: CsvSpan => table.field(row, column == -3 ? 0 : column)
 
-    var isField: Bool => row >= 0 && column >= 0 && !isMissing
+    var isField: Bool => row >= 0 && (column >= 0 || column == -3) && !isMissing
 
-    /// Whether the value is an empty field.
-    public var isNull: Bool => isField && isEmpty
+    // The one field that the record, or the text, is made of.
+    var onlyField: CsvDecoder? {
+        get {
+            let record = row < 0 && table.rowCount == 1 ? 0 : row
+            if record < 0 || column != -1 || isMissing || table.count(record) != 1 {
+                return none
+            }
 
-    var isEmpty: Bool => span.start == span.last
+            return CsvDecoder(table, row: record, column: -3, key: none)
+        }
+    }
 
-    /// A field is a String (Null when empty); a record a Map where there is
+    // The same, for a scalar: an error where there is none.
+    fn onlyField(_ expected: String) throws(SerializeError) -> CsvDecoder {
+        guard let field = onlyField else {
+            throw mismatch(expected)
+        }
+
+        return field
+    }
+
+    /// Whether the value is an empty field that is not quoted: `""` is an
+    /// empty text. But a record of one empty field has to be written `""` where
+    /// the dialect passes blank lines over, and is null there.
+    ///
+    /// ```sable
+    /// let row = try! CsvDecoder.parse("a,b\n,\"\"\n").element(0)
+    /// assert(row.field("a").isNull && !row.field("b").isNull)
+    /// assert(try! row.field("b").decodeString() == "")
+    /// ```
+    public var isNull: Bool => isField ? isEmpty : table.columns == none && (onlyField?.isEmpty ?? false)
+
+    // Of a field.
+    var isEmpty: Bool {
+        get {
+            let place = span
+            return place.start == place.last && !(table.isQuoted(place) && (table.count(row) > 1 || !table.skipsBlankLines))
+        }
+    }
+
+    /// A field is a String (Null where `isNull`); a record a Map where there is
     /// a header, a Sequence where not; the text a Sequence.
     public var kind: DecodedKind {
         get {
@@ -160,10 +198,10 @@ public struct CsvDecoder: Decoder {
             }
 
             if row < 0 {
-                return "the records"
+                return table.rowCount == 0 ? "no records" : table.rowCount == 1 ? "a record" : "\(table.rowCount) records"
             }
 
-            if column < 0 {
+            if column == -1 {
                 return "a record"
             }
 
@@ -189,20 +227,13 @@ public struct CsvDecoder: Decoder {
 
     // The field's text, or the error for a value that is not a field.
     fn fieldText(_ expected: String) throws(SerializeError) -> String {
-        if !isField {
-            throw mismatch(expected)
-        }
-
-        return text
+        return isField ? text : try onlyField(expected).text
     }
 
     // The bytes of a field that holds no escapes, as numbers and Bools do:
-    // where they are, or none for one that is to be read as its text.
-    fn plain(_ expected: String) throws(SerializeError) -> U8[:]? {
-        if !isField {
-            throw mismatch(expected)
-        }
-
+    // where they are, or none for one that is to be read as its text. Only of
+    // a field.
+    fn plain() -> U8[:]? {
         let field = span
         return field.isEscaped ? none : table.bytes[field.start..<field.end]
     }
@@ -211,7 +242,10 @@ public struct CsvDecoder: Decoder {
 
     /// `true` or `false`.
     public fn decodeBool() throws(SerializeError) -> Bool {
-        let text = try fieldText("a Bool")
+        if !isField {
+            return try onlyField("a Bool").decodeBool()
+        }
+
         if text == "true" {
             return true
         }
@@ -224,7 +258,11 @@ public struct CsvDecoder: Decoder {
     }
 
     public fn decodeInt() throws(SerializeError) -> Int {
-        if let bytes = try plain("an integer") {
+        if !isField {
+            return try onlyField("an integer").decodeInt()
+        }
+
+        if let bytes = plain() {
             if let value = try? Int.parse(utf8: bytes, radix: 10) {
                 return value
             }
@@ -236,7 +274,11 @@ public struct CsvDecoder: Decoder {
     }
 
     public fn decodeUInt() throws(SerializeError) -> U64 {
-        if let bytes = try plain("an unsigned integer") {
+        if !isField {
+            return try onlyField("an unsigned integer").decodeUInt()
+        }
+
+        if let bytes = plain() {
             if let value = try? U64.parse(utf8: bytes, radix: 10) {
                 return value
             }
@@ -248,7 +290,11 @@ public struct CsvDecoder: Decoder {
     }
 
     public fn decodeFloat() throws(SerializeError) -> F64 {
-        if let bytes = try plain("a number"), let value = csvPlainDecimal(bytes, 0, bytes.count) {
+        if !isField {
+            return try onlyField("a number").decodeFloat()
+        }
+
+        if let bytes = plain(), let value = csvPlainDecimal(bytes, 0, bytes.count) {
             return value
         }
 
@@ -261,9 +307,13 @@ public struct CsvDecoder: Decoder {
     }
 
     public fn decodeF32() throws(SerializeError) -> F32 {
+        if !isField {
+            return try onlyField("a number").decodeF32()
+        }
+
         // An F64 halfway between two F32s does not say which one the text is
         // nearer to.
-        if let bytes = try plain("a number"), let wide = csvPlainDecimal(bytes, 0, bytes.count) {
+        if let bytes = plain(), let wide = csvPlainDecimal(bytes, 0, bytes.count) {
             let value = F32(wide)
             if value.isFinite && !isBetweenF32s(wide) {
                 return value
@@ -280,7 +330,11 @@ public struct CsvDecoder: Decoder {
 
     /// The number with every digit it is written with.
     public fn decodeNumberText() throws(SerializeError) -> String {
-        if let text = jsonNumberText(try fieldText("a number")) {
+        if !isField {
+            return try onlyField("a number").decodeNumberText()
+        }
+
+        if let text = jsonNumberText(text) {
             return text
         }
 
@@ -293,7 +347,11 @@ public struct CsvDecoder: Decoder {
 
     /// Bytes, from their base64.
     public fn decodeBytes() throws(SerializeError) -> U8[] {
-        guard let bytes = try? Base64.decode(try fieldText("bytes as base64")) else {
+        if !isField {
+            return try onlyField("bytes as base64").decodeBytes()
+        }
+
+        guard let bytes = try? Base64.decode(text) else {
             throw mismatch("bytes as base64")
         }
 
@@ -304,7 +362,7 @@ public struct CsvDecoder: Decoder {
 
     // How many records the text has, or fields the record.
     fn elementCount() throws(SerializeError) -> Int {
-        if isMissing || row >= 0 && column >= 0 {
+        if isMissing || row >= 0 && column != -1 {
             throw mismatch("a sequence")
         }
 
@@ -359,8 +417,9 @@ public struct CsvDecoder: Decoder {
 
     // ---- Records by name -----------------------------------------------------
 
-    // Whether this is a record of a text with a header.
-    var isNamed: Bool => !isMissing && row >= 0 && column == -1 && table.columns != none
+    // Whether this is a record of a text with a header, or the text with its
+    // only one.
+    var isNamed: Bool => column == -1 && table.columns != none && (row < 0 ? table.rowCount == 1 : row < table.rowCount)
 
     /// The fields the header names, in its order: those the record has.
     public fn decodeMap() throws(SerializeError) -> DecodedMember<CsvDecoder>[] {
@@ -371,6 +430,7 @@ public struct CsvDecoder: Decoder {
         var all: DecodedMember<CsvDecoder>[] = []
         readWhole()
         let header = table.columns!.names
+        let row = self.row.max(0)
         let count = header.count.min(table.count(row))
         for i in 0..<count {
             if !excludes(header[i]) {
@@ -381,7 +441,8 @@ public struct CsvDecoder: Decoder {
         return all
     }
 
-    /// Throws unless the value is a record of a text with a header.
+    /// Throws unless the value is a record of a text with a header, or a text
+    /// of one.
     public fn beginStruct(_ name: String) throws(SerializeError) {
         if !isNamed {
             throw mismatch("a record with a header (\(name))")
@@ -400,13 +461,14 @@ public struct CsvDecoder: Decoder {
     }
 
     fn field(_ key: String, place: Int?) -> CsvDecoder {
+        let row = self.row.max(0)
         if isNamed && !excludes(key) {
             if let index = table.column(key, place: place, row: row) {
                 return CsvDecoder(table, row: row, column: index, key: key)
             }
         }
 
-        return CsvDecoder(table, row: row.max(0), column: -2, key: key)
+        return CsvDecoder(table, row: row, column: -2, key: key)
     }
 
     public fn hasField(_ key: String) -> Bool {

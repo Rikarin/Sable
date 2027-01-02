@@ -10,6 +10,10 @@ module Sable.Time
 /// policy (`Disambiguation`): a day after 12:00 the day before the clocks
 /// change is 12:00 the day after, 23 or 25 hours on.
 ///
+/// Two are equal when both the moment and the zone are, the zone's rules
+/// with it; they are ordered by moment, and those of one moment by the
+/// zone's id.
+///
 /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
 /// let prague = try! TimeZone.find("Europe/Prague")
 /// let before = LocalDateTime.of(year: 2026, month: 3, day: 28, hour: 12)!.zoned(in: prague)
@@ -44,7 +48,7 @@ public struct ZonedDateTime: Comparable, Hashable {
 
     /// Now, in the zone.
     public static fn now(in zone: TimeZone) -> ZonedDateTime {
-        return zone.at(.now())
+        return UtcDateTime.now().to(zone)
     }
 
     /// Now, in the system's time zone.
@@ -59,7 +63,7 @@ public struct ZonedDateTime: Comparable, Hashable {
     public static fn of(year: Int, month: Int, day: Int, hour: Int = 0, minute: Int = 0, second: Int = 0, nanosecond: Int = 0, zone: TimeZone, _ disambiguation: Disambiguation = .Compatible) -> ZonedDateTime? {
         if let local = LocalDateTime.of(year: year, month: month, day: day, hour: hour, minute: minute, second: second, nanosecond: nanosecond) {
             let offset = local.offset(in: zone, disambiguation)
-            return local.withOffset(offset).heldInstant.map { zone.at($0) }
+            return local.withOffset(offset).heldInstant.map { $0.to(zone) }
         }
 
         return none
@@ -81,8 +85,16 @@ public struct ZonedDateTime: Comparable, Hashable {
     public var hour: Int => secondOfDay / 3600
     public var minute: Int => secondOfDay / 60 % 60
     public var second: Int => secondOfDay % 60
+
+    /// The nanoseconds into the second: 0 to 999999999.
     public var nanosecond: Int => instant.nanosecond
+
+    /// The milliseconds into the second, the rest dropped.
+    public var millisecond: Int => instant.millisecond
     public var weekday: Weekday => local.weekday
+
+    /// 1 for the first of January.
+    public var dayOfYear: Int => local.dayOfYear
 
     /// The zone's abbreviation then: "CET", "EDT".
     public var abbreviation: String => zone.data.types[type].abbreviation
@@ -91,14 +103,19 @@ public struct ZonedDateTime: Comparable, Hashable {
     public var isDaylightSaving: Bool => zone.data.types[type].isDaylightSaving
 
     /// The same moment in another zone.
-    public fn withZone(_ other: TimeZone) -> ZonedDateTime {
-        return other.at(instant)
+    public fn to(_ other: TimeZone) -> ZonedDateTime {
+        return instant.to(other)
+    }
+
+    /// The same moment at an offset, the zone forgotten.
+    public fn to(_ offset: UtcOffset) -> OffsetDateTime {
+        return instant.to(offset)
     }
 
     /// The moment so long after (before, for a negative duration): exact,
     /// whatever the zone's clocks do between.
     public fn adding(_ duration: Duration) -> ZonedDateTime {
-        return zone.at(instant.adding(duration))
+        return instant.adding(duration).to(zone)
     }
 
     /// The local date moved by the period, the time of day kept, and made
@@ -122,6 +139,16 @@ public struct ZonedDateTime: Comparable, Hashable {
 
     public fn adding(years: Int) -> ZonedDateTime {
         return adding(.years(years))
+    }
+
+    /// The local date moved back by the period, as `adding` moves it on.
+    public fn subtracting(_ period: Period) -> ZonedDateTime {
+        return adding(period.negated())
+    }
+
+    /// The same time of day on another date, by the compatible policy.
+    public fn with(date: Date) -> ZonedDateTime {
+        return relocated(local.with(date: date))
     }
 
     /// The same date at another time of day, by the compatible policy.
@@ -193,10 +220,70 @@ public struct ZonedDateTime: Comparable, Hashable {
         return text.toString()
     }
 
+    /// RFC 3339's form, the zone left out: `OffsetDateTime.rfc3339()` at the
+    /// zone's offset.
+    ///
+    /// ```sable
+    /// let at = UtcDateTime.unixEpoch.to(.fixed(.hours(1)))
+    /// assert(at.rfc3339() == "1970-01-01T01:00:00+01:00")
+    /// assert(at.rfc2822() == "Thu, 1 Jan 1970 01:00:00 +0100")
+    /// ```
+    public fn rfc3339() -> String {
+        return offsetDateTime.rfc3339()
+    }
+
+    /// RFC 2822's form, as mail and HTTP headers write it, the zone left
+    /// out: "Tue, 17 Nov 2026 09:05:03 +0100".
+    public fn rfc2822() -> String {
+        return offsetDateTime.rfc2822()
+    }
+
     /// The moment as the pattern writes it, as `OffsetDateTime.format`
     /// writes it at the zone's offset.
     public fn format(pattern: String) -> String {
         return formatPattern(pattern, local.date, local.time, offset, false)
+    }
+
+    /// The moment a text writes in the pattern, in the zone. An offset the
+    /// pattern reads (`zzz`, `K`) picks between the two of a fold, as in
+    /// `parse(_:)`: one the zone has not for the local time is `.Invalid`
+    /// where it is, and `K`'s "Z" says that the moment is in UTC. Without
+    /// one, the compatible policy (`Disambiguation`) picks.
+    ///
+    /// ```sable
+    /// let zone = try! TimeZone.posix("CET-1CEST,M3.5.0,M10.5.0/3")
+    /// let at = try! ZonedDateTime.parse("2026-07-05 10:00", pattern: "yyyy-MM-dd HH:mm", in: zone)
+    /// assert(at.offset == .hours(2))
+    /// let again = try! ZonedDateTime.parse("2026-10-25 02:30 +01:00", pattern: "yyyy-MM-dd HH:mm zzz", in: zone)
+    /// assert(again.offset == .hours(1) && again.instant.hour == 1)
+    /// ```
+    public static fn parse(_ text: String, pattern: String, in zone: TimeZone) throws(ParseError) -> ZonedDateTime {
+        let fields = try parsePattern(text, pattern)
+        return try found(LocalDateTime(date: fields.date, time: fields.time), fields.offset, at: fields.offsetAt, isOffsetUnknown: fields.isOffsetUnknown, in: zone)
+    }
+
+    /// The moment of the local time a text wrote, in the zone: by the offset
+    /// it wrote at the position, or by the compatible policy.
+    static fn found(_ local: LocalDateTime, _ offset: UtcOffset?, at position: Int, isOffsetUnknown: Bool, in zone: TimeZone) throws(ParseError) -> ZonedDateTime {
+        guard let instant = local.withOffset(offset ?? local.offset(in: zone, .Compatible)).heldInstant else {
+            throw .Invalid(at: 0)
+        }
+
+        guard let offset = offset, !isOffsetUnknown else {
+            return instant.to(zone)
+        }
+
+        let isOfZone = match zone.offsets(for: local) {
+            case .Unambiguous(let only)       => only == offset
+            case .Fold(let before, let after) => offset == before || offset == after
+            case .Gap(_, _)                   => false
+        }
+
+        if !isOfZone {
+            throw .Invalid(at: position)
+        }
+
+        return ZonedDateTime(instant: instant, zone: zone, offset: offset)
     }
 
     public operator == (a: ZonedDateTime, b: ZonedDateTime) -> Bool {
@@ -260,33 +347,7 @@ extension ZonedDateTime: Parsable {
         let bracket = try scanner.bracket()
         try scanner.tags()
         if let zone = zone(inBrackets: bracket.text.toString()) {
-            if let offset = parsed.offset {
-                guard let instant = parsed.local.withOffset(offset).heldInstant else {
-                    throw .Invalid(at: 0)
-                }
-
-                if parsed.isOffsetUnknown {
-                    return zone.at(instant)
-                }
-
-                let found = match zone.offsets(for: parsed.local) {
-                    case .Unambiguous(let only)       => only == offset
-                    case .Fold(let before, let after) => offset == before || offset == after
-                    case .Gap(_, _)                   => false
-                }
-
-                if !found {
-                    throw .Invalid(at: parsed.offsetAt)
-                }
-
-                return ZonedDateTime(instant: instant, zone: zone, offset: offset)
-            }
-
-            guard let instant = parsed.local.withOffset(parsed.local.offset(in: zone, .Compatible)).heldInstant else {
-                throw .Invalid(at: 0)
-            }
-
-            return zone.at(instant)
+            return try found(parsed.local, parsed.offset, at: parsed.offsetAt, isOffsetUnknown: parsed.isOffsetUnknown, in: zone)
         }
 
         throw .Invalid(at: scanner.position(bracket.at))

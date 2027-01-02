@@ -509,7 +509,7 @@ fn aColumnAfterAByteOrderMarkIsFoundByName() throws {
     var reader = CsvReader("\u{FEFF}id,n\n1,2\nx,3\n")
     require(try reader.next())
     expect(reader.field(named: "id") == "1")
-    expect(reader.position.offset == 5 && reader.position.line == 2 && reader.position.column == 1)
+    expect(reader.position.offset == 8 && reader.position.line == 2 && reader.position.column == 1)
 }
 
 // What begins as a mark does and is none is as any other bytes.
@@ -886,7 +886,7 @@ fn aDecoderOfTheWrongKindSaysWhatItFound() throws {
     }
 
     expect(reasons == [
-        "$: expected a string, found the records",
+        "$: expected a string, found a record",
         "$[0]: expected an integer, found a record",
         "$[0].b: expected an unsigned integer, found the field \"x\"",
         "$[0].b: expected bytes as base64, found the field \"x\"",
@@ -1331,10 +1331,10 @@ fn fieldsOfEveryLengthFromEveryStartAreQuotedAsAByteAtATime() throws {
 
                 let first = before.prefix(start)
                 let field = before + raw + after
-                let shown = raw.isEmpty ? field : "\"" + before + written + after + "\""
+                let shown = raw.isEmpty && !field.isEmpty ? field : "\"" + before + written + after + "\""
                 let rows = [[first, field, "z"]]
                 let text = try Csv.encode(rows, dialect: noHeader)
-                expect(text == first + "," + shown + ",z\r\n", "\(start), \(n), \(written)")
+                expect(text == (first.isEmpty ? "\"\"" : first) + "," + shown + ",z\r\n", "\(start), \(n), \(written)")
                 expect(try Csv.decode(String[][].self, from: text, dialect: noHeader) == rows)
             }
         }
@@ -2205,7 +2205,7 @@ fn aSyntaxErrorHasItsPlaceAsAValue() {
         fail("\(error:?) was thrown")
     }
 
-    expect(at == Position(offset: 7, line: 2, column: 4))
+    expect(at == Position(offset: 8, line: 2, column: 4))
     expect(reason.contains("line 2, column 4: "))
 }
 
@@ -2220,4 +2220,266 @@ fn anErrorsPositionIsThatOfItsCase() {
     expect(CsvError.Value(error: .Syntax(reason: "", at: none)).position == none)
     expect(CsvError.Value(error: .MissingField(path: "$")).position == none)
     expect(CsvError.Io(error: .Disconnected).position == none)
+}
+
+// Where a byte is, every one before it looked at.
+fn countedPosition(_ bytes: U8[], _ end: Int) -> Position {
+    var at = Position(offset: end, line: 1, column: 1)
+    for i in 0..<end {
+        if bytes[i] == 0x0A || bytes[i] == 0x0D && (i + 1 == bytes.count || bytes[i + 1] != 0x0A) {
+            at.line += 1
+            at.column = 1
+        } else if (bytes[i] & 0xC0) != 0x80 {
+            at.column += 1
+        }
+    }
+
+    return at
+}
+
+/// The places are counted from one not far back, which a long text has many
+/// of: each is where it is from the start, with every line break there is.
+@test(arguments: ["\n", "\r", "\r\n"])
+fn placesInALongTextAreCountedFromItsStart(_ end: String) throws {
+    var text = "a,b" + end
+    var starts: Int[] = []
+    var bad: Int[] = []
+    for i in 0..<1_500 {
+        if i % 7 == 0 {
+            text += end + "# é, \(i)" + end
+        }
+
+        starts.append(text.utf8Count)
+        text += i % 5 == 0 ? "é\(i),\"x\r\n\ny" + "é".repeated(i % 90) + "\"" + end : i % 11 == 0 ? "é,1,2" + end : "\(i),x" + end
+        if i % 13 == 0 {
+            text += "é"
+            bad.append(text.utf8Count + 4)
+            text += ",\"y\"z" + end
+        }
+    }
+
+    let bytes = text.utf8.toArray()
+    for cut in [bytes.count, 1_000] {
+        var reader = CsvReader.streaming(dialect: CsvDialect(comment: 0x23))
+        var (given, good, wrong) = (0, 0, 0)
+        while true {
+            do {
+                if try !reader.next() {
+                    if given == bytes.count {
+                        break
+                    }
+
+                    let to = (given + cut).min(bytes.count)
+                    reader.append(bytes[given..<to])
+                    given = to
+                    if given == bytes.count {
+                        reader.finish()
+                    }
+
+                    continue
+                }
+
+                require(reader.position == countedPosition(bytes, starts[good]), "\(reader.position), record \(good)")
+                good += 1
+            } catch .FieldCount(let at, _, _) {
+                require(at == countedPosition(bytes, starts[good]) && reader.position == at, "\(at), record \(good)")
+                good += 1
+            } catch .Syntax(let at, _) {
+                require(at == countedPosition(bytes, bad[wrong]), "\(at), bad record \(wrong)")
+                wrong += 1
+            }
+        }
+
+        assertEqual(good, starts.count)
+        assertEqual(wrong, bad.count)
+    }
+}
+
+/// Names are found the same in a header of many columns as of few: the last
+/// of each that the record has.
+@test(arguments: [4, 16, 17, 300])
+fn aNameIsTheLastColumnOfItThatTheRecordHas(_ width: Int) throws {
+    // Each name twice, and one that is there once.
+    let names = (0..<width).map({ $0 == 1 ? "once" : "n\($0 % (width / 2))" }).toArray()
+    let dialect = CsvDialect(flexible: true)
+    for count in [1, width / 2, width / 2 + 1, width] {
+        let record = (0..<count).map({ "\($0)" }).toArray()
+        var reader = CsvReader(Csv.write([names, record]), dialect: dialect)
+        expect(try reader.next())
+        expect(reader.field(named: "none") == none && reader.index(of: "none") == none)
+        let row = try CsvDecoder.parse(Csv.write([names, record]), dialect: dialect).element(0)
+        for name in names {
+            let at = names[..<count].lastIndex(of: name)
+            assertEqual(reader.field(named: name), at.map { "\($0)" }, name)
+            assertEqual(reader.index(of: name), names.lastIndex(of: name), name)
+            assertEqual(row.field(name).isMissing, at == none, name)
+            if let at = at {
+                assertEqual(try row.field(name).decodeInt(), at, name)
+            }
+        }
+    }
+}
+
+/// What the writer writes of a number or a Bool the reader reads, by index
+/// and by name, and says what is not one where it is.
+@test
+fn numbersAndBoolsAreWrittenAndRead() throws {
+    var writer = CsvWriter()
+    writer.writeRecord(["i", "u", "f", "b", "small"])
+    writer.writeInt(.min)
+    writer.writeUInt(.max)
+    writer.writeFloat(-0.1)
+    writer.writeBool(true)
+    writer.writeUInt(255)
+    writer.endRecord()
+    writer.writeFloat(.infinity)
+    writer.writeBool(false)
+    writer.endRecord()
+    assertEqual(writer.toString(), "i,u,f,b,small\r\n-9223372036854775808,18446744073709551615,-0.1,true,255\r\ninf,false\r\n")
+
+    var reader = CsvReader(writer.toString(), dialect: CsvDialect(flexible: true))
+    expect(try reader.next())
+    assertEqual(try reader.int(0), .min)
+    assertEqual(try reader.int(named: "i"), .min)
+    assertEqual(try reader.integer(1, as: U64.self), .max)
+    assertEqual(try reader.integer(named: "small", as: U8.self), 255)
+    assertEqual(try reader.float(named: "f"), -0.1)
+    expect(try reader.bool(3))
+    assertEqual(try reader.bool(named: "b"), true)
+    expect(try reader.int(named: "none") == none)
+    let place = Position(offset: 67, line: 2, column: 53)
+    expectThrows(CsvError.Syntax(at: place, reason: "the field is not an integer")) { _ = try reader.integer(4, as: I8.self) }
+    expectThrows(CsvError.Syntax(at: place, reason: "the field is not true or false")) { _ = try reader.bool(named: "small") }
+    expect(try reader.next())
+    expect(try reader.bool(1) == false)
+    assertEqual(try reader.float(0), .infinity)
+    // The record is too short to have them.
+    expect(try reader.bool(named: "b") == none)
+    expect(try reader.float(named: "f") == none)
+    expect(try reader.integer(named: "small", as: U8.self) == none)
+}
+
+/// Taken or flushed in the middle of a record, what is written next goes on
+/// with it.
+@test
+fn whatIsWrittenCanBeTakenAnywhere() {
+    var writer = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    var whole: U8[] = []
+    var buffer = ByteBuffer()
+    for i in 0..<6 {
+        writer.writeField("")
+        whole.append(contentsOf: writer.takeBytes())
+        expect(writer.pendingCount == 0)
+        writer.writeInt(i)
+        writer.endRecord()
+        expect(writer.pendingCount == 3)
+        writer.flush(to: &buffer)
+        whole.append(contentsOf: buffer.takeBytes())
+    }
+
+    writer.writeField("")
+    _ = writer.takeBytes()
+    writer.endRecord()
+    assertEqual(writer.takeBytes().toString(), "\"\"\n")
+    assertEqual(whole.toString(), ",0\n,1\n,2\n,3\n,4\n,5\n")
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Noted {
+    var sku: String
+    var note: String?
+    var size: Int?
+}
+
+/// An empty text is quoted and none is not, so that each comes back.
+@test
+fn anEmptyTextAndNoneComeBackAsTheyWere() throws {
+    let all = [Noted { sku: "x", note: "", size: 1 }, Noted { sku: "", note: none, size: none }, Noted { sku: "y", note: "z", size: none }]
+    let text = try Csv.encode(all, dialect: CsvDialect(terminator: "\n"))
+    assertEqual(text, "sku,note,size\nx,\"\",1\n\"\",,\ny,z,\n")
+    for dialect in [CsvDialect(), CsvDialect(quoting: .Always), CsvDialect(delimiter: 0x09, quote: 0x27, trim: true), CsvDialect(skipsBlankLines: false)] {
+        assertEqual(try Csv.decode(Noted[].self, from: Csv.encode(all, dialect: dialect), dialect: dialect), all)
+    }
+
+    assertEqual(try Csv.encode(all, dialect: CsvDialect(quoting: .Always, terminator: "\n")), "\"sku\",\"note\",\"size\"\n\"x\",\"\",\"1\"\n\"\",,\n\"y\",\"z\",\n")
+    // With no quotes there is nothing to tell them apart by.
+    let bare = CsvDialect(quote: none, terminator: "\n")
+    assertEqual(try Csv.encode(all, dialect: bare), "sku,note,size\nx,,1\n,,\ny,z,\n")
+    expect(try Csv.decode(Noted[].self, from: "sku,note,size\nx,,1\n", dialect: bare)[0].note == none)
+    let never = CsvDialect(quoting: .Never, terminator: "\n")
+    assertEqual(try Csv.encode(all, dialect: never), "sku,note,size\nx,,1\n,,\ny,z,\n")
+}
+
+/// The one field of a record, empty, is quoted whichever it is, as the blank
+/// line would be passed over: it is none then, and not where it is not.
+@test
+fn theOneFieldOfARecordIsNoneWhereItIsEmpty() throws {
+    let rows: [String: String?][] = [["a": none], ["a": "b"]]
+    expect(try Csv.decode([String: String?][].self, from: Csv.encode(rows)) == rows)
+    let kept = CsvDialect(skipsBlankLines: false, terminator: "\n")
+    let more: [String: String?][] = [["a": ""], ["a": none]]
+    assertEqual(try Csv.encode(more, dialect: kept), "a\n\"\"\n\n")
+    expect(try Csv.decode([String: String?][].self, from: Csv.encode(more, dialect: kept), dialect: kept) == more)
+}
+
+/// A number that is an empty text is none only where it has no quotes.
+@test
+fn anEmptyQuotedFieldIsNoNumber() {
+    let error = expectThrows(SerializeError.self) { _ = try Csv.decode(Noted[].self, from: "sku,note,size\nx,y,\"\"\n") }
+    assertEqual(error?.description(), "$[0].size: expected an integer, found the field \"\"")
+}
+
+@derive(Serializable, Equatable, Debug)
+enum Shade { Red, Green }
+
+/// A list of values that are no records, one to a line, and a value alone.
+@test
+fn valuesAloneAreReadAsTheyAreWritten() throws {
+    fn back<T: Serializable>(_ value: T) throws -> T {
+        return try Csv.decode(T.self, from: Csv.encode(value, dialect: noHeader), dialect: noHeader)
+    }
+
+    assertEqual(try back([1, -2, 3]), [1, -2, 3])
+    assertEqual(try back(["a,b", "", "\"c\"\n"]), ["a,b", "", "\"c\"\n"])
+    assertEqual(try back([0.5, 2.0]), [0.5, 2.0])
+    assertEqual(try back([F32(0.1)]), [0.1])
+    assertEqual(try back([true, false]), [true, false])
+    assertEqual(try back([U64.max]), [U64.max])
+    assertEqual(try back([1, none, 3] as Int?[]), [1, none, 3])
+    assertEqual(try back([Shade.Green, .Red]), [Shade.Green, .Red])
+    assertEqual(try back(7), 7)
+    assertEqual(try back("x"), "x")
+    assertEqual(try back(none as Int?), none)
+    // The header's one column, as the type names none.
+    assertEqual(try Csv.decode(Int[].self, from: "n\n4\n5\n"), [4, 5])
+}
+
+@test(arguments: [
+    ("1\nx\n", "$[1]: expected an integer, found the field \"x\""), ("1\n2,3\n", "$[1]: expected an integer, found a record"),
+    ("1\n\"\"\n", "$[1]: expected an integer, found the field \"\""),
+])
+fn aRecordOfMoreThanOneFieldIsNoValue(_ text: String, _ error: String) {
+    let dialect = CsvDialect(hasHeader: false, flexible: true)
+    assertEqual(expectThrows(SerializeError.self) { _ = try Csv.decode(Int[].self, from: text, dialect: dialect) }?.description(), error)
+}
+
+/// A text of one record is that record, and one of more or none says so.
+@test
+fn aTextOfOneRecordIsTheRecord() throws {
+    let one = Noted { sku: "x", note: "", size: 3 }
+    let text = try Csv.encode(one)
+    assertEqual(try Csv.decode(Noted.self, from: text), one)
+    assertEqual(try Csv.decode(Noted.self, from: text, rejectUnknownMembers: true), one)
+    assertEqual(try Csv.decode([String: String].self, from: text), ["sku": "x", "note": "", "size": "3"])
+    let many = try Csv.encode([one, one])
+    for (bad, found) in [(many, "2 records"), ("sku,note,size\n", "no records")] {
+        let error = expectThrows(SerializeError.self) { _ = try Csv.decode(Noted.self, from: bad) }
+        assertEqual(error?.description(), "$: expected a record with a header (Noted), found \(found)")
+        expectThrows(SerializeError.self) { _ = try Csv.decode([String: String].self, from: bad) }
+    }
+
+    let wrong = expectThrows(SerializeError.self) { _ = try Csv.decode(Noted.self, from: "sku,note,size\nx,y,z\n") }
+    assertEqual(wrong?.description(), "$[0].size: expected an integer, found the field \"z\"")
+    let extra = expectThrows(SerializeError.self) { _ = try Csv.decode(Noted.self, from: "sku,note,size,more\nx,y,1,z\n", rejectUnknownMembers: true) }
+    assertEqual(extra?.description(), "$[0]: 'more' is not a member of the type")
 }

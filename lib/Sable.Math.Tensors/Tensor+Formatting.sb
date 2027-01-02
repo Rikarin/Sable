@@ -1,0 +1,162 @@
+module Sable.Math.Tensors
+
+// A tensor as text, in NumPy's form: nested brackets in row-major order
+// whatever the layout, a line for each row, the numbers of a column one under
+// another, and "..." in the middle of a dimension once there are too many
+// elements to read.
+
+/// The most elements that are all written.
+const wholeText = 1000
+
+/// How many places are written on either side of "...".
+const edgeText = 3
+
+/// An element as text, as the spec asks: through its own `format`, or as an
+/// interpolation writes a type that has none.
+fn elementText<T>(_ element: T, _ spec: FormatSpec) -> String {
+    if let value = element as? any Formattable {
+        return value.format(spec)
+    }
+
+    return spec.padded("\(element)")
+}
+
+/// Writes the brackets of a shape around its elements' texts.
+struct TensorText<T> {
+    let view: TensorView<T>
+    let isShortened: Bool
+    var cells: String[] = []
+    var width = 0
+    var written = 0
+    var pieces: String[] = []
+
+    init(_ view: TensorView<T>, _ spec: FormatSpec) {
+        self.view = view
+        isShortened = view.count > wholeText
+        self.gather(0, view.offset, spec)
+        // A row alone has no columns to line up.
+        if view.rank > 1 {
+            for cell in cells {
+                width = width.max(cell.count)
+            }
+        }
+    }
+
+    /// The places of a dimension that are written, -1 for "...".
+    fn places(_ axis: Int) -> Int[] {
+        let length = view.shape[axis]
+        if !isShortened || length <= 2 * edgeText {
+            return (0..<length).toArray()
+        }
+
+        var places = (0..<edgeText).toArray()
+        places.append(-1)
+        places.append(contentsOf: length - edgeText..<length)
+        return places
+    }
+
+    /// The texts of the elements written, row-major.
+    mutating fn gather(_ axis: Int, _ offset: Int, _ spec: FormatSpec) {
+        if axis == view.rank {
+            cells.append(elementText(view.storage[offset], spec))
+            return
+        }
+
+        for place in self.places(axis) where place >= 0 {
+            self.gather(axis + 1, offset + place * view.strides[axis], spec)
+        }
+    }
+
+    /// The brackets of a dimension and what is in it.
+    mutating fn write(_ axis: Int) {
+        if axis == view.rank {
+            let cell = cells[written]
+            pieces.append(" ".repeated((width - cell.count).max(0)))
+            pieces.append(cell)
+            written += 1
+            return
+        }
+
+        // A blank line between matrices, two between stacks of them.
+        let deeper = view.rank - 1 - axis
+        let separator = deeper == 0 ? ", " : "," + "\n".repeated(deeper) + " ".repeated(axis + 1)
+        pieces.append("[")
+        for (i, place) in self.places(axis).enumerated() {
+            if i > 0 {
+                pieces.append(separator)
+            }
+
+            if place < 0 {
+                pieces.append("...")
+            } else {
+                self.write(axis + 1)
+            }
+        }
+
+        pieces.append("]")
+    }
+}
+
+/// The elements by rows, each as the spec asks.
+fn tensorText<T>(_ view: TensorView<T>, _ spec: FormatSpec) -> String {
+    if view.count == 0 {
+        return "[]"
+    }
+
+    var text = TensorText(view, spec)
+    text.write(0)
+    return text.pieces.joined(separator: "")
+}
+
+extension TensorView: Formattable {
+    /// The elements by rows, each as the spec asks, as `Tensor`'s are.
+    public fn format(_ spec: FormatSpec) -> String {
+        let text = tensorText(self, spec)
+        return spec.kind == .Debug ? headed("TensorView<\(T.self)>(shape: \(shape), strides: \(strides))", text) : text
+    }
+}
+
+extension TensorView: Debug {
+    /// Its type, shape and strides, and its elements by rows.
+    public fn debugDescription() -> String => "\(self:?)"
+}
+
+extension Tensor: Formattable {
+    /// The elements by rows, in row-major order whatever the layout: nested
+    /// brackets, a line for each row, and `...` for the middle of a dimension
+    /// of more than 6 once there are more than 1,000 elements. Each element is
+    /// written as the spec asks; `?` says the type, the shape and the layout
+    /// too. A tensor with no elements is `[]`.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 2], elements: [1, 2, 3, 40])
+    /// assert("\(t)" == "[[ 1,  2],\n [ 3, 40]]")
+    /// assert("\(t[.At(1)].map { F64($0) / 7 }:.2)" == "[0.43, 5.71]")
+    /// assert("\(t[.At(0)].toTensor():?)" == "Tensor<Int>(shape: [2], layout: .RowMajor) [1, 2]")
+    /// ```
+    public fn format(_ spec: FormatSpec) -> String {
+        if spec.kind != .Debug {
+            return self.view.format(spec)
+        }
+
+        let order = layout == .RowMajor ? ".RowMajor" : ".ColumnMajor"
+        return headed("Tensor<\(T.self)>(shape: \(shape), layout: \(order))", tensorText(self.view, spec))
+    }
+}
+
+extension Tensor: Debug {
+    /// Its type, shape and layout, and its elements by rows.
+    public fn debugDescription() -> String => "\(self:?)"
+}
+
+extension MutableTensorView: Formattable {
+    /// The elements by rows, each as the spec asks, as `Tensor`'s are.
+    public fn format(_ spec: FormatSpec) -> String {
+        let text = self.view.format(spec)
+        return spec.kind == .Debug ? "Mutable" + text : text
+    }
+}
+
+/// What a tensor is, and its elements: under it where they take several
+/// lines, else beside it.
+fn headed(_ head: String, _ text: String) -> String => head + (text.contains("\n") ? "\n" : " ") + text

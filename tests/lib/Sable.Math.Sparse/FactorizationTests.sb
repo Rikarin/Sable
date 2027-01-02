@@ -3,6 +3,9 @@ module FactorizationTests
 // AMD and COLAMD, the supernodal Cholesky's two forms and sparse LU, against
 // Gaussian elimination and the factors' own products.
 
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
 import Sable.Math.Sparse
 import Sable.Testing
 import SparseSupport
@@ -409,4 +412,179 @@ fn aColumnOrderThatIsNoPermutationTraps(_ order: Int[]) {
     let singular = SparseMatrix<F64>(rows: 2, columns: 2, dense: [0, 0, 0, 0])
     expectPanic("\(order) is not a permutation") { _ = SparseLU.factor(singular, columnOrder: order) }
     expect(SparseLU.factor(a, columnOrder: [1, 0]) != none)
+}
+
+// #4089.
+@test
+fn manyThreadsSolveWithOneFactorization() {
+    let a = poisson(20)
+    let n = a.rowCount
+    let cholesky = SparseCholesky.factor(a)!
+    let lu = SparseLU.factor(a)!
+    let rights = (0..<32).map { times(smoothRight(n, drift: F64($0)), 1 + F64($0)) }
+    var answers = F64[](repeating: 0, count: 2 * 32 * n)
+    answers.parallelModifyChunks(of: 2 * n, degree: 8) { chunk in
+        let right = rights[chunk.startIndex / (2 * n)]
+        var x = zeroVector(n)
+        cholesky.solve(right, into: &x)
+        for i in 0..<n {
+            chunk[i] = x[i]
+        }
+
+        lu.solve(right, into: &x)
+        for i in 0..<n {
+            chunk[n + i] = x[i]
+        }
+    }
+
+    for k in 0..<32 {
+        var x = zeroVector(n)
+        cholesky.solve(rights[k], into: &x)
+        assertSameBits(answers[(2 * k * n)..<((2 * k + 1) * n)], x)
+        lu.solve(rights[k], into: &x)
+        assertSameBits(answers[((2 * k + 1) * n)..<((2 * k + 2) * n)], x)
+    }
+}
+
+fn zeroVector(_ count: Int) -> F64[] => F64[](repeating: 0, count: count)
+
+// The sign of a permutation: 1 or -1.
+fn sign(_ order: Int[:]) -> Int {
+    var swaps = 0
+    for i in 0..<order.count {
+        for j in (i + 1)..<order.count {
+            swaps += order[i] > order[j] ? 1 : 0
+        }
+    }
+
+    return swaps % 2 == 0 ? 1 : -1
+}
+
+// #5826.
+@test
+fn aTransposedSolveAgreesWithElimination() {
+    var signs = Set<Int>()
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(40)))
+        let a = randomSparse(&random, size, Int(random.next(upperBound: U64(5))), symmetric: false).permuted(rows: shuffledOrder(&random, size), columns: shuffledOrder(&random, size))
+        let right = randomVector(&random, size, -5, 5)
+        let lu = SparseLU.factor(a)!
+        var x = zeroVector(size)
+        lu.solveTransposed(right, into: &x)
+        assertClose(x, solveDense(a.transposed().toDense(), right, size), 1e-9)
+        signs.insert(sign(lu.rowOrder))
+        signs.insert(2 * sign(lu.columnOrder))
+    }
+
+    expect(signs.count == 4, "permutations of both signs")
+    expectPanic("vectors of 2 and 3 for 3 rows") {
+        var x = zeroVector(3)
+        SparseLU.factor(SparseMatrix(diagonal: [1, 2, 3]))!.solveTransposed([1, 2], into: &x)
+    }
+}
+
+fn shuffledOrder(_ random: inout SeededRandomNumberGenerator, _ count: Int) -> Int[] {
+    var order = Int[](0..<count)
+    order.shuffle(using: &random)
+    return order
+}
+
+@test
+fn manyRightHandSidesAreTheBitsOfEachAlone() {
+    forAll(cases: 60) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(40)))
+        let columns = [0, 1, 3, 8, 17][Int(seed % 5)]
+        let right = randomVector(&random, size * columns, -5, 5)
+        fn check(_ together: F64[:], _ alone: (F64[:], inout F64[:]) -> Void) {
+            expect(together.count == right.count)
+            for column in 0..<columns {
+                var x = zeroVector(size)
+                alone((0..<size).map { right[$0 * columns + column] }, &x)
+                assertSameBits((0..<size).map { together[$0 * columns + column] }, x)
+            }
+        }
+
+        let symmetric = randomSparse(&random, size, Int(random.next(upperBound: U64(5))), symmetric: true)
+        let cholesky = SparseCholesky.factor(symmetric, form: seed % 2 == 0 ? .LLT : .LDLT)!
+        check(cholesky.solve(dense: right, columns: columns)) { cholesky.solve($0, into: &$1) }
+        let general = randomSparse(&random, size, Int(random.next(upperBound: U64(5))), symmetric: false).permuted(rows: shuffledOrder(&random, size), columns: Int[](0..<size))
+        let lu = SparseLU.factor(general)!
+        check(lu.solve(dense: right, columns: columns)) { lu.solve($0, into: &$1) }
+    }
+
+    let a = SparseMatrix<F64>(diagonal: [1, 2, 3])
+    expectPanic("a dense matrix of 4 values for 3 rows of 2") { _ = SparseCholesky.factor(a)!.solve(dense: [1, 2, 3, 4], columns: 2) }
+    expectPanic("a dense matrix of 4 values for 3 rows of 2") { _ = SparseLU.factor(a)!.solve(dense: [1, 2, 3, 4], columns: 2) }
+}
+
+// The determinant by Gaussian elimination.
+fn denseDeterminant(_ matrix: F64[:], _ n: Int) -> F64 {
+    var a = matrix.toArray()
+    var determinant = 1.0
+    for k in 0..<n {
+        let pivot = (k..<n).max(by: { a[$0 * n + k].abs() < a[$1 * n + k].abs() })!
+        if pivot != k {
+            for j in 0..<n {
+                a.swapAt(k * n + j, pivot * n + j)
+            }
+
+            determinant = -determinant
+        }
+
+        determinant *= a[k * n + k]
+        for i in (k + 1)..<n {
+            let factor = a[i * n + k] / a[k * n + k]
+            for j in k..<n {
+                a[i * n + j] -= factor * a[k * n + j]
+            }
+        }
+    }
+
+    return determinant
+}
+
+// #5853.
+@test
+fn determinantsAgreeWithElimination() {
+    var signs = Set<F64>()
+    forAll(cases: 100) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(20)))
+        let general = randomSparse(&random, size, 3, symmetric: false).permuted(rows: shuffledOrder(&random, size), columns: shuffledOrder(&random, size))
+        let expected = denseDeterminant(general.toDense(), size)
+        let lu = SparseLU.factor(general)!
+        expect((lu.determinant / expected - 1).abs() < 1e-9)
+        expect(lu.logDeterminant.sign == (expected > 0 ? 1 : -1) && (F64.exp(lu.logDeterminant.logarithm) / expected.abs() - 1).abs() < 1e-9)
+        signs.insert(lu.logDeterminant.sign)
+        let symmetric = randomSparse(&random, size, 3, symmetric: true)
+        for form in [CholeskyForm.LLT, .LDLT] {
+            let cholesky = SparseCholesky.factor(symmetric, form: form)!
+            let whole = denseDeterminant(symmetric.toDense(), size)
+            expect((cholesky.determinant / whole - 1).abs() < 1e-9)
+            expect(cholesky.logDeterminant.sign == 1 && (F64.exp(cholesky.logDeterminant.logarithm) / whole - 1).abs() < 1e-9)
+        }
+    }
+
+    expect(signs.count == 2, "determinants of both signs")
+}
+
+@test
+fn aSparseDeterminantOutOfRangeHasItsLogarithm() {
+    let great = SparseMatrix(diagonal: F64[](repeating: 100, count: 200))
+    let saddle = SparseCholesky.factor(SparseMatrix(rows: 2, columns: 2, dense: [2, 1, 1, -3]))!
+    expect(saddle.determinant == -7 && saddle.logDeterminant.sign == -1)
+    for (determinant, (sign, logarithm)) in [
+        (SparseCholesky.factor(great)!.determinant, SparseCholesky.factor(great)!.logDeterminant),
+        (SparseCholesky.factor(great, form: .LLT)!.determinant, SparseCholesky.factor(great, form: .LLT)!.logDeterminant),
+        (SparseLU.factor(great)!.determinant, SparseLU.factor(great)!.logDeterminant),
+    ] {
+        expect(determinant == F64.infinity && sign == 1)
+        expect((logarithm - 921.0340371976183).abs() < 1e-11)
+    }
+
+    let empty = SparseMatrix<F64>(rows: 0, columns: 0, dense: [])
+    expect(SparseLU.factor(empty)!.determinant == 1 && SparseLU.factor(empty)!.logDeterminant == (1, 0))
+    expect(SparseCholesky.factor(empty)!.determinant == 1 && SparseCholesky.factor(empty)!.logDeterminant == (1, 0))
 }

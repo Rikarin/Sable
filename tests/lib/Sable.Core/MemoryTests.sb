@@ -223,3 +223,56 @@ fn nonNullPointersAreEqualAndHashAsTheirPointers() {
     assertEqual(names[b], "a")
     assertEqual(names[c], "c")
 }
+
+@test(arguments: [(0, 16), (1, 1), (100, 64), (70_000, 4096), (3_000_000, 16)])
+fn zeroedMemoryIsZeros(_ size: Int, _ alignment: Int) {
+    unsafe {
+        // Once over memory just given back with something in it.
+        for _ in 0..<3 {
+            let room = NativeMemory.allocate(byteCount: size, alignment: alignment, zeroed: true)
+            expect(room.address % alignment == 0)
+            var any: U8 = 0
+            for i in 0..<size {
+                any |= room.load(at: i)
+            }
+
+            assertEqual(any, 0)
+            NativeMemory.fill(room, with: 0xFF, byteCount: size)
+            NativeMemory.deallocate(room)
+        }
+    }
+}
+
+// #4617: each byte was written, which made 1 GiB of it resident.
+@test(skip(if: Platform.pointerWidth != 64 || Runtime.executablePath().isEmpty, "a block of 1 GiB, which the interpreter and 32 bits do not have"))
+fn aLargeZeroedBlockTakesMemoryAsItIsUsed() {
+    unsafe {
+        let before = MemoryStatistics.current().residentBytes
+        let room = NativeMemory.allocate(byteCount: 1 << 30, zeroed: true)
+        room.store(7, at: 1 << 29)
+        let taken = MemoryStatistics.current().residentBytes - before
+        expect(room.load(at: 1 << 29) == 7 && room.load(at: (1 << 30) - 1) == 0)
+        NativeMemory.deallocate(room)
+        expect(taken < 512 << 20, "\(taken) bytes more resident")
+    }
+}
+
+// #4618: native memory showed nowhere.
+@test
+fn nativeMemoryIsCountedApart() {
+    Runtime.countMemory(true)
+    defer {
+        Runtime.countMemory(false)
+    }
+
+    let before = MemoryStatistics.current()
+    unsafe {
+        for _ in 0..<10 {
+            NativeMemory.deallocate(NativeMemory.allocate(byteCount: 1000))
+        }
+    }
+
+    let after = MemoryStatistics.current()
+    expect(after.nativeAllocations - before.nativeAllocations >= 10)
+    expect(after.nativeBytesAllocated - before.nativeBytesAllocated >= 10_000)
+}

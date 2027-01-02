@@ -30,7 +30,8 @@ public alias BroadcastSubject<Element: Sendable> = ThrowingBroadcastSubject<Elem
 /// `PassthroughSubject`. Each `for await` over it, or iterator made of it,
 /// is a subscriber, which gets every value sent from then on — first the
 /// last `replay` sent before it came — until the subject is finished, or
-/// the subscriber is let go. A send never waits: each subscriber holds what
+/// the subscriber is let go. A subject let go of, which nobody can send to any
+/// more, is finished: a subscriber does not keep it. A send never waits: each subscriber holds what
 /// it has not yet taken, as its buffering policy says. Finished with an
 /// error, its subscribers throw it once they have the values before it.
 ///
@@ -63,6 +64,11 @@ public final class ThrowingBroadcastSubject<Element: Sendable, Failure: Error>: 
     public init(replay: Int = 0, bufferingPolicy: StreamBufferingPolicy = .Unbounded) {
         precondition(replay >= 0, "a subject cannot replay \(replay) values")
         core = SubjectCore(replay, bufferingPolicy)
+    }
+
+    // Its subscribers hold the core alone, so nobody is left to send.
+    deinit {
+        core.end(none)
     }
 
     /// The value sent to every subscriber: whether it was, false once the
@@ -159,19 +165,44 @@ final class SubjectCore<T: Sendable, Failure: Error> {
                 state.replayed.append(value)
             }
 
-            var dropped: T[] = []
-            for (_, subscriber) in state.subscribers {
-                match subscriber.yield(value) {
-                    case .Dropped(let late) => {
-                        if keepsNewest {
-                            dropped.append(late)
-                        }
+            return (true, oldest, SubjectCore.give(value, to: state, keepsNewest))
+        }
+
+        return sent
+    }
+
+    // The value given to every subscriber, the state's lock held: what their
+    // full buffers let go of for it, where that is older.
+    static fn give(_ value: T, to state: SubjectState<T, Failure>, _ keepsNewest: Bool) -> T[] {
+        var dropped: T[] = []
+        for (_, subscriber) in state.subscribers {
+            match subscriber.yield(value) {
+                case .Dropped(let late) => {
+                    if keepsNewest {
+                        dropped.append(late)
                     }
-                    case _ => { }
                 }
+                case _ => { }
+            }
+        }
+
+        return dropped
+    }
+
+    // The newest value replayed, of which there is one, changed by the
+    // closure and sent, as one step: whether it was.
+    fn update(_ change: (inout T) -> Void) -> Bool {
+        let keepsNewest = self.keepsNewest
+        let (sent, _dropped) = state.withLock { (state: inout SubjectState<T, Failure>) -> (Bool, T[]) in
+            if state.ended {
+                return (false, [])
             }
 
-            return (true, oldest, dropped)
+            var value = state.replayed.removeFirst()
+            change(&value)
+            Runtime.share(value)
+            state.replayed.append(value)
+            return (true, SubjectCore.give(value, to: state, keepsNewest))
         }
 
         return sent

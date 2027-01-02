@@ -646,7 +646,7 @@ fn everyControllersActionsAreRoutesOfOneRouter() throws {
     let app = application()
     let endpoints = try app.mapControllers()
     _ = try app.routes()
-    expect(endpoints.count == 30)
+    expect(endpoints.count == 31)
     expect(app.url(name: "order", ["id": "5"]) == "/api/orders/5")
 }
 
@@ -1023,5 +1023,50 @@ fn aRequestThatAsksForTwoVersionsIsRefused(_ target: String, _ header: String, _
                 expect((try await response.body.text()).contains("asks for the API versions"))
             }
         }
+    }
+}
+
+@controller("patterned")
+final class PatternedController {
+    init() { }
+
+    @get("{slug:regex(^[a-z]{2}[)(]$)}/{name}.{ext:alpha}")
+    fn file(slug: String, name: String, ext: String) -> String {
+        return "\(slug) \(name) \(ext)"
+    }
+}
+
+@test
+fn anActionsPatternAndPartsOfASegmentAreItsParameters() async throws {
+    let app = WebApplication()
+    try app.mapActions(PatternedController.actions())
+    expect(try await (await app.handle(HttpServerRequest(.get, "/patterned/ab)/c.d.txt"))).body.text() == "ab) c.d txt")
+    expect((await app.handle(HttpServerRequest(.get, "/patterned/ab)/c.7z"))).status == .notFound)
+    expect((await app.handle(HttpServerRequest(.get, "/patterned/abc/c.txt"))).status == .notFound)
+    let parameters = (try app.openApiDocument())["paths"]!["/patterned/{slug}/{name}.{ext}"]!["get"]!["parameters"]!.items!
+    expect(parameters.map { $0["in"]!.text() } == [#""path""#, #""path""#, #""path""#])
+}
+
+// Two versions of one route, whose parts have other names in each.
+@test
+fn anActionsConstraintMayBeTheApplicationsOwn() async throws {
+    var actions = [versioned([.get], "{kind:own}.{version}", "one", [ApiVersion(1)]), versioned([.get], "{type:own}.{number}", "two", [ApiVersion(2)])]
+    for i in 0..<actions.count {
+        actions[i].base = "r"
+    }
+
+    var given = ControllerOptions()
+    given.versioning.readers = [.Query("v")]
+    let app = WebApplication()
+    expectThrows(RouteError.InvalidTemplate("own", "no constraint is named so")) {
+        let without = WebApplication()
+        try without.mapActions(actions, given)
+        _ = try without.routes()
+    }
+
+    app.addRouteConstraint("own") { $0 != "exe" }
+    try app.mapActions(actions, given)
+    for (target, status) in [("/r/a.b?v=1", HttpStatus.ok), ("/r/a.b?v=2", .ok), ("/r/a.b?v=3", .badRequest), ("/r/exe.b?v=1", .notFound)] {
+        expect((await app.handle(HttpServerRequest(.get, target))).status == status, target)
     }
 }

@@ -1,0 +1,452 @@
+module Sable.Serialize.Json
+
+import Sable.Text
+
+// The formats of JSON Schema (validation §7.3) that a JsonSchema told to check
+// them does, each by the grammar of the standard the draft names for it.
+
+enum SchemaFormat {
+    DateTime
+    Date
+    Time
+    Duration
+    Uuid
+    Ipv4
+    Ipv6
+    Uri
+    UriReference
+    Email
+    Hostname
+    JsonPointer
+    RegularExpression
+
+    // None for one that is not checked.
+    static fn named(_ name: String) -> SchemaFormat? {
+        return match name {
+            case "date-time"     => .DateTime
+            case "date"          => .Date
+            case "time"          => .Time
+            case "duration"      => .Duration
+            case "uuid"          => .Uuid
+            case "ipv4"          => .Ipv4
+            case "ipv6"          => .Ipv6
+            case "uri"           => .Uri
+            case "uri-reference" => .UriReference
+            case "email"         => .Email
+            case "hostname"      => .Hostname
+            case "json-pointer"  => .JsonPointer
+            case "regex"         => .RegularExpression
+            case _               => none
+        }
+    }
+
+    fn accepts(_ text: String) -> Bool {
+        var scan = FormatScan(text.utf8.toArray())
+        let isMatch = match self {
+            case .DateTime          => scan.date() && (scan.take(0x54) || scan.take(0x74)) && scan.time()
+            case .Date              => scan.date()
+            case .Time              => scan.time()
+            case .Duration          => scan.duration()
+            case .Uuid              => scan.uuid()
+            case .Ipv4              => scan.ipv4()
+            case .Ipv6              => scan.ipv6(to: scan.bytes.count)
+            case .Uri               => scan.uri(isReference: false)
+            case .UriReference      => scan.uri(isReference: true)
+            case .Email             => scan.email()
+            case .Hostname          => scan.hostname()
+            case .JsonPointer       => scan.end((try? pointerTokens(text)) != none)
+            case .RegularExpression => scan.end((try? Regex(text)) != none)
+        }
+
+        return isMatch && scan.at == scan.bytes.count
+    }
+}
+
+// A text being matched from its start: what matches is passed over.
+struct FormatScan {
+    let bytes: U8[]
+    var at = 0
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    // Past all there is, where it is so.
+    mutating fn end(_ isSo: Bool) -> Bool {
+        at = bytes.count
+        return isSo
+    }
+
+    mutating fn take(_ byte: U8) -> Bool {
+        if at < bytes.count && bytes[at] == byte {
+            at += 1
+            return true
+        }
+
+        return false
+    }
+
+    // Past the bytes that are so: how many.
+    mutating fn skip(_ isSo: (U8) -> Bool) -> Int {
+        let start = at
+        while at < bytes.count && isSo(bytes[at]) {
+            at += 1
+        }
+
+        return at - start
+    }
+
+    // The number of so many digits, where it is in the range.
+    mutating fn digits(_ count: Int, _ range: ClosedRange<Int>) -> Int? {
+        var value = 0
+        for i in at..<at + count {
+            if i >= bytes.count || !isDigitByte(bytes[i]) {
+                return none
+            }
+
+            value = value * 10 + Int(bytes[i]) - 0x30
+        }
+
+        at += count
+        return range.contains(value) ? value : none
+    }
+
+    // ---- Times (RFC 3339 §5.6) -------------------------------------------------
+
+    mutating fn date() -> Bool {
+        guard let year = digits(4, 0...9999), take(0x2D), let month = digits(2, 1...12), take(0x2D), let day = digits(2, 1...31) else {
+            return false
+        }
+
+        let isLeap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return day <= [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+    }
+
+    mutating fn time() -> Bool {
+        guard let hour = digits(2, 0...23), take(0x3A), let minute = digits(2, 0...59), take(0x3A), let second = digits(2, 0...60) else {
+            return false
+        }
+
+        if take(0x2E) && skip(isDigitByte) == 0 {
+            return false
+        }
+
+        var offset = 0
+        if !take(0x5A) && !take(0x7A) {
+            let isAhead = take(0x2B)
+            guard isAhead || take(0x2D), let hours = digits(2, 0...23), take(0x3A), let minutes = digits(2, 0...59) else {
+                return false
+            }
+
+            offset = (hours * 60 + minutes) * (isAhead ? 1 : -1)
+        }
+
+        // A leap second is the last of a day of UTC's.
+        return second < 60 || (hour * 60 + minute - offset + 2880) % 1440 == 1439
+    }
+
+    // ISO 8601's, as RFC 3339, appendix A, has it: a unit comes only after the
+    // next larger.
+    mutating fn duration() -> Bool {
+        if !take(0x50) {
+            return false
+        }
+
+        if at < bytes.count && bytes[at] != 0x54 {
+            guard let unit = units("YMWD") else {
+                return false
+            }
+
+            if unit == 0x57 {
+                return true
+            }
+        }
+
+        if !take(0x54) {
+            return at > 1
+        }
+
+        return units("HMS") != none
+    }
+
+    // A number and a unit, once or more, none of them left out between two:
+    // the last unit.
+    mutating fn units(_ text: String) -> U8? {
+        let names = text.utf8.toArray()
+        var last = -1
+        while at < bytes.count && isDigitByte(bytes[at]) {
+            _ = skip(isDigitByte)
+            guard at < bytes.count, let unit = names.firstIndex(of: bytes[at]) else {
+                return none
+            }
+
+            // Weeks stand alone: a month's day comes next.
+            let isNext = last < 0 || unit == last + 1 || names[last] == 0x4D && names[unit] == 0x44
+            if !isNext || names[unit] == 0x57 && last >= 0 || last >= 0 && names[last] == 0x57 {
+                return none
+            }
+
+            last = unit
+            at += 1
+        }
+
+        return last < 0 ? none : names[last]
+    }
+
+    // ---- Names and addresses ---------------------------------------------------
+
+    mutating fn uuid() -> Bool {
+        for (i, count) in [8, 4, 4, 4, 12].enumerated() {
+            if i > 0 && !take(0x2D) {
+                return false
+            }
+
+            let start = at
+            _ = skip(isHexByte)
+            if at - start != count {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // RFC 2673 §3.2: four numbers, none with a zero before it.
+    mutating fn ipv4() -> Bool {
+        for i in 0..<4 {
+            if i > 0 && !take(0x2E) {
+                return false
+            }
+
+            let start = at
+            let count = skip(isDigitByte)
+            if count == 0 || count > 3 || count > 1 && bytes[start] == 0x30 {
+                return false
+            }
+
+            at = start
+            if digits(count, 0...255) == none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // RFC 4291 §2.2, up to there.
+    mutating fn ipv6(to end: Int) -> Bool {
+        var groups = 0
+        var isShortened = false
+        if at + 1 < end && bytes[at] == 0x3A && bytes[at + 1] == 0x3A {
+            isShortened = true
+            at += 2
+        }
+
+        while at < end {
+            let start = at
+            let count = skip(isHexByte)
+            if at < end && bytes[at] == 0x2E {
+                at = start
+                groups += 2
+                return ipv4() && at == end && (isShortened ? groups < 8 : groups == 8)
+            }
+
+            if count == 0 || count > 4 {
+                return false
+            }
+
+            groups += 1
+            if at == end {
+                break
+            }
+
+            if !take(0x3A) || at == end {
+                return false
+            }
+
+            if take(0x3A) {
+                if isShortened {
+                    return false
+                }
+
+                isShortened = true
+            }
+        }
+
+        return at == end && (isShortened ? groups < 8 : groups == 8)
+    }
+
+    // RFC 1123 §2.1: labels of letters, digits and hyphens.
+    mutating fn hostname() -> Bool {
+        let start = at
+        repeat {
+            let label = at
+            let count = skip { isNameByte($0) || $0 == 0x2D }
+            if count == 0 || count > 63 || bytes[label] == 0x2D || bytes[at - 1] == 0x2D {
+                return false
+            }
+        } while take(0x2E)
+
+        return at - start <= 253
+    }
+
+    // RFC 5321 §4.1.2: a mailbox.
+    mutating fn email() -> Bool {
+        let start = at
+        if take(0x22) {
+            while at < bytes.count && bytes[at] != 0x22 {
+                // '\' and any character that is printed.
+                if bytes[at] == 0x5C {
+                    at += 1
+                }
+
+                if at == bytes.count || bytes[at] < 0x20 || bytes[at] > 0x7E {
+                    return false
+                }
+
+                at += 1
+            }
+
+            if !take(0x22) {
+                return false
+            }
+        } else {
+            repeat {
+                if skip({ isNameByte($0) || "!#$%&'*+-/=?^_`{|}~".utf8.contains($0) }) == 0 {
+                    return false
+                }
+            } while take(0x2E)
+        }
+
+        if at - start > 64 || !take(0x40) {
+            return false
+        }
+
+        if !take(0x5B) {
+            return hostname()
+        }
+
+        if bytes[bytes.count - 1] != 0x5D {
+            return false
+        }
+
+        let v6 = "IPv6:".utf8.toArray()
+        let isV6 = at + v6.count <= bytes.count && bytes[at..<at + v6.count].toArray() == v6
+        at += isV6 ? v6.count : 0
+        return (isV6 ? ipv6(to: bytes.count - 1) : ipv4()) && take(0x5D)
+    }
+
+    // ---- URIs (RFC 3986) -------------------------------------------------------
+
+    mutating fn uri(isReference: Bool) -> Bool {
+        if at < bytes.count && isLetterByte(bytes[at]) {
+            _ = skip { isNameByte($0) || $0 == 0x2B || $0 == 0x2D || $0 == 0x2E }
+        }
+
+        let hasScheme = at > 0 && take(0x3A)
+        if !hasScheme {
+            if !isReference {
+                return false
+            }
+
+            at = 0
+        }
+
+        if at + 1 < bytes.count && bytes[at] == 0x2F && bytes[at + 1] == 0x2F {
+            at += 2
+            if !authority() || at < bytes.count && bytes[at] != 0x2F && bytes[at] != 0x3F && bytes[at] != 0x23 {
+                return false
+            }
+        } else if !hasScheme {
+            // A ':' in its first segment would end a scheme.
+            if !characters({ $0 == 0x40 }) || at < bytes.count && bytes[at] == 0x3A {
+                return false
+            }
+        }
+
+        if !characters({ $0 == 0x40 || $0 == 0x3A || $0 == 0x2F }) {
+            return false
+        }
+
+        for mark in [0x3F, 0x23] as U8[] {
+            if take(mark) && !characters({ $0 == 0x40 || $0 == 0x3A || $0 == 0x2F || $0 == 0x3F }) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    mutating fn authority() -> Bool {
+        let start = at
+        if !characters({ $0 == 0x3A }) {
+            return false
+        }
+
+        if !take(0x40) {
+            at = start
+        }
+
+        if take(0x5B) {
+            guard let close = bytes[at..<bytes.count].firstIndex(of: 0x5D) else {
+                return false
+            }
+
+            let end = at + close
+            if at < end && (bytes[at] | 0x20) == 0x76 {
+                at += 1
+                if skip(isHexByte) == 0 || !take(0x2E) || skip({ isUriCharacter($0) || $0 == 0x3A }) == 0 {
+                    return false
+                }
+            } else if !ipv6(to: end) {
+                return false
+            }
+
+            if at != end || !take(0x5D) {
+                return false
+            }
+        } else if !characters({ _ in false }) {
+            return false
+        }
+
+        if take(0x3A) {
+            _ = skip(isDigitByte)
+        }
+
+        return true
+    }
+
+    // Past the characters that may be anywhere in a URI, and those that may
+    // be here: false at a '%' that is no escape.
+    mutating fn characters(_ isAllowed: (U8) -> Bool) -> Bool {
+        while at < bytes.count {
+            let byte = bytes[at]
+            if byte == 0x25 {
+                if at + 2 >= bytes.count || !isHexByte(bytes[at + 1]) || !isHexByte(bytes[at + 2]) {
+                    return false
+                }
+
+                at += 3
+            } else if isUriCharacter(byte) || isAllowed(byte) {
+                at += 1
+            } else {
+                break
+            }
+        }
+
+        return true
+    }
+}
+
+// RFC 3986's 'unreserved' and 'sub-delims'.
+fn isUriCharacter(_ byte: U8) -> Bool {
+    return isNameByte(byte) || "-._~!$&'()*+,;=".utf8.contains(byte)
+}
+
+fn isLetterByte(_ byte: U8) -> Bool => (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x7A
+
+fn isNameByte(_ byte: U8) -> Bool => isLetterByte(byte) || isDigitByte(byte)
+
+fn isHexByte(_ byte: U8) -> Bool => isDigitByte(byte) || (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x66
+
+fn isDigitByte(_ byte: U8) -> Bool => byte >= 0x30 && byte <= 0x39

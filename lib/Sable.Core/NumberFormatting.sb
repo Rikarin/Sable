@@ -2,24 +2,191 @@ module Sable.Core
 
 // What the numbers' conformances to Formattable share (Int+Formatting.sb and
 // the rest): an integer's digits in a radix, a float's digits in each
-// notation, and the sign, grouping and padding around both.
+// notation, and the sign, grouping and padding around both. Each is written
+// at the end of a caller's StringWriter: a number's sign, its marker, its
+// whole digits and what follows them, as they are with no spec, and then
+// 'layOut' moves them apart where the spec has something go between.
 //
 // A float's digits are decimal digits with a point: 'digits' most
 // significant first, without leading or trailing zeros, standing for
 // 0.digits × 10^point ("" for zero). With no precision they are the shortest
-// that read back as the same float, which the runtime already writes; with
+// that read back as the same float, which NumberText.sb writes; with
 // one they are the exact binary value's, rounded to nearest with ties to
 // even there, worked out here in decimal arithmetic rather than asked of
 // the platform's printf, so every platform and the interpreter agree.
 
-/// The sign a number is written with: '-' for a negative one, and for
-/// another what the spec says.
-fn signText(_ negative: Bool, _ spec: FormatSpec) -> String {
-    if negative {
-        return "-"
+/// Every integer type's text under a spec.
+extension Formattable where Self: FixedWidthInteger {
+    /// The number as the spec says: in decimal, or in the radix of `x`, `X`,
+    /// `o` or `b` (`#` writes its `0x`); with a sign, separators and
+    /// padding as asked. A float's kind writes it as a float of that value
+    /// is, from the number's own digits: none is rounded away.
+    ///
+    /// ```sable
+    /// assert((-42).format(try! FormatSpec.parse("+06")) == "-00042")
+    /// assert((255 as U8).format(try! FormatSpec.parse("#x")) == "0xff")
+    /// ```
+    public fn format(_ spec: FormatSpec) -> String {
+        unsafe {
+            var writer = StringWriter.allocate(capacity: spec.width.max(spec.kind == .Binary || Self.bitWidth > 64 ? 56 : 24))
+            format(spec, into: &writer)
+            return writer.finish()
+        }
     }
 
-    return spec.sign == .Always ? "+" : spec.sign == .Space ? " " : ""
+    /// The number as `format(spec)` writes it, at the end of the buffer,
+    /// with no string made for it: but for `%`, `e` and `g` past what an
+    /// F64 holds or with no precision, whose digits are one.
+    public fn format(_ spec: FormatSpec, into buffer: inout StringWriter) {
+        let bits = self.wideBitPattern
+        let negative = self < Self.zero
+        formatInteger(negative ? 0 &- bits : bits, negative, spec, into: &buffer)
+    }
+}
+
+/// Every binary floating-point type's text under a spec.
+extension Formattable where Self: BinaryFloatingPoint {
+    /// The number as the spec says. Without a precision, in the shortest
+    /// digits that read back as the same value of its type; with one, its
+    /// exact value rounded to that many places (to nearest, ties to even). `f`
+    /// is plain notation, `e` scientific, `g` whichever suits, `%` a
+    /// percentage, and `?` as source writes it.
+    ///
+    /// ```sable
+    /// assert((2.5).format(try! FormatSpec.parse(".0")) == "2")
+    /// assert((0.1 as F32).format(FormatSpec()) == "0.1")
+    /// assert((1234.5).format(try! FormatSpec.parse("e")) == "1.2345e+03")
+    /// ```
+    public fn format(_ spec: FormatSpec) -> String {
+        unsafe {
+            var writer = StringWriter.allocate(capacity: spec.width.max((spec.precision ?? 8) + 24))
+            format(spec, into: &writer)
+            return writer.finish()
+        }
+    }
+
+    /// The number as `format(spec)` writes it, at the end of the buffer. No
+    /// string is made for it in its shortest digits, plain or as they come, nor
+    /// at a precision of up to 17 digits, which an F64 tells apart; its digits
+    /// are one otherwise, and its text with `?`.
+    public fn format(_ spec: FormatSpec, into buffer: inout StringWriter) {
+        if spec.kind == .Debug {
+            let text = floatDebugText("\(self)")
+            appendPadded(&buffer, text, 0, text.utf8Count, text.utf8Count, spec, unaligned: .Right)
+            return
+        }
+
+        if spec.precision != none {
+            formatFloat(self.wideValue, spec, into: &buffer)
+            return
+        }
+
+        let mark = buffer.count
+        if spec.sign != .Negative && !self.isNaN && !self.isSignMinus {
+            buffer.append(sign: false, spec)
+        }
+
+        buffer.append(shortest: self)
+        if spec.width > 0 || spec.separator != none || spec.kind != .Automatic {
+            formatShortest(from: mark, spec, in: &buffer)
+        }
+    }
+}
+
+// ---- The layout -------------------------------------------------------------
+
+extension FormatSpec {
+    /// How many of the fill that is missing go before the value: 'unaligned'
+    /// is the side of one the spec does not align.
+    @inline(always)
+    fn fillBefore(_ missing: Int, unaligned: FormatAlignment) -> Int {
+        if missing <= 0 {
+            return 0
+        }
+
+        let side = alignment == .Automatic ? unaligned : alignment
+        return side == .Right ? missing : side == .Center ? missing / 2 : 0
+    }
+}
+
+extension StringWriter {
+    /// A number's sign: '-' for a negative one, and for another what the
+    /// spec says.
+    @inline(always)
+    package mutating fn append(sign negative: Bool, _ spec: FormatSpec) {
+        if negative {
+            self.append(byte: 0x2D)
+        } else if spec.sign != .Negative {
+            self.append(byte: spec.sign == .Always ? 0x2B : 0x20)
+        }
+    }
+
+    /// The spec's fill, so many times.
+    mutating fn append(fill spec: FormatSpec, count: Int) {
+        let code = spec.fill.codePoint
+        if code < 0x80 {
+            self.append(ascii: U8(code), count: count)
+            return
+        }
+
+        var i = 0
+        while i < count {
+            self.append(codePoint: code)
+            i += 1
+        }
+    }
+
+    /// An ASCII character, so many times: eight at once, as there is room for
+    /// eight past the end.
+    mutating fn append(ascii byte: U8, count length: Int) {
+        if length <= 0 {
+            return
+        }
+
+        self.makeRoom(length)
+        let word = U64(byte) * 0x0101_0101_0101_0101
+        var i = 0
+        while i < length {
+            buffer.store(word: word, at: count + i)
+            i += 8
+        }
+
+        count += length
+    }
+
+    /// The number's digits in a radix that is a power of two, of so many bits:
+    /// a shift and a mask a digit, from the first.
+    mutating fn append(_ value: U128, bits: Int, upper: Bool) {
+        let length = value == 0 ? 1 : (128 - value.leadingZeroCount + bits - 1) / bits
+        let letters: U8 = upper ? 55 : 87
+        let mask: U64 = (1 << U64(bits)) - 1
+        self.makeRoom(length)
+        // The last digits are of the low half, which 64 is a multiple of the
+        // bits of but for octal's.
+        var rest = value
+        var at = count + length
+        while at > count {
+            let digit = U8(U64.truncating(rest) & mask)
+            at -= 1
+            buffer.store(byte: digit < 10 ? 0x30 + digit : letters + digit, at: at)
+            rest = rest >> U128(bits)
+        }
+
+        count += length
+    }
+
+    /// The number's decimal digits.
+    mutating fn append(decimal value: U128) {
+        if value >> 64 == 0 {
+            self.append(decimal: U64.truncating(value))
+            return
+        }
+
+        let power: U128 = 10_000_000_000_000_000_000
+        let high = value / power
+        self.append(decimal: high)
+        appendPlaces(value &- high &* power, 19, 0, to: &self)
+    }
 }
 
 /// Where the parts of a number under a spec go: its sign, a marker ('0x'),
@@ -66,105 +233,166 @@ struct NumberLayout {
         digits = count
         marks = grouped * ((count - 1) / size)
         let missing = room - count - marks
-        if missing > 0 {
-            let side = spec.alignment == .Automatic ? .Right : spec.alignment
-            before = side == .Right ? missing : side == .Center ? missing / 2 : 0
-            after = missing - before
-        } else {
-            before = 0
-            after = 0
+        before = spec.fillBefore(missing, unaligned: .Right)
+        after = missing > 0 ? missing - before : 0
+    }
+}
+
+extension StringWriter {
+    /// The scalar's UTF-8 stored from the offset, inside the room made.
+    fn store(_ c: Char, at offset: Int) {
+        let code = c.codePoint
+        let length = c.utf8Length
+        if length == 1 {
+            buffer.store(byte: U8(code), at: offset)
+            return
+        }
+
+        let lead = length == 2 ? 0xC0 : length == 3 ? 0xE0 : 0xF0
+        buffer.store(byte: U8(lead | code >> (6 * (length - 1))), at: offset)
+        var i = 1
+        while i < length {
+            buffer.store(byte: U8(0x80 | code >> (6 * (length - 1 - i)) & 0x3F), at: offset + i)
+            i += 1
         }
     }
 }
 
-/// A number under the spec, from its sign, a marker, its whole digits, of
-/// which 'size' are a group, and the rest: as NumberLayout has them.
-fn laidOut(_ negative: Bool, _ marker: String, _ whole: String, _ rest: String, _ size: Int, _ spec: FormatSpec) -> String {
-    let sign = signText(negative, spec)
-    let layout = NumberLayout(sign.count + marker.count, whole.count, rest.count, size, spec)
-    let count = layout.digits
-
-    // Written once, where it will be: the fill before, the sign, the
-    // marker, the digits grouped, the rest, the fill after.
-    let fillCode = spec.fill.codePoint
-    unsafe {
-        var writer = StringWriter.allocate(capacity: sign.utf8Count + marker.utf8Count + count + layout.marks + rest.utf8Count + (layout.before + layout.after) * utf8Length(fillCode))
-        var i = 0
-        while i < layout.before {
-            writer.append(codePoint: fillCode)
-            i += 1
-        }
-
-        writer.append(utf8: sign, from: 0, to: sign.utf8Count)
-        writer.append(utf8: marker, from: 0, to: marker.utf8Count)
-        let mark = spec.separator ?? ' '
-        let padding = count - whole.count
-        i = 0
-        while i < count {
-            if i < padding {
-                writer.append(byte: 0x30)
-            } else {
-                writer.append(byte: whole.utf8[i - padding])
-            }
-
-            let left = count - 1 - i
-            if layout.marks > 0 && left > 0 && left % size == 0 {
-                writer.append(codePoint: mark.codePoint)
-            }
-
-            i += 1
-        }
-
-        writer.append(utf8: rest, from: 0, to: rest.utf8Count)
-        i = 0
-        while i < layout.after {
-            writer.append(codePoint: fillCode)
-            i += 1
-        }
-
-        return writer.finish()
+/// Lays a number out in place under the spec. From 'mark' to the writer's end
+/// its text is there as it is with nothing between: its sign and its marker,
+/// then from 'first' its whole digits, and from 'rest' what follows them — a
+/// fraction, an exponent, '%' — all ASCII. The whole digits are grouped by so
+/// many, with '0' given zeros before them, and the fill goes before and after.
+/// Nothing but the writer is used, however many digits there are.
+@inline(always)
+package fn layOut(from mark: Int, digits first: Int, rest: Int, group size: Int, _ spec: FormatSpec, in buffer: inout StringWriter) {
+    if spec.width > 0 || spec.separator != none {
+        moveApart(from: mark, digits: first, rest: rest, group: size, spec, in: &buffer)
     }
 }
 
-/// A string of that many zeros.
-fn zeros(_ count: Int) -> String {
-    if count <= 0 {
-        return ""
+// layOut's work, out of line.
+@inline(never)
+fn moveApart(from mark: Int, digits first: Int, rest: Int, group size: Int, _ spec: FormatSpec, in buffer: inout StringWriter) {
+    let lead = first - mark
+    let whole = rest - first
+    let tail = buffer.count - rest
+    let layout = NumberLayout(lead, whole, tail, size, spec)
+    let fillBytes = spec.fill.utf8Length
+    let separator = spec.separator ?? ' '
+    let markBytes = separator.utf8Length
+    let start = mark + layout.before * fillBytes
+    let end = start + lead + layout.digits + layout.marks * markBytes
+    if end == rest {
+        // Nothing goes before the rest.
+        buffer.append(fill: spec, count: layout.after)
+        return
     }
 
-    unsafe {
-        var writer = StringWriter.allocate(capacity: count)
-        for _ in 0..<count {
-            writer.append(byte: 0x30)
+    // Each part is moved up from its last byte on, the last part first, so
+    // none is written over before it is moved.
+    buffer.makeRoom(end + tail - buffer.count + layout.after * fillBytes)
+    buffer.move(from: rest, to: end, tail)
+    buffer.count = end + tail
+    let zeros = layout.digits - whole
+    if layout.marks == 0 {
+        buffer.move(from: first, to: end - whole, whole)
+        var at = end - whole
+        while at > start + lead {
+            at -= 1
+            buffer.buffer.store(byte: 0x30, at: at)
         }
+    } else {
+        var at = end
+        var left = size
+        var i = layout.digits
+        while i > 0 {
+            if left == 0 {
+                at -= markBytes
+                buffer.store(separator, at: at)
+                left = size
+            }
 
-        return writer.finish()
+            at -= 1
+            i -= 1
+            left -= 1
+            buffer.buffer.store(byte: i >= zeros ? buffer.byte(at: first + i - zeros) : 0x30, at: at)
+        }
     }
+
+    buffer.move(from: mark, to: start, lead)
+    var at = mark
+    if spec.fill.isAscii {
+        let word = U64(spec.fill.codePoint) * 0x0101_0101_0101_0101
+        while at + 8 <= start {
+            buffer.buffer.store(word: word, at: at)
+            at += 8
+        }
+    }
+
+    while at < start {
+        buffer.store(spec.fill, at: at)
+        at += fillBytes
+    }
+
+    buffer.append(fill: spec, count: layout.after)
+}
+
+/// Text padded to the spec's width at the end of the buffer: its bytes from
+/// one offset to another, so many scalars of them, 'unaligned' on the side
+/// that text goes where the spec says none.
+fn appendPadded(_ buffer: inout StringWriter, _ text: String, _ from: Int, _ to: Int, _ scalars: Int, _ spec: FormatSpec, unaligned: FormatAlignment = .Left) {
+    let missing = spec.width - scalars
+    let before = spec.fillBefore(missing, unaligned: unaligned)
+    buffer.append(fill: spec, count: before)
+    buffer.append(utf8: text, from: from, to: to)
+    buffer.append(fill: spec, count: missing - before)
 }
 
 // ---- Integers ---------------------------------------------------------------
 
-/// An integer under the spec, from its sign and its distance from zero —
-/// which every integer type's fits. A float's kind writes it as a float of
-/// that value is, exactly; a precision means nothing to the others.
-fn formatInteger(_ magnitude: U128, _ negative: Bool, _ spec: FormatSpec) -> String {
+/// An integer under the spec at the end of the buffer, from its sign and its
+/// distance from zero — which every integer type's fits. A float's kind writes
+/// it as a float of that value is, exactly; a precision means nothing to the
+/// others.
+fn formatInteger(_ magnitude: U128, _ negative: Bool, _ spec: FormatSpec, into buffer: inout StringWriter) {
     let kind = spec.kind
-    if kind == .Exponent || kind == .UpperExponent || kind == .Fixed || kind == .General || kind == .UpperGeneral || kind == .Percent {
-        // Up to 2^53 an F64 is the number itself; past it, its own digits.
-        if magnitude <= exactInF64() {
-            let value = F64(magnitude)
-            return formatFloat(negative ? 0.0 - value : value, spec.precision == none ? "\(value)" : "", spec)
+    let mark = buffer.count
+    buffer.append(sign: negative, spec)
+    var first = buffer.count
+    var rest = first
+    if kind == .Automatic || kind == .Decimal || kind == .Debug {
+        buffer.append(decimal: magnitude)
+        rest = buffer.count
+    } else if kind == .Fixed {
+        buffer.append(decimal: magnitude)
+        rest = buffer.count
+        let places = spec.precision ?? 1
+        if places > 0 {
+            buffer.append(byte: 0x2E)
+            buffer.append(ascii: 0x30, count: places)
+        }
+    } else if kind == .Hex || kind == .UpperHex || kind == .Octal || kind == .Binary {
+        let (radix, marker) = radixOf(spec)
+        buffer.append(utf8: marker, from: 0, to: marker.utf8Count)
+        first = buffer.count
+        buffer.append(magnitude, bits: radix == 16 ? 4 : radix == 8 ? 3 : 1, upper: kind == .UpperHex)
+        rest = buffer.count
+        layOut(from: mark, digits: first, rest: rest, group: 4, spec, in: &buffer)
+        return
+    } else {
+        // 'e' and 'g' at a precision are an F64's, where that is the number
+        // itself: up to 2^53.
+        var rounded: Int? = none
+        if kind != .Percent && magnitude <= 1 << 53, let precision = spec.precision {
+            rounded = appendRounded(F64(magnitude), precision, spec, to: &buffer)
         }
 
         let text = "\(magnitude)"
-        let (digits, point) = normalizedDecimal(text, text.count)
-        let (whole, rest) = spec.precision != none ? decimalParts(text, 0, spec) : shortestParts(digits, point, spec)
-        return laidOut(negative, "", whole, rest, 3, spec)
+        rest = rounded ?? appendDigits(normalizedDecimal(text, text.utf8Count), scale: none, spec, to: &buffer)
     }
 
-    let (radix, marker) = radixOf(spec)
-    let digits = radix == 10 ? "\(magnitude)" : radixDigits(magnitude, radix, kind == .UpperHex)
-    return laidOut(negative, marker, digits, "", radix == 10 ? 3 : 4, spec)
+    layOut(from: mark, digits: first, rest: rest, group: 3, spec, in: &buffer)
 }
 
 /// The radix a spec writes an integer in, and the marker before the digits:
@@ -181,169 +409,348 @@ package fn radixOf(_ spec: FormatSpec) -> (Int, String) {
     return (radix, spec.alternate ? marker : "")
 }
 
-/// Up to what integer an F64 holds every one: 2^53.
-@inline(always)
-fn exactInF64() -> U128 => 1 << 53
-
-/// The magnitude's digits in a radix that is a power of two: a shift and a
-/// mask a digit, from the first, into a string of the right length.
-fn radixDigits(_ magnitude: U128, _ radix: Int, _ upper: Bool) -> String {
-    let bits = radix == 16 ? 4 : radix == 8 ? 3 : 1
-    let length = magnitude == 0 ? 1 : (128 - magnitude.leadingZeroCount + bits - 1) / bits
-    let letters: U8 = upper ? 55 : 87
-    let mask = U128(radix - 1)
-    unsafe {
-        var writer = StringWriter.allocate(capacity: length)
-        var shift = (length - 1) * bits
-        while shift >= 0 {
-            let digit = U8(Int((magnitude >> U128(shift)) & mask))
-            writer.append(byte: digit < 10 ? 0x30 + digit : letters + digit)
-            shift -= bits
-        }
-
-        return writer.finish()
+/// A number laid out at the end of the buffer: its sign,
+/// its whole part, and after a point its fraction's 'places' digits, those of
+/// an integer below 10^places, and so many zeros; no point with none of
+/// either. What Sable.Math's fixed-point numbers write themselves with, in
+/// plain notation.
+package fn formatPlaces(negative: Bool, whole: U64, fraction: U128, places: Int, zeros: Int, _ spec: FormatSpec, into buffer: inout StringWriter) {
+    let mark = buffer.count
+    buffer.append(sign: negative, spec)
+    let first = buffer.count
+    buffer.append(decimal: whole)
+    let rest = buffer.count
+    if places + zeros > 0 {
+        buffer.append(byte: 0x2E)
+        appendPlaces(fraction, places, zeros, to: &buffer)
     }
+
+    layOut(from: mark, digits: first, rest: rest, group: 3, spec, in: &buffer)
 }
 
-/// A signed integer's distance from zero: the least one's too, which its
-/// own type cannot hold.
-fn magnitudeOf(_ value: I128) -> U128 {
-    return value < 0 ? ~(value unchecked as U128) + 1 : U128(value)
+/// The digits of an integer below 10^places, all 'places' of them, and then so
+/// many zeros, at the end of the buffer.
+package fn appendPlaces(_ value: U128, _ places: Int, _ zeros: Int, to buffer: inout StringWriter) {
+    let start = buffer.count
+    buffer.makeRoom(places + zeros)
+    buffer.count = start + places + zeros
+    var at = buffer.count
+    while at > start + places {
+        at -= 1
+        buffer.buffer.store(byte: 0x30, at: at)
+    }
+
+    // Nineteen digits at a time, each in 64 bits.
+    var high = value
+    while at > start {
+        let next = high / 10_000_000_000_000_000_000
+        var low = U64.truncating(high - next * 10_000_000_000_000_000_000)
+        high = next
+        let stop = at - 19 > start ? at - 19 : start
+        while at > stop {
+            let rest = low / 10
+            at -= 1
+            buffer.buffer.store(byte: 0x30 + U8(low - rest * 10), at: at)
+            low = rest
+        }
+    }
 }
 
 // ---- Floats -----------------------------------------------------------------
 
-/// A float under the spec. 'shortest' is what the runtime writes it as — its
-/// shortest digits that read back as the same value of its own type, which
-/// for an F32 are fewer than for the F64 it widens to exactly — where the
-/// spec has no precision, which is all it is read for.
-fn formatFloat(_ value: F64, _ shortest: String, _ spec: FormatSpec) -> String {
-    let kind = spec.kind
-    let upper = kind == .UpperExponent || kind == .UpperGeneral
-    if kind == .Exponent || kind == .General || upper, let precision = spec.precision, precision < 18 {
-        unsafe {
-            // The exponent is written first, and room made past it for the
-            // whole text.
-            var writer = StringWriter.allocate(capacity: spec.width.max(other: precision + 8) + 16)
-            if formatRounded(value, precision, at: 0, spec, into: &writer) {
-                return writer.finish()
-            }
-
-            writer.discard()
+/// A float at the spec's precision, at the end of the buffer.
+fn formatFloat(_ value: F64, _ spec: FormatSpec, into buffer: inout StringWriter) {
+    let mark = buffer.count
+    if !value.isFinite {
+        if !value.isNaN {
+            buffer.append(sign: value < 0.0, spec)
         }
+
+        buffer.append(utf8: value.isNaN ? "nan" : "inf", from: 0, to: 3)
+        layOutWord(from: mark, spec, in: &buffer)
+        return
     }
 
     // The sign bit's sign: -0.0 keeps its '-', as what rounds to zero from
     // below does.
-    let negative = value < 0.0 || value == 0.0 && 1.0 / value < 0.0
-    if value != value || value - value != 0.0 {
-        let word = value != value ? "nan" : "inf"
-        let sign = value != value ? "" : signText(negative, spec)
-        return spec.aligned(sign + (upper ? asciiUppercased(word) : word), numeric: true)
-    }
-
-    let magnitude = negative ? 0.0 - value : value
-    let (whole, rest) = floatParts(magnitude, shortest, spec)
-    return laidOut(negative, "", whole, rest, 3, spec)
-}
-
-/// A finite, non-negative float's text under the spec, as its whole digits
-/// and what follows them.
-fn floatParts(_ magnitude: F64, _ shortest: String, _ spec: FormatSpec) -> (String, String) {
-    if let precision = spec.precision {
-        let kind = spec.kind
-        let exponentMark = kind == .UpperExponent || kind == .UpperGeneral ? "E" : "e"
-        if kind == .Exponent || kind == .UpperExponent {
-            let (exact, point) = exactDecimal(magnitude)
-            let (digits, at) = roundedDecimal(exact, point, precision + 1 - point)
-            return scientificParts(digits, at, precision, exponentMark)
-        }
-
-        if kind == .General || kind == .UpperGeneral {
-            return generalParts(magnitude, precision < 1 ? 1 : precision, spec.alternate, exponentMark)
-        }
-
-        if kind == .Percent {
-            let (digits, at) = roundedFloatDecimal(magnitude, precision + 2)
-            return withPercent(fixedParts(digits, at + 2, precision))
-        }
-
+    let magnitude = value.abs()
+    let precision = spec.precision ?? 0
+    let kind = spec.kind
+    buffer.append(sign: value.isSignMinus, spec)
+    let first = buffer.count
+    var rest: Int? = none
+    if kind == .Exponent || kind == .UpperExponent || kind == .General || kind == .UpperGeneral {
+        rest = appendRounded(magnitude, precision, spec, to: &buffer)
+    } else {
         // Most: the float times the power of ten, rounded, is an integer
         // whose digits are the places, as they are.
-        if let (integer, _) = scaledInteger(magnitude, precision, .ToNearestOrEven) {
-            let text = "\(Int(integer))"
-            return fixedParts(text, text.utf8Count - precision, precision)
-        }
+        let moved = kind == .Percent ? 2 : 0
+        if precision >= 0 && precision + moved <= 18, let (integer, _) = scaledInteger(magnitude, precision + moved, .ToNearestOrEven) {
+            let digits = U64(Int(integer))
+            let scale = precision == 0 ? 1 : powerOfTen(precision)
+            let whole = digits / scale
+            buffer.append(decimal: whole)
+            rest = buffer.count
+            if precision > 0 {
+                buffer.append(byte: 0x2E)
+                appendPlaces(U128(digits - whole * scale), precision, 0, to: &buffer)
+            }
 
-        let (digits, at) = roundedFloatDecimal(magnitude, precision)
-        return fixedParts(digits, at, precision)
+            if kind == .Percent {
+                buffer.append(byte: 0x25)
+            }
+        }
     }
 
-    let (digits, point) = shortestDecimal(shortest)
-    return shortestParts(digits, point, spec)
+    layOut(from: mark, digits: first, rest: rest ?? appendDigits(exactDecimal(magnitude), scale: none, spec, to: &buffer), group: 3, spec, in: &buffer)
 }
 
-/// A number's text under a spec with no precision, all its digits kept, as
-/// its whole digits and what follows them: 'digits' without leading or
-/// trailing zeros, and their point.
-fn shortestParts(_ digits: String, _ point: Int, _ spec: FormatSpec) -> (String, String) {
+/// A float under a spec with no precision, whose shortest digits are in the
+/// buffer already, from 'mark' to its end, as NumberText.sb writes them, after
+/// the sign the spec asks for: "-1.5", "+1.5e-07", "inf". They are laid out
+/// where they are, or written again in the kind's notation.
+fn formatShortest(from mark: Int, _ spec: FormatSpec, in buffer: inout StringWriter) {
     let kind = spec.kind
-    let exponentMark = kind == .UpperExponent || kind == .UpperGeneral ? "E" : "e"
-    let natural = digits.count - point
-    if kind == .Exponent || kind == .UpperExponent {
-        return scientificParts(digits, point, digits.isEmpty ? 0 : digits.count - 1, exponentMark)
+    let end = buffer.count
+    let first = buffer.byte(at: mark) < 0x30 ? mark + 1 : mark
+    if buffer.byte(at: first) > 0x39 {
+        layOutWord(from: mark, spec, in: &buffer)
+        return
     }
 
-    if kind == .Fixed {
-        return fixedParts(digits, point, natural < 1 ? 1 : natural)
+    var point = first
+    while buffer.byte(at: point) != 0x2E && buffer.byte(at: point) != 0x65 {
+        point += 1
     }
 
-    if kind == .Percent {
-        return withPercent(fixedParts(digits, point + 2, natural - 2 < 0 ? 0 : natural - 2))
+    var mantissaEnd = point
+    while mantissaEnd < end && buffer.byte(at: mantissaEnd) != 0x65 {
+        mantissaEnd += 1
     }
 
     // As the runtime writes it: plain from 1e-4 up to 1e16, scientific
-    // outside, and a point always, so a whole float reads as one; 'g' drops
-    // the point and the zeros after it, unless '#'.
-    let exponent = digits.isEmpty ? 0 : point - 1
-    let (whole, rest) = exponent < -4 || exponent >= 16
-        ? scientificParts(digits, point, digits.isEmpty ? 0 : digits.count - 1, exponentMark)
-        : fixedParts(digits, point, natural < 1 ? 1 : natural)
-    if kind == .General || kind == .UpperGeneral {
-        return (whole, generalRest(rest, spec.alternate))
+    // outside, and a point always, so a whole float reads as one.
+    let scientific = kind == .Exponent || kind == .UpperExponent
+    if scientific || kind == .General || kind == .UpperGeneral || kind == .Percent || kind == .Fixed && mantissaEnd < end {
+        var exponent = 0
+        var at = mantissaEnd + 2
+        while at < end {
+            exponent = exponent * 10 + Int(buffer.byte(at: at)) - 0x30
+            at += 1
+        }
+
+        if mantissaEnd < end && buffer.byte(at: mantissaEnd + 1) == 0x2D {
+            exponent = -exponent
+        }
+
+        let digits = buffer.text(from: first, to: mantissaEnd, without: point)
+        buffer.truncate(to: first)
+        point = appendDigits(normalizedDecimal(digits, point - first + exponent), scale: none, spec, to: &buffer)
     }
 
-    return (whole, rest)
+    layOut(from: mark, digits: first, rest: point, group: 3, spec, in: &buffer)
 }
 
-/// 'g' with a precision, as C's "%g" writes it: the digits rounded to that
-/// many, then plain when the exponent is from -4 to one below the precision,
-/// scientific otherwise, and the fraction's trailing zeros, with a point that
-/// no digit follows, dropped unless '#'.
-fn generalParts(_ magnitude: F64, _ precision: Int, _ alternate: Bool, _ exponentMark: String) -> (String, String) {
-    let (exact, point) = exactDecimal(magnitude)
-    return generalDigitParts(exact, point, precision, alternate, exponentMark)
-}
-
-/// 'g' with a precision, of exact digits and their point.
-fn generalDigitParts(_ exact: String, _ point: Int, _ precision: Int, _ alternate: Bool, _ exponentMark: String) -> (String, String) {
-    let (digits, at) = roundedDecimal(exact, point, precision - point)
-    let exponent = digits.isEmpty ? 0 : at - 1
-    let (whole, rest) = exponent < -4 || exponent >= precision
-        ? scientificParts(digits, at, precision - 1, exponentMark)
-        : fixedParts(digits, at, precision - 1 - exponent)
-    return (whole, generalRest(rest, alternate))
-}
-
-/// What follows 'g's whole digits: the fraction without its trailing zeros,
-/// and the point only before a digit; with '#', all of it, and the point
-/// always ("1330.", "7.e+03").
-fn generalRest(_ rest: String, _ alternate: Bool) -> String {
-    if !alternate {
-        return withoutTrailingZeros(rest)
+/// 'inf' or 'nan', written from 'mark' on after its sign, in the kind's case
+/// and padded: no zeros go before it.
+fn layOutWord(from mark: Int, _ spec: FormatSpec, in buffer: inout StringWriter) {
+    if spec.kind == .UpperExponent || spec.kind == .UpperGeneral {
+        for at in (buffer.count - 3)..<buffer.count {
+            buffer.buffer.store(byte: buffer.byte(at: at).asciiUppercased(), at: at)
+        }
     }
 
-    return !rest.isEmpty && rest.at(0) == '.' ? rest : "." + rest
+    var padded = spec
+    padded.zeroPadded = false
+    padded.separator = none
+    layOut(from: mark, digits: mark, rest: buffer.count, group: 3, padded, in: &buffer)
+}
+
+extension StringWriter {
+    /// The bytes from one offset to another as a string, but for the one at
+    /// 'point', where that is among them.
+    fn text(from start: Int, to end: Int, without point: Int) -> String {
+        unsafe {
+            var writer = StringWriter.allocate(capacity: end - start)
+            var at = start
+            while at < end {
+                if at != point {
+                    writer.append(byte: self.byte(at: at))
+                }
+
+                at += 1
+            }
+
+            return writer.finish()
+        }
+    }
+
+    /// Bytes appended already, or in the room made, moved within the writer.
+    mutating fn move(from: Int, to: Int, _ length: Int) {
+        if !(from >= 0 && from <= to && length >= 0 && to + length <= buffer.capacity) {
+            stringIndexOutOfRange()
+        }
+
+        unsafe {
+            RawMemory.copy(to: buffer.address + to, from: buffer.address + from, length)
+        }
+    }
+}
+
+/// A finite, non-negative float in 'e' or 'g' at a precision, from digits that
+/// are rounded as they are worked out, at the end of the buffer: where what
+/// follows its whole digits starts. None, with nothing written, for more
+/// digits than an F64 tells apart, and for one that only its exact digits
+/// round.
+fn appendRounded(_ magnitude: F64, _ precision: Int, _ spec: FormatSpec, to buffer: inout StringWriter) -> Int? {
+    let scientific = spec.kind == .Exponent || spec.kind == .UpperExponent
+    let count = scientific ? precision + 1 : precision.max(1)
+    if count < 1 || count > 17 {
+        return none
+    }
+
+    var digits: U64 = 0
+    var exponent = 0
+    if magnitude != 0.0 {
+        guard let (rounded, power) = roundedDigits(magnitude, count) else {
+            return none
+        }
+
+        digits = rounded
+        exponent = power + count - 1
+    }
+
+    // The digits before the point, those after it and how many they are.
+    let plain = !scientific && exponent >= -4 && exponent < count
+    var places = plain ? count - 1 - exponent : count - 1
+    var whole: U64 = 0
+    var fraction = digits
+    if !plain || exponent >= 0 {
+        let scale = places == 0 ? 1 : powerOfTen(places)
+        whole = digits / scale
+        fraction = digits % scale
+    }
+
+    if !scientific && !spec.alternate {
+        while places > 0 && fraction % 10 == 0 {
+            fraction = fraction / 10
+            places -= 1
+        }
+    }
+
+    buffer.append(decimal: whole)
+    let rest = buffer.count
+    // '#' keeps the point where no digit follows it.
+    if places > 0 || !scientific && spec.alternate {
+        buffer.append(byte: 0x2E)
+        appendPlaces(U128(fraction), places, 0, to: &buffer)
+    }
+
+    if !plain {
+        buffer.append(exponent: exponent, spec)
+    }
+
+    return rest
+}
+
+extension StringWriter {
+    /// An exponent, signed and of two digits at least, as those of "1.5e-07"
+    /// and "1e+20" are.
+    mutating fn append(exponent: Int, _ spec: FormatSpec) {
+        let size = exponent < 0 ? 0 - exponent : exponent
+        self.append(byte: spec.kind == .UpperExponent || spec.kind == .UpperGeneral ? 0x45 : 0x65)
+        self.append(byte: exponent < 0 ? 0x2D : 0x2B)
+        if size < 10 {
+            self.append(byte: 0x30)
+        }
+
+        self.append(decimal: U64(size))
+    }
+
+    /// So many of the digits from the index on, zeros where there are none —
+    /// before the first, past the last.
+    mutating fn append(_ digits: String, from: Int, count length: Int) {
+        let known = digits.utf8Count
+        var i = from
+        while i < from + length {
+            self.append(byte: i >= 0 && i < known ? digits.utf8[i] : 0x30)
+            i += 1
+        }
+    }
+}
+
+/// Exact digits and their point (normalizedDecimal's) in the spec's notation,
+/// at the end of the buffer, rounded to its precision where it has one: where
+/// what follows the whole digits starts. With none, every digit is written: of
+/// a binary float ('scale' none) with a point always, and by 'e' outside 1e-4
+/// to 1e16; of a decimal one with the places its scale has, plain. 'e', 'f'
+/// and '%' are as C's are, and 'g' with a precision too: the digits rounded to
+/// that many, plain when the exponent is from -4 to one below the precision,
+/// and the fraction's trailing zeros dropped, with a point that no digit
+/// follows, unless '#'.
+fn appendDigits(_ decimal: (String, Int), scale: Int?, _ spec: FormatSpec, to buffer: inout StringWriter) -> Int {
+    let kind = spec.kind
+    var (digits, point) = decimal
+    let percent = kind == .Percent
+    if percent && !digits.isEmpty {
+        point += 2
+    }
+
+    var scientific = kind == .Exponent || kind == .UpperExponent
+    let general = kind == .General || kind == .UpperGeneral
+    var places = 0
+    if let precision = spec.precision {
+        let kept = general ? precision.max(1) : precision
+        (digits, point) = roundedDecimal(digits, point, scientific ? precision + 1 - point : general ? kept - point : precision)
+        let exponent = digits.isEmpty ? 0 : point - 1
+        if general {
+            scientific = exponent < -4 || exponent >= kept
+            places = scientific ? kept - 1 : kept - 1 - exponent
+        } else {
+            places = precision
+        }
+    } else {
+        let exponent = digits.isEmpty ? 0 : point - 1
+        let natural = digits.utf8Count - point
+        if scale == none && kind != .Fixed && !percent && (exponent < -4 || exponent >= 16) {
+            scientific = true
+        }
+
+        if scientific {
+            places = digits.utf8Count - 1
+        } else if percent {
+            places = scale == none ? natural : scale! - 2
+        } else {
+            places = scale ?? natural.max(1)
+        }
+    }
+
+    // 'g's fraction has no zeros after its last digit.
+    if general && !spec.alternate {
+        places = places.min(scientific ? digits.utf8Count - 1 : digits.utf8Count - point)
+    }
+
+    if scientific {
+        buffer.append(digits, from: 0, count: 1)
+    } else if point > 0 && !digits.isEmpty {
+        buffer.append(digits, from: 0, count: point)
+    } else {
+        buffer.append(byte: 0x30)
+    }
+
+    let rest = buffer.count
+    if places > 0 || general && spec.alternate {
+        buffer.append(byte: 0x2E)
+        buffer.append(digits, from: scientific ? 1 : point, count: places)
+    }
+
+    if scientific {
+        buffer.append(exponent: digits.isEmpty ? 0 : point - 1, spec)
+    } else if percent {
+        buffer.append(byte: 0x25)
+    }
+
+    return rest
 }
 
 // ---- Decimals ---------------------------------------------------------------
@@ -365,171 +772,15 @@ extension FormatSpec {
     /// assert(try! FormatSpec.parse("e").formatDecimal(negative: false, digits: "1200", scale: 0) == "1.2e+03")
     /// ```
     public fn formatDecimal(negative: Bool, digits: String, scale: Int) -> String {
-        let (whole, rest) = decimalParts(digits, scale, self)
-        return laidOut(negative, "", whole, rest, 3, self)
-    }
-}
-
-/// A decimal's text under the spec, as its whole digits and what follows
-/// them: floatParts, from digits that are exact already.
-fn decimalParts(_ coefficient: String, _ scale: Int, _ spec: FormatSpec) -> (String, String) {
-    let kind = spec.kind
-    let exponentMark = kind == .UpperExponent || kind == .UpperGeneral ? "E" : "e"
-    let (digits, point) = normalizedDecimal(coefficient, coefficient.count - scale)
-    if let precision = spec.precision {
-        if kind == .Exponent || kind == .UpperExponent {
-            let (rounded, at) = roundedDecimal(digits, point, precision + 1 - point)
-            return scientificParts(rounded, at, precision, exponentMark)
+        unsafe {
+            var writer = StringWriter.allocate(capacity: self.width.max(digits.utf8Count + digits.utf8Count / 3 + 8))
+            writer.append(sign: negative, self)
+            let first = writer.count
+            let rest = appendDigits(normalizedDecimal(digits, digits.utf8Count - scale), scale: scale, self, to: &writer)
+            layOut(from: 0, digits: first, rest: rest, group: 3, self, in: &writer)
+            return writer.finish()
         }
-
-        if kind == .General || kind == .UpperGeneral {
-            return generalDigitParts(digits, point, precision < 1 ? 1 : precision, spec.alternate, exponentMark)
-        }
-
-        if kind == .Percent {
-            let (rounded, at) = roundedDecimal(digits, point + 2, precision)
-            return withPercent(fixedParts(rounded, at, precision))
-        }
-
-        let (rounded, at) = roundedDecimal(digits, point, precision)
-        return fixedParts(rounded, at, precision)
     }
-
-    if kind == .Exponent || kind == .UpperExponent {
-        return scientificParts(digits, point, digits.isEmpty ? 0 : digits.count - 1, exponentMark)
-    }
-
-    if kind == .General || kind == .UpperGeneral {
-        let (whole, rest) = fixedParts(digits, point, scale)
-        return (whole, generalRest(rest, spec.alternate))
-    }
-
-    if kind == .Percent {
-        return withPercent(fixedParts(digits, point + 2, scale < 2 ? 0 : scale - 2))
-    }
-
-    return fixedParts(digits, point, scale)
-}
-
-/// The parts with '%' after them.
-fn withPercent(_ parts: (String, String)) -> (String, String) {
-    let (whole, rest) = parts
-    return (whole, rest + "%")
-}
-
-/// A fraction without its trailing zeros, and without its point when none
-/// are left; an exponent after it stays.
-fn withoutTrailingZeros(_ rest: String) -> String {
-    var end = rest.count
-    var exponentStart = rest.count
-    var i = 0
-    while i < rest.count {
-        let c = rest.at(i)
-        if c == 'e' || c == 'E' {
-            exponentStart = i
-            end = i
-            break
-        }
-
-        i = i + 1
-    }
-
-    while end > 0 && rest.at(end - 1) == '0' {
-        end = end - 1
-    }
-
-    if end > 0 && rest.at(end - 1) == '.' {
-        end = end - 1
-    }
-
-    return rest.slice(from: 0, to: end) + rest.slice(from: exponentStart, to: rest.count)
-}
-
-/// The digits in plain notation with exactly 'places' after the point: the
-/// whole part ("0" when there is none, as there is none of zero, wherever a
-/// percentage moved its point) and the point with the fraction.
-fn fixedParts(_ digits: String, _ point: Int, _ places: Int) -> (String, String) {
-    let whole = point > 0 && !digits.isEmpty ? decimalPlaces(digits, 0, point, false) : "0"
-    if places <= 0 {
-        return (whole, "")
-    }
-
-    return (whole, decimalPlaces(digits, point, places, true))
-}
-
-/// So many of the digits from the index on, zeros where there are none —
-/// before the first, past the last — after a point if asked for: written
-/// once, into a string of their length.
-fn decimalPlaces(_ digits: String, _ from: Int, _ count: Int, _ point: Bool) -> String {
-    let length = digits.utf8Count
-    unsafe {
-        var writer = StringWriter.allocate(capacity: count + 1)
-        if point {
-            writer.append(byte: 0x2E)
-        }
-
-        var i = from
-        while i < from + count {
-            writer.append(byte: i >= 0 && i < length ? digits.utf8[i] : 0x30)
-            i += 1
-        }
-
-        return writer.finish()
-    }
-}
-
-/// The digits in scientific notation, with exactly 'places' after the point:
-/// the first digit, then the point, the rest and the exponent, signed and of
-/// two digits at least, as "1.5e-07" and "1e+20" are.
-fn scientificParts(_ digits: String, _ point: Int, _ places: Int, _ mark: String) -> (String, String) {
-    let first = digits.isEmpty ? "0" : digits.slice(from: 0, to: 1)
-    let exponent = digits.isEmpty ? 0 : point - 1
-    var fraction = ""
-    if places > 0 {
-        let taken = digits.count > 1 ? digits.slice(from: 1, to: digits.count < places + 1 ? digits.count : places + 1) : ""
-        fraction = "." + taken + zeros(places - taken.count)
-    }
-
-    let size = exponent < 0 ? 0 - exponent : exponent
-    let written = size < 10 ? "0\(size)" : "\(size)"
-    return (first, fraction + mark + (exponent < 0 ? "-" : "+") + written)
-}
-
-/// The shortest digits and point of what the runtime writes a float as:
-/// "1.5e-07", "-100.0", "0.0001" — its sign aside, which the caller has
-/// taken already; never nan or inf here.
-fn shortestDecimal(_ text: String) -> (String, Int) {
-    var mantissaEnd = text.count
-    var exponent = 0
-    let signed = !text.isEmpty && text.at(0) == '-'
-    var i = 0
-    while i < text.count {
-        if text.at(i) == 'e' {
-            mantissaEnd = i
-            exponent = text.slice(from: i + 1, to: text.count).toInt() ?? 0
-            break
-        }
-
-        i = i + 1
-    }
-
-    let first = signed ? 1 : 0
-    var whole = mantissaEnd - first
-    var pieces: String[] = []
-    var start = first
-    i = first
-    while i < mantissaEnd {
-        if text.at(i) == '.' {
-            whole = i - first
-            pieces.append(text.slice(from: start, to: i))
-            start = i + 1
-        }
-
-        i = i + 1
-    }
-
-    pieces.append(text.slice(from: start, to: mantissaEnd))
-    return normalizedDecimal(Runtime.joinStrings(pieces, ""), whole + exponent)
 }
 
 /// Digits and a point, the digits' leading zeros moved into the point and
@@ -594,24 +845,6 @@ fn roundedDecimal(_ digits: String, _ point: Int, _ places: Int, _ rule: Roundin
 
     let bumped = Char.fromCodePoint(digits.at(last).codePoint + 1)!
     return normalizedDecimal(digits.slice(from: 0, to: last) + String.fromChar(bumped), point)
-}
-
-/// A finite, non-negative float's digits rounded to the place 10^-places,
-/// to nearest with ties to even: its exact digits rounded there, but
-/// without them where the float times the power of ten is below 2^52, which
-/// is most of what is written.
-fn roundedFloatDecimal(_ magnitude: F64, _ places: Int) -> (String, Int) {
-    if let (integer, _) = scaledInteger(magnitude, places, .ToNearestOrEven) {
-        if integer == 0.0 {
-            return ("", 0)
-        }
-
-        let text = "\(Int(integer))"
-        return normalizedDecimal(text, text.count - places)
-    }
-
-    let (exact, point) = exactDecimal(magnitude)
-    return roundedDecimal(exact, point, places)
 }
 
 /// A finite, positive float rounded to so many significant digits, 1 to 17, to
@@ -712,7 +945,7 @@ fn exactDecimal(_ value: F64) -> (String, Int) {
     }
 
     while left > 0 {
-        let step = left.min(other: exponent > 0 ? 32 : 13)
+        let step = left.min(exponent > 0 ? 32 : 13)
         multiply(&limbs, by: exponent > 0 ? 1 << step : smallPower(5, step))
         left -= step
     }
@@ -780,15 +1013,4 @@ fn smallPower(_ base: Int, _ exponent: Int) -> Int {
     }
 
     return result
-}
-
-/// ASCII letters in upper case: 'nan' as 'NAN'.
-fn asciiUppercased(_ text: String) -> String {
-    var pieces: String[] = []
-    for c in text {
-        let code = c.codePoint
-        pieces.append(code >= 97 && code <= 122 ? .fromChar(Char.fromCodePoint(code - 32)!) : .fromChar(c))
-    }
-
-    return Runtime.joinStrings(pieces, "")
 }

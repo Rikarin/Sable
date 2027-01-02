@@ -2,6 +2,7 @@ module Sable.Net.Tls
 
 import Sable.Crypto
 import Sable.Crypto.X509
+import Sable.Time
 
 /// Whether a server asks the client for a certificate (RFC 8446 §4.3.2),
 /// and whose it believes: a certificate the client sends is verified by the
@@ -14,6 +15,16 @@ import Sable.Crypto.X509
 /// options.clientAuthentication = .Required(verifier)
 /// assert(options.clientAuthentication.verifier != none)
 /// assert(TlsClientAuthentication.NotAsked.verifier == none)
+///
+/// // Clients known by their certificates, which no authority issued.
+/// let known: Certificate[] = []
+/// options.clientAuthentication = .Validated(verifier: verifier, isRequired: true) { check in
+///     if !known.contains(check.certificates[0]) {
+///         throw .Invalid(reason: "a client that is not known")
+///     }
+/// }
+///
+/// assert(options.clientAuthentication.isRequired)
 /// ```
 public union TlsClientAuthentication: Sendable {
     /// No certificate is asked for.
@@ -27,10 +38,49 @@ public union TlsClientAuthentication: Sendable {
     /// certificate_required.
     Required(CertificateVerifier)
 
+    /// One is asked for, or demanded, and verified as `Required` does, then
+    /// judged by the server's own check, which has the last word: given what
+    /// the verifier found, it returns to believe it or throws why not, as
+    /// `TlsServerTrust.Validated`'s does on a client. It is asked again as a
+    /// session of that client is resumed, which is not if it throws.
+    Validated(verifier: CertificateVerifier, isRequired: Bool, check: @Sendable (TlsCertificateCheck) throws(CertificateError) -> ())
+
     /// The verifier of the client's certificate; none if none is asked for.
     public var verifier: CertificateVerifier? => match self {
-        case .NotAsked               => none
-        case .Requested(let checker) => checker
-        case .Required(let checker)  => checker
+        case .NotAsked                     => none
+        case .Requested(let checker)       => checker
+        case .Required(let checker)        => checker
+        case .Validated(let checker, _, _) => checker
+    }
+
+    /// Whether a client that sends no certificate is refused.
+    public var isRequired: Bool => match self {
+        case .NotAsked | .Requested(_)        => false
+        case .Required(_)                     => true
+        case .Validated(_, let isRequired, _) => isRequired
+    }
+
+    /// Throws why the client's certificates, its own first, are not
+    /// believed: of one that asked for the host, which is empty if it named
+    /// none. None are where none is asked for, as nothing there says whose.
+    fn checkTrust(_ certificates: Certificate[], host: String, at time: UtcDateTime) throws(CertificateError) {
+        guard let verifier = self.verifier else {
+            throw .Invalid(reason: "a client's certificate that was not asked for")
+        }
+
+        let others = certificates[1..<certificates.count]
+        guard case .Validated(_, _, let check) = self else {
+            _ = try verifier.verify(certificates[0], intermediates: others, purpose: .clientAuth, at: time)
+            return
+        }
+
+        var found: CertificateError? = none
+        do {
+            _ = try verifier.verify(certificates[0], intermediates: others, purpose: .clientAuth, at: time)
+        } catch {
+            found = error
+        }
+
+        try check(TlsCertificateCheck(host: host, certificates: certificates, error: found))
     }
 }

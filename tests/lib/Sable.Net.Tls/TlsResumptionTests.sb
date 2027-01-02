@@ -19,7 +19,7 @@ import TlsSupport
 /// A server of the PKI's whose clock stands at the clients'.
 fn serverOptions(_ pki: TestPki) -> TlsServerOptions {
     var options = pki.serverOptions()
-    options.time = pki.clientOptions().time
+    options.setClock(TestClock(at: pki.now))
     return options
 }
 
@@ -130,8 +130,7 @@ fn anExpiredTicketIsDeclined() throws {
     options.ticketLifetime = .seconds(60)
     _ = try connected(clientOptions(pki, cache), options)
     // The server's clock is past the ticket's life, the client's is not.
-    let now = options.time()
-    options.time = { now.adding(.seconds(61)) }
+    options.setClock(TestClock(at: pki.now.adding(.seconds(61))))
     let (client, server) = try connected(clientOptions(pki, cache), options)
     expect(!client.isResumed && !server.isResumed)
 }
@@ -144,8 +143,7 @@ fn theClientOffersNoSessionPastItsLifetime() throws {
     options.ticketLifetime = .seconds(60)
     _ = try connected(clientOptions(pki, cache), options)
     var later = clientOptions(pki, cache)
-    let now = later.time()
-    later.time = { now.adding(.seconds(61)) }
+    later.setClock(TestClock(at: pki.now.adding(.seconds(61))))
     let (client, _) = try connected(later, options)
     expect(!client.isResumed && cache.count(host: "localhost") == 1)
 }
@@ -234,17 +232,17 @@ fn aStrictClientDoesNotResumeTheSessionOfALenientOne() throws {
 }
 
 @test
-fn aSessionIsNotResumedOnceItsServersCertificateHasExpired() throws {
+async fn aSessionIsNotResumedOnceItsServersCertificateHasExpired() throws {
     let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
     let cache = TlsSessionCache()
     let until = pki.leaf.notAfter
     var server = serverOptions(pki)
-    server.time = { until.adding(.seconds(-60)) }
+    let clock = TestClock(at: until.adding(.seconds(-60)))
+    server.setClock(clock)
     var client = clientOptions(pki, cache)
-    client.time = server.time
+    client.setClock(clock)
     _ = try connected(client, server)
-    client.time = { until.adding(.seconds(60)) }
-    server.time = client.time
+    await clock.advance(by: .seconds(120))
     let error = expectThrows(TlsError.self) { _ = try connected(client, server) }
     if case .UntrustedCertificate(.Expired(_))? = error { } else {
         expect(false, "\(error:?)")
@@ -276,7 +274,7 @@ fn aSessionGivenIsHeldToTheTrustToo() throws {
     let cache = TlsSessionCache()
     let options = serverOptions(pki)
     _ = try connected(clientOptions(pki, cache), options)
-    let time = pki.clientOptions().time()
+    let time = pki.now
     let session = cache.take(host: "localhost", at: time)!
     cache.add(session, host: "localhost")
     // The hello of a client that trusts the server, sent by one that does not.
@@ -396,7 +394,7 @@ fn aTicketTooLongToOfferIsNotOffered(_ count: Int) throws {
     let pki = TestPki(key: .Ed25519(.generate()))
     let cache = TlsSessionCache()
     let options = clientOptions(pki, cache)
-    let session = TlsSession(ticket: U8[](repeating: 7, count: count), resumptionKey: SymmetricKey(U8[](repeating: 1, count: 32)), cipherSuite: .Aes128GcmSha256, received: options.time(), lifetime: .seconds(10), ageAdd: 0, peerCertificates: [pki.leaf])
+    let session = TlsSession(ticket: U8[](repeating: 7, count: count), resumptionKey: SymmetricKey(U8[](repeating: 1, count: 32)), cipherSuite: .Aes128GcmSha256, received: pki.now, lifetime: .seconds(10), ageAdd: 0, peerCertificates: [pki.leaf])
     cache.add(session, host: "localhost")
     var client = TlsClientConnection(host: "localhost", options: options)
     var server = TlsServerConnection(options: serverOptions(pki))
@@ -414,7 +412,7 @@ fn aTicketTooLongToOfferIsNotOffered(_ count: Int) throws {
 fn aTicketLongerThanARecordIsOfferedInTwoAndResumed() throws {
     let pki = TestPki(key: .Ed25519(.generate()))
     let options = serverOptions(pki)
-    let now = options.time()
+    let now = pki.now
     let psk = U8[](repeating: 3, count: 32)
     // What a ticket of the server's seals, its context as long as it takes:
     // the suite, the seconds it was issued at and is good for, the key,
@@ -458,13 +456,13 @@ fn aCacheOfNoSessionsKeepsNone(perHost: Int, hosts: Int) throws {
 @test
 fn aTicketIsDatedWhenItComesAndAgedWhenItIsOffered() async throws {
     let pki = TestPki(key: .Ed25519(.generate()))
-    let start = pki.clientOptions().time()
+    let start = pki.now
     let clock = TestClock(at: start)
     let cache = TlsSessionCache()
     var options = clientOptions(pki, cache)
-    options.time = { clock.now() }
+    options.setClock(clock)
     var serverOptions = pki.serverOptions()
-    serverOptions.time = { clock.now() }
+    serverOptions.setClock(clock)
     var client = TlsClientConnection(host: "localhost", options: options)
     var server = TlsServerConnection(options: serverOptions)
     await clock.advance(by: .seconds(100))
@@ -500,4 +498,20 @@ fn aTicketIsDatedWhenItComesAndAgedWhenItIsOffered() async throws {
     try server.receive(second)
     try exchange(&client, &server)
     expect(client.isResumed && server.isResumed)
+}
+
+@test
+fn aServerRefusesItsTicketOnceItsClockIsPastTheLifetime() async throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let cache = TlsSessionCache()
+    let clock = TestClock(at: pki.now)
+    var options = pki.serverOptions()
+    options.ticketLifetime = .seconds(60)
+    options.setClock(clock)
+    _ = try connected(clientOptions(pki, cache), options)
+    await clock.advance(by: .seconds(59))
+    expect(try connected(clientOptions(pki, cache), options).1.isResumed)
+    await clock.advance(by: .seconds(61))
+    let (client, server) = try connected(clientOptions(pki, cache), options)
+    expect(client.isHandshakeComplete && !client.isResumed && !server.isResumed)
 }

@@ -4,6 +4,7 @@ module RoutingTests
 // with
 //     tools/stdlib-coverage.sh Sable.Web
 
+import Sable.Concurrency
 import Sable.Net.Http
 import Sable.Testing
 import Sable.Web
@@ -18,8 +19,22 @@ fn answer(_ text: String) -> Endpoint {
 }
 
 @test(arguments: [
-    ("/a/{b", "a parameter is not a whole segment, or is not closed"),
-    ("/a/x{b}", "a parameter is not a whole segment, or is not closed"),
+    ("/a/{b", "a parameter is not closed"),
+    ("/a/{b/c}", "a parameter is not closed"),
+    ("/a/{b=1", "a parameter is not closed"),
+    ("/a/{*b", "a parameter is not closed"),
+    ("/a/b}", "a '}' closes no parameter"),
+    ("/a/{b}{c}", "two parameters of a segment have no text between them"),
+    ("/a/{b}.{c?}", "an optional parameter is not a whole segment"),
+    ("/a/v{b=1}", "an optional parameter is not a whole segment"),
+    ("/a/x{*b}", "a catch-all parameter is not a whole segment"),
+    ("/a/{*b}x", "a catch-all parameter is not a whole segment"),
+    ("/{*rest:int}", "a catch-all parameter has no constraints"),
+    ("/{a}.{A}", "'A' is a parameter twice"),
+    ("/{a:regex(x}", "a constraint's arguments are not closed"),
+    ("/{a:regex()}", "a regex constraint has no pattern"),
+    ("/{a:regex([b-a])}", "' an error of the pattern"),
+    ("/{a:sku}", "no constraint is named so"),
     ("/{*rest}/x", "a catch-all parameter is not the last segment"),
     ("/{a?}/x", "an optional parameter is not the last segment"),
     ("/{a}/{A}", "'A' is a parameter twice"),
@@ -54,6 +69,9 @@ fn aTemplateThatIsNotOneIsRefused(_ text: String, _ why: String) {
     ("max(3)", "4", false), ("range(1,3)", "2", true), ("range(1,3)", "x", false), ("minlength(2)", "a", false),
     ("maxlength(2)", "ab", true), ("length(2)", "ab", true), ("length(1,2)", "abc", false), ("required", "", false),
     ("long", "-9", true), ("float", "2e3", true), ("range(-3,-1)", "-2", true), ("range(2,2)", "2", true), ("length(0)", "", true),
+    ("datetime", "2026-11-17T09:05:03Z", true), ("datetime", "2026-11-17T09:05:03.25+01:00", true), ("datetime", "2026-11-17", false), ("datetime", "x", false),
+    ("regex(^[a-z0-9-]+$)", "a-1", true), ("regex(^[a-z0-9-]+$)", "A", false), ("regex(^[a-z0-9-]+$)", "a\n", false), ("regex(b)", "abc", true),
+    ("regex(^[A-Z]{2,3}$)", "ABCD", false), ("regex(^(a|b)/c$)", "b/c", true),
 ])
 fn constraintsTakeWhatTheirNamesSay(_ constraint: String, _ value: String, _ taken: Bool) {
     let parsed = try! RouteConstraint.parse(constraint)
@@ -320,4 +338,119 @@ fn anEndpointIsFoundByTheNameItHasNow() throws {
     expect(router.url(name: "b") == "/second" && router.url(name: "c", ["id": "1"]) == "/first/1" && router.url(name: "a") == none)
     try router.add(try endpoint("/third").named("a"))
     expect(router.url(name: "a") == "/third")
+}
+
+@test(arguments: [
+    (#"/{a:regex(^[a-z]{2,4}/(x|y)$)}"#, #"^[a-z]{2,4}/(x|y)$"#), (#"/{a:regex(\)[)(][])]=?:)}"#, #"\)[)(][])]=?:"#),
+    (#"/{a:int:regex(^(?:1|2)$)=1}"#, #"^(?:1|2)$"#), (#"/{a:regex(^[^])]$)?}"#, #"^[^])]$"#),
+])
+fn aPatternIsReadToTheEndOfItsOwnParentheses(_ text: String, _ pattern: String) {
+    let read = template(text)
+    guard read.segments.count == 1, case .Parameter(let parameter) = read.segments[0], case .Pattern(let found)? = parameter.constraints.last else {
+        fail("\(read.segments:?)")
+    }
+
+    expect(found.text == pattern && read.text == text)
+}
+
+@test(arguments: [
+    ("/f/{name}.{ext}", "/f/a.tar.gz", "ext=gz name=a.tar"), ("/f/{name}.{ext}", "/f/a", "none"), ("/f/{name}.{ext}", "/f/.gz", "none"),
+    ("/f/{name}.{ext}", "/f/a.", "none"), ("/v{n}", "/V12", "n=12"), ("/v{n}", "/v", "none"), ("/v{n:int}", "/vx", "none"),
+    ("/{a}-{b}-{c}", "/1-2-3-4", "a=1-2 b=3 c=4"), ("/{a}-{b}-{c}", "/--", "none"), ("/{a}-{b}-{c}", "/1---3", "a=1 b=- c=3"),
+    ("/x{a}x", "/xx", "none"), ("/x{a}x", "/xxx", "a=x"), ("/x{a}x", "/xay", "none"), ("/{a}.tar.gz", "/b.TAR.gz", "a=b"),
+    ("/{a}é{b}", "/%C3%A9%C3%A9%C3%A9", "a=é b=é"), ("/{a}.{b}", "/a%2Fb.c%20d", "a=a%2Fb b=c d"),
+    ("/r/{from:datetime}_{to:datetime}", "/r/2026-01-01T00:00:00Z_2026-02-01T00:00:00Z", "from=2026-01-01T00:00:00Z to=2026-02-01T00:00:00Z"),
+])
+fn aSegmentOfTextAndParametersIsTakenApart(_ text: String, _ path: String, _ expected: String) throws {
+    let router = Router()
+    try router.add(answer(text))
+    let found = router.match(.get, path).map { $0.1.map { "\($0.0)=\($0.1)" }.sorted().joined(separator: " ") }
+    expect((found ?? "none") == expected, found ?? "none")
+}
+
+@test(arguments: [false, true])
+fn textAndParametersComeBetweenTextAndAParameter(_ backwards: Bool) throws {
+    let templates = ["/a.b", "/{x}.b", "/{x:int}.{y}", "/{x}.{y}", "/{x:int}", "/{x}", "/{*x}"]
+    let router = Router()
+    for text in backwards ? templates.reversed().toArray() : templates {
+        try router.add(answer(text))
+    }
+
+    for (path, text) in [("/a.b", "/a.b"), ("/c.B", "/{x}.b"), ("/1.b", "/{x}.b"), ("/1.c", "/{x:int}.{y}"), ("/c.d", "/{x}.{y}"), ("/1", "/{x:int}"), ("/c", "/{x}"), ("/a.b/c", "/{*x}")] {
+        expect(router.match(.get, path)!.0.template.text == text)
+    }
+
+    expectThrows(RouteError.Ambiguous("/{x}.{y}", "/{a}.{b}")) { try router.add(answer("/{a}.{b}")) }
+}
+
+@test(arguments: [
+    ("/f/{name}.{ext}", ["name": "a b", "ext": "gz"], "/f/a%20b.gz"), ("/f/{name}.{ext}", ["name": "a.tar", "ext": "gz"], "/f/a.tar.gz"),
+    // Read back, these would be other values.
+    ("/f/{name}.{ext}", ["name": "a", "ext": "tar.gz"], none), ("/f/{name}.{ext}", ["name": "a", "ext": ""], none), ("/f/{name}.{ext}", ["name": "a"], none),
+    ("/v{n:int}", ["n": "2"], "/v2"), ("/v{n:int}", ["n": "x"], none), ("/.{n}/x", ["n": "."], none), ("/č{n}", ["n": "ž"], "/%C4%8D%C5%BE"),
+    ("/{s:regex(^[a-z]+$)}", ["s": "ab"], "/ab"), ("/{s:regex(^[a-z]+$)}", ["s": "a1"], none), ("/{t:datetime}", ["t": "yesterday"], none),
+])
+fn aUrlOfPatternsAndTextIsOneItsRouteTakes(_ text: String, _ values: [String: String], _ url: String?) throws {
+    expect(template(text).url(values) == url)
+    if let path = url {
+        let router = Router()
+        try router.add(answer(text))
+        expect(router.match(.get, path) != none)
+    }
+}
+
+@test
+async fn aConstraintOfOnesOwnIsNamedByTheRoutesAfterIt() throws {
+    let app = WebApplication()
+    app.get("/early/{code:sku}") { () in "early" }
+    app.addRouteConstraint("sku") { $0.hasPrefix("S") }
+    expectThrows(RouteError.InvalidTemplate("sku", "no constraint is named so")) { _ = try app.routes() }
+    let own = WebApplication()
+    own.addRouteConstraint("sku") { $0.hasPrefix("S") }
+    own.group("/shops/{shop:sku}").get("/parts/{code:sku}.{ext:alpha}") { (context: RequestContext) in
+        "\(context.route("shop")!) \(context.route("code")!) \(context.route("ext")!)"
+    }.named("part")
+
+    expect(try await (await own.handle(HttpServerRequest(.get, "/shops/S1/parts/S2.pdf"))).body.text() == "S1 S2 pdf")
+    expect((await own.handle(HttpServerRequest(.get, "/shops/S1/parts/2.pdf"))).status == .notFound)
+    expect(own.url(name: "part", ["shop": "S1", "code": "S2", "ext": "pdf"]) == "/shops/S1/parts/S2.pdf")
+    expect(own.url(name: "part", ["shop": "1", "code": "S2", "ext": "pdf"]) == none)
+}
+
+@test
+fn aConstraintOfOnesOwnHasANameOfItsOwn() {
+    for name in ["a-b", "", "INT", "regex", "datetime"] {
+        _ = expectPanic("a route constraint") { WebApplication().addRouteConstraint(name) { _ in true } }
+    }
+
+    _ = expectPanic("there already") {
+        let app = WebApplication()
+        app.addRouteConstraint("a") { _ in true }
+        app.addRouteConstraint("a") { _ in false }
+    }
+}
+
+// What a client writes is taken apart once, one way, whatever it repeats.
+@test
+fn aHostileSegmentIsDividedOneWay() throws {
+    let calls = Mutex(0)
+    let app = WebApplication()
+    app.addRouteConstraint("seen") { _ in
+        calls.withLock { $0 += 1 }
+        return false
+    }
+
+    app.get("/{a:seen}-{b:seen}-{c:seen}") { () in "" }
+    app.get("/{a}-{b}-{c:seen}") { () in "" }
+    let router = try app.routes()
+    expect(router.match(.get, "/" + "-".repeated(20_000)) == none)
+    expect(calls.withLock { $0 } == 2)
+}
+
+// The steps of a matcher that goes back double with each 'a'.
+@test
+fn aPatternsMatcherNeverGoesBack() {
+    let nested = try! RoutePattern("^(a+)+$")
+    expect(!nested.accepts("a".repeated(50_000) + "!"))
+    expect((try? RoutePattern(#"^(a)\1$"#)) == none && (try? RouteTemplate.parse(#"/{a:regex(^(a)\1$)}"#)) == none)
 }

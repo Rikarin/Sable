@@ -116,6 +116,48 @@ fn shapes{''.join(str(x) for x in sa)}And{''.join(str(x) for x in sb)}DoNotBroad
 }}
 """)
 
+# ---- Comparisons and masks -----------------------------------------------------
+# Of two broadcast together, and of a tensor and a number.
+compared = [("isLess(than:", np.less), ("isLessOrEqual(to:", np.less_equal), ("isGreater(than:", np.greater),
+            ("isGreaterOrEqual(to:", np.greater_equal), ("isEqual(to:", np.equal), ("min(", np.minimum), ("max(", np.maximum)]
+for n, (sa, sb) in enumerate([((3, 1), (1, 4)), ((2, 3), (3,)), ((3,), (2, 1, 3)), ((0, 3), (1, 3))]):
+    a = arange(sa)
+    b = arange(sb, 1)
+    lines = []
+    for call, function in compared:
+        space, two = (" ", "2") if ":" in call else ("", "Tensor(shape: [], elements: [2])")
+        result = function(a, b)
+        lines.append(f"    expectTensor(a.{call}{space}b), {shape_text(result.shape)}, {elements_text(result)})")
+        result = function(a, 2)
+        lines.append(f"    expectTensor(a.{call}{space}{two}), {shape_text(result.shape)}, {elements_text(result)})")
+    emit(f"""@test
+fn comparing{n}() {{
+    let a = arange({shape_text(sa)})
+    let b = arange({shape_text(sb)}, from: 1)
+{chr(10).join(lines)}
+}}
+""")
+
+a = arange((2, 3))
+low = a < 4
+odd = arange((3,)) % 2 == 1
+emit(f"""@test
+fn masks() {{
+    let t = arange([2, 3])
+    let low = t.isLess(than: 4)
+    let odd = Tensor(shape: [3], elements: {elements_text(odd)})
+    expectTensor(low & odd, {shape_text((low & odd).shape)}, {elements_text(low & odd)})
+    expectTensor(low | odd, {shape_text((low | odd).shape)}, {elements_text(low | odd)})
+    expectTensor(low ^ odd, {shape_text((low ^ odd).shape)}, {elements_text(low ^ odd)})
+    expectTensor(~low, {shape_text((~low).shape)}, {elements_text(~low)})
+    expect(low.trueCount == {np.count_nonzero(low)} && low.anyTrue == {elements_text(low.any())[1:-1]} && low.allTrue == {elements_text(low.all())[1:-1]})
+    expectTensor(.select(low, t, -t), {shape_text(np.where(low, a, -a).shape)}, {elements_text(np.where(low, a, -a))})
+    expectTensor(.select(odd, t, 9), {shape_text(np.where(odd, a, 9).shape)}, {elements_text(np.where(odd, a, 9))})
+    expectTensor(.select(low, 9, arange([3], from: 20)), {shape_text(np.where(low, 9, arange((3,), 20)).shape)}, {elements_text(np.where(low, 9, arange((3,), 20)))})
+    expectTensor(t.clamped(to: 1...3), {shape_text(a.shape)}, {elements_text(np.clip(a, 1, 3))})
+}}
+""")
+
 # ---- Basic indexing ------------------------------------------------------------
 base = arange((2, 3, 4))
 indices = [
@@ -204,6 +246,57 @@ fn meansAndSoftmax() {{
     expect((floats().mean() - {repr(float(floats.mean()))}).abs() < 1e-12)
     expectClose(floats().softmax(axis: 1), {shape_text(soft.shape)}, {elements_text(soft)})
     expectClose(floats().softmax(axis: 0), {shape_text(soft0.shape)}, {elements_text(soft0)})
+}}
+""")
+
+# Several axes at once, products, running sums and the spread.
+solid = (arange((2, 3, 4)) * 7) % 11 - 3
+emit(f"""fn solid() -> Tensor<Int> => Tensor(shape: [2, 3, 4], elements: {elements_text(solid)})
+
+fn solidFloats() -> Tensor<F64> => solid().map {{ F64($0) / 4 }}
+""")
+for n, axes in enumerate([(0, 1), (1, 2), (0, 2), (0, -1, 1), (2, 0), (1,), ()]):
+    lines = []
+    for op in ("sum", "min", "max"):
+        result = getattr(solid, op)(axis=axes)
+        lines.append(f"    expectTensor(solid().{op}(axes: {shape_text(axes)}), {shape_text(np.shape(result))}, {elements_text(result)})")
+        lines.append(f"    expectTensor(solid().view.transposed().{op}(axes: {shape_text([2 - a % 3 for a in axes])}), {shape_text(np.shape(result)[::-1])}, {elements_text(np.transpose(result))})")
+    kept = solid.sum(axis=axes, keepdims=True)
+    lines.append(f"    expectTensor(solid().sum(axes: {shape_text(axes)}, keepingDimensions: true), {shape_text(kept.shape)}, {elements_text(kept)})")
+    result = (solid / 4).mean(axis=axes)
+    lines.append(f"    expectClose(solidFloats().mean(axes: {shape_text(axes)}), {shape_text(np.shape(result))}, {elements_text(result)})")
+    emit(f"""@test
+fn severalAxes{n}() {{
+{chr(10).join(lines)}
+}}
+""")
+for axis in (0, 1, -1):
+    name = str(axis).replace("-", "Minus")
+    product = solid.prod(axis=axis)
+    running = solid.cumsum(axis=axis)
+    real = solid / 4
+    emit(f"""@test
+fn productsRunningSumsAndSpreadAxis{name}() {{
+    expectTensor(solid().product(axis: {axis}), {shape_text(product.shape)}, {elements_text(product)})
+    expectTensor(solid().cumulativeSum(axis: {axis}), {shape_text(running.shape)}, {elements_text(running)})
+    expectClose(solidFloats().cumulativeSum(axis: {axis}), {shape_text(running.shape)}, {elements_text(real.cumsum(axis=axis))})
+    expectClose(solidFloats().variance(axis: {axis}), {shape_text(product.shape)}, {elements_text(real.var(axis=axis, ddof=1))})
+    expectClose(solidFloats().variance(axis: {axis}, .Population), {shape_text(product.shape)}, {elements_text(real.var(axis=axis))})
+    expectClose(solidFloats().standardDeviation(axis: {axis}), {shape_text(product.shape)}, {elements_text(real.std(axis=axis, ddof=1))})
+    expectClose(solidFloats().standardDeviation(axis: {axis}, .Population, keepingDimension: true), {shape_text(real.std(axis=axis, keepdims=True).shape)}, {elements_text(real.std(axis=axis))})
+}}
+""")
+
+# Products of views: a stack's matrices, and a transposed one.
+left = arange((2, 3, 4))
+right = arange((2, 4, 3), 5)
+emit(f"""@test
+fn productsOfViews() {{
+    let (a, b) = (arange([2, 3, 4]), arange([2, 4, 3], from: 5))
+    expectTensor(.matmul(a[.At(0)], b[.At(0)]), [3, 3], {elements_text(left[0] @ right[0])})
+    expectTensor(.matmul(a[.At(1)], a[.At(0)].transposed()), [3, 3], {elements_text(left[1] @ left[0].T)})
+    expectTensor(.matmul(b.view, a.view), {shape_text((right @ left).shape)}, {elements_text(right @ left)})
+    expect(Tensor.dot(a[.At(1), .At(2)], b[.At(0), .All, .At(1)]) == {np.dot(left[1, 2], right[0, :, 1])})
 }}
 """)
 

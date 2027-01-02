@@ -115,9 +115,7 @@ public final class RetryHandler: HttpHandler {
 
     let limit: Duration?
 
-    // The time on the clock, since any moment, and a wait on it.
-    let elapsed: @Sendable () -> Duration
-    let sleep: @Sendable async (Duration) throws -> ()
+    let clock: ElapsedClock
 
     // A number in 0..<1.
     let random: @Sendable () -> F64
@@ -133,29 +131,27 @@ public final class RetryHandler: HttpHandler {
     /// var busy = HttpHeaders()
     /// busy["Retry-After"] = "60"
     /// fake.respond(.serviceUnavailable, headers: busy)
-    /// let client = HttpClient(RetryHandler(fake, clock: TestClock(), within: .seconds(10)))
+    /// let client = HttpClient(RetryHandler(fake, within: .seconds(10), clock: TestClock()))
     /// assert((try! await client.get("https://example.com/")).status == .serviceUnavailable)
     /// ```
     public init<C: Clock>(
-        _ inner: any HttpHandler, clock: C, within limit: Duration? = none, random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) },
+        _ inner: any HttpHandler, within limit: Duration? = none, clock: C, random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) },
         policy: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = RetryHandler.standard
     ) {
         self.inner = inner
         self.policy = policy
         self.limit = limit
         self.random = random
-        let began = clock.now()
-        elapsed = { clock.now().durationSince(began) }
-        sleep = { duration in try await clock.sleep(for: duration) }
+        self.clock = ElapsedClock(clock)
     }
 
     /// Retrying through the handler as the policy says, waiting on the
     /// monotonic clock.
     public convenience init(
-        _ inner: any HttpHandler, within limit: Duration? = none,
+        _ inner: any HttpHandler, within limit: Duration? = none, random: @escaping @Sendable () -> F64 = { F64.random(in: 0.0..<1.0) },
         policy: @escaping @Sendable (HttpRequest, Int, Outcome<HttpResponse, HttpError>) -> RetryDecision = RetryHandler.standard
     ) {
-        self.init(inner, clock: MonotonicClock(), within: limit, policy: policy)
+        self.init(inner, within: limit, clock: MonotonicClock(), random: random, policy: policy)
     }
 
     /// The policy by default: up to 4 attempts, after an error another may
@@ -188,7 +184,7 @@ public final class RetryHandler: HttpHandler {
     }
 
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        let began = elapsed()
+        let began = clock.elapsed
         var attempt = 1
         var next = request
         while true {
@@ -217,7 +213,7 @@ public final class RetryHandler: HttpHandler {
             }
 
             var delay = decision.delay(drawn: decision == .Stop ? 0 : random())
-            if let limit = limit, let wanted = delay, wanted >= limit - (elapsed() - began) {
+            if let limit = limit, let wanted = delay, wanted >= limit - (clock.elapsed - began) {
                 delay = none
             }
 
@@ -235,7 +231,7 @@ public final class RetryHandler: HttpHandler {
 
             if wait > Duration.zero {
                 do {
-                    try await sleep(wait)
+                    try await clock.sleep(for: wait)
                 } catch {
                     throw .Canceled
                 }

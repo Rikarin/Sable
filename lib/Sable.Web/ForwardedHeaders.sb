@@ -9,8 +9,9 @@ import Sable.Web.Server
 ///
 /// Secure defaults: the fields are believed only from a proxy on loopback
 /// (`knownProxies`, `knownNetworks`), only one proxy's worth of each
-/// (`forwardLimit`), and `X-Forwarded-Host` not at all unless
-/// `allowedHosts` names hosts (a client can send it as easily as a proxy).
+/// (`forwardLimit`), `X-Forwarded-Host` not at all unless `allowedHosts`
+/// names hosts, and `X-Forwarded-Prefix` not unless asked (a client can send
+/// either as easily as a proxy).
 ///
 /// ```sable
 /// let options = ForwardedHeadersOptions()
@@ -26,6 +27,12 @@ public struct ForwardedHeadersOptions: Sendable {
 
     /// Read `X-Forwarded-Host`, if it is one of `allowedHosts`.
     public var forwardHost: Bool = false
+
+    /// Read `X-Forwarded-Prefix`: the prefix the proxy took off the path,
+    /// which is then the path base (`RequestContext.pathBase`). Only for a
+    /// proxy that sets the field or takes it out: one that passes on what a
+    /// client sent has the client say where the application's links go.
+    public var forwardPrefix: Bool = false
 
     /// The hosts `X-Forwarded-Host` may name (as `HostFilteringOptions`
     /// matches them).
@@ -63,7 +70,7 @@ public struct ForwardedHeadersOptions: Sendable {
 }
 
 /// The middleware that reads what a reverse proxy says of the request it
-/// passes on, the client's address, scheme and host, and hands on the
+/// passes on, the client's address, scheme, host and path base, and hands on the
 /// request as the client made it: ASP.NET Core's
 /// `ForwardedHeadersMiddleware`. What was there before is left in the
 /// context's items, as "Sable.Web.OriginalRemoteAddress",
@@ -71,8 +78,9 @@ public struct ForwardedHeadersOptions: Sendable {
 ///
 /// The fields are read from their last entries, the nearest proxy's, each
 /// field by itself: an entry of `X-Forwarded-Proto` that is not "http" or
-/// "https", or one of `X-Forwarded-Host` that is not allowed, is passed
-/// over, and the scheme or host stays what a nearer proxy said, or the
+/// "https", one of `X-Forwarded-Host` that is not allowed, or one of
+/// `X-Forwarded-Prefix` that is no path of a site, is passed over, and the
+/// scheme, host or path base stays what a nearer proxy said, or the
 /// request's own; the same proxy's address and its other field are taken
 /// all the same. So a client that sends a field its proxy passes on
 /// unread hides nothing of what the proxy did say. An entry of
@@ -120,6 +128,7 @@ public final class ForwardedHeadersMiddleware: Middleware {
         let fors = options.forwardFor ? ForwardedHeadersMiddleware.entries(request.headers, "X-Forwarded-For") : []
         let protos = options.forwardProto ? ForwardedHeadersMiddleware.entries(request.headers, "X-Forwarded-Proto") : []
         let hosts = options.forwardHost ? ForwardedHeadersMiddleware.entries(request.headers, "X-Forwarded-Host") : []
+        let prefixes = options.forwardPrefix ? ForwardedHeadersMiddleware.entries(request.headers, "X-Forwarded-Prefix") : []
         var scheme = request.scheme
         var authority = request.authority
         var changed = false
@@ -132,7 +141,8 @@ public final class ForwardedHeadersMiddleware: Middleware {
             let address = i <= fors.count ? fors[fors.count - i] : none
             let proto = i <= protos.count ? protos[protos.count - i] : none
             let host = i <= hosts.count ? hosts[hosts.count - i] : none
-            if address == none && proto == none && host == none {
+            let prefix = i <= prefixes.count ? prefixes[prefixes.count - i] : none
+            if address == none && proto == none && host == none && prefix == none {
                 break
             }
 
@@ -160,6 +170,12 @@ public final class ForwardedHeadersMiddleware: Middleware {
                 }
             }
 
+            if let text = prefix {
+                if ForwardedHeadersMiddleware.isPrefix(text) {
+                    context.pathBase = text
+                }
+            }
+
             taken += 1
             i += 1
             if !options.trusts(remote.ip) {
@@ -179,6 +195,13 @@ public final class ForwardedHeadersMiddleware: Middleware {
         context.setItem("Sable.Web.OriginalHost", request.authority)
         connection.remoteAddress = remote
         context.request = request.replacing(scheme: scheme, authority: authority, connection: connection)
+    }
+
+    /// Whether the text is a path's prefix: of this site, with no query, and
+    /// no segment that goes up.
+    static fn isPrefix(_ text: String) -> Bool {
+        return TypedResults.isLocalUrl(text) && !text.contains("?") && !text.contains("#")
+            && Router.segments(text).allSatisfy { !isDotSegment($0) }
     }
 
     /// The field's entries, ',' between them, in the order sent.

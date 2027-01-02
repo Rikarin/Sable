@@ -421,10 +421,17 @@ static int64_t tasks_alive, tasks_most, tasks_dropped, actor_escalations;
 // where a value crosses from one task to another — a spawned task's
 // closure, a task's result, an actor call's arguments and result — before
 // the other can see it. An object already marked was marked with what it
-// held then; the walk stops there. Iterative, so a long list is no deep
-// recursion.
+// held then; the walk stops there. What an object holds is walked at once,
+// so that an array of a million small objects takes no memory for the walk;
+// but only so deep, so that a long list is no deep recursion: an object past
+// that is put on a list of the thread's, and walked from none again.
+enum { SHARE_NESTING = 16 };
 static _Thread_local SableObject **share_stack;
 static _Thread_local int64_t share_count, share_capacity;
+static _Thread_local int share_nesting;
+
+// The longest list a thread keeps for its next walk: 64 KiB of it.
+enum { SHARE_KEPT = (64 << 10) / (int)sizeof(SableObject *) };
 
 static void share_push(void *pointer) {
     SableObject *object = pointer;
@@ -434,15 +441,39 @@ static void share_push(void *pointer) {
 
     region_array_share(object);
     flags_set(object, SABLE_SHARED);
+    if (share_nesting < SHARE_NESTING) {
+        share_nesting++;
+        visit_object(object);
+        share_nesting--;
+        return;
+    }
+
     if (share_count == share_capacity) {
         share_capacity = share_capacity < 64 ? 64 : share_capacity * 2;
         share_stack = realloc(share_stack, (size_t)share_capacity * sizeof *share_stack);
         if (share_stack == NULL) {
             sable_trap("out of memory");
         }
+        if (__builtin_expect(sable_counting, 0)) {
+            count_native(share_capacity * (int64_t)sizeof *share_stack);
+        }
     }
 
     share_stack[share_count++] = object;
+}
+
+// Visits what is on the list past 'base', and what that puts there. A list
+// that has grown long is let go of as the outermost walk ends.
+static void share_follow(int64_t base) {
+    while (share_count > base) {
+        visit_object(share_stack[--share_count]);
+    }
+
+    if (__builtin_expect(share_capacity > SHARE_KEPT, 0) && share_count == 0) {
+        free(share_stack);
+        share_stack = NULL;
+        share_capacity = 0;
+    }
 }
 
 SABLE_SLOW void sable_share(void *pointer) {
@@ -454,9 +485,7 @@ SABLE_SLOW void sable_share(void *pointer) {
     visit_hook = share_push;
     int64_t base = share_count;
     share_push(pointer);
-    while (share_count > base) {
-        visit_object(share_stack[--share_count]);
-    }
+    share_follow(base);
 
     visit_hook = saved;
 }
@@ -579,9 +608,7 @@ static void share_held(SableObject *object) {
     visit_hook = share_push;
     int64_t base = share_count;
     visit_object(object);
-    while (share_count > base) {
-        visit_object(share_stack[--share_count]);
-    }
+    share_follow(base);
 
     visit_hook = saved;
 }

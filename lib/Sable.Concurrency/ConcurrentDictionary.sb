@@ -105,12 +105,13 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     // if it changed it, shares it first, as its arrays may be new ones (what
     // is stored in an array that is shared already is shared as it goes in).
 
-    // The lock of the key's shard, taken. The shard is chosen by the hash's
-    // high bits, as the shard's own Dictionary places its keys by the low
-    // ones.
-    fn acquire(_ key: Key) -> Int {
+    // The lock of the shard of the keys of a hash, taken. The shard is chosen
+    // by the hash's high bits, as the shard's own Dictionary places its keys by
+    // the low ones. A key is hashed once, and before its shard is taken, for
+    // both: a long one takes its time.
+    fn acquire(_ hash: Int) -> Int {
         unsafe {
-            let lock = locks.load(at: (key.hashValue >> 40) & mask)
+            let lock = locks.load(at: (hash >> 40) & mask)
             Runtime.lockAcquire(lock)
             return lock
         }
@@ -131,25 +132,26 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     }
 
     /// The key's value, or none.
-    public subscript(key: Key) -> Value? {
-        get {
-            let lock = acquire(key)
-            unsafe {
-                var entries = shard(lock).move()
-                let value = entries[key]
-                shard(lock).initialize(to: move entries)
-                Runtime.lockRelease(lock)
-                return value
-            }
+    public subscript(key: Key) -> Value? => value(of: key, hashed: key.hashValue)
+
+    fn value(of key: Key, hashed hash: Int) -> Value? {
+        let lock = acquire(hash)
+        unsafe {
+            var entries = shard(lock).move()
+            let value = entries.value(of: key, hashed: hash)
+            shard(lock).initialize(to: move entries)
+            Runtime.lockRelease(lock)
+            return value
         }
     }
 
     /// Whether the key has a value.
     public fn contains(_ key: Key) -> Bool {
-        let lock = acquire(key)
+        let hash = key.hashValue
+        let lock = acquire(hash)
         unsafe {
             var entries = shard(lock).move()
-            let found = entries.contains(key)
+            let found = entries.contains(key, hashed: hash)
             shard(lock).initialize(to: move entries)
             Runtime.lockRelease(lock)
             return found
@@ -161,10 +163,11 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     public fn updateValue(_ value: Value, forKey key: Key) -> Value? {
         Runtime.share(key)
         Runtime.share(value)
-        let lock = acquire(key)
+        let hash = key.hashValue
+        let lock = acquire(hash)
         unsafe {
             var entries = shard(lock).move()
-            let result = entries.updateValue(value, forKey: key)
+            let result = entries.updateValue(value, forKey: key, hashed: hash)
             Runtime.share(entries)
             shard(lock).initialize(to: move entries)
             Runtime.lockRelease(lock)
@@ -177,10 +180,11 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     public fn insert(_ value: Value, forKey key: Key) -> Bool {
         Runtime.share(key)
         Runtime.share(value)
-        let lock = acquire(key)
+        let hash = key.hashValue
+        let lock = acquire(hash)
         unsafe {
             var entries = shard(lock).move()
-            let result = entries.insert(value, forKey: key)
+            let result = entries.insert(value, forKey: key, hashed: hash)
             Runtime.share(entries)
             shard(lock).initialize(to: move entries)
             Runtime.lockRelease(lock)
@@ -191,12 +195,13 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     /// Removes the key, and gives the value it had, if any.
     @discardable
     public fn remove(_ key: Key) -> Value? {
-        let lock = acquire(key)
+        let hash = key.hashValue
+        let lock = acquire(hash)
         unsafe {
             var entries = shard(lock).move()
             // The key it was stored under goes with the lock let go, as its
             // deinit, like a value's, may do anything.
-            let removed = entries.removeEntry(for: key)
+            let removed = entries.removeEntry(for: key, hashed: hash)
             Runtime.share(entries)
             shard(lock).initialize(to: move entries)
             Runtime.lockRelease(lock)
@@ -216,12 +221,13 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     /// ```
     @discardable
     public fn remove(_ key: Key, where matches: (Value) -> Bool) -> Value? {
-        let lock = acquire(key)
+        let hash = key.hashValue
+        let lock = acquire(hash)
         unsafe {
             var entries = shard(lock).move()
             var removed: (key: Key, value: Value)? = none
-            if let value = entries[key], matches(value) {
-                removed = entries.removeEntry(for: key)
+            if let value = entries.value(of: key, hashed: hash), matches(value) {
+                removed = entries.removeEntry(for: key, hashed: hash)
             }
 
             Runtime.share(entries)
@@ -260,17 +266,18 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     /// assert(table.value == 1 && tables[7]!.value == 1)
     /// ```
     public fn getOrInsert<E: Error>(_ key: Key, with make: () throws(E) -> Value) throws(E) -> Value {
-        if let value = self[key] {
+        let hash = key.hashValue
+        if let value = value(of: key, hashed: hash) {
             return value
         }
 
         let value = try make()
         Runtime.share(key)
         Runtime.share(value)
-        let lock = acquire(key)
+        let lock = acquire(hash)
         unsafe {
             var entries = shard(lock).move()
-            let result = entries.orInsert(key, value)
+            let result = entries.orInsert(key, value, hashed: hash)
             Runtime.share(entries)
             shard(lock).initialize(to: move entries)
             Runtime.lockRelease(lock)
@@ -288,11 +295,12 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     /// `d.update(key) { if $0 == seen { $0 = new } }`.
     @discardable
     public fn update<E: Error>(_ key: Key, _ change: (inout Value) throws(E) -> Void) throws(E) -> Bool {
-        let lock = acquire(key)
+        let hash = key.hashValue
+        let lock = acquire(hash)
         unsafe {
             var entries = shard(lock).move()
             do {
-                let result = try entries.modify(key, change)
+                let result = try entries.modify(key, hashed: hash, change)
                 putBack(move entries, lock)
                 return result
             } catch {
@@ -323,11 +331,12 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     public fn update<R, E: Error>(_ key: Key, default fallback: Value, _ change: (inout Value) throws(E) -> R) throws(E) -> R {
         Runtime.share(key)
         Runtime.share(fallback)
-        let lock = acquire(key)
+        let hash = key.hashValue
+        let lock = acquire(hash)
         unsafe {
             var entries = shard(lock).move()
             do {
-                let result = try change(&entries[key, default: fallback])
+                let result = try change(&entries[key, hashed: hash, default: fallback])
                 putBack(move entries, lock)
                 return result
             } catch {

@@ -1,0 +1,195 @@
+module Sable.Serialize.Toml
+
+/// Changes to a `TomlDocument`, made together by its `edit`: each is what the
+/// document's method of that name does, and sees what those before it made.
+public struct TomlEdits {
+    var all: TomlEdit[] = []
+
+    init() { }
+
+    /// As `TomlDocument.set`.
+    public mutating fn set(_ path: String[], _ value: TomlValue) {
+        all.append(.Set(path: path, value: value))
+    }
+
+    /// As `TomlDocument.append`.
+    public mutating fn append(_ path: String[], _ value: TomlValue) {
+        all.append(.Append(path: path, value: value))
+    }
+
+    /// As `TomlDocument.insert`.
+    public mutating fn insert(_ path: String[], at index: Int, _ value: TomlValue) {
+        all.append(.Insert(path: path, index: index, value: value))
+    }
+
+    /// As `TomlDocument.rename`.
+    public mutating fn rename(_ path: String[], to key: String) {
+        all.append(.Rename(path: path, key: key))
+    }
+
+    /// As `TomlDocument.remove`; nothing where nothing is there.
+    public mutating fn remove(_ path: String[]) {
+        all.append(.Remove(path: path))
+    }
+
+    /// As `TomlDocument.setComment`.
+    public mutating fn setComment(_ path: String[], _ comment: String?) {
+        all.append(.Comment(path: path, comment: comment))
+    }
+
+    /// As `TomlDocument.setTrailingComment`.
+    public mutating fn setTrailingComment(_ path: String[], _ comment: String?) {
+        all.append(.Trailing(path: path, comment: comment))
+    }
+}
+
+union TomlEdit {
+    Set(path: String[], value: TomlValue)
+    Append(path: String[], value: TomlValue)
+    Insert(path: String[], index: Int, value: TomlValue)
+    Rename(path: String[], key: String)
+    Remove(path: String[])
+    Comment(path: String[], comment: String?)
+    Trailing(path: String[], comment: String?)
+
+    // An empty table there, if what was taken out left none.
+    Keep(path: String[])
+
+    var path: String[] => match self {
+        case .Set(let path, _)       => path
+        case .Append(let path, _)    => path
+        case .Insert(let path, _, _) => path
+        case .Rename(let path, _)    => path
+        case .Remove(let path)       => path
+        case .Comment(let path, _)   => path
+        case .Trailing(let path, _)  => path
+        case .Keep(let path)         => path
+    }
+}
+
+// The text between two places of a document replaced. Two that only add, at
+// one place, go one after the other when 'stack' is the same and not -1.
+struct TomlSplice {
+    let start: Int
+    let end: Int
+    let text: String
+    var stack: Int = -1
+}
+
+// What an edit is: the text it replaces; other edits, in its place; or
+// one that must wait for those before it to be made.
+union TomlStep {
+    Splices(splices: TomlSplice[])
+    Edits(edits: TomlEdit[])
+    Waits
+}
+
+// What an edit does to a path, as bits: makes it, takes it out or renames it;
+// gives it another value, where the old one is; adds to it; its comment above
+// and the one after it. All are those that what is below the path depends on.
+struct TomlTouch {
+    static let place: Int = 1
+    static let value: Int = 2
+    static let items: Int = 4
+    static let comment: Int = 8
+    static let trailing: Int = 16
+    static let all: Int = 7
+}
+
+// Edits that do not depend on one another, all found in the document as it
+// is, to be made at once.
+struct TomlPlan {
+    var edits: TomlEdit[] = []
+    var splices: TomlSplice[] = []
+
+    // What is done to each path, and below each.
+    var touched: [String: Int] = [:]
+    var below: [String: Int] = [:]
+    var stacks: [Int: Bool] = [:]
+
+    // A table that has no header lost a value, and may be gone with it.
+    var isHollow: Bool = false
+
+    // The last edit moves others' indexes: nothing more goes in.
+    var isFull: Bool = false
+
+    init() { }
+
+    // Whether an edit that does that to the path can be found without the
+    // others made.
+    fn isFree(_ path: String[], _ touch: Int) -> Bool {
+        if edits.isEmpty {
+            return true
+        }
+
+        if isFull {
+            return false
+        }
+
+        let isComment = touch > TomlTouch.all
+        let clash = isComment
+            ? TomlTouch.place | touch
+            : touch == TomlTouch.items ? TomlTouch.place | TomlTouch.value : touch == TomlTouch.place ? -1 : TomlTouch.all
+        var name = ""
+        for i in 0..<path.count {
+            name += "." + TomlText.key(path[i])
+            if let done = touched[name], (done & (i == path.count - 1 ? clash : TomlTouch.all)) != 0 {
+                return false
+            }
+        }
+
+        return isComment || ((below[name] ?? 0) & TomlTouch.all) == 0
+    }
+
+    // That done to the path's first 'count' keys.
+    mutating fn touch(_ path: String[], _ count: Int, _ touch: Int) {
+        var name = ""
+        for i in 0..<count {
+            name += "." + TomlText.key(path[i])
+            if i == count - 1 {
+                touched[name] = (touched[name] ?? 0) | touch
+            } else {
+                below[name] = (below[name] ?? 0) | touch
+            }
+        }
+    }
+
+    mutating fn add(_ edit: TomlEdit, _ found: TomlSplice[]) {
+        edits.append(edit)
+        for splice in found {
+            if splice.stack >= 0 {
+                stacks[splice.stack] = true
+            }
+
+            splices.append(splice)
+        }
+    }
+
+    // The splices in the text's order, or none when two are in each other's
+    // way.
+    fn ordered() -> TomlSplice[]? {
+        var order = (0..<splices.count).toArray()
+        order.sort(by: { i, j in
+            let a = splices[i]
+            let b = splices[j]
+            return a.start != b.start ? a.start < b.start : i < j
+        })
+
+        var sorted: TomlSplice[] = []
+        sorted.reserveCapacity(order.count)
+        for i in order {
+            let next = splices[i]
+            if let last = sorted.last {
+                // What is added next to another change may depend on it.
+                let adds = next.start == next.end || last.start == last.end
+                if next.start < last.end || adds && next.start == last.end && (next.stack < 0 || next.stack != last.stack) {
+                    return none
+                }
+            }
+
+            sorted.append(next)
+        }
+
+        return sorted
+    }
+}

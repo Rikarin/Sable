@@ -107,10 +107,81 @@ public struct RawPtr<Pointee>: Hashable, Comparable, Debug {
 
     /// The first 'count' places each given a copy of the value.
     public unsafe fn initialize(repeating value: Pointee, count: Int) {
+        precondition(count >= 0, "cannot initialize \(count) values")
         var index = 0
         while index < count {
             RawMemory.initialize(advanced(by: index).address, value)
             index += 1
+        }
+    }
+
+    /// The first 'count' places, which hold none yet, given copies of the
+    /// values from 'source', which keeps its own: where a value is its bits,
+    /// one copy of them all.
+    ///
+    /// ```sable
+    /// unsafe {
+    ///     let names = RawPtr<String>.allocate(count: 2)
+    ///     defer { names.deallocate() }
+    ///     names.initialize(from: ["Ada", "Grace"])
+    ///     let copies = RawPtr<String>.allocate(count: 2)
+    ///     defer { copies.deallocate() }
+    ///     copies.initialize(from: names, count: 2)
+    ///     assert(copies.load(at: 1) == "Grace")
+    ///     names.deinitialize(count: 2)
+    ///     copies.deinitialize(count: 2)
+    /// }
+    /// ```
+    public unsafe fn initialize(from source: RawPtr<Pointee>, count: Int) {
+        precondition(count >= 0, "cannot initialize \(count) values")
+        if Pointee.self.isTrivial {
+            RawMemory.copy(to: address, from: source.address, count * MemoryLayout<Pointee>.stride)
+            return
+        }
+
+        var index = 0
+        while index < count {
+            let value: Pointee = RawMemory.load(source.advanced(by: index).address)
+            RawMemory.initialize(advanced(by: index).address, value)
+            index += 1
+        }
+    }
+
+    /// As many places as there are values, which hold none yet, given copies
+    /// of them.
+    public unsafe fn initialize(from values: Pointee[:]) {
+        initialize(from: RawPtr(address: RawMemory.sliceAddress(values)), count: values.count)
+        RawMemory.sliceEnd(values)
+    }
+
+    /// The first 'count' values, which must be initialized, replaced by copies
+    /// of those from 'source', and destroyed: as `initialize(from:count:)`,
+    /// over values. The two runs may overlap.
+    ///
+    /// ```sable
+    /// unsafe {
+    ///     let p = RawPtr<String>.allocate(count: 3)
+    ///     defer { p.deallocate() }
+    ///     p.initialize(from: ["a", "b", "c"])
+    ///     (p + 1).store(from: p, count: 2)
+    ///     assert(p.load(at: 1) == "a" && p.load(at: 2) == "b")
+    ///     p.deinitialize(count: 3)
+    /// }
+    /// ```
+    public unsafe fn store(from source: RawPtr<Pointee>, count: Int) {
+        precondition(count >= 0, "cannot store \(count) values")
+        if Pointee.self.isTrivial {
+            RawMemory.copy(to: address, from: source.address, count * MemoryLayout<Pointee>.stride)
+            return
+        }
+
+        // From the end that is not read after it is written over.
+        let backward = address > source.address
+        var done = 0
+        while done < count {
+            let index = backward ? count - 1 - done : done
+            store(source.load(at: index), at: index)
+            done += 1
         }
     }
 
@@ -129,6 +200,7 @@ public struct RawPtr<Pointee>: Hashable, Comparable, Debug {
 
     /// The first 'count' values destroyed: the places hold none after.
     public unsafe fn deinitialize(count: Int = 1) {
+        precondition(count >= 0, "cannot destroy \(count) values")
         var index = 0
         while index < count {
             let _: Pointee = RawMemory.take(advanced(by: index).address)
@@ -173,6 +245,17 @@ public struct RawPtr<Pointee>: Hashable, Comparable, Debug {
     /// The pointer 'count' values back.
     public operator - (pointer: RawPtr<Pointee>, count: Int) -> RawPtr<Pointee> {
         return pointer.advanced(by: -count)
+    }
+
+    /// How many values on the first is from the second:
+    /// `rhs.distance(to: lhs)`.
+    ///
+    /// ```sable
+    /// let p = RawPtr<I32>(address: 1024)
+    /// assert((p + 5) - p == 5 && p - (p + 5) == -5)
+    /// ```
+    public operator - (lhs: RawPtr<Pointee>, rhs: RawPtr<Pointee>) -> Int {
+        return rhs.distance(to: lhs)
     }
 
     public operator == (lhs: RawPtr<Pointee>, rhs: RawPtr<Pointee>) -> Bool {

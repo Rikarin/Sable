@@ -842,7 +842,7 @@ fn aResumedTlsConnectionStillAuthenticatesItsClient() async throws {
 
     var tls = TlsServerOptions(certificateChain: [own], privateKey: key)
     tls.clientAuthentication = .Required(CertificateVerifier(roots: TrustStore([own])))
-    tls.time = { clock.now() }
+    tls.setClock(clock)
     var options = HttpServerOptions()
     options.endpoints = [ServerEndpoint.loopback(port: 0).tls(tls)]
     let server = HttpServer(options: options, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
@@ -852,7 +852,7 @@ fn aResumedTlsConnectionStillAuthenticatesItsClient() async throws {
     let running = Task.spawn { try! await server.run(cancellation: token) }
 
     var client = TlsClientOptions(trust: .Pinned([own]))
-    client.time = { clock.now() }
+    client.setClock(clock)
     client.sessionCache = TlsSessionCache()
     client.certificateChain = [own]
     client.privateKey = key
@@ -2039,4 +2039,42 @@ fn aClientCertificateIsValidThroughItsLastSecond(_ milliseconds: Int, _ isValid:
     let scheme = CertificateScheme(clock: TestClock(at: UtcDateTime.fromUnixMilliseconds(milliseconds)))
     let result = try await scheme.authenticate(RequestContext(overTls([certificate("device-7", to: 4000)])))
     expect((result.principal != none) == isValid)
+}
+
+@test
+async fn aProvidersSchemesNeedNoClock() throws {
+    let fake = FakeHttpHandler()
+    for _ in 0..<2 {
+        fake.respond(.ok, text: fakeConfiguration)
+    }
+
+    let client = HttpClient(fake)
+    let configuration = try OpenIdConfiguration.parse(fakeConfiguration)
+    expect(try OpenIdConnectScheme(configuration, options: oidcOptions(), client: client, name: "own").name == "own")
+    expect(try await OpenIdConnectScheme.discover(authority: "https://id.test", options: oidcOptions(), client: client).configuration.issuer == "https://id.test")
+    expect(try await JwtBearerScheme.discover(authority: "https://id.test", audience: "orders", algorithms: [.Es256], client: client).validator.algorithms == [.Es256])
+}
+
+@test
+fn aProvidersSignInComesBackUnderThePathBase() async throws {
+    let state = Mutex(ProviderState([newKey("k1")]))
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let client = providerClient(state, clock)
+    var options = oidcOptions()
+    options.redirectUri = none
+    let oidc = try await OpenIdConnectScheme.discover(authority: issuer, options: options, client: client, clock: clock)
+    let app = WebApplication()
+    app.use(PathBaseMiddleware("/shop"))
+    app.use(AuthenticationMiddleware(Authentication([CookieScheme(clock: clock), oidc], challengeScheme: "OpenIdConnect")))
+    app.use(AuthorizationMiddleware())
+    app.get("/account") { (principal: Principal) in principal.name ?? "" }.requireAuthorization()
+    // Its jar sends a cookie to the paths under the cookie's own alone, as a
+    // browser does: the correlation is the callback's.
+    let browser = TestServer(app, baseAddress: "https://app.test/").client()
+    let challenge = try await browser.get("/shop/account")
+    expect(challenge.headers["Set-Cookie"]!.contains("; Path=/shop/signin-oidc;"))
+    let callback = try await throughProvider(challenge, client)
+    expect(callback.hasPrefix("https://app.test/shop/signin-oidc?code="))
+    expect((try await browser.get(callback)).headers["Location"] == "/shop/account")
+    expect(try await browser.getText("/shop/account") == "Ada")
 }

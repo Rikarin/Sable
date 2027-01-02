@@ -239,7 +239,7 @@ fn aTokenIsNotRefreshedWhereThatCannotHelp() async throws {
 fn tokensExpireAndFailuresAreErrors() async throws {
     let clock = TestClock()
     let fetched = Atomic(0)
-    let tokens = RefreshingTokenSource(clock: clock, refreshBefore: .seconds(30)) {
+    let tokens = RefreshingTokenSource(refreshBefore: .seconds(30), clock: clock) {
         let n = fetched.add(1) + 1
         if n == 3 {
             throw HttpError.Timeout(.seconds(1))
@@ -286,7 +286,7 @@ fn clientCredentialsAreExchangedForAToken() async throws {
     expect(try await server.requests[0].body!.text() == "grant_type=client_credentials")
     expect(server.requests[0].headers["Accept"] == "application/json")
     let refused = await expectThrows(HttpError.self) { _ = try await tokens.token(after: "abc") }
-    expect(refused?.description() == HttpError.Status(.badRequest, headers: HttpHeaders()).description())
+    expect(refused?.description() == "the request was not sent: the token endpoint refused: invalid_client")
     await expectThrows { _ = try await tokens.token(after: "abc") }
     let badUrl = RefreshingTokenSource.clientCredentials(HttpClient(server), tokenUrl: "not a url", clientId: "app", clientSecret: "s")
     await expectThrows { _ = try await badUrl.token(after: none) }
@@ -514,7 +514,7 @@ fn aFakeAnswersWhatItsTestFits() async throws {
 @test(timeout: .seconds(30))
 fn aStepMayBeMadeWithAnotherClientOfTheFactory() async throws {
     let fake = FakeHttpHandler()
-    fake.respond(when: { $0.url.host?.description() == "auth.example.com" }) { _ in HttpResponse(.ok, body: HttpBody(text: "t0ken")) }
+    fake.respond(when: { $0.url.hostname == "auth.example.com" }) { _ in HttpResponse(.ok, body: HttpBody(text: "t0ken")) }
     fake.respond(.ok, always: true)
     let factory = HttpClientFactory()
     factory.configure("api") { options in
@@ -683,7 +683,7 @@ fn aFieldNamedAsSecretIsNotLogged() async throws {
 fn aTokenOfAShortLifeIsUsed(_ seconds: Int, _ used: Int) async throws {
     let clock = TestClock()
     let fetched = Atomic(0)
-    let tokens = RefreshingTokenSource(clock: clock, refreshBefore: .seconds(30)) { AccessToken("t\(fetched.add(1) + 1)", expiresIn: .seconds(seconds)) }
+    let tokens = RefreshingTokenSource(refreshBefore: .seconds(30), clock: clock) { AccessToken("t\(fetched.add(1) + 1)", expiresIn: .seconds(seconds)) }
     for _ in 0..<used {
         expect(try await tokens.token(after: none) == "t1")
         await clock.advance(by: .seconds(1))
@@ -692,4 +692,47 @@ fn aTokenOfAShortLifeIsUsed(_ seconds: Int, _ used: Int) async throws {
     _ = try await tokens.token(after: none)
     await clock.advance(by: .seconds(1))
     expect(try await tokens.token(after: none) == "t2")
+}
+
+// #4996: what a token endpoint says of a refusal is told, and no secret.
+@test(arguments: [
+    ("{\"error\":\"invalid_scope\",\"error_description\":\"no such scope\"}", "invalid_scope (no such scope)"),
+    ("{\"error\":\"invalid_client\"}", "invalid_client"),
+    ("{\"error_description\":\"no\"}", "400 Bad Request (no)"),
+    ("<html>no</html>", "400 Bad Request"),
+    ("[1]", "400 Bad Request"),
+    ("{\"error\":7}", "400 Bad Request"),
+    ("", "400 Bad Request"),
+    ("{\"error\":\"invalid_client\",\"error_description\":\"secret 's3cr%t' of app, s3cr%25t, YXBwOnMzY3IlMjV0\\r\\nis wrong\"}", "invalid_client (secret '***' of app, ***, ***  is wrong)"),
+])
+fn aTokenEndpointsRefusalSaysWhy(_ body: String, _ why: String) async throws {
+    let auth = FakeHttpHandler()
+    auth.respond(.badRequest, text: body)
+    let api = FakeHttpHandler()
+    let tokens = RefreshingTokenSource.clientCredentials(HttpClient(auth), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s3cr%t", clock: TestClock())
+    let refused = await expectThrows(HttpError.self) { _ = try await HttpClient(BearerTokenHandler(api, tokens: tokens)).get("https://api.example.com/") }
+    expect(refused?.description() == "the request was not sent: the token endpoint refused: \(why)")
+    expect(refused?.debugDescription().contains("s3cr") == false)
+    expect(api.requests.isEmpty)
+    guard case .Some(.Rejected(let error)) = refused, let refusal = error as? TokenRefusal else {
+        fail("no refusal of the token endpoint's: \(refused:?)")
+    }
+
+    expect(refusal.status == .badRequest && !refused!.isTransient)
+}
+
+@test
+fn aTokenEndpointThatIsBusyMayBeAskedAgain() async throws {
+    let auth = FakeHttpHandler()
+    auth.respond(.serviceUnavailable, headers: HttpHeaders([HttpField("Retry-After", "3")]), text: "busy")
+    auth.respond(.badGateway, bytes: [0xFF])
+    let tokens = RefreshingTokenSource.clientCredentials(HttpClient(auth), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s", clock: TestClock())
+    let busy = await expectThrows(HttpError.self) { _ = try await tokens.token(after: none) }
+    guard case .Some(.Rejected(let error)) = busy, let refusal = error as? TokenRefusal else {
+        fail("no refusal of the token endpoint's: \(busy:?)")
+    }
+
+    expect(busy!.isTransient && refusal.headers["Retry-After"] == "3")
+    let broken = await expectThrows(HttpError.self) { _ = try await tokens.token(after: none) }
+    expect(broken?.description() == "the request was not sent: the token endpoint refused: 502 Bad Gateway")
 }

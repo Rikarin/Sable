@@ -658,3 +658,131 @@ fn anOffsetWithSecondsIsReadAgain() throws {
         }
     }
 }
+
+// ---- A moment with its offset (#5750, #5765) --------------------------------
+
+@test(arguments: Locale.available)
+fn aMomentIsReadWithItsOffsetInEveryLocale(_ tag: String) throws {
+    let locale = Locale.of(tag)!
+    let local = LocalDateTime.of(year: 2026, month: 11, day: 17, hour: 13, minute: 5, second: 9)!
+    for date in [DateTimeStyle.Full, .Long, .Medium, .Short] {
+        for time in [DateTimeStyle.Full, .Long] {
+            let formatter = DateTimeFormatter(date: date, time: time, locale: locale)
+            for seconds in [0, 3600, -19800, 45900, -2670] {
+                let moment = OffsetDateTime(local: local, offset: UtcOffset.of(seconds: seconds)!)
+                let text = formatter.format(moment)
+                assertEqual(try formatter.parseOffsetDateTime(text), moment, text)
+                assertEqual(try OffsetDateTime.parse(text, date: date, time: time, locale: locale), moment, text)
+            }
+        }
+    }
+}
+
+@test(arguments: [
+    ("y-MM-dd H:mm z", "en", "2026-11-17 9:05 GMT+1", 3600),
+    ("y-MM-dd H:mm z", "en", "2026-11-17 9:05 gmt", 0),
+    ("y-MM-dd H:mm z", "en", "2026-11-17 9:05 Z", 0),
+    ("y-MM-dd H:mm z", "fr", "2026-11-17 9:05 UTC\u{2212}05:30", -19800),
+    ("y-MM-dd H:mm zzzz", "fi", "2026-11-17 9.05 UTC+01.00", 3600),
+    ("y-MM-dd H:mm z", "fi", "2026-11-17 9.05 UTC-0.44.30", -2670),
+    ("y-MM-dd H:mmx", "en", "2026-11-17 9:05-0530", -19800),
+    ("y-MM-dd H:mmXXX", "en", "2026-11-17 9:05Z", 0),
+    ("y-MM-dd H:mm XXXXX", "en", "2026-11-17 9:05 -00:44:30", -2670),
+    ("y-MM-dd H:mmZ", "en", "2026-11-17 9:05+0100", 3600),
+    ("y-MM-dd H:mm (z)", "en", "2026-11-17 9:05 (GMT-3:30)", -12600),
+    ("z y-MM-dd H:mm", "en", "GMT+1 2026-11-17 9:05", 3600),
+    ("y-MM-dd H:mm z", "en", "2026-11-17 9:05 GMT+25:59", 93540),
+])
+fn anOffsetIsReadInTheLocalesFormOrIsos(_ pattern: String, _ tag: String, _ text: String, _ seconds: Int) throws {
+    // The pattern's own text, as the locale's times have it.
+    let own = tag == "fi" ? pattern.replacing(":", with: ".") : pattern
+    let read = try DateTimeFormatter(pattern: own, locale: Locale.of(tag)!).parseOffsetDateTime(text)
+    let local = LocalDateTime.of(year: 2026, month: 11, day: 17, hour: 9, minute: 5)!
+    assertEqual(read, OffsetDateTime(local: local, offset: UtcOffset.of(seconds: seconds)!))
+}
+
+@test(arguments: [
+    // None where the pattern has one, and none in the pattern.
+    ("y-MM-dd H:mm z", "2026-11-17 9:05", 15),
+    ("y-MM-dd H:mm (z)", "2026-11-17 9:05", 15),
+    ("z y-MM-dd H:mm", "2026-11-17 9:05", 0),
+    ("y-MM-dd H:mm", "2026-11-17 9:05", 15),
+    ("y-MM-dd H:mm", "2026-11-17 9:05 GMT", 16),
+    ("y-MM-dd H:mm z", "2026-11-17 9:05 CET", 16),
+    ("y-MM-dd H:mm z", "2026-11-17 9:05 GMT+26", 19),
+    ("y-MM-dd H:mm z", "2026-11-17 9:05 GMT+1:60", 19),
+])
+fn aMomentWithoutAnOffsetIsRefused(_ pattern: String, _ text: String, _ at: Int) {
+    let formatter = DateTimeFormatter(pattern: pattern, locale: Locale.of("en")!)
+    expectThrows(ParseError.Invalid(at: at)) { _ = try formatter.parseOffsetDateTime(text) }
+}
+
+@test
+fn aUtcMomentIsWrittenAsOneOfNoOffset() {
+    let moment = UtcDateTime.fromUnix(1795000000)
+    for tag in Locale.available {
+        let formatter = DateTimeFormatter(date: .Medium, time: .Long, locale: Locale.of(tag)!)
+        assertEqual(formatter.format(moment), formatter.format(moment.to(UtcOffset.utc)), tag)
+    }
+
+    assertEqual(moment.format(date: .Long, time: .Long, locale: Locale.of("en")!), "November 18, 2026 at 11:06:40\u{202F}AM GMT")
+    assertEqual(moment.format(date: .Medium, time: .Short, locale: Locale.of("de")!), "18.11.2026, 11:06")
+}
+
+// ---- What writing and reading allocate (#5708, #5743) -----------------------
+
+@test(arguments: ["en", "de", "fr", "cs", "ar-EG", "fa", "hi", "zh-Hant"])
+fn aFormatterMakesOnlyTheTextItWrites(_ tag: String) {
+    let locale = Locale.of(tag)!
+    for formatter in [DateTimeFormatter(date: .Short, locale: locale), DateTimeFormatter(date: .Medium, locale: locale)] {
+        _ = formatter.format(moment().date)
+        let made = allocations(during: { _ = formatter.format(moment().date) })
+        // One longer than forty bytes grows in a buffer.
+        expect(made <= (formatter.format(moment().date).utf8.count > 40 ? 3 : 1), "\(formatter.pattern): \(made)")
+    }
+
+    let time = DateTimeFormatter(time: .Medium, locale: locale)
+    _ = time.format(moment().time)
+    expect(allocations(during: { _ = time.format(moment().time) }) == 1, time.pattern)
+}
+
+@test(arguments: ["en", "de", "fr", "cs", "ar-EG", "fa", "hi", "zh-Hant", "ja-u-ca-japanese", "th-u-ca-buddhist"])
+fn aFormatterReadsADateWithoutAnAllocation(_ tag: String) {
+    let locale = Locale.of(tag)!
+    let formatter = DateTimeFormatter(date: .Full, locale: locale)
+    let text = formatter.format(moment().date)
+    var read = try! formatter.parseDate(text)
+    assertNoAllocations { read = try! formatter.parseDate(text) }
+    assertEqual(read, moment().date, text)
+}
+
+@test(arguments: [
+    // Marks of the way text runs, and spaces, are passed over, and counted.
+    ("\u{200E}17\u{200F}.\u{200E} November 2026", 0), ("17.   NOVEMBER\u{A0}2026\u{200E}", 0),
+    ("\u{200E}17. \u{200F}Novembre 2026", 9), ("\u{200E}17. \u{200F}Növember 2026", 6), ("17. November 2026\u{200E} x", 19),
+    ("\u{200E}\u{200E}17. November", 14),
+])
+fn aTextIsReadACharacterAtATime(_ text: String, _ at: Int) {
+    let formatter = DateTimeFormatter(date: .Long, locale: Locale.of("de")!)
+    if at == 0 {
+        assertEqual(try! formatter.parseDate(text).toString(), "2026-11-17")
+        return
+    }
+
+    do {
+        _ = try formatter.parseDate(text)
+        fail("\(text) was read")
+    } catch {
+        assertEqual(error, at == 9 || at == 14 ? .InvalidDigit(at: at) : .Invalid(at: at))
+    }
+}
+
+// Digits of four bytes each.
+@test
+fn digitsPastTheFirstPlaneAreWrittenAndRead() {
+    let formatter = DateTimeFormatter(pattern: "d.M.y HH:mm z", locale: Locale.of("en-u-nu-adlm")!)
+    let at = moment().truncated(to: .minutes(1)).withOffset(.hours(5))
+    let text = formatter.format(at)
+    assertEqual(text, "𞥗.𞥑𞥑.𞥒𞥐𞥒𞥖 𞥑𞥓:𞥐𞥕 GMT+𞥕")
+    assertEqual(try! formatter.parseOffsetDateTime(text), at)
+}

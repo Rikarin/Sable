@@ -1,5 +1,7 @@
 module Sable.Math.Geometry
 
+import Sable.Math
+
 /// Three `F64`s: a position in a world too large for `F32`s, whose steps
 /// grow to a millimeter sixteen kilometers out. What is drawn or simulated near some origin is
 /// made `F32`s by `relative(to:)`, which subtracts before it rounds; rotations,
@@ -39,6 +41,31 @@ public struct Vector3D: Hashable, AdditiveArithmetic, Sendable {
         x = F64(value.x)
         y = F64(value.y)
         z = F64(value.z)
+    }
+
+    /// The integers, each exactly.
+    public init(_ integers: Int3) {
+        x = F64(integers.x)
+        y = F64(integers.y)
+        z = F64(integers.z)
+    }
+
+    /// The lanes, in order.
+    public init(_ lanes: SIMD<F64, 3>) {
+        x = lanes[0]
+        y = lanes[1]
+        z = lanes[2]
+    }
+
+    /// The three floats of the slice from the offset on. Traps unless they are all in it.
+    ///
+    /// ```sable
+    /// assert(Vector3D(from: [0, 1, 2, 3], at: 1) == Vector3D(1, 2, 3))
+    /// ```
+    public init(from components: F64[:], at offset: Int = 0) {
+        x = components[offset]
+        y = components[offset + 1]
+        z = components[offset + 2]
     }
 
     /// Every component zero.
@@ -88,6 +115,38 @@ public struct Vector3D: Hashable, AdditiveArithmetic, Sendable {
     /// assert(Vector3D(1e9 + 0.25, 1e9, 1e9).relative(to: camera) == Vector3.unitX * 0.25)
     /// ```
     public fn relative(to origin: Vector3D) -> Vector3 => (self - origin).toF32
+
+    /// x and y, as lanes: there is no vector of two `F64`s.
+    public var xy: SIMD<F64, 2> {
+        get {
+            var lanes = SIMD<F64, 2>()
+            lanes[0] = x
+            lanes[1] = y
+            return lanes
+        }
+    }
+
+    /// The components as lanes of a vector register.
+    public var simd: SIMD<F64, 3> {
+        get {
+            var lanes = SIMD<F64, 3>()
+            lanes[0] = x
+            lanes[1] = y
+            lanes[2] = z
+            return lanes
+        }
+    }
+
+    /// Writes the components to the slice from the offset on. Traps unless
+    /// there is room for all three, and then writes none.
+    public fn copy(to destination: inout F64[:], at offset: Int = 0) {
+        destination[offset + 2] = z
+        destination[offset + 1] = y
+        destination[offset] = x
+    }
+
+    /// The components, in an array of their own.
+    public fn toArray() -> F64[] => [x, y, z]
 
     /// The component at the index, x first; outside 0..<3 traps.
     public subscript(index: Int) -> F64 {
@@ -250,6 +309,21 @@ public struct Vector3D: Hashable, AdditiveArithmetic, Sendable {
     /// ```
     public fn reflected(normal: Vector3D) -> Vector3D => self - normal * (2 * self.dot(normal))
 
+    /// The unit direction bent by a surface of the unit normal, which faces
+    /// where it comes from, into a matter whose index of refraction is that
+    /// of the one it leaves over `ratio`. None where nothing goes through:
+    /// total reflection.
+    ///
+    /// ```sable
+    /// assert((-Vector3D.unitY).refracted(normal: .unitY, ratio: 0.75)! == -Vector3D.unitY)
+    /// assert(Vector3D.unitX.refracted(normal: .unitY, ratio: 1.5) == none)
+    /// ```
+    public fn refracted(normal: Vector3D, ratio: F64) -> Vector3D? {
+        let along = self.dot(normal)
+        let left = 1 - ratio * ratio * (1 - along * along)
+        return left < 0 ? none : self * ratio - normal * (ratio * along + left.squareRoot())
+    }
+
     /// The part of the vector along another, however long either is; `zero`
     /// along the zero vector, and NaNs where one is infinite or NaN.
     ///
@@ -266,6 +340,67 @@ public struct Vector3D: Hashable, AdditiveArithmetic, Sendable {
         // One of the two is far out, or they are at right angles.
         let unit = other.normalized()
         return unit * self.dot(unit)
+    }
+
+    /// The vector, no longer than the length: shortened to it, the same way,
+    /// where it is, and `zero` of a length of 0 or less.
+    ///
+    /// ```sable
+    /// assert(Vector3D.unitX == (Vector3D.unitX * 5).clamped(toLength: 1) && Vector3D.unitX.clamped(toLength: 5) == .unitX)
+    /// ```
+    public fn clamped(toLength greatest: F64) -> Vector3D {
+        let whole = length
+        if whole <= greatest {
+            return self
+        }
+
+        let most = greatest.maximum(0)
+        return whole < F64.infinity ? self * (most / whole) : normalized() * most
+    }
+
+    /// The point so far from this one toward the other, and never past it:
+    /// the other itself where it is no further, and this one where `most` is
+    /// 0 or less.
+    ///
+    /// ```sable
+    /// let target = Vector3D.unitY * 10
+    /// assert(Vector3D.zero.moved(toward: target, by: 4) == Vector3D.unitY * 4)
+    /// assert(Vector3D.zero.moved(toward: target, by: 40) == target)
+    /// ```
+    public fn moved(toward other: Vector3D, by most: F64) -> Vector3D {
+        if most <= 0 {
+            return self
+        }
+
+        let way = other - self
+        let whole = way.length
+        return whole <= most ? other : self + way * (most / whole)
+    }
+
+    /// The angle between the two, 0 to π, of vectors of any length: right
+    /// where they are all but in one line, which the arc cosine of a dot
+    /// product is not. 0 where one is zero.
+    ///
+    /// ```sable
+    /// assert(nearEqual(Vector3D.unitX.angle(to: Vector3D(-3, 3, 0)), 0.75 * F64.pi))
+    /// ```
+    public fn angle(to other: Vector3D) -> F64 {
+        // Of length 1, where a product of the two may be no F64.
+        let (one, two) = (normalized(), other.normalized())
+        return .atan2(y: one.cross(two).length, x: one.dot(two))
+    }
+
+    /// The angle between the two, over -π to π: above 0 where going from this
+    /// to the other is counter-clockwise about the axis, seen from its tip,
+    /// as `Quaternion(axis:angle:)` turns.
+    ///
+    /// ```sable
+    /// assert(nearEqual(Vector3D.unitZ.signedAngle(to: .unitX, about: .up), 0.5 * F64.pi))
+    /// assert(nearEqual(Vector3D.unitX.signedAngle(to: .unitZ, about: .up), -0.5 * F64.pi))
+    /// ```
+    public fn signedAngle(to other: Vector3D, about axis: Vector3D) -> F64 {
+        let whole = angle(to: other)
+        return axis.normalized().dot(normalized().cross(other.normalized())) < 0 ? -whole : whole
     }
 
     /// Whether each component is near the other's: see the function

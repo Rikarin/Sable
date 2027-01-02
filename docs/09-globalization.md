@@ -230,6 +230,10 @@ as a space, which the tests allow for. The UCA's own conformance files
 
 - Time zone names: a full or long time ends with the offset as the locale
   writes it ("GMT+1"), where ICU may write "CET".
+- The parts of the day ("in the afternoon", the pattern's `B`) but for
+  Traditional Chinese, whose own times have them, and noon and midnight (`b`):
+  the tables have neither the rules by which a language's day is parted nor
+  the names in their three widths, and both fields are AM and PM.
 - Relative times and intervals; compact notation ("1.2K"); the readable
   symbols and month names `NumberFormatInfo` and `DateTimeFormatInfo`
   expose, which the records have but no API gives (#601).

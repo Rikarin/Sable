@@ -9,6 +9,7 @@ import Sable.Diagnostics
 import Sable.Text
 import ServerSupport
 import Sable.Concurrency
+import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Hosting
 import Sable.IO
@@ -61,7 +62,7 @@ fn aRequestKnowsTheCertificateTheClientSent() async throws {
     let pki = TestPki()
     var tls = pki.serverOptions()
     tls.clientAuthentication = .Required(CertificateVerifier(roots: TrustStore([pki.root])))
-    tls.time = pki.clientOptions().time
+    tls.setClock(TestClock(at: pki.now))
     let running = await start(HttpServerOptions(endpoints: [ServerEndpoint.loopback(port: 0).tls(tls)])) { request in
         text(request.connection.clientCertificates.isEmpty ? "none" : "\(request.connection.clientCertificates[0].subject)")
     }
@@ -501,4 +502,126 @@ fn aFileAnotherProgramPutAtAServersPathIsLeft() async throws {
     await expectThrows { try await server.start(cancellation: .never) }
     expect(try File.read(path) == "mine")
     try File.remove(path)
+}
+
+/// The clock a server is given is its TLS's too: a client's certificate is
+/// refused once it says that one has expired.
+@test(arguments: [HttpProtocols.http1Only, .http2Only, .http3Only])
+fn aServersClockIsItsTlssWhereThatHasNone(_ protocols: HttpProtocols) async throws {
+    let pki = TestPki()
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "device"))
+    builder.notBefore = pki.now
+    builder.notAfter = pki.now.adding(.seconds(60))
+    builder.purposes = [.clientAuth]
+    let own = try builder.selfSigned(with: key)
+    var tls = pki.serverOptions()
+    tls.clientAuthentication = .Required(CertificateVerifier(roots: TrustStore([own])))
+    let clock = TestClock(at: pki.now)
+    let running = await start(HttpServerOptions(endpoints: [ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: protocols).tls(tls)]), clock: clock) { _ in text("in") }
+
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.tls = pki.clientOptions()
+    options.tls.certificateChain = [own]
+    options.tls.privateKey = key
+    let connections = HttpClientHandler(options: options)
+    let client = HttpClient(connections)
+    var request = HttpRequest(.get, try Url.parse("https://localhost:\(running.port)/"))
+    if protocols == .http3Only {
+        request.version = .Http3
+        request.versionPolicy = .Exact
+    }
+
+    expect(try await (try await client.send(request)).body.text() == "in")
+    connections.closeConnections()
+    await clock.advance(by: .seconds(61))
+    expect(await expectThrows(HttpError.self) { _ = try await (try await client.send(request)).body.text() } != none)
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn aClientsClockIsItsTlssWhereThatHasNone() async throws {
+    let pki = TestPki()
+    let running = await start(tlsOptions(pki)) { _ in text("in") }
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.tls = TlsClientOptions(trust: pki.clientOptions().trust)
+    let clock = TestClock(at: pki.now)
+    let connections = HttpClientHandler(options: options, clock: clock)
+    let url = "https://localhost:\(running.port)/"
+    expect(try await HttpClient(connections).getText(url) == "in")
+    connections.closeConnections()
+    await clock.advance(by: .days(36_500))
+    let error = await expectThrows(HttpError.self) { _ = try await HttpClient(connections).getText(url) }
+    guard case .Tls(.UntrustedCertificate(.Expired(_)))? = error else {
+        fail("\(error:?)")
+    }
+
+    // One of its own goes before it.
+    options.tls.setClock(TestClock(at: pki.now))
+    let other = HttpClientHandler(options: options, clock: clock)
+    expect(try await HttpClient(other).getText(url) == "in")
+    other.closeConnections()
+    await running.stop()
+}
+
+/// A clock that tells no dates goes on from the system's.
+@test
+fn aServersClockOfNoDatesGoesOnFromTheSystems() async throws {
+    let pki = TestPki()
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "device"))
+    builder.notBefore = .unixEpoch
+    builder.notAfter = .fromUnix(100_000_000_000)
+    builder.purposes = [.clientAuth]
+    let own = try builder.selfSigned(with: key)
+    var tls = pki.serverOptions()
+    tls.clientAuthentication = .Required(CertificateVerifier(roots: TrustStore([own])))
+    let running = await start(HttpServerOptions(endpoints: [ServerEndpoint.loopback(port: 0).tls(tls)]), clock: TestClock()) { _ in text("in") }
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.tls = pki.clientOptions()
+    options.tls.certificateChain = [own]
+    options.tls.privateKey = key
+    let connections = HttpClientHandler(options: options)
+    expect(try await HttpClient(connections).getText("https://localhost:\(running.port)/") == "in")
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn aUnixSocketHasThePermissionsOfItsEndpoint() async throws {
+    let path = unixPath()
+    let wanted = FilePermissions(mode: 0o660)
+    let options = HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path, permissions: wanted)])
+    #if os(windows)
+    let server = HttpServer(options: options) { _ in text("never") }
+    await expectThrows { try await server.start(cancellation: .never) }
+    expect(!File.exists(path))
+    #else
+    let running = await start(options) { _ in text("here") }
+    expect((try File.metadata(path)).permissions == wanted)
+    await running.stop()
+    #endif
+}
+
+@test
+fn aServerOfNothingToServeDoesNotStart() async {
+    fn why(_ options: HttpServerOptions) async -> String {
+        let server = HttpServer(options: options) { _ in text("never") }
+        let error = await expectThrows(IoError.self) { try await server.start(cancellation: .never) }
+        expect(server.addresses.isEmpty)
+        return error?.description() ?? "started"
+    }
+
+    expect(await why(HttpServerOptions()) == "the server has no endpoint to listen on")
+    for address in [EndpointAddress.Tcp(SocketAddress(.v4Loopback, port: 0)), .Unix(unixPath().filePath), .Descriptor(0)] {
+        var endpoint = ServerEndpoint.loopback(port: 0)
+        endpoint.address = address
+        endpoint.protocols = HttpProtocols(http1: false, http2: false)
+        // One that could be served beside it is not listened on either.
+        expect(await why(HttpServerOptions(endpoints: [.loopback(port: 0), endpoint])) == "the endpoint at \(address) speaks no protocol")
+    }
 }

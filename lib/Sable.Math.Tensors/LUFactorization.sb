@@ -1,5 +1,7 @@
 module Sable.Math.Tensors
 
+import Sable.Math
+
 // Dense linear algebra on matrices (rank-2 tensors) of floats: LAPACK's and
 // NumPy's linalg, written over the elements in row-major order, generic over
 // the float (F32 or F64 are what it is for). Each factorization is a value
@@ -45,6 +47,7 @@ public struct LUFactorization<T: BinaryFloatingPoint> {
         }
 
         var odd = false
+        var held = T[](repeating: T.zero, count: n)
         for k in 0..<n {
             var pivot = k
             var largest = a[k * n + k].abs()
@@ -70,13 +73,12 @@ public struct LUFactorization<T: BinaryFloatingPoint> {
                 continue
             }
 
+            copy(a[rowRange(k, n)], into: &held)
             for i in (k + 1)..<n {
                 let factor = a[i * n + k] / diagonal
                 a[i * n + k] = factor
                 if factor != T.zero {
-                    for j in (k + 1)..<n {
-                        a[i * n + j] = a[i * n + j] - factor * a[k * n + j]
-                    }
+                    subtractScaled(&a[(i * n + k + 1)..<((i + 1) * n)], factor, held[(k + 1)..<n])
                 }
             }
         }
@@ -121,30 +123,20 @@ public struct LUFactorization<T: BinaryFloatingPoint> {
     /// let a = Tensor<F64>(shape: [3, 3], elements: [1e200, 0, 0, 0, 1e200, 0, 0, 0, 1e-300])
     /// assert((a.determinant() / 1e100 - 1).abs() < 1e-14)
     /// ```
-    public var determinant: T {
-        get {
-            // The powers of two apart, so that no product of a few of them
-            // is out of the float's range where that of all is within it.
-            var product = T.one
-            var power = 0
-            for i in 0..<size {
-                let factor = factors[i * size + i]
-                if factor == T.zero || !factor.isFinite {
-                    product = product * factor
-                    continue
-                }
+    public var determinant: T => pivots().value
 
-                product = product * factor.scaled(byPowerOfTwo: -factor.exponent)
-                power += factor.exponent
-                if product.exponent == 1 {
-                    product = product.scaled(byPowerOfTwo: -1)
-                    power += 1
-                }
-            }
-
-            let whole = product.scaled(byPowerOfTwo: power)
-            return odd ? -whole : whole
+    /// The product of U's diagonal, with the sign of the rows' order.
+    fn pivots() -> ScaledProduct<T> {
+        var product = ScaledProduct<T>()
+        for i in 0..<size {
+            product.multiply(by: factors[i * size + i])
         }
+
+        if odd {
+            product.negate()
+        }
+
+        return product
     }
 
     /// The x of A x = b, b a vector of the matrix's size or a matrix of as
@@ -164,39 +156,34 @@ public struct LUFactorization<T: BinaryFloatingPoint> {
             }
         }
 
+        var held = T[](repeating: T.zero, count: columns == 1 ? 0 : columns)
         // L y = P b, then U x = y, each column of b alike.
         for i in 0..<n {
-            for k in 0..<i {
-                let l = factors[i * n + k]
-                if l != T.zero {
-                    for c in 0..<columns {
-                        x[i * columns + c] = x[i * columns + c] - l * x[k * columns + c]
-                    }
-                }
-            }
+            substituteRow(&x, columns, row: i, others: 0..<i, factors, at: i * n, apart: 1, skipsZeros: true, by: T.one, &held)
         }
 
         var i = n - 1
         while i >= 0 {
-            for k in (i + 1)..<n {
-                let u = factors[i * n + k]
-                if u != T.zero {
-                    for c in 0..<columns {
-                        x[i * columns + c] = x[i * columns + c] - u * x[k * columns + c]
-                    }
-                }
-            }
-
-            let diagonal = factors[i * n + i]
-            for c in 0..<columns {
-                x[i * columns + c] = x[i * columns + c] / diagonal
-            }
-
+            substituteRow(&x, columns, row: i, others: (i + 1)..<n, factors, at: i * n, apart: 1, skipsZeros: true, by: factors[i * n + i], &held)
             i -= 1
         }
 
         return b.rank == 1 ? Tensor(shape: [rows], elements: x) : Tensor(shape: [rows, columns], elements: x)
     }
+}
+
+extension LUFactorization where T: ElementaryFunctions {
+    /// The determinant as its sign (1, -1, or 0 for a singular matrix) and the
+    /// natural logarithm of its magnitude (-infinity for a singular matrix),
+    /// NumPy's `linalg.slogdet`: within range where the determinant is not. 1
+    /// and 0 of a 0 x 0 matrix.
+    ///
+    /// ```sable
+    /// let a = Tensor<F64>(shape: [2, 2], elements: [0, 1e300, 1e300, 0])
+    /// let (sign, logarithm) = LUFactorization.factor(a).logDeterminant
+    /// assert(sign == -1 && (logarithm - 600 * F64.ln10).abs() < 1e-12)
+    /// ```
+    public var logDeterminant: (sign: T, logarithm: T) => pivots().logarithm
 }
 
 /// The rows, columns and row-major elements of a matrix; traps unless the

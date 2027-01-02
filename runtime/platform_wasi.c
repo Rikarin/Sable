@@ -856,7 +856,7 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
     }
 }
 
-static PlatformSocket socket_connect(const PlatformAddress *address) {
+static PlatformSocket socket_connect(const PlatformAddress *address, const PlatformAddress *from) {
     struct sockaddr_storage to;
     socklen_t length = socket_address(address, &to);
     if (length == 0) {
@@ -866,6 +866,14 @@ static PlatformSocket socket_connect(const PlatformAddress *address) {
     int fd = socket_open(address, SOCK_STREAM);
     if (fd < 0) {
         return socket_fail();
+    }
+
+    if (from != NULL) {
+        struct sockaddr_storage at;
+        socklen_t own = socket_address(from, &at);
+        if (own == 0 || bind(fd, (struct sockaddr *)&at, own) != 0) {
+            return socket_give_up(fd);
+        }
     }
 
     if (connect(fd, (struct sockaddr *)&to, length) != 0 && errno != EINPROGRESS && errno != EINTR) {
@@ -955,6 +963,19 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
             return socket_blocked(socket, REACTOR_WRITABLE);
         }
     }
+}
+
+static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    return socket_unsupported();
+}
+
+// One at a time: what is left is written by the calls after.
+static int64_t socket_write_parts(PlatformSocket socket, const NetPart *parts, int count) {
+    (void)count;
+    return socket_write(socket, (const void *)(intptr_t)parts[0].address, parts[0].size);
 }
 
 static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment) {
@@ -1242,8 +1263,9 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
     return socket_unsupported();
 }
 
-static PlatformSocket socket_connect(const PlatformAddress *address) {
+static PlatformSocket socket_connect(const PlatformAddress *address, const PlatformAddress *from) {
     (void)address;
+    (void)from;
     return socket_unsupported();
 }
 
@@ -1275,6 +1297,20 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     (void)socket;
     (void)bytes;
     (void)size;
+    return socket_unsupported();
+}
+
+static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    return socket_unsupported();
+}
+
+static int64_t socket_write_parts(PlatformSocket socket, const NetPart *parts, int count) {
+    (void)socket;
+    (void)parts;
+    (void)count;
     return socket_unsupported();
 }
 
@@ -1393,12 +1429,14 @@ static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes
     return socket_unsupported();
 }
 
-static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost, PlatformAddress *from, bool *truncated) {
     (void)socket;
     (void)bytes;
     (void)size;
     (void)descriptors;
     (void)room;
+    (void)from;
+    (void)truncated;
     *count = 0;
     *lost = false;
     return socket_unsupported();

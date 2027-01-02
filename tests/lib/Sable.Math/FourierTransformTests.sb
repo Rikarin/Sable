@@ -4,7 +4,9 @@ module FourierTransformTests
 // directly, in F64, each root's angle reduced exactly ((j k) mod n): within
 // 1e-12 of the greatest output for F64, and 2e-5 for F32, at counts of every
 // kind of factor — powers of two and of four, threes, fives, sevens, primes
-// larger than five, and Opus's and Vorbis's sizes.
+// larger than five, whose products are summed, and past 50, which are
+// convolutions, and Opus's and Vorbis's sizes. The transforms of real
+// numbers are the complex ones of the same numbers.
 
 import Sable.Math
 import Sable.Testing
@@ -55,7 +57,7 @@ fn largest(_ a: Complex<F64>[:]) -> F64 {
     return most
 }
 
-@test(arguments: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 25, 30, 32, 49, 60, 64, 77, 97, 120, 121, 128, 240, 256, 480, 1024, 2048])
+@test(arguments: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 25, 30, 32, 49, 60, 64, 77, 97, 120, 121, 128, 240, 256, 480, 1024, 2048, 47, 53, 59, 106, 1009, 2809, 3127])
 fn theTransformIsTheDefinitions(_ n: Int) {
     let x = signal(n)
     let plan = FourierTransform<F64>(count: n)
@@ -74,7 +76,7 @@ fn theTransformIsTheDefinitions(_ n: Int) {
     expect(largestDifference(back, x) <= 1e-13 * largest(x), "the round trip of \(n)")
 }
 
-@test(arguments: [8, 60, 120, 480, 512])
+@test(arguments: [8, 60, 120, 480, 512, 1009])
 fn anF32TransformIsNearTheF64s(_ n: Int) {
     let x = signal(n)
     var narrow: Complex<F32>[] = []
@@ -99,6 +101,107 @@ fn anF32TransformIsNearTheF64s(_ n: Int) {
     expect(largestDifference(wide, expected) <= 2e-5 * largest(expected), "F32 forward of \(n)")
 }
 
+/// Too many numbers to sum the definition of each: some of them, and the way
+/// there and back.
+@test(arguments: [32749, 65498])
+fn aLargePrimesTransformIsTheDefinitions(_ n: Int) {
+    let x = signal(n)
+    let plan = FourierTransform<F64>(count: n)
+    var spectrum = Complex<F64>[](repeating: .zero, count: n)
+    plan.forward(x, into: &spectrum)
+    var most = 0.0
+    for value in spectrum {
+        most = most.maximumNumber(value.magnitude)
+    }
+
+    for k in [0, 1, 2, 77, 4096, 16374, 32748] {
+        var sum = Complex<F64>.zero
+        for j in 0..<n {
+            let angle = -2 * F64.pi * F64((j * k) % n) / F64(n)
+            sum = sum + x[j] * Complex(.cos(angle), .sin(angle))
+        }
+
+        expect((spectrum[k] - sum).magnitude <= 1e-12 * most, "\(k) of \(n)")
+    }
+
+    var back = Complex<F64>[](repeating: .zero, count: n)
+    plan.inverse(spectrum, into: &back)
+    expect(largestDifference(back, x) <= 1e-12)
+}
+
+@test(arguments: [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 16, 30, 53, 64, 97, 106, 120, 250, 480, 1009, 1024])
+fn aRealTransformIsTheComplexOnesHalf(_ n: Int) {
+    let x = signal(n).map({ $0.real })
+    let plan = FourierTransform<F64>(count: n)
+    var whole = Complex<F64>[](repeating: .zero, count: n)
+    plan.forward(x.map({ Complex($0, 0) }), into: &whole)
+    var half = Complex<F64>[](repeating: Complex(9, 9), count: n / 2 + 2)
+    plan.forward(real: x, into: &half)
+    expect(largestDifference(half[..<n / 2 + 1], whole[..<n / 2 + 1]) <= 1e-12 * largest(whole), "forward of \(n)")
+    expect(half[n / 2 + 1] == Complex<F64>(9, 9) && half[0].imaginary == 0)
+
+    var back = F64[](repeating: 9, count: n + 1)
+    plan.inverse(half[..<n / 2 + 1], intoReal: &back)
+    for j in 0..<n {
+        expect((back[j] - x[j]).abs() <= 1e-13 * largest(whole), "\(j) of \(n)")
+    }
+
+    expect(back[n] == 9)
+    plan.inverse(half[..<n / 2 + 1], intoReal: &back, scaled: false)
+    expect((back[n - 1] - x[n - 1] * F64(n)).abs() <= 1e-12 * largest(whole))
+    // The parts that are 0 of any real signal's spectrum are not read.
+    half[0] = Complex(half[0].real, 5)
+    if n % 2 == 0 {
+        half[n / 2] = Complex(half[n / 2].real, -7)
+    }
+
+    plan.inverse(half[..<n / 2 + 1], intoReal: &back)
+    expect((back[0] - x[0]).abs() <= 1e-13 * largest(whole))
+}
+
+@test(arguments: [2, 7, 64, 106, 1000])
+fn aRealInverseFitsWhereItsSumsDoNot(_ n: Int) {
+    // The spectrum of a 40,000 and zeros: each number 40,000.
+    var halves = F16[](repeating: 0, count: n)
+    FourierTransform<F16>(count: n).inverse(Complex<F16>[](repeating: Complex(40000, 0), count: n / 2 + 1), intoReal: &halves)
+    expect((halves[0] - 40000).abs() <= 200 && halves[1...].allSatisfy({ $0.abs() <= 300 }), "\(halves)")
+    let most = F64.greatestFiniteMagnitude * (1 - 1e-12)
+    var back = F64[](repeating: 0, count: n)
+    FourierTransform<F64>(count: n).inverse(Complex<F64>[](repeating: Complex(most, 0), count: n / 2 + 1), intoReal: &back)
+    expect((back[0] / most - 1).abs() < 1e-13 && back[1...].allSatisfy({ ($0 / most).abs() < 1e-13 }))
+}
+
+@test
+fn aRealInverseOfMoreNumbersThanAnF16HoldsIsScaled() {
+    let n = 65536
+    var x = F16[](repeating: 0, count: n)
+    x[3] = 1
+    let plan = FourierTransform<F16>(count: n)
+    var half = Complex<F16>[](repeating: .zero, count: n / 2 + 1)
+    plan.forward(real: x, into: &half)
+    var back = F16[](repeating: 0, count: n)
+    plan.inverse(half, intoReal: &back)
+    expect((0..<n).allSatisfy({ (back[$0] - x[$0]).abs() <= 0.002 }))
+}
+
+@test
+fn aRealTransformTrapsOnTheWrongCount() {
+    let plan = FourierTransform<F64>(count: 4)
+    var spectrum = Complex<F64>[](repeating: .zero, count: 2)
+    expectPanic { plan.forward(real: [1, 2, 3, 4], into: &spectrum) }
+    var x = F64[](repeating: 0, count: 4)
+    expectPanic { plan.inverse(spectrum, intoReal: &x) }
+    expectPanic { plan.inverse(Complex<F64>[](repeating: .zero, count: 3), intoReal: &x[..<3]) }
+}
+
+/// A row of a matrix is transformed where it lies.
+@test
+fn aTransformIsWrittenIntoAPart() {
+    var rows = Complex<F64>[](repeating: Complex(9, 9), count: 8)
+    FourierTransform<F64>(count: 2).forward([Complex(1, 0), Complex(3, 0)], into: &rows[4..<6])
+    expect(rows[3] == Complex<F64>(9, 9) && rows[4] == Complex<F64>(4, 0) && rows[5] == Complex<F64>(-2, 0) && rows[6] == Complex<F64>(9, 9))
+}
+
 @test
 fn aLargerDestinationKeepsWhatIsPastTheCount() {
     let x = signal(3)
@@ -109,12 +212,12 @@ fn aLargerDestinationKeepsWhatIsPastTheCount() {
 
 @test
 fn aPlanTrapsOnTheWrongCount() {
-    _ = expectPanic { _ = FourierTransform<F64>(count: 0) }
+    expectPanic { _ = FourierTransform<F64>(count: 0) }
     let plan = FourierTransform<F64>(count: 4)
     var small = Complex<F64>[](repeating: .zero, count: 3)
-    _ = expectPanic { plan.forward(signal(4), into: &small) }
+    expectPanic { plan.forward(signal(4), into: &small) }
     var room = Complex<F64>[](repeating: .zero, count: 8)
-    _ = expectPanic { plan.inverse(signal(5), into: &room) }
+    expectPanic { plan.inverse(signal(5), into: &room) }
 }
 
 /// The largest error of a number transformed forth and back.
@@ -141,11 +244,12 @@ fn anInverseOfMoreNumbersThanAnF16HoldsIsScaled() {
     expect(roundTrip(x) < 0.05, "\(roundTrip(x))")
 }
 
-@test(arguments: [64, 60, 7, 2, 1, 243, 1000])
+@test(arguments: [64, 60, 7, 2, 1, 243, 1000, 53, 118])
 fn anInverseFitsWhereItsSumsDoNot(_ n: Int) {
     // Every number the greatest: a sum of them overflows, and their mean is it.
     let plan = FourierTransform<F64>(count: n)
-    let most = F64.greatestFiniteMagnitude
+    // Of a convolution, whose last rounding may be up, all but the greatest.
+    let most = F64.greatestFiniteMagnitude * (n == 53 || n == 118 ? 1 - 1e-12 : 1)
     var back = Complex<F64>[](repeating: .zero, count: n)
     plan.inverse(Complex<F64>[](repeating: Complex(most, -most), count: n), into: &back)
     expect((back[0].real / most - 1).abs() < 1e-13 && (back[0].imaginary / most + 1).abs() < 1e-13, "\(back[0])")

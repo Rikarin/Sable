@@ -384,7 +384,8 @@ struct AsyncPoolIdle {
 }
 
 struct AsyncPoolState {
-    var idle: AsyncPoolIdle[] = []
+    // Those idle longest first: one is given from the end.
+    var idle: ValueQueue<AsyncPoolIdle> = ValueQueue()
     var total: Int = 0
     var waiters: ValueQueue<AsyncPoolWaiter> = ValueQueue()
 
@@ -536,9 +537,9 @@ final class AsyncPoolCore<T> {
                 return .Closed
             }
 
-            expired = expire(&state, now)
-            if !state.idle.isEmpty {
-                return .Take(state.idle.removeLast().cell)
+            let cell = takeIdle(&state, now, &expired)
+            if cell != 0 {
+                return .Take(cell)
             }
 
             if state.total < maximum {
@@ -559,31 +560,36 @@ final class AsyncPoolCore<T> {
         return step
     }
 
-    // Those idle too long, or too old, taken out: for the caller to destroy,
-    // outside the lock.
-    fn expire(_ state: inout AsyncPoolState, _ now: Duration) -> Int[] {
-        var expired: Int[] = []
-        if idleTimeout == none && lifetime == none {
-            return expired
+    // The idle cell to give, taken out, or 0: the one last given back that is
+    // not too old. Those idle too long are at the front, where looking ends at
+    // the first to keep, so that a rent looks at as many as it drops and two
+    // more. What is dropped is for the caller to destroy, outside the lock.
+    fn takeIdle(_ state: inout AsyncPoolState, _ now: Duration, _ expired: inout Int[]) -> Int {
+        while !state.idle.isEmpty && isExpired(state.idle.at(0), now, state.total) {
+            expired.append(state.idle.removeFirst().cell)
+            state.total -= 1
         }
 
-        // The one idle longest first.
-        let timeout = idleTimeout ?? Duration.max
-        var kept: AsyncPoolIdle[] = []
-        for idle in state.idle {
-            if tooOld(idle.cell, now) || now - idle.since >= timeout && state.total - expired.count > minimum {
-                expired.append(idle.cell)
-            } else {
-                kept.append(idle)
+        while !state.idle.isEmpty {
+            let cell = state.idle.removeLast().cell
+            if !tooOld(cell, now) {
+                return cell
             }
+
+            expired.append(cell)
+            state.total -= 1
         }
 
-        if !expired.isEmpty {
-            state.idle = kept
-            state.total -= expired.count
+        return 0
+    }
+
+    // Whether the one idle longest is to go, of a pool of so many objects.
+    fn isExpired(_ idle: AsyncPoolIdle, _ now: Duration, _ total: Int) -> Bool {
+        if let timeout = idleTimeout, now - idle.since >= timeout && total > minimum {
+            return true
         }
 
-        return expired
+        return tooOld(idle.cell, now)
     }
 
     // Waits until the waiter is given something: what it is to do with it.
@@ -729,8 +735,7 @@ final class AsyncPoolCore<T> {
         let now = elapsed()
         var expired: Int[] = []
         let cell = state.withLock { (state: inout AsyncPoolState) in
-            expired = expire(&state, now)
-            return state.closed || state.idle.isEmpty ? 0 : state.idle.removeLast().cell
+            return takeIdle(&state, now, &expired)
         }
 
         for old in expired {
@@ -834,12 +839,11 @@ final class AsyncPoolCore<T> {
     fn trim() {
         let cells = state.withLock { (state: inout AsyncPoolState) in
             var all: Int[] = []
-            for idle in state.idle {
-                all.append(idle.cell)
+            while !state.idle.isEmpty {
+                all.append(state.idle.removeFirst().cell)
             }
 
             state.total -= all.count
-            state.idle = []
             return all
         }
 

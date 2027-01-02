@@ -3,6 +3,7 @@ module Array2DTests
 // Array2D and Array3D (Sable.Math.Tensors), tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Math.Tensors
 
+import Sable.Collections
 import Sable.Math.Tensors
 import Sable.Testing
 
@@ -99,4 +100,123 @@ fn tooManyElementsForAnArrayTrap() {
 @test(traps: "an array of 1 by -1 by 2")
 fn aNegativeArrayTraps() {
     _ = Array3D(depth: 1, rows: -1, columns: 2, repeating: 0)
+}
+
+// #5854: what a board needs.
+@test
+fn gridsAreTheElementsOfASet() {
+    let grid = Array2D(rows: 2, columns: 3, elements: [1, 2, 3, 4, 5, 6])
+    var seen = Set([grid])
+    expect(seen.contains(Array2D<Int>(rows: 2, columns: 3) { $0 * 3 + $1 + 1 }))
+    expect(!seen.contains(grid.transposed()) && !seen.contains(Array2D(rows: 3, columns: 2, elements: grid.elements)))
+    seen.insert(grid.transposed())
+    expect(seen.count == 2)
+    let voxels = Array3D(depth: 2, rows: 1, columns: 2, elements: [1, 2, 3, 4])
+    let boxes = Set([voxels])
+    expect(boxes.contains(voxels.map { $0 }) && !boxes.contains(Array3D(depth: 1, rows: 2, columns: 2, elements: voxels.elements)))
+}
+
+@test
+fn aGridIsMadeFromItsPlacesAndFromATensor() {
+    let grid = Array2D<String>(rows: 2, columns: 3) { row, column in "\(row)\(column)" }
+    expect(grid.elements == ["00", "01", "02", "10", "11", "12"])
+    expect(Array2D(grid.toTensor()) == grid && Array2D(grid.toTensor().transposed()) == grid.transposed())
+    let voxels = Array3D<Int>(depth: 2, rows: 2, columns: 2) { layer, row, column in layer * 4 + row * 2 + column }
+    expect(voxels.elements == (0..<8).toArray())
+    expect(Array3D(voxels.toTensor()) == voxels && Array3D(voxels.toTensor().laidOut(.ColumnMajor)) == voxels)
+    expect(voxels.map { $0 % 2 == 1 }[1, 0, 1])
+}
+
+@test
+fn theMapOfThreeDimensionsThrowsOn() {
+    let voxels = Array3D(depth: 1, rows: 1, columns: 2, elements: ["1", "x"])
+    expectThrows { _ = try voxels.map { try Int.parse($0) } }
+}
+
+@test(arguments: [(rows: 2, columns: 3), (rows: 0, columns: 3), (rows: 3, columns: 0), (rows: 1, columns: 1)])
+fn thePlacesAreThoseOfTheElements(_ size: (rows: Int, columns: Int)) {
+    let grid = Array2D<Int>(rows: size.rows, columns: size.columns) { $0 * 10 + $1 }
+    expect(grid.places.map { grid[$0.row, $0.column] } == grid.elements.toArray())
+    expect(grid.places.allSatisfy { grid.contains(row: $0.row, column: $0.column) })
+    let voxels = Array3D<Int>(depth: 2, rows: size.rows, columns: size.columns) { $0 * 100 + $1 * 10 + $2 }
+    expect(voxels.places.map { voxels[$0.layer, $0.row, $0.column] } == voxels.elements.toArray())
+    expect(grid.places.underestimatedCount == grid.count && voxels.places.underestimatedCount == voxels.count)
+}
+
+@test
+fn whatIsBesideTheGridIsNotInIt() {
+    let grid = Array2D(rows: 2, columns: 3, repeating: 0)
+    for (row, column) in [(-1, 0), (0, -1), (2, 0), (0, 3)] {
+        expect(!grid.contains(row: row, column: column))
+    }
+
+    let voxels = Array3D(depth: 2, rows: 3, columns: 4, repeating: 0)
+    expect(voxels.contains(layer: 1, row: 2, column: 3) && voxels.contains(layer: 0, row: 0, column: 0))
+    for (layer, row, column) in [(-1, 0, 0), (2, 0, 0), (0, -1, 0), (0, 3, 0), (0, 0, -1), (0, 0, 4)] {
+        expect(!voxels.contains(layer: layer, row: row, column: column))
+    }
+}
+
+@test
+fn aGridIsWrittenInPlace() {
+    var grid = Array2D<Int>(rows: 64, columns: 64) { $0 * 64 + $1 }
+    var voxels = Array3D(depth: 4, rows: 16, columns: 64, elements: grid.elements.map { $0 })
+    let made = allocations(during: {
+        grid.withMutableElements { $0[0] = -1 }
+        grid.withMutableRow(63) { $0[63] = -2 }
+        grid.withMutableRow(1) { $0.reverse() }
+        voxels.withMutableElements { $0[0] = -1 }
+        voxels.withMutableRow(3, 15) { $0[63] = -2 }
+    })
+
+    expect(made == 0, "\(made) allocations")
+    expect(grid[0, 0] == -1 && grid[63, 63] == -2 && grid[1, 0] == 127 && grid[2, 0] == 128)
+    expect(voxels[0, 0, 0] == -1 && voxels[3, 15, 63] == -2 && voxels[3, 15, 62] == 4094)
+    let kept = grid
+    let last = grid.withMutableRow(0) { row in
+        row[1] = 9
+        return row.count
+    }
+
+    expect(last == 64 && grid[0, 1] == 9 && kept[0, 1] == 1)
+}
+
+// #5857: a buffer of the column's size.
+@test
+fn aColumnKeepsNoRoomItDoesNotUse() {
+    let grid = Array2D<Int>(rows: 1025, columns: 2) { $0 + $1 }
+    let column = grid.column(1)
+    expect(column == (1...1025).toArray() && column.capacity < 1100, "room for \(column.capacity)")
+}
+
+@test(traps: "a grid of a tensor of shape [2, 2, 1]")
+fn aTensorOfAnotherRankIsNoGrid() {
+    _ = Array2D(Tensor(shape: [2, 2, 1], repeating: 0))
+}
+
+@test(traps: "an array of three dimensions of a tensor of shape [4]")
+fn aVectorIsNoArrayOfThreeDimensions() {
+    _ = Array3D(Tensor(shape: [4], repeating: 0))
+}
+
+@test(traps: "a grid of 1 by -1")
+fn aGridOfNegativeSizeIsNotMade() {
+    _ = Array2D<Int>(rows: 1, columns: -1) { $0 + $1 }
+}
+
+@test(traps: "an array of 1 by -1 by 1")
+fn anArrayOfNegativeSizeIsNotMade() {
+    _ = Array3D<Int>(depth: 1, rows: -1, columns: 1) { $0 + $1 + $2 }
+}
+
+@test(traps: "row -1 is outside a grid of 2 rows")
+fn aRowOutsideIsNotLent() {
+    var grid = Array2D(rows: 2, columns: 2, repeating: 0)
+    grid.withMutableRow(-1) { $0[0] = 1 }
+}
+
+@test(traps: "row (0, 2) is outside an array of 1 by 2 by 2")
+fn aRowOutsideAnArrayIsNotLent() {
+    var voxels = Array3D(depth: 1, rows: 2, columns: 2, repeating: 0)
+    voxels.withMutableRow(0, 2) { $0[0] = 1 }
 }

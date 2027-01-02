@@ -1536,9 +1536,7 @@ public final class WebSocket {
         SecureRandom.fill(&frame[key..<key + 4])
         let at = frame.count
         frame.append(contentsOf: payload)
-        for i in 0..<n {
-            frame[at + i] = frame[at + i] ^ frame[key + (i & 3)]
-        }
+        webSocketMask(&frame[at..<at + n], frame.readU32(at: key, endian: .Little), from: 0)
     }
 
     /// The slice filled off the reader, from the byte on, which is moved on
@@ -2093,9 +2091,7 @@ public final class WebSocket {
                     let got = try await readSome(into: &message[0..<step])
                     message.removeLast(step - got)
                     if masked {
-                        for i in 0..<got {
-                            message[i] = message[i] ^ head[10 + ((part.come + i) & 3)]
-                        }
+                        webSocketMask(&message[0..<got], head.readU32(at: 10, endian: .Little), from: part.come)
                     }
 
                     part.come += got
@@ -2114,11 +2110,17 @@ public final class WebSocket {
                 // its frames before it carried.
                 // The length is the other end's claim: room is made for
                 // 64 KiB of it at first, and then for three times what has
-                // come, not for all of it at once.
+                // come, not for all of it at once; what there is room for
+                // already is taken whole.
                 let at = message.count - part.come
                 while part.come < length {
                     let come = part.come
-                    let most = come * 3 > 65536 ? come * 3 : 65536
+                    var most = come * 3 > 65536 ? come * 3 : 65536
+                    let room = message.capacity - message.count
+                    if room > most {
+                        most = room
+                    }
+
                     let step = length - come < most ? length - come : most
                     message.append(repeating: 0, count: step)
                     var got = 0
@@ -2130,9 +2132,7 @@ public final class WebSocket {
                     }
 
                     if masked {
-                        for i in come..<come + got {
-                            message[at + i] = message[at + i] ^ head[10 + (i & 3)]
-                        }
+                        webSocketMask(&message[at + come..<at + come + got], head.readU32(at: 10, endian: .Little), from: come)
                     }
 
                     part.come = come + got
@@ -2176,9 +2176,7 @@ public final class WebSocket {
 
             part.endFrame()
             if masked {
-                for i in 0..<length {
-                    payload[i] = payload[i] ^ head[10 + (i & 3)]
-                }
+                webSocketMask(&payload[0..<length], head.readU32(at: 10, endian: .Little), from: 0)
             }
 
             match opcode {
@@ -2295,13 +2293,18 @@ public final class WebSocket {
     /// without which no pong is seen.
     ///
     /// ```sable ignore
-    /// let keeping = Task.spawn { await socket.keepAlive(every: Duration.seconds(30), timeout: Duration.seconds(10), clock: MonotonicClock()) }
+    /// let keeping = Task.spawn { await socket.keepAlive(every: Duration.seconds(30), timeout: Duration.seconds(10)) }
     /// for try await message in socket.messages { ... }
     /// ```
     public fn keepAlive<C: Clock>(every interval: Duration, timeout: Duration? = none, clock: C) async {
         let turns = KeepAlive(self, every: interval, timeout: timeout, clock: clock)
         let socket = self
         await turns.run({ socket })
+    }
+
+    /// The same on the monotonic clock.
+    public fn keepAlive(every interval: Duration, timeout: Duration? = none) async {
+        await keepAlive(every: interval, timeout: timeout, clock: MonotonicClock())
     }
 
     /// What a client's options ask of the WebSocket made with them. Its
@@ -2938,4 +2941,27 @@ struct DeflateParameters {
 struct WebSocketEnds {
     let reader: any AsyncReader
     let writer: any AsyncWriter
+}
+
+/// The bytes of a payload from its byte `start` on masked, or unmasked, in
+/// place by the frame's key, its first byte the lowest (RFC 6455 §5.3): each
+/// XOR the key's byte of its place modulo four.
+fn webSocketMask(_ bytes: inout U8[:], _ key: U32, from start: Int) {
+    // The key as it lies from the first byte on, twice.
+    let turn = U32((start & 3) * 8)
+    let turned = turn == 0 ? key : key >> turn | key << (32 - turn)
+    let wide = U64(turned) << 32 | U64(turned)
+    let count = bytes.count
+    var i = 0
+    while i + 8 <= count {
+        bytes.writeU64(bytes.readU64(at: i, endian: .Little) ^ wide, at: i, endian: .Little)
+        i += 8
+    }
+
+    var rest = wide
+    while i < count {
+        bytes[i] = bytes[i] ^ U8(rest & 0xFF)
+        rest >>= 8
+        i += 1
+    }
 }

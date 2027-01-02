@@ -833,7 +833,7 @@ fn aTextIsATextInYaml() async throws {
     let yaml = try await TestServer(app).client().getText("/openapi.yaml")
     // As a reader of either YAML has it.
     for schema in [YamlSchema.Core, .Yaml11] {
-        let read = try Yaml.parse(yaml, YamlOptions(schema: schema))
+        let read = try Yaml.parse(yaml, options: YamlOptions(schema: schema))
         expect(read["info"]!["title"]!.string == "1.0" && read["info"]!["version"]!.string == "2.0")
         let values = read["x-values"]!.items
         let keys = read["x-keys"]!.entries
@@ -1158,7 +1158,7 @@ fn aCallThatFailsLetsGoOfItsConnection(_ path: String) async throws {
     let response = try await OpenApiRequest(.get, "/fine").send(with: client)
     expect(try await response.body.text() == "fine")
     connections.closeConnections()
-    served.stop()
+    try await served.stop()
 }
 
 /// Bytes with no end.
@@ -1236,7 +1236,7 @@ fn aJsonBodyIsSentInTheDocumentsMediaType() async throws {
     try await api.anyPerson(body: person)
     try await api.sendForm(person: person)
     connections.closeConnections()
-    served.stop()
+    try await served.stop()
     assertEqual(seen.withLock { $0 }, [#"application/merge-patch+json {"name":"Ann"}"#, #"application/json {"name":"Ann"}"#, #"application/json {"name":"Ann"}"#, "a part of ld+json"])
 }
 
@@ -1390,4 +1390,35 @@ fn operationsOfOnePathAndMethodAreAnErrorWhateverTheirParametersAreCalled(_ one:
     expectThrows(RouteError.SameOperation("get \(shown)", one, another)) { _ = try app.openApiDocument() }
     first.excludeFromDescription()
     expect(try app.openApiDocument()["paths"]!.keys == [OpenApi.path(of: try RouteTemplate.parse(another))])
+}
+
+@test
+fn theExplorerHasAFieldForEachSchemeAndAFormForEachBody() async throws {
+    // What the page's script does was tried with a document of each in
+    // Node.js; what it is made of is looked at here.
+    let app = petApp()
+    app.mapApiExplorer("/docs")
+    let page = try await TestServer(app).client().getText("/docs")
+    for part in [
+        "<div id=\"credentials\"></div>", "securitySchemes", "operation.security || api.security", "input.type = \"password\"",
+        "new FormData()", "input.type = \"file\"", "new URL(url, new URL(documentUrl, location.href))", "sample(media.schema)",
+    ] {
+        expect(page.contains(part), part)
+    }
+
+    // Nothing of a credential is kept, or sent but where it is asked for.
+    expect(!page.contains("localStorage") && !page.contains("sessionStorage") && !page.contains("document.cookie"))
+}
+
+@test
+fn aDocumentSaysThePatternsAndTheParametersOfASegment() throws {
+    let app = WebApplication()
+    app.addRouteConstraint("sku") { _ in true }
+    app.get("/f/{name:regex(^[a-z]{2}$)}.{ext}/{at:datetime}/{code:sku}") { () in "" }
+    let paths = (try app.openApiDocument())["paths"]!
+    expect(paths.keys == ["/f/{name}.{ext}/{at}/{code}"])
+    let parameters = paths["/f/{name}.{ext}/{at}/{code}"]!["get"]!["parameters"]!.items!.map { "\($0["name"]!.text()) \($0["schema"]!.text())" }
+    expect(parameters == [
+        #""name" {"type":"string","pattern":"^[a-z]{2}$"}"#, #""ext" {"type":"string"}"#, #""at" {"type":"string","format":"date-time"}"#, #""code" {"type":"string"}"#,
+    ])
 }

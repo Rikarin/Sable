@@ -3006,6 +3006,43 @@ class AFontOrACanvasThatIsNotAsItShouldBe(unittest.TestCase):
         with self.assertRaises(cff.Bad):
             cff.read_index(table, len(table) - 1)
 
+    def test_a_font_of_bitmaps_alone_has_empty_outlines(self):
+        font = load("conformance/drawing/font.py")
+        path = self.FONT.with_name("NotoColorEmoji.subset.ttf")
+        read = font.Font(path.read_bytes())
+        lines = font.describe(read)
+        glyphs = [line.split(" ") for line in lines if line.startswith("glyph ")]
+        # A glyph's number, advance and side bearing, and no outline after.
+        self.assertEqual([len(line) for line in glyphs], [4] * read.glyph_count)
+        self.assertTrue(read.cmap)
+
+        def answers(said):
+            def answer(line):
+                _, _, out = line.split("\t")
+                pathlib.Path(out).write_text("\n".join(said) + "\n", encoding="utf-8")
+                return "ok"
+
+            return answer
+
+        code, said = self.run_script("drawing/font.py", "check", path, answer=answers(lines))
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, rf"glyph +{read.glyph_count} passed")
+        # The rest of it is compared as any other font's.
+        code, said = self.run_script("drawing/font.py", "check", path, answer=answers([line.replace("family Noto", "family Nota") for line in lines]))
+        self.assertEqual(code, 1, said)
+        self.assertRegex(said, r"family +0 passed +1 failed")
+
+    def test_outlines_without_loca_refuse_the_font(self):
+        font = load("conformance/drawing/font.py")
+        whole = self.FONT.with_name("SableTestSans.ttf").read_bytes()
+        for tags in ([b"loca"], [b"loca", b"glyf"]):
+            data = bytearray(whole)
+            for k in range(struct.unpack_from(">H", data, 4)[0]):
+                if bytes(data[12 + 16 * k:16 + 16 * k]) in tags:
+                    data[12 + 16 * k:16 + 16 * k] = b"none"
+            with self.assertRaisesRegex(Exception, "no loca"):
+                font.Font(bytes(data))
+
     def test_a_malformed_glyph_is_malformed_in_the_subset(self):
         def subset(line):
             _, path, out, *_ = line.split("\t")

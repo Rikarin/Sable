@@ -218,8 +218,9 @@ public final class QuicConnection {
     /// (`connect(to:host:options:)`) goes to one of a single address, or to
     /// a numeric one, alone. The host is also the name the server's
     /// certificate must have. QuicError.HandshakeFailed if the handshake
-    /// fails, IdleTimeout if no address answers within the idle timeout,
-    /// and Io if the host has no address.
+    /// fails, IdleTimeout if no address answers within
+    /// `QuicClientOptions.handshakeTimeout`, and Io if the host has no
+    /// address.
     public static async fn connect(host: String, port: Int, options: QuicClientOptions = QuicClientOptions()) throws(QuicError) -> QuicConnection {
         return try await .connect(host: host, port: port, options: options, resolve: { (name, family) throws(IoError) in try await Dns.resolve(name, family: family) })
     }
@@ -437,6 +438,20 @@ public final class QuicConnection {
     /// takes none.
     public var maxDatagramPayload: Int? => shared.withLock { $0.engine.maxDatagramPayload }
 
+    /// What it has sent, received and lost, and what it may send now, all
+    /// of one moment.
+    public var statistics: QuicStatistics => shared.withLock { state in
+        QuicStatistics(
+            packetsSent: state.engine.packetsSent,
+            packetsReceived: state.engine.packetsReceived,
+            packetsLost: state.engine.packetsLost,
+            congestionWindow: state.engine.congestionWindow,
+            maxDatagramSize: state.engine.maxDatagramSize,
+            openStreamCount: state.engine.openStreamCount,
+            smoothedRtt: state.engine.smoothedRtt
+        )
+    }
+
     // ---- Streams and datagrams ----------------------------------------------------
 
     /// A new stream, both ends' or this end's to send on alone, once the
@@ -475,8 +490,26 @@ public final class QuicConnection {
     }
 
     /// A datagram sent, unreliably: it may be lost, and is not sent again.
-    /// QuicError.Closed if the peer takes none, or it is larger than
-    /// `maxDatagramPayload`.
+    /// QuicError.DatagramTooLarge if it is larger than `maxDatagramPayload`,
+    /// which may have fallen since it was asked for, and
+    /// DatagramsNotSupported where that is none: the connection goes on
+    /// after either. Any other is why it ended.
+    ///
+    /// ```sable
+    /// /// The state sent whole, or in parts of what goes in a datagram now.
+    /// fn tell(_ connection: QuicConnection, _ state: U8[:]) throws(QuicError) {
+    ///     do {
+    ///         try connection.sendDatagram(state)
+    ///     } catch {
+    ///         guard case .DatagramTooLarge(let max) = error, max > 0 else {
+    ///             throw error
+    ///         }
+    ///
+    ///         try tell(connection, state.prefix(max))
+    ///         try tell(connection, state.dropFirst(max))
+    ///     }
+    /// }
+    /// ```
     public fn sendDatagram(_ bytes: U8[:]) throws(QuicError) {
         try shared.withLock { (state: inout QuicShared) throws(QuicError) in try state.engine.sendDatagram(bytes) }
         kick()
@@ -487,8 +520,11 @@ public final class QuicConnection {
         return try await waitUntil(.Datagram) { engine in engine.receiveDatagram() }
     }
 
-    /// The client moved to a new UDP socket of its own, as when its network
-    /// changes (RFC 9000 §9): its datagrams go from the new socket with a
+    /// The client moved to another UDP socket, as when its network changes
+    /// (RFC 9000 §9): the one given, bound to the address it is to come
+    /// from, or one bound to a port the system chooses. A socket given is
+    /// the connection's from then on, and closed where it does not move to
+    /// it. The connection's datagrams go from the new socket with a
     /// connection id of the server's not used before, and the new path is
     /// challenged. True once the server has answered on it, the old socket
     /// closed. False, and the old socket kept, where the connection cannot
@@ -516,21 +552,32 @@ public final class QuicConnection {
     ///
     ///     return connection.localAddress != before
     /// }
+    ///
+    /// /// To the network that the address of this machine's is of.
+    /// fn movedTo(_ own: IpAddress, _ connection: QuicConnection) async throws -> Bool {
+    ///     return try await connection.migrate(over: try UdpSocket.bind(SocketAddress(own, port: 0)))
+    /// }
     /// ```
-    public fn migrate() async throws(QuicError) -> Bool {
+    public fn migrate(over given: UdpSocket? = none) async throws(QuicError) -> Bool {
         if !isClient {
+            given?.close()
             return false
         }
 
         // One at a time: the socket another call gives up, or goes back to,
         // is not one to come from.
-        _ = try await waitUntil(.Migration) { (engine: inout QuicEngine) -> Bool? in
-            if engine.isMigrating {
-                return none
-            }
+        do {
+            _ = try await waitUntil(.Migration) { (engine: inout QuicEngine) -> Bool? in
+                if engine.isMigrating {
+                    return none
+                }
 
-            engine.isMigrating = true
-            return true
+                engine.isMigrating = true
+                return true
+            }
+        } catch {
+            given?.close()
+            throw error
         }
 
         defer {
@@ -543,11 +590,13 @@ public final class QuicConnection {
         }
 
         let old = socket
-        var fresh: UdpSocket? = none
-        do {
-            fresh = try .bind(SocketAddress(old.localAddress.ip.isV4 ? .v4Any : .v6Any, port: 0))
-        } catch {
-            throw .Io(error)
+        var fresh = given
+        if fresh == none {
+            do {
+                fresh = try .bind(SocketAddress(old.localAddress.ip.isV4 ? .v4Any : .v6Any, port: 0))
+            } catch {
+                throw .Io(error)
+            }
         }
 
         let moved = fresh!
@@ -753,6 +802,11 @@ public final class QuicConnection {
                 let waiter = Oneshot<Bool>()
                 state.waiters.add(wait, waiter)
                 return (.Ok(none), waiter)
+            }
+
+            // The peer is told what limit keeps a stream from opening.
+            if case .Open(_) = wait, waiting != none {
+                kick()
             }
 
             match outcome {

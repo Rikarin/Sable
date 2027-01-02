@@ -33,17 +33,23 @@ fn broadcastOrTrap(_ a: Int[:], _ b: Int[:]) -> Int[] {
     return shape
 }
 
+/// How a view would have a result of a shape laid out: 1 for column-major, -1
+/// for row-major, where it has the shape and lies only so, as a vector does
+/// not; else 0.
+fn leaning<T>(_ view: TensorView<T>, _ shape: Int[:]) -> Int {
+    if view.shape != shape.toArray() || view.isColumnMajor == view.isContiguous {
+        return 0
+    }
+
+    return view.isColumnMajor ? 1 : -1
+}
+
 /// The layout of what two views make together: column-major where one of
-/// them has the result's shape and lies column-major (and not also
-/// row-major, as a vector does), and none of that shape lies only row-major.
+/// them has the result's shape and lies column-major, and none of that shape
+/// lies row-major.
 fn resultLayout<A, B>(_ a: TensorView<A>, _ b: TensorView<B>, _ shape: Int[:]) -> TensorLayout {
-    let aFull = a.shape == shape.toArray()
-    let bFull = b.shape == shape.toArray()
-    let aColumns = aFull && a.isColumnMajor && !a.isContiguous
-    let bColumns = bFull && b.isColumnMajor && !b.isContiguous
-    let aRows = aFull && a.isContiguous && !a.isColumnMajor
-    let bRows = bFull && b.isContiguous && !b.isColumnMajor
-    return (aColumns || bColumns) && !aRows && !bRows ? .ColumnMajor : .RowMajor
+    let (x, y) = (leaning(a, shape), leaning(b, shape))
+    return x.max(y) == 1 && x.min(y) == 0 || x + y == 2 ? .ColumnMajor : .RowMajor
 }
 
 /// The runs of two views broadcast to a shape, in a layout.
@@ -55,7 +61,7 @@ fn pairedRuns<A, B>(_ a: TensorView<A>, _ b: TensorView<B>, _ shape: Int[:], _ l
 
 /// The closure of each pair of elements, the two broadcast together, into a
 /// new tensor.
-fn combined<A, B, R>(_ a: TensorView<A>, _ b: TensorView<B>, layout: TensorLayout?, _ f: (A, B) -> R) -> Tensor<R> {
+fn combined<A, B, R, E: Error>(_ a: TensorView<A>, _ b: TensorView<B>, layout: TensorLayout?, _ f: (A, B) throws(E) -> R) throws(E) -> Tensor<R> {
     let shape = broadcastOrTrap(a.shape, b.shape)
     let order = layout ?? resultLayout(a, b, shape)
     var made: R[] = []
@@ -66,7 +72,7 @@ fn combined<A, B, R>(_ a: TensorView<A>, _ b: TensorView<B>, layout: TensorLayou
         var q = runs.b
         var i = 0
         while i < runs.length {
-            made.append(f(a.storage[p], b.storage[q]))
+            made.append(try f(a.storage[p], b.storage[q]))
             p += runs.aStep
             q += runs.bStep
             i += 1
@@ -78,7 +84,7 @@ fn combined<A, B, R>(_ a: TensorView<A>, _ b: TensorView<B>, layout: TensorLayou
 
 /// The closure of each element, into a new tensor laid out as asked, or as
 /// the view lies where it is contiguous either way, else row-major.
-fn mapped<A, R>(_ a: TensorView<A>, layout: TensorLayout?, _ f: (A) -> R) -> Tensor<R> {
+fn mapped<A, R, E: Error>(_ a: TensorView<A>, layout: TensorLayout?, _ f: (A) throws(E) -> R) throws(E) -> Tensor<R> {
     let order = layout ?? (a.isColumnMajor && !a.isContiguous ? .ColumnMajor : .RowMajor)
     var made: R[] = []
     made.reserveCapacity(a.count)
@@ -87,7 +93,7 @@ fn mapped<A, R>(_ a: TensorView<A>, layout: TensorLayout?, _ f: (A) -> R) -> Ten
         var p = runs.a
         var i = 0
         while i < runs.length {
-            made.append(f(a.storage[p]))
+            made.append(try f(a.storage[p]))
             p += runs.aStep
             i += 1
         }
@@ -325,23 +331,24 @@ extension TensorView {
     /// let t = Tensor(shape: [2], elements: [1, 2])
     /// assert(t.view.map { $0 * 10 }.toArray() == [10, 20])
     /// ```
-    public fn map<R>(layout: TensorLayout? = none, _ transform: (T) -> R) -> Tensor<R> => mapped(self, layout: layout, transform)
+    public fn map<R, E: Error>(layout: TensorLayout? = none, _ transform: (T) throws(E) -> R) throws(E) -> Tensor<R> => try mapped(self, layout: layout, transform)
 
     /// The closure of each pair of this and the other's elements, the two
     /// broadcast together: laid out as asked, or as the two lie.
-    public fn zip<U, R>(_ other: TensorView<U>, layout: TensorLayout? = none, _ combine: (T, U) -> R) -> Tensor<R> => combined(self, other, layout: layout, combine)
+    public fn zip<U, R, E: Error>(_ other: TensorView<U>, layout: TensorLayout? = none, _ combine: (T, U) throws(E) -> R) throws(E) -> Tensor<R> => try combined(self, other, layout: layout, combine)
 }
 
 extension Tensor {
     /// Each element made into another by the closure, in a tensor of the
-    /// shape: laid out as asked, or as this one is.
+    /// shape: laid out as asked, or as this one is. An error that the closure
+    /// throws is thrown on.
     ///
     /// ```sable
     /// let t = Tensor(shape: [2, 2], elements: [1, 2, 3, 4]).laidOut(.ColumnMajor)
     /// let u = t.map { $0 * 10 }
     /// assert(u.layout == .ColumnMajor && u.toArray() == [10, 20, 30, 40])
     /// ```
-    public fn map<R>(layout: TensorLayout? = none, _ transform: (T) -> R) -> Tensor<R> => mapped(self.view, layout: layout ?? self.layout, transform)
+    public fn map<R, E: Error>(layout: TensorLayout? = none, _ transform: (T) throws(E) -> R) throws(E) -> Tensor<R> => try mapped(self.view, layout: layout ?? self.layout, transform)
 
     /// The closure of each pair of this and the other's elements, the two
     /// broadcast together.
@@ -351,7 +358,7 @@ extension Tensor {
     /// let b = Tensor(shape: [3], elements: [10, 20, 30])
     /// assert(a.zip(b) { $0 * $1 }.toArray() == [10, 20, 30, 20, 40, 60])
     /// ```
-    public fn zip<U, R>(_ other: Tensor<U>, layout: TensorLayout? = none, _ combine: (T, U) -> R) -> Tensor<R> => combined(self.view, other.view, layout: layout, combine)
+    public fn zip<U, R, E: Error>(_ other: Tensor<U>, layout: TensorLayout? = none, _ combine: (T, U) throws(E) -> R) throws(E) -> Tensor<R> => try combined(self.view, other.view, layout: layout, combine)
 }
 
 extension TensorView where T: Numeric {
@@ -571,102 +578,4 @@ extension Tensor where T == F64 {
     public operator * (lhs: TensorView<F64>, rhs: Tensor<F64>) -> Tensor<F64> => lhs * rhs.view
     public operator / (lhs: consuming Tensor<F64>, rhs: TensorView<F64>) -> Tensor<F64> => vectorTensors(.Divide, lhs, rhs, SIMD<F64, f64Step>())
     public operator / (lhs: TensorView<F64>, rhs: Tensor<F64>) -> Tensor<F64> => lhs / rhs.view
-}
-
-/// What a comparison asks of each pair.
-enum Comparison {
-    Less
-    Greater
-    Equal
-}
-
-/// The comparison of each pair of elements, the two broadcast together.
-fn compared<T: Comparable>(_ op: Comparison, _ a: TensorView<T>, _ b: TensorView<T>) -> Tensor<Bool> {
-    let shape = broadcastOrTrap(a.shape, b.shape)
-    let layout = resultLayout(a, b, shape)
-    var made: Bool[] = []
-    made.reserveCapacity(elementCount(shape))
-    let x = a.storage
-    let y = b.storage
-    var runs = pairedRuns(a, b, shape, layout)
-    while runs.next() {
-        var p = runs.a
-        var q = runs.b
-        let end = made.count + runs.length
-        match op {
-            case .Less => {
-                while made.count < end {
-                    made.append(x[p] < y[q])
-                    p += runs.aStep
-                    q += runs.bStep
-                }
-            }
-            case .Greater => {
-                while made.count < end {
-                    made.append(y[q] < x[p])
-                    p += runs.aStep
-                    q += runs.bStep
-                }
-            }
-            case .Equal => {
-                while made.count < end {
-                    made.append(x[p] == y[q])
-                    p += runs.aStep
-                    q += runs.bStep
-                }
-            }
-        }
-    }
-
-    return Tensor(storage: made, shape: shape, layout: layout)
-}
-
-extension TensorView where T: Comparable {
-    /// Whether each element is less than the other's, the two broadcast
-    /// together.
-    public fn isLess(than other: TensorView<T>) -> Tensor<Bool> => compared(.Less, self, other)
-
-    /// Whether each element is greater than the other's, the two broadcast
-    /// together.
-    public fn isGreater(than other: TensorView<T>) -> Tensor<Bool> => compared(.Greater, self, other)
-
-    /// Whether each element equals the other's, the two broadcast together.
-    public fn isEqual(to other: TensorView<T>) -> Tensor<Bool> => compared(.Equal, self, other)
-
-    /// Each element held within the bounds.
-    public fn clamped(_ low: T, _ high: T) -> Tensor<T> => mapped(self, layout: none) { $0 < low ? low : high < $0 ? high : $0 }
-}
-
-extension Tensor where T: Comparable {
-    /// Whether each element is less than the other's, the two broadcast
-    /// together.
-    ///
-    /// ```sable
-    /// let t = Tensor(shape: [3], elements: [1, 5, 3])
-    /// assert(t.isLess(than: Tensor(shape: [1], elements: [3])).toArray() == [true, false, false])
-    /// ```
-    public fn isLess(than other: Tensor<T>) -> Tensor<Bool> => self.view.isLess(than: other.view)
-
-    /// Whether each element is greater than the other's, the two broadcast
-    /// together.
-    public fn isGreater(than other: Tensor<T>) -> Tensor<Bool> => self.view.isGreater(than: other.view)
-
-    /// Whether each element equals the other's, the two broadcast together.
-    public fn isEqual(to other: Tensor<T>) -> Tensor<Bool> => self.view.isEqual(to: other.view)
-
-    /// Each element held within the bounds.
-    ///
-    /// ```sable
-    /// let t = Tensor(shape: [3], elements: [-5, 5, 50])
-    /// assert(t.clamped(0, 10).toArray() == [0, 5, 10])
-    /// ```
-    public fn clamped(_ low: T, _ high: T) -> Tensor<T> {
-        var made: T[] = []
-        made.reserveCapacity(count)
-        for x in storage {
-            made.append(x < low ? low : high < x ? high : x)
-        }
-
-        return self.withElements(made)
-    }
 }

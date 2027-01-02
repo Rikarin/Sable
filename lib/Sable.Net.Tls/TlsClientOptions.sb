@@ -47,16 +47,8 @@ public struct TlsClientOptions: Sendable {
     /// takes too (RFC 8422 §5.1), so X25519 alone refuses a server of P-256.
     public var groups: TlsGroup[] = TlsGroup.defaults
 
-    /// The time it is, for certificates to be checked at, and sessions'
-    /// tickets had and aged at: asked for each time one is, as a connection
-    /// may be open for long. The system's, or a test's.
-    ///
-    /// ```sable
-    /// var options = TlsClientOptions()
-    /// options.time = { UtcDateTime.fromUnix(5) }
-    /// assert(options.time() == .fromUnix(5))
-    /// ```
-    public var time: @Sendable () -> UtcDateTime = { UtcDateTime.now() }
+    /// The clock it was given; none for the system's.
+    package var clock: TlsClock? = none
 
     /// Where sessions of each host are kept, to resume a connection with
     /// the next time; none for a client that resumes none. A session is
@@ -70,6 +62,29 @@ public struct TlsClientOptions: Sendable {
 
     /// The key of the first certificate, which signs the CertificateVerify.
     public var privateKey: PrivateKey? = none
+
+    /// Chooses the certificates and the key for what a server's request
+    /// says, in the place of `certificateChain` and `privateKey`, which are
+    /// then not looked at: for a client that has certificates of more than
+    /// one authority. Given none, and where the key makes no signature the
+    /// server takes, an empty Certificate is sent. It is asked again before
+    /// a session is resumed, which one is only where it still chooses the
+    /// certificates the session was made with. None, the default, sends
+    /// `certificateChain`.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let root = DistinguishedName(commonName: "Root")
+    /// let certificate = try! CertificateBuilder(subject: root).selfSigned(with: key)
+    /// var options = TlsClientOptions(trust: .Pinned([]))
+    /// options.chooseCertificate = { request in
+    ///     request.authorities.contains(certificate.issuer) ? ([certificate], key) : none
+    /// }
+    ///
+    /// let request = TlsCertificateRequest(host: "a.example", authorities: [root], signatureSchemes: [0x0403])
+    /// assert(options.chooseCertificate!(request)!.0 == [certificate])
+    /// ```
+    public var chooseCertificate: @Sendable ((TlsCertificateRequest) -> (Certificate[], PrivateKey)?)? = none
 
     /// Whether data is sent before the handshake is over — early data,
     /// 0-RTT (RFC 8446 §2.3) — when a session is resumed whose server said
@@ -100,11 +115,29 @@ public struct TlsClientOptions: Sendable {
         self.trust = trust
     }
 
+    /// The clock whose time certificates are checked at, and sessions'
+    /// tickets had and aged at: asked each time one is, as a connection may
+    /// be open for long. The system's unless told otherwise, or that of the
+    /// `HttpClientHandler` the options are given to.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    /// var options = TlsClientOptions()
+    /// options.setClock(TestClock(at: UtcDateTime.fromUnix(5)))
+    /// ```
+    public mutating fn setClock<C: Clock>(_ clock: C) where C.Instant == UtcDateTime {
+        self.clock = TlsClock(clock)
+    }
+
+    /// The time it is.
+    fn time() -> UtcDateTime => clock?.now() ?? .now()
+
     /// Throws if a client of these can send the host no ClientHello, and says
     /// which of them is why: the versions or the suites leave nothing to
     /// offer, a protocol is empty or longer than 255 bytes (RFC 7301 §3.1)
-    /// or all are more than a hello has room for, or the host is longer than
-    /// a name may be. `TlsStream.connect` and Sable.Net.Quic's
+    /// or all are more than a hello has room for, the host is longer than a
+    /// name may be, or the private key of `certificateChain` is of a kind
+    /// that does not sign TLS, as one of secp256k1. `TlsStream.connect` and Sable.Net.Quic's
     /// `QuicConnection.connect` ask this before they send anything.
     ///
     /// ```sable
@@ -125,6 +158,39 @@ public struct TlsClientOptions: Sendable {
         if length > 253 && !(length == 254 && host.hasSuffix(".")) && !host.contains(":") {
             throw .Failed(.internalError, reason: "the host is \(length) bytes long, and a name has 253 at most")
         }
+
+        if let key = privateKey, chooseCertificate == none && !certificateChain.isEmpty {
+            try TlsServerConnection.checkSigns(key)
+        }
+    }
+
+    /// The certificates and the key a server that asks for one is sent, if
+    /// the key makes a signature it takes; none for none.
+    fn identity(for request: TlsCertificateRequest) -> (Certificate[], PrivateKey)? {
+        if let choose = chooseCertificate {
+            return choose(request)
+        }
+
+        guard let key = privateKey else {
+            return none
+        }
+
+        return (certificateChain, key)
+    }
+
+    /// The certificates a session's server knows a client of these by: of
+    /// one that asked for some, those chosen for its request; of one that did
+    /// not, none of a client that chooses.
+    fn certificates(for request: TlsCertificateRequest?) -> Certificate[] {
+        guard let choose = chooseCertificate else {
+            return certificateChain
+        }
+
+        guard let asked = request, let (chain, _) = choose(asked) else {
+            return []
+        }
+
+        return chain
     }
 
     /// Whether the certificates a server of the host sent, or did when a

@@ -64,6 +64,31 @@ fn expectDelaunay(_ mesh: DelaunayTetrahedralization, distinct: Int, file: Strin
             expect(exactInSphere(points[a], points[b], points[c], points[d], points[p]) <= 0, "no point is inside a circumsphere", file: file, line: line)
         }
     }
+
+    // A hull triangle is a face of one tetrahedron alone, seen from outside,
+    // and what is next to a tetrahedron has its face the other way.
+    var outer = 0
+    for t in 0..<mesh.tetrahedra.count {
+        let (a, b, c, d) = mesh.tetrahedra[t]
+        let (ofA, ofB, ofC, ofD) = mesh.neighbors(of: t)
+        for (u, v, w, other) in [(b, d, c, ofA), (a, c, d, ofB), (a, d, b, ofC), (a, b, c, ofD)] {
+            guard let other else {
+                outer += 1
+                expect(!faces.contains(faceKey(v, u, w, n)), "only a face of the hull has no neighbor", file: file, line: line)
+                continue
+            }
+
+            let (p, q, r, s) = mesh.tetrahedra[other]
+            expect([u, v, w].allSatisfy { [p, q, r, s].contains($0) }, "a neighbor has the face", file: file, line: line)
+            let (ofP, ofQ, ofR, ofS) = mesh.neighbors(of: other)
+            expect([ofP, ofQ, ofR, ofS].contains(t), "neighbors are mutual", file: file, line: line)
+        }
+    }
+
+    expect(mesh.hullTriangles.count == outer, "the hull has each of its faces once", file: file, line: line)
+    for (u, v, w) in mesh.hullTriangles {
+        expect(faces.contains(faceKey(u, v, w, n)) && !faces.contains(faceKey(v, u, w, n)), "the hull is of faces of one tetrahedron", file: file, line: line)
+    }
 }
 
 @test
@@ -82,6 +107,8 @@ fn fewerThanFourPointsOrAPlaneHaveNoTetrahedra() {
 
     let flat = DelaunayTetrahedralization(plane)
     expect(flat.tetrahedra.isEmpty)
+    expect(flat.hullTriangles.isEmpty)
+    expect(flat.tetrahedron(containing: Vector3D(1, 1, 2)) == none)
     expect(flat.vertices.isEmpty)
 }
 
@@ -224,4 +251,66 @@ fn aMeshInSpaceIsTheSameAtEverySize(_ power: Int) {
     let other = DelaunayTetrahedralization(sized)
     expect(other.tetrahedra == mesh.tetrahedra, "\(other.tetrahedra)")
     expect(other.points == sized)
+}
+
+fn randomPointsInSpace(_ count: Int, seed: U64) -> Vector3D[] {
+    var stream = Stream(seed: seed)
+    return (0..<count).map { _ in Vector3D(stream.next(), stream.next(), stream.next()) }
+}
+
+// #4076.
+@test
+fn theFirstOfPointsInSpaceThatRepeatIsKeptInAnyOrder() {
+    let once = randomPointsInSpace(20, seed: 9)
+    var points = once
+    for round in 1..<5 {
+        for i in 0..<20 {
+            points.append(once[(i * 7 + round * 11) % 20])
+        }
+    }
+
+    let mesh = DelaunayTetrahedralization(points)
+    expect(mesh.vertices == (0..<20).toArray())
+    expectDelaunay(mesh, distinct: 20)
+}
+
+@test
+fn aClusterInSpaceBesideAFarPointIsSplit() {
+    var points = [Vector3D(1e9, 1e9, 1e9)]
+    points.append(contentsOf: randomPointsInSpace(40, seed: 3))
+    points.append(contentsOf: randomPointsInSpace(40, seed: 4).map { $0 * 1e-9 })
+    expectDelaunay(DelaunayTetrahedralization(points), distinct: 81)
+}
+
+@test
+fn theTetrahedronOfAPointHoldsIt() {
+    for points in [randomPointsInSpace(150, seed: 5), (0..<64).map { Vector3D(F64($0 % 4), F64($0 / 4 % 4), F64($0 / 16)) * 1e-200 }] {
+        let mesh = DelaunayTetrahedralization(points)
+        let size = points.map { $0.x }.max()!
+        for at in randomPointsInSpace(300, seed: 6) {
+            let point = (at * 1.5 - Vector3D(repeating: 0.25)) * size
+            guard let t = mesh.tetrahedron(containing: point) else {
+                // Outside: seen from the point, a face of the hull turns the right way.
+                expect(mesh.hullTriangles.contains { (u, v, w) in exactOrient3D(points[u], points[v], points[w], point) < 0 })
+                continue
+            }
+
+            let (a, b, c, d) = mesh.tetrahedra[t]
+            for (u, v, w) in [(b, d, c), (a, c, d), (a, d, b), (a, b, c)] {
+                expect(exactOrient3D(points[u], points[v], points[w], point) >= 0)
+            }
+        }
+
+        for i in 0..<points.count {
+            let (a, b, c, d) = mesh.tetrahedra[mesh.tetrahedron(containing: points[i])!]
+            expect([a, b, c, d].contains(i))
+        }
+    }
+
+    let one = DelaunayTetrahedralization([Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(0, 1, 0), Vector3D(0, 0, 1)])
+    for point in [Vector3D(.nan, 0, 0), Vector3D(0, .infinity, 0), Vector3D(0, 0, 1e300), Vector3D(-1e-48, 0, 0)] {
+        expect(one.tetrahedron(containing: point) == none, "\(point)")
+    }
+
+    expectPanic("there is no tetrahedron 1") { _ = one.neighbors(of: 1) }
 }

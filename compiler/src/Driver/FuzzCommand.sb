@@ -901,8 +901,9 @@ struct FuzzCommand {
         let watch = FuzzWatch(layout, options.duration, before: before, events: options.json)
         let code = FuzzCommand.runEngine(FuzzCommand.forShell(binary), FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), environment, watching: watch)
         let bounded = options.runs != none || options.engineArguments.contains(where: { $0.hasPrefix("-runs=") || $0.hasPrefix("-max_total_time=") })
+        let tried = options.runs == none ? watch.tried : none
         watch.end(Interrupts.isAsked ? .Stopped : .of(code, after: watch.clock.elapsed.totalMilliseconds, of: options.duration, bounded: bounded))
-        let summary = FuzzCommand.summarize(layout, binary, target, before, options.runs == none ? FuzzCommand.minimizeSeconds : FuzzCommand.quickMinimizeSeconds, options.engineArguments, quiet: options.json)
+        let summary = FuzzCommand.summarize(layout, binary, target, before, options.runs == none ? FuzzCommand.minimizeSeconds : FuzzCommand.quickMinimizeSeconds, options.engineArguments, tried: tried, quiet: options.json)
         if options.json {
             FuzzEvents.finished(layout, options)
         }
@@ -962,8 +963,9 @@ struct FuzzCommand {
     /// minimizing, has the options of the run's 'extra' that hold for an
     /// input. What each failure said is written down before any is
     /// minimized, as one stopped by a signal may have little time.
+    /// 'tried' is what a run for a time did with it (FuzzWatch).
     /// 'quiet': 'summary.txt' alone is written. FuzzCommand.Summarize.
-    static fn summarize(_ layout: FuzzLayout, _ fuzzer: String, _ target: Int, _ before: Set<String>, _ minimizeSeconds: Int, _ extra: String[], quiet: Bool = false) -> Int {
+    static fn summarize(_ layout: FuzzLayout, _ fuzzer: String, _ target: Int, _ before: Set<String>, _ minimizeSeconds: Int, _ extra: String[], tried: String?, quiet: Bool = false) -> Int {
         let inputSeconds = FuzzCommand.timeoutSeconds(extra)
         let replayOptions = FuzzCommand.replayOptions(extra)
         var others: String[] = []
@@ -993,6 +995,10 @@ struct FuzzCommand {
         }
 
         text.append("\(layout.target): \(failing.count) failing input\(failing.count == 1 ? "" : "s")")
+        if let tried {
+            text.append("\n  \(tried)")
+        }
+
         var groups: (signature: String, inputs: (input: String, report: String?)[])[] = []
         for outcome in failing {
             let signature = FuzzCommand.signature(outcome.report!)
@@ -1099,10 +1105,10 @@ struct FuzzCommand {
                     given.append(contentsOf: batch)
                     let arguments = given
                     let done = try Thread.blockOn {
-                        return try await FuzzCommand.engine(program, arguments, FuzzCommand.environment(target)).output()
+                        return try await FuzzCommand.captured(FuzzCommand.engine(program, arguments, FuzzCommand.environment(target)))
                     }
 
-                    output = done.output + done.errors
+                    output = .fromUtf8Lossy(done.output) + .fromUtf8Lossy(done.errors)
                     code = done.status.shellStatus
                 } else {
                     (output, code, hangs) = try FuzzCommand.runReplay(program, target, batch, .seconds(seconds), clock: clock)
@@ -1201,9 +1207,7 @@ struct FuzzCommand {
                 watching.cancel()
             }
 
-            var output = ""
-            for try await line in child.stderr!.lines() {
-                output += line + "\n"
+            let output = await FuzzCommand.errorLines(child) { line in
                 if line.hasPrefix(FuzzBuild.runningPrefix) {
                     running.withLock { (state: inout (begun: Int, at: C.Instant)) in
                         state = (begun: state.begun + 1, at: clock.now())
@@ -1237,10 +1241,10 @@ struct FuzzCommand {
             given.append(contentsOf: ["-timeout=\(seconds)", artifactPrefix, input])
             let arguments = given
             let done = try Thread.blockOn {
-                return try await FuzzCommand.engine(program, arguments, FuzzCommand.environment(target)).output()
+                return try await FuzzCommand.captured(FuzzCommand.engine(program, arguments, FuzzCommand.environment(target)))
             }
 
-            output = done.output + done.errors
+            output = .fromUtf8Lossy(done.output) + .fromUtf8Lossy(done.errors)
             code = done.status.shellStatus
             _ = try? artifacts.remove()
         } catch {
@@ -1354,6 +1358,49 @@ struct FuzzCommand {
         return Interrupts.endingWithThis(Command(engine.program), tree: true).arguments(engine.arguments).environment(environment)
     }
 
+    /// Runs a fuzz build to its end, with nothing to read: how it ended, and
+    /// what it wrote.
+    static fn captured(_ command: Command) async throws(ProcessError) -> (status: ExitStatus, output: U8[], errors: U8[]) {
+        return try await ProgramReader.run(command.stdin(.Null).stdout(.Piped).stderr(.Piped))
+    }
+
+    /// What a fuzz build writes to standard error until it ends, each line
+    /// 'heard' as it comes, its line break with it; all of it, where that is
+    /// kept.
+    static fn errorLines(_ child: Child, keeping: Bool = true, _ heard: @Sendable (String) -> Void) async -> String {
+        return await ProgramReader.whileRunning(child) {
+            var reader = ProgramReader(child.stderr!)
+            var all: U8[] = []
+            var line: U8[] = []
+            while true {
+                let bytes = await reader.next()
+                if bytes.isEmpty {
+                    break
+                }
+
+                if keeping {
+                    all.append(contentsOf: bytes)
+                }
+
+                var rest = bytes[..<bytes.count]
+                while let end = rest.firstIndex(of: 10) {
+                    line.append(contentsOf: rest[...end])
+                    heard(.fromUtf8Lossy(line))
+                    line.removeAll(keepingCapacity: true)
+                    rest = rest[(end + 1)..<rest.count]
+                }
+
+                line.append(contentsOf: rest)
+            }
+
+            if !line.isEmpty {
+                heard(.fromUtf8Lossy(line))
+            }
+
+            return .fromUtf8Lossy(all)
+        }
+    }
+
     /// Runs the fuzz build to fuzz, its output to this console, followed by
     /// 'watch' from what it writes to standard error; gives its exit code.
     static fn runEngine(_ program: String, _ arguments: String[], _ environment: (String, String)[], watching watch: FuzzWatch) -> Int {
@@ -1378,26 +1425,12 @@ struct FuzzCommand {
                     ticking.cancel()
                 }
 
-                var line: U8[] = []
-                while true {
-                    let bytes = try await child.stderr!.read(upTo: 65536)
-                    for byte in bytes {
-                        line.append(byte)
-                        if byte == 10 {
-                            let text = String.fromUtf8Lossy(line)
-                            watch.see(text)
-                            Lines.writeError(text)
-                            line.removeAll()
-                        }
+                _ = await FuzzCommand.errorLines(child, keeping: false) { line in
+                    if line.hasSuffix("\n") {
+                        watch.see(line)
                     }
 
-                    if bytes.isEmpty {
-                        break
-                    }
-                }
-
-                if !line.isEmpty {
-                    Lines.writeError(.fromUtf8Lossy(line))
+                    Lines.writeError(line)
                 }
 
                 ticking.cancel()
@@ -1420,7 +1453,7 @@ struct FuzzCommand {
             let status = try Thread.blockOn {
                 let command = FuzzCommand.engine(program, arguments, environment)
                 if quiet {
-                    return try await command.output().status
+                    return try await FuzzCommand.captured(command).status
                 }
 
                 return try await command.status()

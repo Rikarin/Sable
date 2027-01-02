@@ -152,7 +152,7 @@ fn theApplicationIsServedOnAPortToo() async throws {
     let text = try await HttpClient(connections).getText(base + "/greeting")
     expect(text == "none")
     connections.closeConnections()
-    test.stop()
+    try await test.stop()
 }
 
 @test
@@ -162,7 +162,7 @@ fn anApplicationOfNoHostIsTestedInMemoryAlone() async throws {
     let test = TestApplication(app)
     expect(try await test.client().getText("/") == "bare")
     expect((try? await test.listen()) == none)
-    test.stop()
+    try await test.stop()
 }
 
 // What the application sees of a request over TLS or not, and does so.
@@ -226,9 +226,9 @@ fn listeningThrowsWhyTheApplicationDidNotStart() async throws {
         app.get("/a") { () in "1" }
     })
 
-    stopped.stop()
+    stopped.app.stop()
     await expectThrows(HttpError.self) { _ = try await stopped.listen() }
-    first.stop()
+    try await first.stop()
 }
 
 @test
@@ -280,5 +280,103 @@ fn theTestServerAnswersAsTheServerDoesOverASocket() async throws {
 
     expect(try await seen(TestServer(test.app).client(), .head, "http://localhost/text") == "200 5 text/plain; charset=utf-8 - - ''")
     connections.closeConnections()
-    test.stop()
+    try await test.stop()
+}
+
+/// A service that fills a value as it starts, and says when it is disposed.
+@immutable
+final class Prices: HostedService, Disposable {
+    let log: Mutex<String[]>
+
+    init(_ log: Mutex<String[]>) {
+        self.log = log
+    }
+
+    async fn start(cancellation: CancellationToken) throws {
+        log.withLock { $0.append("started") }
+    }
+
+    async fn run(cancellation: CancellationToken) throws {
+        _ = await cancellation.cancellationRequested()
+    }
+
+    async fn stop(cancellation: CancellationToken) throws {
+        log.withLock { $0.append("stopped") }
+    }
+
+    fn dispose() {
+        log.withLock { $0.append("disposed") }
+    }
+}
+
+async fn priced(_ log: Mutex<String[]>, port: Int = 0) throws -> TestApplication {
+    return try await .build({ builder in
+        builder.server.endpoints = [.loopback(port: port)]
+        builder.services.addSingleton(Prices.self) { _ in Prices(log) }
+        builder.host.services.add("prices", make: { context in try context.container.resolve(Prices.self) })
+    }, routes: { app in
+        app.get("/log") { () in
+            log.withLock { $0.joined(separator: " ") }
+        }
+    })
+}
+
+@test
+async fn anApplicationInMemoryRunsItsHostedServicesWhereItIsStarted() throws {
+    let log = Mutex<String[]>([])
+    let test = try await priced(log)
+    expect(try await test.client().getText("/log") == "")
+    try await test.start()
+    expect(try await test.client().getText("/log") == "started")
+    expect(test.app.ports.isEmpty)
+    await expectThrows(WebApplicationError.AlreadyRun) { _ = try await test.listen() }
+    try await test.stop()
+    expect(log.withLock { $0 } == ["started", "stopped", "disposed"])
+    try await test.stop()
+    await expectThrows(WebApplicationError.NoHost) { try await TestApplication(WebApplication()).start() }
+}
+
+@test
+async fn stoppingWaitsUntilThePortIsFreeAndTheSingletonsAreDisposed() throws {
+    // Another program may be given the port between: then again with another.
+    for attempt in 1...5 {
+        let log = Mutex<String[]>([])
+        let first = try await priced(log)
+        _ = try await first.listen()
+        let port = first.app.ports[0]
+        try await first.stop()
+        expect(log.withLock { $0 } == ["started", "stopped", "disposed"])
+        let second = try await priced(log, port: port)
+        do {
+            expect(try await second.listen() == "http://127.0.0.1:\(port)")
+            try await second.stop()
+            return
+        } catch {
+            if attempt == 5 {
+                throw error
+            }
+        }
+    }
+}
+
+@test
+async fn stoppingDisposesWhatNeverRanAndThrowsWhatWentWrong() throws {
+    let log = Mutex<String[]>([])
+    let unrun = try await priced(log)
+    _ = try unrun.app.host!.container.resolve(Prices.self)
+    try await unrun.stop()
+    expect(log.withLock { $0 } == ["disposed"])
+    let gate = Promise<Bool, Never>()
+    let failing = try await TestApplication.build({ builder in
+        builder.host.services.addWorker("breaks") { _, _ in
+            _ = await gate.value()
+            throw HttpError.InvalidRequest("it broke")
+        }
+    }, routes: { _ in })
+
+    try await failing.start()
+    gate.succeed(true)
+    _ = await failing.app.host!.lifetime.stopping.cancellationRequested()
+    let error = await expectThrows(HostError.self) { try await failing.stop() }
+    expect(error?.description().contains("it broke") == true)
 }

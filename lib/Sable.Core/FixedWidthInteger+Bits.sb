@@ -83,15 +83,8 @@ extension FixedWidthInteger {
     /// ```
     public fn log10() -> Int {
         precondition(self > Self.zero, "the logarithm of a value not above zero")
-        let ten = Self.truncating(10)
-        var rest = self
-        var digits = 0
-        while rest >= ten {
-            rest = rest / ten
-            digits = digits + 1
-        }
-
-        return digits
+        let bits = self.wideBitPattern
+        return (Self.bitWidth <= 64 ? decimalCount(U64.truncating(bits)) : decimalCount(bits)) - 1
     }
 
     /// The base-10 logarithm, rounded down, or none for zero or a negative value.
@@ -121,21 +114,8 @@ extension FixedWidthInteger {
     /// ```
     public fn isqrt() -> Self {
         precondition(self >= Self.zero, "the square root of a negative value")
-        if self < Self.truncating(2) {
-            return self
-        }
-
-        // Newton's method from a power of two above the root: each step
-        // comes down toward it, and the first that does not is the root.
-        var root = Self.one << Self.truncating(self.log2() / 2 + 1)
-        while true {
-            let next = (root + self / root) >> Self.one
-            if next >= root {
-                return root
-            }
-
-            root = next
-        }
+        let bits = self.wideBitPattern
+        return Self.fromWideBitPattern(Self.bitWidth <= 64 || bits >> 64 == 0 ? U128(squareRootFloor(U64.truncating(bits))) : squareRootFloor(bits))
     }
 
     /// The distance between the two, as the unsigned type of the width,
@@ -260,4 +240,34 @@ extension FixedWidthInteger {
 
         return value
     }
+}
+
+/// The square root, rounded down: the nearest F64's, which the number's own
+/// rounding to an F64 puts at most one off.
+@inline(always)
+fn squareRootFloor(_ value: U64) -> U64 {
+    let root = U64.truncating(Int(F64(value).squareRoot())).min(0xFFFF_FFFF)
+    let square = root &* root
+    return square > value ? root &- 1 : value &- square > 2 &* root ? root &+ 1 : root
+}
+
+/// The same of a number of more than 64 bits: the root of its upper half,
+/// and one division for the lower half's digit of it (P. Zimmermann,
+/// "Karatsuba Square Root", 1999).
+fn squareRootFloor(_ value: U128) -> U128 {
+    // Shifted up so that one of its two first bits is set, by an even number,
+    // whose half the root is then shifted down.
+    let shift = value.leadingZeroCount & ~1
+    let scaled = value << U128(shift)
+    let upper = U64.truncating(scaled >> 64)
+    let lower = U64.truncating(scaled)
+    let high = squareRootFloor(upper)
+    // The remainder is at most twice the root, 33 bits: halved, it and the
+    // next 32 bits fit 64.
+    let halved = (upper - high * high) << 31 | lower >> 33
+    let digit = halved / high
+    let left = U128(halved - digit * high) << 33 | U128(lower & 0x1_FFFF_FFFF)
+    let digitSquare = U128(digit) * U128(digit)
+    let root = (U128(high) << 32) + U128(digit) - (digitSquare > left ? 1 : 0)
+    return root >> U128(shift / 2)
 }

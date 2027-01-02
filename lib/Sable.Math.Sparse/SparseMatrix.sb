@@ -38,10 +38,17 @@ import Sable.Concurrency
 /// ```
 @derive(Equatable, Debug)
 public struct SparseMatrix<T: SparseScalar>: Sendable {
-    /// Below this many rows a product is worked out on the calling thread,
-    /// whatever `degree` is: handing out the rows costs more. A matter of
-    /// time alone; crossing it changes no bit of the product.
-    public static var parallelThreshold: Int => 4096
+    /// Below this much work, which is the stored entries of the matrix and its
+    /// rows together, a product is worked out on the calling thread, whatever
+    /// `degree` is: handing out the rows costs more. So a few long rows are
+    /// shared out as many short ones are. A matter of time alone; crossing it
+    /// changes no bit of the product.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(diagonal: F64[](repeating: 2, count: 1000))
+    /// assert(a.nonZeroCount + a.rowCount < SparseMatrix<F64>.parallelThreshold)
+    /// ```
+    public static var parallelThreshold: Int => 24576
 
     /// How many rows.
     public let rowCount: Int
@@ -215,10 +222,11 @@ public struct SparseMatrix<T: SparseScalar>: Sendable {
     /// Writes `A·x` into `y`: `x` has `columnCount` numbers and `y`
     /// `rowCount`, or it traps. Each row is summed in column order and
     /// written by one thread, so the product is the same bits however the
-    /// rows are shared out. Below `parallelThreshold` rows, or at `degree`
+    /// rows are shared out. Of less work than `parallelThreshold`, or at `degree`
     /// 1, on this thread; otherwise on at most `degree` threads (0: as many
     /// as there are workers; `.max`: as many as there are runs of rows), each taking `grain` rows at a time (0: enough
-    /// for four runs a thread, at least 256).
+    /// for four runs a thread, and of a sixteenth of the threshold's work at
+    /// least).
     ///
     /// ```sable
     /// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 1, 0, 3])
@@ -234,13 +242,14 @@ public struct SparseMatrix<T: SparseScalar>: Sendable {
         precondition(x.count == columnCount, "a vector of \(x.count) for \(columnCount) columns")
         precondition(y.count == rowCount, "a destination of \(y.count) for \(rowCount) rows")
         precondition(degree >= 0 && grain >= 0, "a degree of \(degree) and a grain of \(grain)")
-        if degree == 1 || rowCount < SparseMatrix<T>.parallelThreshold {
+        let work = nonZeroCount + rowCount
+        if degree == 1 || work < SparseMatrix<T>.parallelThreshold {
             multiplyRows(x, &y, 0, rowCount)
             return
         }
 
         let matrix = self
-        y.parallelModifyChunks(of: batchSize(rowCount, degree, grain), degree: degree) { chunk in
+        y.parallelModifyChunks(of: batchSize(rowCount, work: work, degree, grain), degree: degree) { chunk in
             let first = chunk.startIndex
             for i in 0..<chunk.count {
                 chunk[i] = matrix.rowProduct(first + i, x)
@@ -339,11 +348,16 @@ public struct SparseMatrix<T: SparseScalar>: Sendable {
 
     fn combined(_ other: SparseMatrix<T>, _ subtract: Bool) -> SparseMatrix<T> {
         precondition(rowCount == other.rowCount && columnCount == other.columnCount, "matrices of \(rowCount) by \(columnCount) and \(other.rowCount) by \(other.columnCount)")
+        // Counted first: a matrix never grows, and keeps no room it does not use.
+        var together = 0
+        for row in 0..<rowCount {
+            together += sharedCount(columnIndex[rowStart[row]..<rowStart[row + 1]], other.columnIndex[other.rowStart[row]..<other.rowStart[row + 1]])
+        }
+
+        let count = nonZeroCount + other.nonZeroCount - together
         var starts = Int[](repeating: 0, count: rowCount + 1)
-        var indices: Int[] = []
-        var values: T[] = []
-        indices.reserveCapacity(nonZeroCount + other.nonZeroCount)
-        values.reserveCapacity(nonZeroCount + other.nonZeroCount)
+        var indices = Int[](capacity: count)
+        var values = T[](capacity: count)
         for row in 0..<rowCount {
             var i = rowStart[row]
             var j = other.rowStart[row]

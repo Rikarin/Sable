@@ -154,38 +154,6 @@ struct HpackTable {
     }
 }
 
-/// The Huffman code's decoding tree: node n's children at 2n and 2n + 1, a
-/// leaf -(symbol + 1).
-fn hpackHuffmanTree() -> Int[] {
-    var tree = [0, 0]
-    var nodes = 1
-    for symbol in 0..<257 {
-        let code = Int(hpackHuffmanCodes[symbol])
-        let length = Int(hpackHuffmanLengths[symbol])
-        var node = 0
-        var bit = length - 1
-        while bit >= 0 {
-            let side = code >> bit & 1
-            if bit == 0 {
-                tree[node * 2 + side] = -(symbol + 1)
-            } else {
-                if tree[node * 2 + side] == 0 {
-                    tree[node * 2 + side] = nodes
-                    nodes += 1
-                    tree.append(0)
-                    tree.append(0)
-                }
-
-                node = tree[node * 2 + side]
-            }
-
-            bit -= 1
-        }
-    }
-
-    return tree
-}
-
 /// The bytes Huffman-coded (§5.2), padded with the EOS code's first bits.
 ///
 /// ```sable
@@ -232,41 +200,59 @@ public struct Hpack {
     /// The bytes the Huffman code decodes to: COMPRESSION_ERROR for EOS, or
     /// padding longer than 7 bits or not of ones.
     public static fn huffmanDecode(_ bytes: U8[:]) throws(HttpError) -> U8[] {
-        return try huffmanDecode(bytes, hpackHuffmanTree())
-    }
-
-    static fn huffmanDecode(_ bytes: U8[:], _ tree: Int[:]) throws(HttpError) -> U8[] {
         var sink: U8[] = []
+        // The shortest code is of five bits.
         sink.reserveCapacity(bytes.count * 8 / 5)
-        var node = 0
-        var pending = 0
-        var allOnes = true
-        for b in bytes {
-            var bit = 7
-            while bit >= 0 {
-                let side = Int(b) >> bit & 1
-                let next = tree[node * 2 + side]
-                pending += 1
-                allOnes = allOnes && side == 1
-                if next < 0 {
-                    let symbol = -next - 1
-                    if symbol == 256 {
-                        throw hpackError("a Huffman string has EOS in it")
-                    }
 
-                    sink.append(U8(symbol))
-                    node = 0
-                    pending = 0
-                    allOnes = true
+        // The bits not yet decoded, the next the highest, zeros after the last.
+        var window: U64 = 0
+        var left = 0
+        var at = 0
+        while true {
+            // As many bytes as there is room for; EOS's 30 bits at the least.
+            if left < 32 {
+                if at + 4 <= bytes.count {
+                    window |= U64(bytes.readU32(at: at, endian: .Big)) << U64(32 - left)
+                    at += 4
+                    left += 32
                 } else {
-                    node = next
+                    while at < bytes.count {
+                        window |= U64(bytes[at]) << U64(56 - left)
+                        at += 1
+                        left += 8
+                    }
+                }
+            }
+
+            let short = Int(hpackHuffmanShort[Int(window >> 56)])
+            var length = short >> 8
+            var symbol = short & 0xFF
+            if length == 0 {
+                let next = Int(window >> 32)
+                var row = 0
+                while next >= hpackHuffmanLong[row + 1] {
+                    row += 3
                 }
 
-                bit -= 1
+                length = hpackHuffmanLong[row]
+                symbol = Int(hpackHuffmanSorted[(next >> (32 - length)) + hpackHuffmanLong[row + 2]])
             }
+
+            if length > left {
+                break
+            }
+
+            if symbol == 256 {
+                throw hpackError("a Huffman string has EOS in it")
+            }
+
+            sink.append(symbol unchecked as U8)
+            window <<= U64(length)
+            left -= length
         }
 
-        if pending > 7 || !allOnes {
+        // What is left is no whole code.
+        if left > 7 || left > 0 && window >> U64(64 - left) != (1 << U64(left)) - 1 {
             throw hpackError("a Huffman string's padding is not EOS's first bits")
         }
 
@@ -425,7 +411,6 @@ public struct HpackEncoder {
 /// ```
 public struct HpackDecoder {
     var table: HpackTable
-    let tree: Int[]
 
     /// The most the encoder may make its table: what this end's
     /// SETTINGS_HEADER_TABLE_SIZE says.
@@ -436,7 +421,6 @@ public struct HpackDecoder {
 
     public init(maxTableSize: Int = 4096, maxHeaderListSize: Int = 262144) {
         table = HpackTable(maxSize: maxTableSize)
-        tree = hpackHuffmanTree()
         self.maxTableSize = maxTableSize
         self.maxHeaderListSize = maxHeaderListSize
     }
@@ -449,7 +433,7 @@ public struct HpackDecoder {
         var fields = HttpHeaders()
         // A field is a byte at the least: room for a block's usual few,
         // made once rather than grown from one.
-        fields.fields.reserveCapacity(block.count.min(other: 8))
+        fields.fields.reserveCapacity(block.count.min(8))
         var at = 0
         var listSize = 0
         var sawField = false
@@ -563,7 +547,7 @@ public struct HpackDecoder {
         let raw = block[at..<at + length]
         at += length
         if huffman {
-            let decoded = try Hpack.huffmanDecode(raw, tree)
+            let decoded = try Hpack.huffmanDecode(raw)
             bytes = decoded.count
             return .fromUtf8Lossy(decoded)
         }

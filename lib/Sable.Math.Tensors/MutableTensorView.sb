@@ -46,20 +46,20 @@ public struct MutableTensorView<T> {
 
     /// The element of a view of rank 1.
     public subscript(i: Int) -> T {
-        get => storage[offsetOf([i], shape, strides, offset)]
-        set { storage[offsetOf([i], shape, strides, offset)] = newValue }
+        get => storage[offsetOf(i, shape, strides, offset)]
+        set { storage[offsetOf(i, shape, strides, offset)] = newValue }
     }
 
     /// The element at the place of a view of rank 2.
     public subscript(i: Int, j: Int) -> T {
-        get => storage[offsetOf([i, j], shape, strides, offset)]
-        set { storage[offsetOf([i, j], shape, strides, offset)] = newValue }
+        get => storage[offsetOf(i, j, shape, strides, offset)]
+        set { storage[offsetOf(i, j, shape, strides, offset)] = newValue }
     }
 
     /// The element at the place of a view of rank 3.
     public subscript(i: Int, j: Int, k: Int) -> T {
-        get => storage[offsetOf([i, j, k], shape, strides, offset)]
-        set { storage[offsetOf([i, j, k], shape, strides, offset)] = newValue }
+        get => storage[offsetOf(i, j, k, shape, strides, offset)]
+        set { storage[offsetOf(i, j, k, shape, strides, offset)] = newValue }
     }
 
     /// The element at an index of any rank.
@@ -101,14 +101,15 @@ public struct MutableTensorView<T> {
         }
     }
 
-    /// Each element replaced by what the closure makes of it.
-    public mutating fn update(_ change: (T) -> T) {
+    /// Each element replaced by what the closure makes of it. An error that it
+    /// throws is thrown on, the elements before changed.
+    public mutating fn update<E: Error>(_ change: (T) throws(E) -> T) throws(E) {
         var runs = Runs(shape, strides, offset)
         while runs.next() {
             var at = runs.a
             var i = 0
             while i < runs.length {
-                storage[at] = change(storage[at])
+                storage[at] = try change(storage[at])
                 at += runs.aStep
                 i += 1
             }
@@ -121,7 +122,7 @@ extension<T> T[] {
     /// elements as the shape has), to be written in place for as long as the
     /// body runs. As `Tensor.withMutableView` does, it traps where another view
     /// is put in the place of the one lent, and the array has its elements
-    /// after a panic that is caught.
+    /// after an error that the body throws, or a panic that is caught.
     ///
     /// ```sable
     /// var pixels: F32[] = [0, 0, 0, 0, 0, 0]
@@ -130,34 +131,46 @@ extension<T> T[] {
     /// }
     /// assert(pixels[5] == 1)
     /// ```
-    public mutating fn withTensorView<R>(shape: Int[:], _ body: (inout MutableTensorView<T>) -> R) -> R {
+    public mutating fn withTensorView<R, E: Error>(shape: Int[:], _ body: (inout MutableTensorView<T>) throws(E) -> R) throws(E) -> R {
         checkShape(shape)
         if elementCount(shape) != self.count {
             preconditionFailure("\(self.count) elements for a tensor of shape \(shape)")
         }
 
         let whole = Indexed(offset: 0, shape: shape.toArray(), strides: contiguousStrides(shape, .RowMajor))
-        return lending(&self[0..<self.count], whole, body)
+        return try lending(&self[0..<self.count], whole, body)
     }
 }
 
 /// Runs the body with a view of a part of the elements, which are all of what
-/// they were lent from.
-fn lending<T, R>(_ elements: inout T[:], _ part: Indexed, _ body: (inout MutableTensorView<T>) -> R) -> R {
+/// they were lent from, and are again once it returns or throws.
+fn lending<T, R, E: Error>(_ elements: inout T[:], _ part: Indexed, _ body: (inout MutableTensorView<T>) throws(E) -> R) throws(E) -> R {
     let count = elements.count
     var lent = MutableTensorView(storage: elements.toArray(), offset: part.offset, shape: part.shape, strides: part.strides)
     // Let go of while the view has them, so that they are the view's alone and
     // written in place.
     elements = []
-    let result = body(&lent)
+    let result: R
+    do {
+        result = try body(&lent)
+    } catch {
+        elements = taken(lent, part, count)
+        throw error
+    }
+
+    elements = taken(lent, part, count)
+    return result
+}
+
+/// The elements of the view lent of a part, which is still that one.
+fn taken<T>(_ lent: consuming MutableTensorView<T>, _ part: Indexed, _ count: Int) -> T[:] {
     // The strides were made for this view, so no other's are the same array,
     // but for those of rank 0, which are no array.
     if !isSameArray(lent.strides, part.strides) || lent.offset != part.offset || lent.storage.count != count {
         preconditionFailure("the MutableTensorView lent was replaced by another: 'assign' copies another view's elements")
     }
 
-    elements = lent.storage[0..<count]
-    return result
+    return lent.storage[0..<count]
 }
 
 /// Whether two arrays are one, elements and all.

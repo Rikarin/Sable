@@ -9,6 +9,7 @@ module TransformBlockTests
 // all that can go on, so what each test sees is the same every run.
 
 import ConcurrencySupport
+import Sable.Collections
 import Sable.Concurrency
 import Sable.Testing
 
@@ -1601,4 +1602,246 @@ async fn aFullBlockFaultedTakesNothingMore() {
         expect(await faulted(broadcast, { await $0.send($1) }, { $0.fault(Refused(item: 2)) }) == .Closed)
         assertEqual(broadcast.count, 0)
     }
+}
+
+// ---- Links taken away (#4673) ------------------------------------------------------
+
+@test(timeout: .seconds(60))
+async fn aFullTargetUnlinkedLetsABroadcastsOthersGoOn() {
+    let source = BroadcastBlock<Int>()
+    let first = BufferBlock<Int>()
+    let full = BufferBlock<Int>(capacity: 1)
+    let last = BufferBlock<Int>()
+    source.link(to: first)
+    let watching = source.link(to: full)
+    source.link(to: last)
+    for i in 1...4 {
+        await source.send(i)
+    }
+
+    await Task.settle()
+    // It waits for room in 'full' with the second item, which 'first' has.
+    assertEqual([first.count, full.count, last.count], [2, 1, 1])
+    expect(watching.unlink())
+    expect(!watching.unlink())
+    await Task.settle()
+    assertEqual([first.count, full.count, last.count], [4, 1, 4])
+    for i in 1...4 {
+        assertEqual(first.tryReceive(), i)
+        assertEqual(last.tryReceive(), i)
+    }
+
+    assertEqual(full.tryReceive(), 1)
+    // It was not completed, and takes what another sends it.
+    expect(full.trySend(9) == .Sent)
+    source.complete()
+    try! await source.completion()
+}
+
+@test(timeout: .seconds(60))
+async fn theItemAnUnlinkedTargetHadNoRoomForStaysInTheSource() {
+    let source = BufferBlock<Int>()
+    let full = BufferBlock<Int>(capacity: 1)
+    let link = source.link(to: full, propagateCompletion: true)
+    for i in 1...3 {
+        await source.send(i)
+    }
+
+    await Task.settle()
+    assertEqual(full.count, 1)
+    expect(link.unlink())
+    // The item that waited is the next here, and the order is kept.
+    assertEqual(try! await source.receive(), 2)
+    let other = BufferBlock<Int>()
+    let second = source.link(to: other, propagateCompletion: true)
+    source.complete()
+    await Task.settle()
+    expect(!second.unlink())
+    // Only what is linked as the source ends is completed.
+    assertEqual(other.tryReceive(), 3)
+    expect(full.trySend(0) == .Full)
+    assertEqual(full.tryReceive(), 1)
+    expect(full.trySend(0) == .Sent)
+    expect(other.trySend(0) == .Closed)
+}
+
+@test(timeout: .seconds(60))
+async fn aReceiverGetsWhatAnUnlinkedTargetWould() {
+    let source = BufferBlock<Int>()
+    let target = BufferBlock<Int>()
+    let link = source.link(to: target)
+    let waiting = Task.spawn { try! await source.receive() }
+    await Task.settle()
+    expect(link.unlink())
+    await source.send(5)
+    assertEqual(await waiting.value, 5)
+    assertEqual(target.count, 0)
+}
+
+@test
+async fn aLinkThatIsOverIsNotUnlinked() {
+    let source = BufferBlock<Int>()
+    let target = BufferBlock<Int>()
+    let once = source.link(to: target, maxMessages: 1)
+    await source.send(1)
+    await source.send(2)
+    await Task.settle()
+    assertEqual([source.count, target.count], [1, 1])
+    expect(!once.unlink())
+}
+
+// A source of each kind, which gives the numbers it is sent, in some shape.
+struct NumberSource {
+    let name: String
+    let send: @Sendable async (Int) -> Void
+    let complete: @Sendable () -> Void
+
+    // Linked to what takes its numbers, in a block of so much room.
+    let link: @Sendable (Int, Mutex<Int[]>, Bool) -> NumberTarget
+}
+
+// What takes a source's numbers: how to unlink it, and its end, once it is
+// completed here or by its source.
+struct NumberTarget {
+    let link: DataflowLinkHandle
+    let complete: @Sendable () -> Void
+    let completion: @Sendable async () -> Void
+
+    init<T: Sendable>(_ link: DataflowLinkHandle, _ block: ActionBlock<T>) {
+        self.link = link
+        complete = { block.complete() }
+        completion = { try! await block.completion() }
+    }
+}
+
+// A block that adds what it is sent to the numbers.
+fn collector<Item: Sendable>(_ room: Int, _ into: Mutex<Int[]>, _ numbers: @escaping @Sendable (Item) -> Int[]) -> ActionBlock<Item> {
+    return ActionBlock(capacity: room) { item in
+        await Task.yield()
+        into.withLock { $0.append(contentsOf: numbers(item)) }
+    }
+}
+
+fn numberSources() -> NumberSource[] {
+    let buffer = BufferBlock<Int>(capacity: 4)
+    let transform = TransformBlock<Int, Int>(capacity: 4) { $0 }
+    let many = TransformManyBlock<Int, Int>(capacity: 4) { [$0] }
+    let batch = BatchBlock<Int>(size: 1, capacity: 4)
+    let join = JoinBlock<Int, Int>(capacity: 4)
+    let broadcast = BroadcastBlock<Int>(capacity: 4)
+    return [
+        NumberSource { name: "buffer", send: { _ = await buffer.send($0) }, complete: { buffer.complete() }, link: { room, into, propagates in
+            let target = collector(room, into, { (n: Int) in [n] })
+            return NumberTarget(buffer.link(to: target, propagateCompletion: propagates), target)
+        } },
+        NumberSource { name: "transform", send: { _ = await transform.send($0) }, complete: { transform.complete() }, link: { room, into, propagates in
+            let target = collector(room, into, { (n: Int) in [n] })
+            return NumberTarget(transform.link(to: target, propagateCompletion: propagates), target)
+        } },
+        NumberSource { name: "many", send: { _ = await many.send($0) }, complete: { many.complete() }, link: { room, into, propagates in
+            let target = collector(room, into, { (n: Int) in [n] })
+            return NumberTarget(many.link(to: target, propagateCompletion: propagates), target)
+        } },
+        NumberSource { name: "batch", send: { _ = await batch.send($0) }, complete: { batch.complete() }, link: { room, into, propagates in
+            let target = collector(room, into, { (batch: Int[]) in batch })
+            return NumberTarget(batch.link(to: target, propagateCompletion: propagates), target)
+        } },
+        NumberSource { name: "join", send: { n in
+            await join.first.send(n)
+            await join.second.send(n)
+        }, complete: { join.complete() }, link: { room, into, propagates in
+            let target = collector(room, into, { (pair: (Int, Int)) in pair.0 == pair.1 ? [pair.0] : [] })
+            return NumberTarget(join.link(to: target, propagateCompletion: propagates), target)
+        } },
+        NumberSource { name: "broadcast", send: { _ = await broadcast.send($0) }, complete: { broadcast.complete() }, link: { room, into, propagates in
+            let target = collector(room, into, { (n: Int) in [n] })
+            return NumberTarget(broadcast.link(to: target, propagateCompletion: propagates), target)
+        } },
+    ]
+}
+
+// A target linked and unlinked again and again while numbers go by, beside one
+// that stays: every number comes to one of them, once; of a broadcast every
+// one to that which stays, and none twice to the other.
+@test(arguments: [1, 3], timeout: .seconds(120))
+async fn nothingIsLostOrGivenTwiceAsTargetsComeAndGo(_ room: Int) {
+    for source in numberSources() {
+        let count = 1500
+        let kept = Mutex<Int[]>([])
+        let passing = Mutex<Int[]>([])
+        // First in line, and full most of the time.
+        let isOver = Atomic(false)
+        let coming = Task.spawn {
+            var rounds = 0
+            while !isOver.load() {
+                let target = source.link(room, passing, false)
+                for _ in 0..<(rounds % 7) {
+                    await Task.yield()
+                }
+
+                expect(target.link.unlink(), source.name)
+                target.complete()
+                await target.completion()
+                rounds += 1
+            }
+
+            return rounds
+        }
+
+        let staying = source.link(room, kept, true)
+        for i in 0..<count {
+            await source.send(i)
+        }
+
+        isOver.store(true)
+        expect(await coming.value > 0)
+        source.complete()
+        await staying.completion()
+        let (stayed, passed) = (kept.withLock { $0 }, passing.withLock { $0 })
+        if source.name == "broadcast" {
+            assertEqual(stayed, (0..<count).toArray())
+            assertEqual(Set(passed).count, passed.count)
+        } else {
+            assertEqual([stayed, passed].flatMap({ $0 }).sorted(), (0..<count).toArray(), source.name)
+        }
+    }
+}
+
+// ---- The room a batch takes (#4733) -------------------------------------------------
+
+// A size no batch ever has costs nothing, and none is given where none is held.
+@test(arguments: [1_000_000, Int.max])
+async fn aBatchBlockGivenItsBatchesByHandMayBeOfAnySize(_ size: Int) {
+    let batches = BatchBlock<Int>(size: size)
+    await batches.triggerBatch()
+    for count in [1, 700, 3, 2000] {
+        for i in 0..<count {
+            await batches.send(i)
+        }
+
+        await batches.triggerBatch()
+        assertEqual(try! await batches.receive(), (0..<count).toArray())
+    }
+
+    await batches.triggerBatch()
+    await batches.send(7)
+    batches.complete()
+    assertEqual(try! await batches.receive(), [7])
+    expect(try! await batches.receive() == none)
+}
+
+@test
+async fn aBatchOfWhatTakesNoRoomIsFullAtItsSize() {
+    let ticks = BatchBlock<()>(size: 3)
+    for _ in 0..<7 {
+        await ticks.send(())
+    }
+
+    ticks.complete()
+    var counts: Int[] = []
+    while let batch = try! await ticks.receive() {
+        counts.append(batch.count)
+    }
+
+    assertEqual(counts, [3, 3, 1])
 }

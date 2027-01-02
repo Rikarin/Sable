@@ -12,10 +12,11 @@ import Sable.Text
 ///
 /// The header, when the dialect has one, is read with the first record and
 /// kept apart (`header`, `field(named:)`). Comments are skipped, and blank
-/// lines unless the dialect's `skipsBlankLines` is false. A record's bytes must be UTF-8; a quote in a field that is not
-/// quoted is taken as it is, and anything but a delimiter or a line break
-/// after a closing quote is an error. A byte order mark that the bytes begin
-/// with, as Excel's "CSV UTF-8" files do, is passed over.
+/// lines unless the dialect's `skipsBlankLines` is false. A record's bytes must
+/// be UTF-8; a quote in a field that is not quoted is taken as it is, and
+/// anything but a delimiter or a line break after a closing quote is an error.
+/// A byte order mark that the bytes begin with, as Excel's "CSV UTF-8" files
+/// do, is passed over.
 ///
 /// ```sable
 /// var reader = CsvReader("name,qty\nwidget,3\n\"bolt, large\",12\n")
@@ -53,7 +54,8 @@ public struct CsvReader {
     // dialect's.
     let maximum: Int
 
-    // Where the next record is looked for, and where the one last read began.
+    // Where the next record is looked for, and where the one last read, or
+    // that the last error is in, began.
     var at: Int = 0
     var recordStart: Int = 0
 
@@ -80,12 +82,15 @@ public struct CsvReader {
     var expected: Int = -1
 
     // How many records were read, the header not among them; and the header
-    // as `decode` looks names up in it, once it has.
+    // as names are looked up in it, once `decode` has or where it is long: the
+    // names of a short one are found sooner one after another.
     var recordCount: Int = 0
     var columns: CsvColumns? = none
 
-    // Of the bytes let go, the Position of the first one kept.
-    var droppedTo: Position = Position(offset: 0, line: 1, column: 1)
+    // A byte whose Position is known, from which those after it are counted:
+    // no record's after the one last read, and not far before it.
+    var placedAt: Int = 0
+    var placed: Position = Position(offset: 0, line: 1, column: 1)
 
     /// The header's fields, once the first record of a dialect that has one
     /// has been read; none before, or without one.
@@ -170,7 +175,7 @@ public struct CsvReader {
     mutating fn letGo() {
         precondition(!isFinal, "a CsvReader that has all its bytes is given more")
         if at > 0 {
-            droppedTo = position(at)
+            placed = position(at)
         }
 
         // The view let go, so that the array is this reader's own to change.
@@ -184,6 +189,7 @@ public struct CsvReader {
 
         at = 0
         recordStart = 0
+        placedAt = 0
         forgetFields()
         maskAt = -1
     }
@@ -240,31 +246,54 @@ public struct CsvReader {
         return true
     }
 
-    /// Where the record last read begins: its line and column, counted when
-    /// asked for.
+    /// Where the record last read begins, or the one that the last error is in:
+    /// its line and column, counted when asked for from a place shortly before
+    /// it, however much was read.
     public var position: Position => position(recordStart)
 
-    // Where a byte is, as an error says it: scalars and lines counted, as a
-    // String's indices are.
+    // Where a byte is, as an error says it: lines counted, and scalars in the
+    // last.
     fn position(_ end: Int) -> Position {
-        var offset = droppedTo.offset
-        var line = droppedTo.line
-        var column = droppedTo.column
-        for i in 0..<end {
-            let byte = bytes[i]
-            if (byte & 0xC0) == 0x80 {
-                continue
+        let count = bytes.count
+        var line = placed.line
+        var lineStart = placedAt
+        var i = placedAt
+        while i + 64 <= end && i + 64 < count {
+            // A '\r' is a line break where no '\n' follows.
+            let v = SIMD<U8, 64>.load(from: bytes, at: i)
+            let next = SIMD<U8, 64>.load(from: bytes, at: i + 1)
+            let feeds = v.lanesEqual(SIMD(repeating: 0x0A)).bits
+            let breaks = feeds | (v.lanesEqual(SIMD(repeating: 0x0D)).bits & ~next.lanesEqual(SIMD(repeating: 0x0A)).bits)
+            if breaks != 0 {
+                line += breaks.popCount
+                lineStart = i + 64 - breaks.leadingZeroCount
             }
 
-            offset += 1
-            column += 1
-            if byte == 0x0A || byte == 0x0D && (i + 1 == bytes.count || bytes[i + 1] != 0x0A) {
+            i += 64
+        }
+
+        while i < end {
+            let byte = bytes[i]
+            i += 1
+            if byte == 0x0A || byte == 0x0D && (i == count || bytes[i] != 0x0A) {
                 line += 1
-                column = 1
+                lineStart = i
             }
         }
 
-        return Position(offset: offset, line: line, column: column)
+        var column = lineStart == placedAt ? placed.column : 1
+        for i in lineStart..<end {
+            column += (bytes[i] & 0xC0) == 0x80 ? 0 : 1
+        }
+
+        return Position(offset: placed.offset + end - placedAt, line: line, column: column)
+    }
+
+    // Has the places after the record last read counted from it on.
+    @inline(never)
+    mutating fn place() {
+        placed = position(recordStart)
+        placedAt = recordStart
     }
 
     fn syntax(_ at: Int, _ reason: String) -> CsvError {
@@ -275,6 +304,7 @@ public struct CsvReader {
     // the line break that ends that line, or the bytes, if none does.
     @inline(never)
     mutating fn broken(_ at: Int, _ reason: String) -> CsvError {
+        recordStart = self.at
         self.at = at
         isPassingLine = true
         return syntax(at, reason)
@@ -312,6 +342,10 @@ public struct CsvReader {
     /// ```
     public mutating fn next() throws(CsvError) -> Bool {
         while true {
+            if recordStart - placedAt >= 16384 {
+                place()
+            }
+
             guard let read = try readRecord() else {
                 return false
             }
@@ -326,6 +360,10 @@ public struct CsvReader {
 
             if dialect.hasHeader && header == none {
                 header = record
+                if starts.count > 16 {
+                    columns = CsvColumns(record)
+                }
+
                 continue
             }
 
@@ -351,19 +389,26 @@ public struct CsvReader {
     /// several; or none when it names none (or there is no header) or the
     /// record is too short to have it.
     public fn field(named name: String) -> String? {
-        if let header = header {
-            if let index = header[..<header.count.min(starts.count)].lastIndex(of: name) {
-                return field(index)
-            }
-        }
-
-        return none
+        return index(of: name, before: starts.count).map { field($0) }
     }
 
     /// Where the header has a field of that name, the last where it has
     /// several.
     public fn index(of name: String) -> Int? {
-        return header?.lastIndex(of: name)
+        return index(of: name, before: .max)
+    }
+
+    // The last of the first so many columns that the header names so.
+    fn index(of name: String, before count: Int) -> Int? {
+        if let columns = columns {
+            return columns.index(of: name, before: count)
+        }
+
+        guard let header = header else {
+            return none
+        }
+
+        return header[..<header.count.min(count)].lastIndex(of: name)
     }
 
     /// Every field of the record last read, as text.
@@ -406,14 +451,74 @@ public struct CsvReader {
     /// The field at the position as a decimal integer, read where its bytes
     /// are; an error, at the field, when it is not one or does not fit.
     public fn int(_ index: Int) throws(CsvError) -> Int {
+        return try integer(index, as: Int.self)
+    }
+
+    /// The field the header names so, as `int(_:)` has it; none where
+    /// `field(named:)` is.
+    public fn int(named name: String) throws(CsvError) -> Int? {
+        return try integer(named: name, as: Int.self)
+    }
+
+    /// The field at the position as a decimal integer that fits the type; an
+    /// error, at the field, when it is not one.
+    ///
+    /// ```sable
+    /// var reader = CsvReader("id,port\n18446744073709551615,8080\n")
+    /// _ = try! reader.next()
+    /// assert(try! reader.integer(0, as: U64.self) == U64.max)
+    /// assert(try! reader.integer(named: "port", as: U16.self) == 8080)
+    /// assert((try? reader.int(0)) == none)
+    /// ```
+    public fn integer<T: FixedWidthInteger>(_ index: Int, as type: T.Type) throws(CsvError) -> T {
         precondition(index >= 0 && index < starts.count, "the record has no field \(index)")
         if !escaped[index] {
-            if let value = try? Int.parse(utf8: bytes[starts[index]..<ends[index]], radix: 10) {
+            if let value = try? T.parse(utf8: bytes[starts[index]..<ends[index]], radix: 10) {
                 return value
             }
         }
 
         throw syntax(starts[index], "the field is not an integer")
+    }
+
+    /// The field the header names so, as `integer(_:as:)` has it; none where
+    /// `field(named:)` is.
+    public fn integer<T: FixedWidthInteger>(named name: String, as type: T.Type) throws(CsvError) -> T? {
+        guard let index = index(of: name, before: starts.count) else {
+            return none
+        }
+
+        return try integer(index, as: type)
+    }
+
+    /// The field at the position as a Bool, `true` or `false`, which
+    /// `Csv.encode` writes; an error, at the field, when it is neither.
+    public fn bool(_ index: Int) throws(CsvError) -> Bool {
+        return match field(index) {
+            case "true"  => true
+            case "false" => false
+            case _       => throw syntax(starts[index], "the field is not true or false")
+        }
+    }
+
+    /// The field the header names so, as `bool(_:)` has it; none where
+    /// `field(named:)` is.
+    public fn bool(named name: String) throws(CsvError) -> Bool? {
+        guard let index = index(of: name, before: starts.count) else {
+            return none
+        }
+
+        return try bool(index)
+    }
+
+    /// The field the header names so, as `float(_:)` has it; none where
+    /// `field(named:)` is.
+    public fn float(named name: String) throws(CsvError) -> F64? {
+        guard let index = index(of: name, before: starts.count) else {
+            return none
+        }
+
+        return try float(index)
     }
 
     /// The field at the position as a number; an error, at the field, when
@@ -432,7 +537,7 @@ public struct CsvReader {
         throw syntax(starts[index], isNumber ? "the number is out of range" : "the field is not a number")
     }
 
-    // Lets a byte order mark at the start go, so that no position counts it:
+    // Lets a byte order mark at the start go, so that no column counts it:
     // false when what there is yet may be a part of one.
     mutating fn begin() -> Bool {
         let count = bytes.count
@@ -442,6 +547,7 @@ public struct CsvReader {
 
         isBegun = true
         if let found = TextEncoding.detect(byteOrderMark: bytes), found.encoding == .Utf8 {
+            placed.offset = found.length
             if filled == 0 {
                 bytes = bytes[found.length...]
             } else {
@@ -600,11 +706,13 @@ public struct CsvReader {
 
         if p - start > maximum {
             held.stage = .TooLong
+            recordStart = start
             throw .RecordTooLong(at: position(start), maximum: maximum)
         }
 
         let invalid = Runtime.validateUtf8(bytes: bytes[start..<p])
         if invalid >= 0 {
+            recordStart = start
             at = p
             throw syntax(start + invalid, "the record is not UTF-8")
         }
@@ -620,6 +728,7 @@ public struct CsvReader {
         exchangeFields()
         if bytes.count - start > maximum {
             held.stage = .TooLong
+            recordStart = start
             throw .RecordTooLong(at: position(start), maximum: maximum)
         }
 

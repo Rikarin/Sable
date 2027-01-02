@@ -549,3 +549,137 @@ fn anEmptyAcceptTakesAnything(_ value: String, _ status: HttpStatus) async {
     expect((await app.handle(request(.get, "/n", headers: fields))).status == status)
     expect(Negotiation.accepts(fields, "application/json") == (status == .ok))
 }
+
+/// The fewest objects a request takes of a few.
+async fn fewestObjects(_ app: WebApplication, _ path: String) -> Int {
+    let request = HttpServerRequest(.get, path)
+    var fewest = Int.max
+    for _ in 0..<20 {
+        let before = MemoryStatistics.current().allocations
+        _ = await app.handle(request)
+        let taken = MemoryStatistics.current().allocations - before
+        fewest = taken < fewest ? taken : fewest
+    }
+
+    return fewest
+}
+
+@test
+async fn aMiddlewareThatOnlyGoesOnTakesNoObjectOfARequest() {
+    fn application(_ count: Int) -> WebApplication {
+        let app = WebApplication()
+        for _ in 0..<count {
+            app.use { context, next in try await next.run(context) }
+        }
+
+        app.get("/") { () in "x" }
+        return app
+    }
+
+    let least = await fewestObjects(application(0), "/")
+    expect(await fewestObjects(application(16), "/") == least)
+}
+
+@test
+async fn whatIsAddedAfterARequestCounts() throws {
+    let app = WebApplication()
+    app.get("/a") { () in "a" }
+    expect((await app.handle(HttpServerRequest(.get, "/a"))).status == .ok)
+    expect((await app.handle(HttpServerRequest(.get, "/b"))).status == .notFound)
+    app.get("/b") { () in "b" }
+    expect((await app.handle(HttpServerRequest(.get, "/b"))).status == .ok)
+    app.use { context, next in
+        var response = try await next.run(context)
+        response.headers.add("X-Order", "outer")
+        return response
+    }
+
+    app.use { context, next in
+        var response = try await next.run(context)
+        response.headers.add("X-Order", "inner")
+        return response
+    }
+
+    expect((await app.handle(HttpServerRequest(.get, "/a"))).headers.values(for: "X-Order") == ["inner", "outer"])
+}
+
+@test
+async fn whatAnEndpointsGroupsSayTakesNoObjectOfARequest() throws {
+    fn application(_ isHeld: Bool) throws -> WebApplication {
+        let app = WebApplication()
+        app.use(try CorsMiddleware())
+        app.use(RateLimitingMiddleware(RateLimiterOptions()))
+        app.use(OutputCacheMiddleware())
+        let inner = app.group("/a").group("/b")
+        let endpoint = inner.get("/c") { () in "x" }
+        if isHeld {
+            inner.with("area", "b").filter { context, next in try await next.run(context) }
+            endpoint.with("owner", "c").filter { context, next in try await next.run(context) }
+        }
+
+        return app
+    }
+
+    let least = await fewestObjects(try application(false), "/a/b/c")
+    expect(await fewestObjects(try application(true), "/a/b/c") == least)
+}
+
+fn marked(_ response: HttpResponse, _ name: String) -> HttpResponse {
+    var marked = response
+    marked.headers.set("X-Filters", (response.headers["X-Filters"] ?? "") + " " + name)
+    return marked
+}
+
+@test
+async fn whatAnEndpointOrItsGroupSaysAfterARequestCounts() throws {
+    let app = WebApplication()
+    let outer = app.group("/a")
+    let endpoint = outer.group("/b").get("/c") { (context: RequestContext) in context.endpointMetadata("area") ?? "none" }
+    async fn answer() throws -> String {
+        let response = await app.handle(HttpServerRequest(.get, "/a/b/c"))
+        return "\(response.status.code) " + (response.status == .ok ? try await response.body.text() : "") + (response.headers["X-Filters"] ?? "")
+    }
+
+    expect(try await answer() == "200 none")
+    outer.with("area", "outer")
+    expect(try await answer() == "200 outer")
+    endpoint.with("area", "own")
+    expect(try await answer() == "200 own")
+    endpoint.filter { context, next in marked(try await next.run(context), "inner") }
+    outer.filter { context, next in marked(try await next.run(context), "outer") }
+    expect(try await answer() == "200 own inner outer")
+    // What holds a request back, above all.
+    outer.requireAuthorization()
+    expect(try await answer() == "500 ")
+    endpoint.allowAnonymous()
+    expect(try await answer() == "200 own inner outer")
+}
+
+@test
+async fn aRedirectKeepsTheMethodWhereItIsAsked() throws {
+    let app = WebApplication()
+    app.get("/orders/{id:int}") { (id: RouteValue<Int>) in "x" }.named("order")
+    app.get("/to/{id}") { (id: RouteValue<String>) in TypedResults.redirect(toRoute: "order", ["id": id.value], preserveMethod: true) }
+    app.get("/nowhere") { () in TypedResults.redirect(toRoute: "none") }
+    let to = await app.handle(HttpServerRequest(.get, "/to/7"))
+    expect(to.status == .temporaryRedirect && to.headers["Location"] == "/orders/7")
+    // A route of no such name, and a value its path does not take, are the program's faults.
+    for path in ["/nowhere", "/to/x"] {
+        expect((await app.handle(HttpServerRequest(.get, path))).status == .internalServerError)
+    }
+
+    let local = TypedResults.localRedirect("//evil.example", permanent: true, preserveMethod: true)
+    expect(local.status == .permanentRedirect && local.headers["Location"] == "/")
+    expect("\(RouteRedirect("a", ["token": "secret"]):?)" == "RouteRedirect(name: \"a\", status: 302 Found)")
+    expect("\(AcceptedResult("/a?token=secret", JsonBody(1)):?)".contains("secret") == false)
+}
+
+@test
+async fn resultsOfATypeOfTheirOwnDescribeThemselves() throws {
+    let app = WebApplication()
+    app.post("/a") { () in TypedResults.accepted("/a/1", JsonBody(1)) }
+    app.post("/r") { () in TypedResults.redirect(toRoute: "x") }
+    let paths = (try app.openApiDocument())["paths"]!
+    expect(paths["/a"]!["post"]!["responses"]!.text() == #"{"202":{"description":"Accepted","content":{"application/json":{"schema":{"type":"integer"}}}}}"#)
+    expect(paths["/r"]!["post"]!["responses"]!.text() == #"{"3XX":{"description":"A redirect"}}"#)
+}

@@ -469,7 +469,7 @@ fn digits(_ text: String) throws(ParseError) -> Int {
     guard !text.isEmpty else { throw .Empty }
     var value = 0
     for (index, c) in text.enumerated() {
-        guard c.isDigit else { throw .BadDigit(at: index) }
+        guard c.isAsciiDigit else { throw .BadDigit(at: index) }
         value = value * 10 + Int(c.codePoint - 48)
     }
 

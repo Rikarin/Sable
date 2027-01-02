@@ -1,0 +1,313 @@
+module Sable.Math.Tensors
+
+// Comparisons of each element with another tensor's or with a number, by
+// '<', '<=' and '==' as the type has them (so false of a NaN), and what takes
+// the Bools they give: a mask, with the names a SIMDMask has. Two are
+// broadcast together as the operators' are.
+
+/// What a comparison asks of each pair; the greater ones are these of the two
+/// the other way round.
+enum Comparison {
+    Less
+    LessOrEqual
+    Equal
+}
+
+/// The comparison of each pair of elements, the two broadcast together.
+fn compared<T: Comparable>(_ op: Comparison, _ a: TensorView<T>, _ b: TensorView<T>) -> Tensor<Bool> {
+    let shape = broadcastOrTrap(a.shape, b.shape)
+    let layout = resultLayout(a, b, shape)
+    var made: Bool[] = []
+    made.reserveCapacity(elementCount(shape))
+    let x = a.storage
+    let y = b.storage
+    var runs = pairedRuns(a, b, shape, layout)
+    while runs.next() {
+        var p = runs.a
+        var q = runs.b
+        let end = made.count + runs.length
+        match op {
+            case .Less => {
+                while made.count < end {
+                    made.append(x[p] < y[q])
+                    p += runs.aStep
+                    q += runs.bStep
+                }
+            }
+            case .LessOrEqual => {
+                while made.count < end {
+                    made.append(x[p] <= y[q])
+                    p += runs.aStep
+                    q += runs.bStep
+                }
+            }
+            case .Equal => {
+                while made.count < end {
+                    made.append(x[p] == y[q])
+                    p += runs.aStep
+                    q += runs.bStep
+                }
+            }
+        }
+    }
+
+    return Tensor(storage: made, shape: shape, layout: layout)
+}
+
+/// The lesser or greater of each pair of elements, the two broadcast
+/// together: the first's of two equal, and the other of a NaN.
+fn lesserOrGreater<T: Comparable>(_ a: TensorView<T>, _ b: TensorView<T>, greatest: Bool) -> Tensor<T> {
+    return combined(a, b, layout: none) { x, y in x != x || isBetter(y, x, greatest) ? y : x }
+}
+
+/// The first's element where the mask's is true, and the second's where not,
+/// the three broadcast together.
+fn selected<T>(_ mask: TensorView<Bool>, _ a: TensorView<T>, _ b: TensorView<T>) -> Tensor<T> {
+    let shape = broadcastOrTrap(mask.shape, broadcastOrTrap(a.shape, b.shape))
+    let leans = [leaning(mask, shape), leaning(a, shape), leaning(b, shape)]
+    let layout: TensorLayout = leans.contains(1) && !leans.contains(-1) ? .ColumnMajor : .RowMajor
+    var made: T[] = []
+    made.reserveCapacity(elementCount(shape))
+    let (x, y, chosen) = (a.storage, b.storage, mask.storage)
+    let maskStrides = broadcastStrides(mask.shape, mask.strides, to: shape)
+    var runs = Runs(shape, broadcastStrides(a.shape, a.strides, to: shape), a.offset, broadcastStrides(b.shape, b.strides, to: shape), b.offset, maskStrides, mask.offset, layout: layout)
+    while runs.next() {
+        var (p, q, m) = (runs.a, runs.b, runs.c)
+        for _ in 0..<runs.length {
+            made.append(chosen[m] ? x[p] : y[q])
+            p += runs.aStep
+            q += runs.bStep
+            m += runs.cStep
+        }
+    }
+
+    return Tensor(storage: made, shape: shape, layout: layout)
+}
+
+extension TensorView where T: Comparable {
+    /// Whether each element is less than the other's, the two broadcast
+    /// together.
+    public fn isLess(than other: TensorView<T>) -> Tensor<Bool> => compared(.Less, self, other)
+
+    /// Whether each element is less than the value.
+    public fn isLess(than value: T) -> Tensor<Bool> => compared(.Less, self, TensorView([value], shape: []))
+
+    /// Whether each element is greater than the other's, the two broadcast
+    /// together.
+    public fn isGreater(than other: TensorView<T>) -> Tensor<Bool> => compared(.Less, other, self)
+
+    /// Whether each element is greater than the value.
+    public fn isGreater(than value: T) -> Tensor<Bool> => compared(.Less, TensorView([value], shape: []), self)
+
+    /// Whether each element is less than or equal to the other's, the two
+    /// broadcast together.
+    public fn isLessOrEqual(to other: TensorView<T>) -> Tensor<Bool> => compared(.LessOrEqual, self, other)
+
+    /// Whether each element is less than or equal to the value.
+    public fn isLessOrEqual(to value: T) -> Tensor<Bool> => compared(.LessOrEqual, self, TensorView([value], shape: []))
+
+    /// Whether each element is greater than or equal to the other's, the two
+    /// broadcast together.
+    public fn isGreaterOrEqual(to other: TensorView<T>) -> Tensor<Bool> => compared(.LessOrEqual, other, self)
+
+    /// Whether each element is greater than or equal to the value.
+    public fn isGreaterOrEqual(to value: T) -> Tensor<Bool> => compared(.LessOrEqual, TensorView([value], shape: []), self)
+
+    /// Whether each element is equal to the other's, the two broadcast
+    /// together.
+    public fn isEqual(to other: TensorView<T>) -> Tensor<Bool> => compared(.Equal, self, other)
+
+    /// Whether each element is equal to the value.
+    public fn isEqual(to value: T) -> Tensor<Bool> => compared(.Equal, self, TensorView([value], shape: []))
+
+    /// The lesser of each element and the other's, the two broadcast together:
+    /// the other of a NaN, as `min()` passes one over.
+    public fn min(_ other: TensorView<T>) -> Tensor<T> => lesserOrGreater(self, other, greatest: false)
+
+    /// The greater of each element and the other's, the two broadcast together:
+    /// the other of a NaN, as `max()` passes one over.
+    public fn max(_ other: TensorView<T>) -> Tensor<T> => lesserOrGreater(self, other, greatest: true)
+
+    /// Each element moved inside the bounds; a NaN is kept.
+    public fn clamped(to limits: ClosedRange<T>) -> Tensor<T> => mapped(self, layout: none) { $0.clamped(to: limits) }
+}
+
+extension Tensor where T: Comparable {
+    /// Whether each element is less than the other's, the two broadcast
+    /// together.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [3], elements: [1, 5, 3])
+    /// assert(t.isLess(than: Tensor(shape: [1], elements: [3])).toArray() == [true, false, false])
+    /// assert(t.isLess(than: 4).trueCount == 2)
+    /// ```
+    public fn isLess(than other: Tensor<T>) -> Tensor<Bool> => self.view.isLess(than: other.view)
+
+    /// Whether each element is less than the value.
+    public fn isLess(than value: T) -> Tensor<Bool> => self.view.isLess(than: value)
+
+    /// Whether each element is greater than the other's, the two broadcast
+    /// together.
+    public fn isGreater(than other: Tensor<T>) -> Tensor<Bool> => self.view.isGreater(than: other.view)
+
+    /// Whether each element is greater than the value.
+    public fn isGreater(than value: T) -> Tensor<Bool> => self.view.isGreater(than: value)
+
+    /// Whether each element is less than or equal to the other's, the two
+    /// broadcast together.
+    public fn isLessOrEqual(to other: Tensor<T>) -> Tensor<Bool> => self.view.isLessOrEqual(to: other.view)
+
+    /// Whether each element is less than or equal to the value.
+    public fn isLessOrEqual(to value: T) -> Tensor<Bool> => self.view.isLessOrEqual(to: value)
+
+    /// Whether each element is greater than or equal to the other's, the two
+    /// broadcast together.
+    public fn isGreaterOrEqual(to other: Tensor<T>) -> Tensor<Bool> => self.view.isGreaterOrEqual(to: other.view)
+
+    /// Whether each element is greater than or equal to the value.
+    public fn isGreaterOrEqual(to value: T) -> Tensor<Bool> => self.view.isGreaterOrEqual(to: value)
+
+    /// Whether each element is equal to the other's, the two broadcast
+    /// together.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
+    /// assert((~t.isEqual(to: 2)).toArray() == [true, false, true, true])
+    /// ```
+    public fn isEqual(to other: Tensor<T>) -> Tensor<Bool> => self.view.isEqual(to: other.view)
+
+    /// Whether each element is equal to the value.
+    public fn isEqual(to value: T) -> Tensor<Bool> => self.view.isEqual(to: value)
+
+    /// The lesser of each element and the other's, the two broadcast together:
+    /// the other of a NaN, as `min()` passes one over.
+    public fn min(_ other: Tensor<T>) -> Tensor<T> => self.view.min(other.view)
+
+    /// The greater of each element and the other's, the two broadcast together:
+    /// the other of a NaN, as `max()` passes one over.
+    ///
+    /// ```sable
+    /// let t = Tensor<F32>(shape: [3], elements: [-1, 0.5, .nan])
+    /// assert(t.max(Tensor(shape: [1], elements: [0])).toArray() == [0, 0.5, 0])
+    /// ```
+    public fn max(_ other: Tensor<T>) -> Tensor<T> => self.view.max(other.view)
+
+    /// Each element moved inside the bounds; a NaN is kept.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [3], elements: [-5, 5, 50])
+    /// assert(t.clamped(to: 0...10).toArray() == [0, 5, 10])
+    /// ```
+    public fn clamped(to limits: ClosedRange<T>) -> Tensor<T> => mapped(self.view, layout: layout) { $0.clamped(to: limits) }
+}
+
+extension TensorView where T == Bool {
+    /// Whether any element is true: false of none.
+    public var anyTrue: Bool {
+        get {
+            var runs = Runs(shape, strides, offset)
+            while runs.next() {
+                var at = runs.a
+                for _ in 0..<runs.length {
+                    if storage[at] {
+                        return true
+                    }
+
+                    at += runs.aStep
+                }
+            }
+
+            return false
+        }
+    }
+
+    /// Whether every element is true: true of none.
+    public var allTrue: Bool => self.trueCount == count
+
+    /// How many elements are true.
+    public var trueCount: Int {
+        get {
+            var total = 0
+            var runs = Runs(shape, strides, offset)
+            while runs.next() {
+                var at = runs.a
+                for _ in 0..<runs.length {
+                    total += storage[at] ? 1 : 0
+                    at += runs.aStep
+                }
+            }
+
+            return total
+        }
+    }
+
+    /// Each element the other way round.
+    public prefix operator ~ (operand: TensorView<Bool>) -> Tensor<Bool> => mapped(operand, layout: none) { !$0 }
+
+    /// Whether both of each pair are true, the two broadcast together.
+    public operator & (lhs: TensorView<Bool>, rhs: TensorView<Bool>) -> Tensor<Bool> => combined(lhs, rhs, layout: none) { $0 && $1 }
+
+    /// Whether one of each pair is true, or both.
+    public operator | (lhs: TensorView<Bool>, rhs: TensorView<Bool>) -> Tensor<Bool> => combined(lhs, rhs, layout: none) { $0 || $1 }
+
+    /// Whether one of each pair is true and the other is not.
+    public operator ^ (lhs: TensorView<Bool>, rhs: TensorView<Bool>) -> Tensor<Bool> => combined(lhs, rhs, layout: none) { $0 != $1 }
+}
+
+extension Tensor where T == Bool {
+    /// Whether any element is true: false of none.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
+    /// let large = t.isGreater(than: 2)
+    /// assert(large.anyTrue && !large.allTrue && large.trueCount == 2)
+    /// assert((large & t.isLess(than: 4)).toArray() == [false, false, true, false])
+    /// ```
+    public var anyTrue: Bool => self.view.anyTrue
+
+    /// Whether every element is true: true of none.
+    public var allTrue: Bool => self.view.allTrue
+
+    /// How many elements are true.
+    public var trueCount: Int => self.view.trueCount
+
+    /// Each element the other way round.
+    public prefix operator ~ (operand: Tensor<Bool>) -> Tensor<Bool> => ~operand.view
+
+    /// Whether both of each pair are true, the two broadcast together.
+    public operator & (lhs: Tensor<Bool>, rhs: Tensor<Bool>) -> Tensor<Bool> => lhs.view & rhs.view
+
+    /// Whether one of each pair is true, or both.
+    public operator | (lhs: Tensor<Bool>, rhs: Tensor<Bool>) -> Tensor<Bool> => lhs.view | rhs.view
+
+    /// Whether one of each pair is true and the other is not.
+    public operator ^ (lhs: Tensor<Bool>, rhs: Tensor<Bool>) -> Tensor<Bool> => lhs.view ^ rhs.view
+}
+
+extension TensorView {
+    /// The first's element where the mask's is true, and the second's where
+    /// not, the three broadcast together (NumPy's `where`), as `SIMD.select`
+    /// takes lanes.
+    public static fn select(_ mask: TensorView<Bool>, _ whenTrue: TensorView<T>, _ whenFalse: TensorView<T>) -> Tensor<T> => selected(mask, whenTrue, whenFalse)
+}
+
+extension Tensor {
+    /// The first's element where the mask's is true, and the second's where
+    /// not, the three broadcast together (NumPy's `where`), as `SIMD.select`
+    /// takes lanes.
+    ///
+    /// ```sable
+    /// let t = Tensor(shape: [2, 2], elements: [-1, 2, -3, 4])
+    /// let row = Tensor(shape: [2], elements: [10, 20])
+    /// assert(Tensor.select(t.isLess(than: 0), row, t).toArray() == [10, 2, 10, 4])
+    /// assert(Tensor.select(t.isLess(than: 0), 0, t).toArray() == [0, 2, 0, 4])
+    /// ```
+    public static fn select(_ mask: Tensor<Bool>, _ whenTrue: Tensor<T>, _ whenFalse: Tensor<T>) -> Tensor<T> => selected(mask.view, whenTrue.view, whenFalse.view)
+
+    /// The value where the mask's element is true, and the tensor's element
+    /// where not.
+    public static fn select(_ mask: Tensor<Bool>, _ whenTrue: T, _ whenFalse: Tensor<T>) -> Tensor<T> => selected(mask.view, TensorView([whenTrue], shape: []), whenFalse.view)
+
+    /// The tensor's element where the mask's is true, and the value where not.
+    public static fn select(_ mask: Tensor<Bool>, _ whenTrue: Tensor<T>, _ whenFalse: T) -> Tensor<T> => selected(mask.view, whenTrue.view, TensorView([whenFalse], shape: []))
+}

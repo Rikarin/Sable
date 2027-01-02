@@ -8,6 +8,7 @@ import Sable.Diagnostics
 import Sable.IO
 import Sable.Net
 import Sable.Testing
+import Sable.Time
 
 fn attribute(_ span: SpanRecord, _ key: String) -> AttributeValue? {
     for each in span.attributes {
@@ -119,4 +120,36 @@ fn theConnectionsMadeAndAcceptedAreCounted() async throws {
     let incoming = established[0].point([KeyValue("network.transport", "tcp"), KeyValue("sable.net.connection.direction", "incoming")])
     let outgoing = established[0].point([KeyValue("network.transport", "tcp"), KeyValue("sable.net.connection.direction", "outgoing")])
     expect((incoming?.number ?? 0.0) >= 1.0 && (outgoing?.number ?? 0.0) >= 1.0)
+}
+
+// #4923: a reverse lookup as a forward one, by the address's text; with no time
+// at all it may have ended first or not, and says which.
+@test(arguments: [Duration?.None, .Some(.zero)])
+fn aReverseLookupIsASpanAndADuration(_ timeout: Duration?) async throws {
+    try skip(if: Platform.os == "wasi", "WASI has no reverse lookups")
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let reader = MetricReader()
+    var failure: IoError? = none
+    do {
+        _ = try await Dns.hostName(of: .v4Loopback, timeout: timeout)
+    } catch {
+        failure = error
+    }
+
+    let data = reader.collect()
+    reader.shutdown()
+    listening.cancel()
+    let lookups = exporter.spans.filter { $0.name == "DNS lookup" && attribute($0, "dns.question.name") == .Text("127.0.0.1") }
+    require(lookups.count == 1)
+    let kind = attribute(lookups[0], "error.type")
+    expect((kind == none) == (failure == none) && (kind == none || kind == .Text("timed_out") || kind == .Text("host_not_found")), "\(kind:?)")
+    let durations = data.filter { $0.name == "dns.lookup.duration" }
+    require(durations.count == 1)
+    var labels = [KeyValue("dns.question.name", "127.0.0.1")]
+    if case .Some(.Text(let word)) = kind {
+        labels.append(KeyValue("error.type", word))
+    }
+
+    expect(durations[0].point(labels) != none)
 }

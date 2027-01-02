@@ -47,6 +47,47 @@ public struct Array3D<T> {
         storage = elements.toArray()
     }
 
+    /// An array of the size with each element what the closure gives for its
+    /// layer, row and column, the last dimension fastest.
+    ///
+    /// ```sable
+    /// let voxels = Array3D<Int>(depth: 2, rows: 1, columns: 2) { layer, row, column in layer * 100 + row * 10 + column }
+    /// assert(voxels.elements == [0, 1, 100, 101])
+    /// ```
+    public init(depth: Int, rows: Int, columns: Int, _ element: (Int, Int, Int) -> T) {
+        if depth < 0 || rows < 0 || columns < 0 {
+            preconditionFailure("an array of \(depth) by \(rows) by \(columns)")
+        }
+
+        var made: T[] = []
+        made.reserveCapacity(depth * rows * columns)
+        for layer in 0..<depth {
+            for row in 0..<rows {
+                for column in 0..<columns {
+                    made.append(element(layer, row, column))
+                }
+            }
+        }
+
+        self.depth = depth
+        self.rows = rows
+        self.columns = columns
+        storage = made
+    }
+
+    /// A tensor of shape [depth, rows, columns] as an array of three
+    /// dimensions: the way back from `toTensor()`. One of another rank traps.
+    public init(_ tensor: Tensor<T>) {
+        if tensor.rank != 3 {
+            preconditionFailure("an array of three dimensions of a tensor of shape \(tensor.shape)")
+        }
+
+        depth = tensor.shape[0]
+        rows = tensor.shape[1]
+        columns = tensor.shape[2]
+        storage = tensor.toArray()
+    }
+
     /// How many elements it has.
     public var count: Int => storage.count
 
@@ -56,9 +97,22 @@ public struct Array3D<T> {
         set { storage[self.place(layer, row, column)] = newValue }
     }
 
+    /// Whether it has a place at the layer, the row and the column.
+    public fn contains(layer: Int, row: Int, column: Int) -> Bool {
+        return layer >= 0 && layer < depth && row >= 0 && row < rows && column >= 0 && column < columns
+    }
+
+    /// The layer, row and column of each element, the last dimension fastest.
+    ///
+    /// ```sable
+    /// let voxels = Array3D(depth: 2, rows: 1, columns: 2, repeating: true)
+    /// assert(voxels.places.map { $0.layer * 10 + $0.column } == [0, 1, 10, 11])
+    /// ```
+    public var places: Array3DPlacesSequence => Array3DPlacesSequence { depth: depth, rows: rows, columns: columns }
+
     @inline(always)
     fn place(_ layer: Int, _ row: Int, _ column: Int) -> Int {
-        if layer < 0 || layer >= depth || row < 0 || row >= rows || column < 0 || column >= columns {
+        if !self.contains(layer: layer, row: row, column: column) {
             preconditionFailure("(\(layer), \(row), \(column)) is outside an array of \(depth) by \(rows) by \(columns)")
         }
 
@@ -94,6 +148,42 @@ public struct Array3D<T> {
     /// Every element, the last dimension fastest.
     public var elements: T[:] => storage
 
+    /// Lends every element, the last dimension fastest, to be written where it
+    /// lies for as long as the body runs. An error that the body throws is
+    /// thrown on, what was written before it kept.
+    public mutating fn withMutableElements<R, E: Error>(_ body: (inout T[:]) throws(E) -> R) throws(E) -> R {
+        return try body(&storage[0..<storage.count])
+    }
+
+    /// Lends the elements of a layer's row, to be written where they lie for as
+    /// long as the body runs.
+    ///
+    /// ```sable
+    /// var voxels = Array3D(depth: 2, rows: 2, columns: 2, repeating: 0)
+    /// voxels.withMutableRow(1, 0) { $0[1] = 5 }
+    /// assert(voxels[1, 0, 1] == 5)
+    /// ```
+    public mutating fn withMutableRow<R, E: Error>(_ layer: Int, _ row: Int, _ body: (inout T[:]) throws(E) -> R) throws(E) -> R {
+        if layer < 0 || layer >= depth || row < 0 || row >= rows {
+            preconditionFailure("row (\(layer), \(row)) is outside an array of \(depth) by \(rows) by \(columns)")
+        }
+
+        let start = (layer * rows + row) * columns
+        return try body(&storage[start..<start + columns])
+    }
+
+    /// Each element made into another, in an array of the size. An error that
+    /// the closure throws is thrown on.
+    public fn map<R, E: Error>(_ transform: (T) throws(E) -> R) throws(E) -> Array3D<R> {
+        var made: R[] = []
+        made.reserveCapacity(storage.count)
+        for element in storage {
+            made.append(try transform(element))
+        }
+
+        return Array3D(depth: depth, rows: rows, columns: columns, elements: made)
+    }
+
     /// The array as a tensor of shape [depth, rows, columns].
     public fn toTensor() -> Tensor<T> => Tensor(shape: [depth, rows, columns], elements: storage)
 }
@@ -102,5 +192,60 @@ extension Array3D: Equatable where T: Equatable {
     /// The same size and elements.
     public operator == (lhs: Array3D<T>, rhs: Array3D<T>) -> Bool {
         return lhs.depth == rhs.depth && lhs.rows == rhs.rows && lhs.columns == rhs.columns && lhs.storage == rhs.storage
+    }
+}
+
+extension Array3D: Hashable where T: Hashable {
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(depth)
+        hasher.combine(rows)
+        hasher.combine(columns)
+        hasher.combine(storage)
+    }
+}
+
+/// The layer, row and column of each of an array's elements, the last
+/// dimension fastest: what `Array3D.places` gives.
+public struct Array3DPlacesSequence: Sequence {
+    let depth: Int
+    let rows: Int
+    let columns: Int
+
+    public fn makeIterator() -> Array3DPlacesIterator {
+        return Array3DPlacesIterator { depth: rows * columns > 0 ? depth : 0, rows: rows, columns: columns, layer: 0, row: 0, column: 0 }
+    }
+
+    /// How many places there are.
+    public var underestimatedCount: Int => depth * rows * columns
+}
+
+/// Gives the layer, row and column of each of an array's elements, the last
+/// dimension fastest.
+public struct Array3DPlacesIterator: Iterator {
+    let depth: Int
+    let rows: Int
+    let columns: Int
+    var layer: Int
+    var row: Int
+    var column: Int
+
+    /// The next place, or none past the last.
+    public mutating fn next() -> (layer: Int, row: Int, column: Int)? {
+        if layer == depth {
+            return none
+        }
+
+        let place = (layer: layer, row: row, column: column)
+        column += 1
+        if column == columns {
+            column = 0
+            row += 1
+            if row == rows {
+                row = 0
+                layer += 1
+            }
+        }
+
+        return place
     }
 }

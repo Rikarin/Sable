@@ -14,7 +14,8 @@ import Sable.Time
 /// mix them.
 ///
 /// Small writes are sent as they are made (TCP_NODELAY is on, as Go has
-/// it): write what belongs together in one.
+/// it): write what belongs together in one, or its parts by
+/// `write(contentsOf:)`.
 ///
 /// ```sable
 /// fn fetch(port: Int) async throws(IoError) -> U8[] {
@@ -44,18 +45,45 @@ public final class TcpStream: AsyncDuplex {
     /// where nothing listens, TimedOut once the timeout has passed (without
     /// one, when the system gives up, which takes it a minute or two). A task
     /// canceled meanwhile throws Canceled, and no connection is left.
-    public static async fn connect(_ address: SocketAddress, timeout: Duration? = none) throws(IoError) -> TcpStream {
+    ///
+    /// It goes out from the local address, where one is given, whose port of 0
+    /// is the system's to pick, as it picks both otherwise: for a machine with
+    /// several, one of which the other end knows or a route is for. Unreachable
+    /// where the machine has no such address, AddressInUse where the port is
+    /// taken, and InvalidInput where it is not of the other's family.
+    ///
+    /// ```sable
+    /// fn connect(port: Int) async throws(IoError) -> TcpStream {
+    ///     return try await .connect(SocketAddress(.v4Loopback, port: port), from: SocketAddress(.v4Loopback, port: 0))
+    /// }
+    /// ```
+    public static async fn connect(_ address: SocketAddress, from local: SocketAddress? = none, timeout: Duration? = none) throws(IoError) -> TcpStream {
         if Instrumentation.isRecording {
-            return try await SocketTelemetry.connect(address) { try await TcpStream.connectNow(address, timeout) }
+            return try await SocketTelemetry.connect(address) { try await TcpStream.connectNow(address, local, timeout) }
         }
 
-        return try await .connectNow(address, timeout)
+        return try await .connectNow(address, local, timeout)
     }
 
-    static async fn connectNow(_ address: SocketAddress, _ timeout: Duration?) throws(IoError) -> TcpStream {
-        let handle = Runtime.connect(address.familyNumber, address.highBits, address.lowBits, address.scopeNumber, address.port, "")
+    /// What an error names: of a local address that is not to be had, both.
+    static fn ends(_ address: SocketAddress, _ local: SocketAddress?) -> String {
+        return local.map { "\(address) from \($0)" } ?? "\(address)"
+    }
+
+    static async fn connectNow(_ address: SocketAddress, _ local: SocketAddress?, _ timeout: Duration?) throws(IoError) -> TcpStream {
+        var handle = 0
+        if let local {
+            if local.ip.family != address.ip.family {
+                throw .InvalidInput(path: ends(address, local))
+            }
+
+            handle = beginConnect(address.familyNumber, address.highBits, address.lowBits, address.scopeNumber, address.port, local.highBits, local.lowBits, local.scopeNumber, local.port)
+        } else {
+            handle = Runtime.connect(address.familyNumber, address.highBits, address.lowBits, address.scopeNumber, address.port, "")
+        }
+
         if handle == 0 {
-            throw socketError("\(address)")
+            throw socketError(ends(address, local))
         }
 
         let stream = TcpStream(handle: handle, peerAddress: address)
@@ -66,14 +94,34 @@ public final class TcpStream: AsyncDuplex {
     /// A connection to the host — a name, or a numeric address — and port,
     /// to whichever of its addresses answers: IPv6 ones are tried first and
     /// IPv4 ones soon after, at once, as RFC 8305 says (`HappyEyeballs`).
-    /// The timeout is for all of it.
-    public static async fn connect(host: String, port: Int, timeout: Duration? = none) throws(IoError) -> TcpStream {
+    /// The timeout is for all of it. From the local address, where one is
+    /// given, only the host's addresses of its family are tried.
+    public static async fn connect(host: String, port: Int, from local: IpAddress? = none, timeout: Duration? = none) throws(IoError) -> TcpStream {
+        guard let local else {
+            // Closures that keep nothing, which are not allocated.
+            return try await HappyEyeballs().connect(
+                host: host,
+                port: port,
+                timeout: timeout,
+                resolve: { (name, family) throws(IoError) in try await Dns.resolve(name, family: family) },
+                connect: { (address) throws(IoError) in try await TcpStream.connect(address) }
+            )
+        }
+
         return try await HappyEyeballs().connect(
             host: host,
             port: port,
             timeout: timeout,
-            resolve: { (name, family) throws(IoError) in try await Dns.resolve(name, family: family) },
-            connect: { (address) throws(IoError) in try await TcpStream.connect(address) }
+            resolve: { (name, family) throws(IoError) in
+                if local.family != family {
+                    throw .HostNotFound(host: name)
+                }
+
+                return try await Dns.resolve(name, family: family)
+            },
+            connect: { (address) throws(IoError) in
+                try await TcpStream.connect(address, from: SocketAddress(local, port: 0))
+            }
         )
     }
 
@@ -108,10 +156,24 @@ public final class TcpStream: AsyncDuplex {
         return try await readFrom(handle, into: &bytes)
     }
 
+    /// Up to 'count' of the bytes that have come, and no more than 65,536, as
+    /// soon as there are any, left to be read: the next read gives the same. None
+    /// once the other end has finished writing. It waits for the first alone, so
+    /// what is asked for may not all be there yet. Unsupported on WASI.
+    ///
+    /// ```sable
+    /// // What a port that takes both tells TLS by: a handshake's record.
+    /// fn isTls(_ connection: TcpStream) async throws(IoError) -> Bool {
+    ///     return try await connection.peek(upTo: 1) == [22]
+    /// }
+    /// ```
+    public fn peek(upTo count: Int) async throws(IoError) -> U8[] {
+        return try await peekFrom(handle, upTo: count)
+    }
+
     /// Whether it is open with nothing waiting to be read, told without
     /// waiting: what a pool asks of a connection it kept, whose other end
-    /// has nothing to say. Where it is not, a byte may have been taken, and
-    /// closing it is the only use left.
+    /// has nothing to say.
     package fn isQuiet() -> Bool {
         return isQuietSocket(handle)
     }
@@ -123,6 +185,19 @@ public final class TcpStream: AsyncDuplex {
     /// connection is open, but only closing it is any use.
     public fn write(_ bytes: U8[:]) async throws(IoError) {
         try await writeTo(handle, bytes)
+    }
+
+    /// Every byte of the buffers written in their order, in as few calls as the
+    /// system can, and so without copying a head and a body together to have
+    /// them go at once; else as `write` does.
+    ///
+    /// ```sable
+    /// fn reply(_ connection: TcpStream, _ body: U8[]) async throws(IoError) {
+    ///     try await connection.write(contentsOf: [[U8(body.count)], body])
+    /// }
+    /// ```
+    public fn write(contentsOf buffers: U8[:][]) async throws(IoError) {
+        try await writeTo(handle, contentsOf: buffers)
     }
 
     /// As `write`, but a write canceled as it waits leaves the bytes that

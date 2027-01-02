@@ -78,9 +78,9 @@ fn aDocumentMayBeEmptyAndIsNoDeeperThanAllowed() throws {
     assertEqual(TomlDocument().text(), "")
     expect(TomlDocument().table().isEmpty)
     expect((try? TomlDocument.parse("a = ")) == none)
-    expect((try? TomlDocument.parse("a.b = 1", maximumDepth: 1)) == none)
-    expect((try? TomlDocument.parse("", maximumDepth: 2)) != none)
-    var shallow = try! TomlDocument.parse("", maximumDepth: 2)
+    expect((try? TomlDocument.parse("a.b = 1", options: TomlOptions(maxDepth: 1))) == none)
+    expect((try? TomlDocument.parse("", options: TomlOptions(maxDepth: 2))) != none)
+    var shallow = try! TomlDocument.parse("", options: TomlOptions(maxDepth: 2))
     expectThrows(saying: "$.a.b.c.d: cannot be changed so: line 1, column 6: nested more than 2 deep") { try shallow.set(["a", "b", "c", "d"], one) }
     assertEqual(shallow.text(), "")
 }
@@ -109,7 +109,7 @@ fn valuesAreFoundByPath() throws {
     assertEqual(at.column, 1)
     assertEqual(document.position(["dependencies", "image", "version"])!.column, 11)
     assertEqual(document.position(["bin", "1"])!.line, 16)
-    expect(document.position(["bin"]) == none)
+    expect(document.position(["bin"])?.line == 13)
 }
 
 @test(arguments: [
@@ -470,4 +470,289 @@ fn settingAnOffsetTomlHasNotIsRefused(_ seconds: Int) {
 fn everySectionOfALongArrayIsTakenOut() {
     let many = "# one\n[[a]]\nx = 1\n".repeated(3000)
     assertEqual(removing("y = 1\n\n" + many + "\n# b\n[b]\n" + many.replacing("[[a]]", with: "[[c]]"), ["a"]), "y = 1\n\n# b\n[b]\n" + many.replacing("[[a]]", with: "[[c]]"))
+}
+
+// The edit, one of each kind there is.
+fn change(_ edits: inout TomlEdits, _ kind: Int, _ path: String[], _ value: TomlValue) {
+    match kind {
+        case 0 => edits.remove(path)
+        case 1 => edits.append(path, value)
+        case 2 => edits.setComment(path, "about \(path.count)")
+        case 3 => edits.setTrailingComment(path, path.count == 2 ? none : "on \(path.count)")
+        case 4 => edits.rename(path, to: value.table == none ? "new\(path.count)" : "b")
+        case 5 => edits.insert(path, at: path.count, value)
+        case _ => edits.set(path, value)
+    }
+}
+
+// The path of each value in the value, which is at that one, its own first.
+fn paths(_ value: TomlValue, at path: String[] = []) -> String[][] {
+    var found = [path]
+    var below = path
+    below.append("")
+    for entry in value.table?.entries ?? [] {
+        below[path.count] = entry.key
+        found.append(contentsOf: paths(entry.value, at: below))
+    }
+
+    for (i, item) in (value.items ?? []).enumerated() {
+        below[path.count] = "\(i)"
+        found.append(contentsOf: paths(item, at: below))
+    }
+
+    return found
+}
+
+/// Edits made at once make what they do one after the other, or are refused
+/// for the same reason with nothing changed.
+@test
+fn editsAtOnceAreEditsInOrder() throws {
+    let texts = [
+        manifest,
+        "a.b = 1\na.c = [1, 2]\n[d]\ne = { f = 1, g.h = 2 }\n[[i]]\nj = 1\n[[i]]\n[i.k]\nl = 1\n[m.n]\no = 1",
+        "",
+        "x = 1",
+        "a.b = 1\na.c = 2\nb = 3\nc.d = 4\nd = { a = 1, b.c = 2, b.d = 3 }\n",
+        "a = [1, 2, { b = 3 }, 4, 5]\nc.a = 1\nb = [\n  1,\n  2, # two\n  3, 4,\n  5\n]\n[[c.b]]\na = 1\n[[c.b]]\na = 2\n[[c.b]]\na = 3\n",
+        "a = [\n  1, # one\n  2 # two\n]\nc = [\n  1,\n]\n# d\n[d]\n  e = 1\n[[i]]\n\n# k\n[k]\n",
+        "\u{FEFF}[a]\r\nb = {}\r\n\r\n[[i]]\r\n[c]",
+    ]
+    let edit = Gen({ choices in
+        (choices.below(10), choices.below(1000), choices.below(6), choices.below(4))
+    })
+
+    forAll(Gen.element(of: texts), edit.array(count: 1...24), cases: 1200) { text, steps in
+        // One by one; most that are refused are left out after.
+        var one = try TomlDocument.parse(text)
+        var kept: (Int, String[], TomlValue)[] = []
+        var fault = ""
+        let all = paths(.Table(table: one.table()))
+        for (i, (kind, which, twist, shape)) in steps.enumerated() {
+            // A place there is, or a new one in it or beside it.
+            var path = all[which % all.count]
+            if twist == 0 || path.isEmpty {
+                path.append("new\(which % 3)")
+            } else if twist == 1 {
+                path[path.count - 1] = "new"
+            }
+
+            let value = shape == 0 ? table("v = \(i)\nt.u = 1") : shape == 1 ? table("") : .Integer(value: i)
+            do {
+                try one.edit { edits in change(&edits, kind, path, value) }
+                kept.append((kind, path, value))
+            } catch {
+                if i == 7 {
+                    fault = error.description()
+                    kept.append((kind, path, value))
+                    break
+                }
+            }
+        }
+
+        var atOnce = try TomlDocument.parse(text)
+        do {
+            try atOnce.edit { edits in
+                for (kind, path, value) in kept {
+                    change(&edits, kind, path, value)
+                }
+            }
+
+            assertEqual(atOnce.text(), one.text())
+            assertEqual(fault, "")
+        } catch {
+            assertEqual(error.description(), fault)
+            assertEqual(atOnce.text(), text)
+        }
+    }
+}
+
+/// Many edits read the text a few times, not once each: twice as many
+/// allocate about twice as much.
+@test(arguments: [0, 1, 2, 3, 4, 5, 6, 7])
+fn manyEditsReadTheTextAFewTimes(_ kind: Int) throws {
+    fn cost(_ n: Int) throws -> Int {
+        var document = TomlDocument()
+        try document.edit { edits in
+            edits.set(["list"], .Array(items: [.Integer(value: 0)]))
+            for i in 0..<n {
+                edits.set(["t", "k\(i)"], .Integer(value: i))
+            }
+        }
+
+        let before = document
+        let count = allocations(during: {
+            try! document.edit { edits in
+                for i in 0..<n {
+                    match kind {
+                        case 0 => edits.set(["t", "k\(i)"], .Integer(value: -i))
+                        case 1 => edits.set(["t", "new\(i)"], .Integer(value: i))
+                        case 2 => edits.remove(["t", "k\(i)"])
+                        case 3 => edits.append(["list"], .Integer(value: i))
+                        case 4 => edits.append(["tables"], table("x = \(i)"))
+                        case 5 => edits.setComment(["t", "k\(i)"], "number \(i)")
+                        case 6 => edits.setTrailingComment(["t", "k\(i)"], "number \(i)")
+                        case _ => edits.rename(["t", "k\(i)"], to: "n\(i)")
+                    }
+                }
+            }
+        })
+
+        expect(document.text() != before.text())
+        return count
+    }
+
+    let few = try cost(100)
+    let many = try cost(400)
+    expect(many < few * 5)
+}
+
+@test
+fn editsAreAllOrNone() throws {
+    var document = try TomlDocument.parse("a = 1 # one\n")
+    expectThrows(saying: "$.a: is an integer, not a table") {
+        try document.edit { edits in
+            edits.set(["a"], .Integer(value: 2))
+            edits.set(["c"], .Integer(value: 3))
+            edits.set(["a", "b"], .Integer(value: 4))
+        }
+    }
+
+    assertEqual(document.text(), "a = 1 # one\n")
+    try document.edit { _ in }
+    assertEqual(document.text(), "a = 1 # one\n")
+    expectThrows(SerializeError.self) {
+        try document.edit { (edits: inout TomlEdits) throws(SerializeError) in
+            edits.remove(["a"])
+            throw .InvalidValue(path: "$", reason: "no more")
+        }
+    }
+
+    assertEqual(document.text(), "a = 1 # one\n")
+}
+
+/// An edit that depends on one before is made on what that left.
+@test(arguments: [
+    // The dotted table goes with its last value, and an array's indexes move.
+    ("a.b = 1\nc = 1\n", ["a", "b"], ["a", "d"], "c = 1\n\n[a]\nd = 9\n"),
+    ("a = [1, 2, 3, 4]\n", ["a", "0"], ["a", "1"], "a = [2, 9, 4]\n"),
+    ("[[a]]\nb = 1\n[[a]]\nb = 2\n[[a]]\nb = 3\n", ["a", "0"], ["a", "1", "b"], "[[a]]\nb = 2\n[[a]]\nb = 9\n"),
+    ("[a]\r\n[b]", ["a"], ["c"], "c = 9\r\n\r\n[b]"),
+])
+fn anEditSeesThoseBefore(_ text: String, _ gone: String[], _ path: String[], _ after: String) throws {
+    var document = try TomlDocument.parse(text)
+    try document.edit { edits in
+        edits.remove(gone)
+        edits.set(path, .Integer(value: 9))
+    }
+
+    assertEqual(document.text(), after)
+}
+
+@test(arguments: [
+    ("a = 1 # one\nb = 2\n", ["a"], "c", "c = 1 # one\nb = 2\n"),
+    ("a = 1\n", ["a"], "a", "a = 1\n"),
+    ("a = 1\n", ["a"], "b c", "\"b c\" = 1\n"),
+    // Dotted keys, as far as it is in them, and a key in quotes with spaces.
+    ("x.a.b = 1\nc = 2\nx . 'a' . d = 3\n", ["x", "a"], "e", "x.e.b = 1\nc = 2\nx . e . d = 3\n"),
+    ("x.a.b = 1\n", ["x", "a", "b"], "e", "x.a.e = 1\n"),
+    ("[s]\na.b = { a.b = 1, c = 2 }\n", ["s", "a", "b", "a"], "e", "[s]\na.b = { e.b = 1, c = 2 }\n"),
+    // A header, of its own, of the tables in it and of theirs only.
+    ("# all\n[a] # a\nb = 1\n[a.b2]\na = 1\n[c]\n[a.'a'.d]\n", ["a"], "e", "# all\n[e] # a\nb = 1\n[e.b2]\na = 1\n[c]\n[e.'a'.d]\n"),
+    ("[a.b.c]\n[a.b.d]\nb.b = 1\n[a]\nx = 1\n", ["a", "b"], "e", "[a.e.c]\n[a.e.d]\nb.b = 1\n[a]\nx = 1\n"),
+    ("[a]\nb.c = 1\n[a.d]\n", ["a", "b"], "e", "[a]\ne.c = 1\n[a.d]\n"),
+    ("[[a]]\nb = 1\n[a.c]\n[[a]]\n[[ a . c ]]\n", ["a"], "e", "[[e]]\nb = 1\n[e.c]\n[[e]]\n[[ e . c ]]\n"),
+    ("[[a]]\n[a.c]\n[[a]]\n[a.c]\n", ["a", "1", "c"], "e", "[[a]]\n[a.c]\n[[a]]\n[a.e]\n"),
+    ("a = [{ b = 1 }, { b = 2 }]\n", ["a", "1", "b"], "e", "a = [{ b = 1 }, { e = 2 }]\n"),
+    // Refused.
+    ("a = 1\nb = 2\n", ["a"], "b", "error: $.a: cannot be renamed: its table has 'b' already"),
+    ("a = 1\n", ["c"], "b", "error: $.c: is not there to be renamed"),
+    ("a = [1]\n", ["a", "0"], "b", "error: $.a[0]: is an array's item, which has no key"),
+    ("a = 1\n", [], "b", "error: $: the document itself has no key"),
+])
+fn renamingWritesTheKeyAnewWhereverItIs(_ text: String, _ path: String[], _ key: String, _ after: String) {
+    assertEqual(edited(text, { (document: inout TomlDocument) throws(SerializeError) in try document.rename(path, to: key) }), after)
+}
+
+@test(arguments: [
+    ("a = [1, 3]\n", 1, "9", "a = [1, 9, 3]\n"),
+    ("a = [1, 3]\n", 0, "9", "a = [9, 1, 3]\n"),
+    ("a = [1, 3]\n", 2, "9", "a = [1, 3, 9]\n"),
+    ("a = []\n", 0, "9", "a = [9]\n"),
+    ("", 0, "9", "a = [9]\n"),
+    ("a = [\n  # one\n  1, # 1\n  # three\n  3\n]\n", 1, "9", "a = [\n  # one\n  1, # 1\n  9,\n  # three\n  3\n]\n"),
+    ("a = [\r\n  # one\r\n  1\r\n]", 0, "9", "a = [\r\n  9,\r\n  # one\r\n  1\r\n]"),
+    ("a = [\n  1, 2,\n  3, 4\n]\n", 2, "9", "a = [\n  1, 2,\n  9, 3, 4\n]\n"),
+    ("a = [\n  1\n  , 2\n]\n", 1, "9", "a = [\n  1\n  , 9, 2\n]\n"),
+    // Tables under headers, and in a plain array.
+    ("x = 1\n\n# one\n[[a]]\nb = 1\n\n# two\n[[a]]\nb = 2\n", 1, "{ b = 9, c.d = 1 }", "x = 1\n\n# one\n[[a]]\nb = 1\n\n[[a]]\nb = 9\n\n[a.c]\nd = 1\n\n# two\n[[a]]\nb = 2\n"),
+    ("[[a]]\n[[a]]", 0, "{ b = 9 }", "[[a]]\nb = 9\n\n[[a]]\n[[a]]"),
+    ("[[a]]\n", 1, "{ b = 9 }", "[[a]]\n\n[[a]]\nb = 9\n"),
+    ("a = [{}]\n", 0, "{ b = 9 }", "a = [{ b = 9 }, {}]\n"),
+    // Refused.
+    ("a = [1, 3]\n", 3, "9", "error: $.a: has 2 items, so none can be put at 3"),
+    ("a = [1, 3]\n", -1, "9", "error: $.a: has 2 items, so none can be put at -1"),
+    ("", 1, "9", "error: $.a: has 0 items, so none can be put at 1"),
+    ("a = 1", 1, "9", "error: $.a: is an integer, not an array"),
+    ("[[a]]", 0, "9", "error: $.a: is an array of tables, and the value is an integer"),
+])
+fn anItemIsInsertedWhereItIsAskedFor(_ text: String, _ index: Int, _ value: String, _ after: String) {
+    let item = table("v = " + value)["v"]!
+    assertEqual(edited(text, { (document: inout TomlDocument) throws(SerializeError) in try document.insert(["a"], at: index, item) }), after)
+}
+
+@test
+fn anItemTomlCannotWriteIsNotInserted() throws {
+    var document = try TomlDocument.parse("a = [1]")
+    expectThrows(saying: "$.a: TOML has no year 10000") { try document.insert(["a"], at: 0, .LocalDate(value: Date.of(year: 10000, month: 1, day: 1)!)) }
+    assertEqual(document.text(), "a = [1]")
+}
+
+@test(arguments: [
+    ("a = 1 # one\n", ["a"], "one", "two", "a = 1 # two\n"),
+    ("a = 1   #one", ["a"], "one", "two", "a = 1   # two"),
+    ("a = 1  \r\n", ["a"], none, "two", "a = 1 # two\r\n"),
+    ("a = 1\t# one\r\nb = 1", ["a"], "one", none, "a = 1\r\nb = 1"),
+    ("a = 1", ["a"], none, none, "a = 1"),
+    ("a = 1", ["a"], none, "", "a = 1 #"),
+    ("a = [\n 1 # x\n] # one\n", ["a"], "one", "two", "a = [\n 1 # x\n] # two\n"),
+    // Headers.
+    ("[a] # one\n", ["a"], "one", "two", "[a] # two\n"),
+    ("[ \"]\" . b ]# one\n", ["]", "b"], "one", none, "[ \"]\" . b ]\n"),
+    ("[[a]] # one\n[[a]]\n", ["a", "1"], none, "two", "[[a]] # one\n[[a]] # two\n"),
+    // Items.
+    ("a = [\n  1, # one\n  2\n]\n", ["a", "0"], "one", "two", "a = [\n  1, # two\n  2\n]\n"),
+    ("a = [\n  1, # one\n  2\n]\n", ["a", "1"], none, "two", "a = [\n  1, # one\n  2 # two\n]\n"),
+    ("a = [\n  1, 2, # one\n]\n", ["a", "1"], "one", none, "a = [\n  1, 2,\n]\n"),
+    ("a = [\n  1 # one\n  , 2]\n", ["a", "0"], "one", "two", "a = [\n  1 # two\n  , 2]\n"),
+    ("a = {\n  b.c = 1, # one\n}\n", ["a", "b", "c"], "one", "two", "a = {\n  b.c = 1, # two\n}\n"),
+    // Refused.
+    ("a = [1, 2] # one\n", ["a", "0"], none, "two", "error: $.a[0]: has no end of a line of its own to put a comment at"),
+    ("a = [1, 2] # one\n", ["a", "1"], none, none, "error: $.a[1]: has no end of a line of its own to put a comment at"),
+    ("a.b = 1 # one\n", ["a"], none, "two", "error: $.a: has no end of a line of its own to put a comment at"),
+    ("a = 1 # one\n", ["b"], none, "two", "error: $.b: has no end of a line of its own to put a comment at"),
+    ("a = 1 # one\n", ["a"], "one", "two\nthree", "error: $.a: a comment at the end of a line has one line"),
+])
+fn aCommentAfterAValueIsReadAndSet(_ text: String, _ path: String[], _ before: String?, _ comment: String?, _ after: String) throws {
+    assertEqual((try TomlDocument.parse(text)).trailingComment(path), before)
+    assertEqual(edited(text, { (document: inout TomlDocument) throws(SerializeError) in try document.setTrailingComment(path, comment) }), after)
+}
+
+@test(arguments: [
+    ("a = [\n  # one\n  1,\n  2, 3,\n]\n", "0", "one", "a = [\n  # new\n  1,\n  2, 3,\n]\n"),
+    ("a = [\n  # one\n  1,\n  2, 3,\n]\n", "1", none, "a = [\n  # one\n  1,\n  # new\n  2, 3,\n]\n"),
+    ("a = [\n  # one\n  1,\n  2, 3,\n]\n", "2", none, "error: $.a[2]: has no line of its own to put a comment above"),
+    ("a = [ # all\n  1]\n", "0", none, "a = [ # all\n  # new\n  1]\n"),
+    ("a = {\n  # one\n  b = 1,\n  c.d = 2\n}\n", "b", "one", "a = {\n  # new\n  b = 1,\n  c.d = 2\n}\n"),
+])
+fn anItemsCommentIsThatAboveItsLine(_ text: String, _ item: String, _ before: String?, _ after: String) throws {
+    assertEqual((try TomlDocument.parse(text)).comment(["a", item]), before)
+    assertEqual(above(text, ["a", item], "new"), after)
+}
+
+@test
+fn aTableOthersMakeIsWhereTheyFirstNameIt() throws {
+    let document = try TomlDocument.parse("x = 1\ny.z = 2\n[a.b.c]\n[a.b]\ny.z = 1\n[[d]]\n[[d]]\n")
+    fn line(_ path: String[]) -> Int? => document.position(path)?.line
+    expect(line(["y"]) == 2 && line(["a"]) == 3 && line(["a", "b"]) == 4 && line(["a", "b", "y"]) == 5)
+    expect(line(["d"]) == 6 && line(["d", "1"]) == 7 && line([]) == none && line(["q"]) == none)
 }

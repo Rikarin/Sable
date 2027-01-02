@@ -6,7 +6,84 @@ module Sable.Core
 // String's whole, or a piece of a larger text — at byte offsets of its
 // string, where its bytes lie, and neither allocates for text that is only
 // a number: a float's text is copied only to take separators out of it.
-// What an error says is where, in scalars from the text's start.
+// What an error says is where, in scalars from the text's start. UTF-8 bytes
+// are read by the same steps, and there it is in bytes.
+
+/// Every integer type's reading of a text.
+extension Parsable where Self: FixedWidthInteger {
+    /// The number the text writes in decimal, with a sign if it likes: what
+    /// `format` writes with nothing said. `.Overflow` past the type's
+    /// greatest, `.Underflow` past its least.
+    ///
+    /// ```sable
+    /// assert(try! Int.parse("-9223372036854775808") == -9223372036854775808)
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> Self {
+        return try Self.parse(text, radix: 10, styles: .Sign)
+    }
+
+    /// The number the text writes in the radix — 2 to 36, with letters of
+    /// either case past 9; another traps — with what else the styles allow:
+    /// white space, a sign, the radix's prefix, separators.
+    ///
+    /// ```sable
+    /// assert(try! Int.parse("0x7f", radix: 16, styles: .Prefix) == 127)
+    /// assert(try! U64.parse(" 1,234_567 ", styles: .Any) == 1234567)
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S, radix: Int = 10, styles: NumberStyles = .Sign) throws(ParseError) -> Self {
+        let text = text.asSubstring
+        if let short = shortInteger(text, radix, styles), let value = Self.exactly(short) {
+            return value
+        }
+
+        return try fitted(try readInteger(text, radix, styles))
+    }
+}
+
+/// Every binary floating-point type's reading of a text.
+extension Parsable where Self: BinaryFloatingPoint {
+    /// The number the text writes — digits with a point and an exponent if it
+    /// likes, `1.5`, `.5`, `2e-3` — rounded to the nearest the type has, ties
+    /// to even; or `inf`, `infinity` or `nan` in any case. A sign is allowed. A
+    /// number too large for the type is an infinity, as it rounds to.
+    ///
+    /// ```sable
+    /// assert(try! F64.parse("0.1") == 0.1)
+    /// assert(try! F64.parse("1e400") > 1.7976931348623157e308)
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> Self {
+        return try Self.parse(text, styles: .Sign)
+    }
+
+    /// The number the text writes, with what else the styles allow: white
+    /// space, a sign, separators; or, with `.HexFloat`, a hexadecimal float.
+    /// A prefix means nothing to a decimal float.
+    ///
+    /// ```sable
+    /// assert(try! F64.parse(" 1_000.5 ", styles: .Any) == 1000.5)
+    /// assert(try! F64.parse("0x1.8p1", styles: .HexFloat) == 3.0)
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S, styles: NumberStyles) throws(ParseError) -> Self {
+        if styles.contains(.HexFloat) {
+            return try hexFloat(text.asSubstring, styles)
+        }
+
+        let text = text.asSubstring
+        // A finite number and nothing else, as most texts are, is
+        // read at once; what is not is checked, and then read without
+        // what the styles allow around it.
+        if styles.contains(.Sign), let value = finiteFloat(text, as: Self.self) {
+            return value
+        }
+
+        let plain = try plainFloat(text, styles)
+        if let special = specialFloat(plain) {
+            return Self.rounding(wideValue: special)
+        }
+
+        return finiteFloat(plain, as: Self.self) ?? (plain.first == '-' ? -Self.infinity : Self.infinity)
+    }
+}
 
 /// Where the number's own text starts and ends, as byte offsets in the
 /// text's string, inside the white space the styles allow around it; Empty
@@ -42,25 +119,6 @@ fn numberBounds(_ text: Substring, _ styles: NumberStyles) throws(ParseError) ->
 /// start: what an error reports.
 fn scalarPosition(_ text: Substring, _ offset: Int) -> Int {
     return Runtime.countScalars(text.base, text.start, offset)
-}
-
-/// A scalar's value as a digit, in any radix up to 36 — letters of either
-/// case past 9 — or 99 for one that is no digit at all.
-fn digitValue(_ c: Char) -> Int {
-    let code = c.codePoint
-    if code >= 48 && code <= 57 {
-        return code - 48
-    }
-
-    if code >= 97 && code <= 122 {
-        return code - 87
-    }
-
-    if code >= 65 && code <= 90 {
-        return code - 55
-    }
-
-    return 99
 }
 
 /// Whether the scalar is a separator the styles allow: '_', or ',' where a
@@ -138,15 +196,8 @@ fn shortInteger(_ start: Int, _ end: Int, _ radix: Int, _ styles: NumberStyles, 
     }
 
     while i < end {
-        let code = Int(byte(i))
-        var digit = code - 48
-        if code > 57 {
-            // A letter of either case; what is neither has no digit below 36.
-            let letter = code | 32
-            digit = letter >= 97 && letter <= 122 ? letter - 87 : 99
-        }
-
-        if digit < 0 || digit >= radix {
+        let digit = asciiDigitValue(Int(byte(i)))
+        if digit >= radix {
             return none
         }
 
@@ -155,19 +206,6 @@ fn shortInteger(_ start: Int, _ end: Int, _ radix: Int, _ styles: NumberStyles, 
     }
 
     return first == 45 ? -magnitude : magnitude
-}
-
-/// An integer's sign and distance from zero, as the text writes it in the
-/// radix under the styles. Every scalar is checked before a magnitude past
-/// U128's greatest is reported, so a stray letter is the error a long
-/// number with one in it gets. A radix outside 2 to 36 is no radix: it traps.
-fn parseInteger(_ text: Substring, _ radix: Int, _ styles: NumberStyles) throws(ParseError) -> (Bool, U128) {
-    let number = try readInteger(text, radix, styles)
-    guard let magnitude = number.magnitude else {
-        throw number.negative ? .Underflow : .Overflow
-    }
-
-    return (number.negative, magnitude)
 }
 
 /// What an integer's text is found to be, all of it checked.
@@ -192,35 +230,86 @@ package fn readInteger(_ text: Substring, _ radix: Int, _ styles: NumberStyles) 
     checkRadix(radix)
 
     let (start, end) = try numberBounds(text, styles)
-    let bytes = text.base
-    // A byte offset, stepped a byte at a time past the ASCII a number is
-    // written in: anything else is refused where it starts.
-    var i = start
-    var negative = false
-    let first = bytes.scalar(at: i)
-    if (first == '+' || first == '-') && styles.contains(.Sign) {
-        negative = first == '-'
-        i = i + 1
+    let (number, wrong) = readDigits(start, end, radix, styles) { text.base.utf8Byte($0) }
+    if wrong >= 0 {
+        throw .InvalidDigit(at: scalarPosition(text, wrong))
     }
 
-    if styles.contains(.Prefix) && i + 1 < end && bytes.scalar(at: i) == '0' {
-        let mark = bytes.scalar(at: i + 1)
-        if radix == 16 && (mark == 'x' || mark == 'X') || radix == 8 && (mark == 'o' || mark == 'O') || radix == 2 && (mark == 'b' || mark == 'B') {
-            i = i + 2
+    return number
+}
+
+/// Whether the byte is white space of ASCII, a vertical tab among it, as
+/// 'isWhitespace' says of its scalar.
+fn isAsciiWhite(_ byte: U8) -> Bool {
+    return byte == 32 || byte >= 9 && byte <= 13
+}
+
+/// The same of UTF-8 bytes, where white space is ASCII's and an error's place
+/// is in bytes.
+fn readInteger(utf8 bytes: U8[:], _ radix: Int, _ styles: NumberStyles) throws(ParseError) -> IntegerText {
+    checkRadix(radix)
+
+    var start = 0
+    var end = bytes.count
+    if styles.contains(.LeadingWhite) {
+        while start < end && isAsciiWhite(bytes[start]) {
+            start += 1
+        }
+    }
+
+    if styles.contains(.TrailingWhite) {
+        while end > start && isAsciiWhite(bytes[end - 1]) {
+            end -= 1
+        }
+    }
+
+    if start == end {
+        throw .Empty
+    }
+
+    let (number, wrong) = readDigits(start, end, radix, styles) { bytes[$0] }
+    if wrong >= 0 {
+        throw .InvalidDigit(at: wrong)
+    }
+
+    return number
+}
+
+/// The integer that the bytes from an offset to another write, one at least,
+/// wherever they lie: always inlined, as shortInteger is. Every byte is
+/// checked before a magnitude past U128's greatest is reported, so a stray
+/// letter is the error a long number with one in it gets: the second value is
+/// where the first wrong byte is, or -1. A number is written in ASCII, so
+/// that is where its scalar starts.
+@inline(always)
+fn readDigits(_ start: Int, _ end: Int, _ radix: Int, _ styles: NumberStyles, _ byte: (Int) -> U8) -> (IntegerText, Int) {
+    var i = start
+    var negative = false
+    let first = byte(i)
+    if (first == 43 || first == 45) && styles.contains(.Sign) {
+        negative = first == 45
+        i += 1
+    }
+
+    if styles.contains(.Prefix) && i + 1 < end && byte(i) == 48 {
+        let mark = byte(i + 1) | 32
+        if radix == 16 && mark == 120 || radix == 8 && mark == 111 || radix == 2 && mark == 98 {
+            i += 2
         }
     }
 
     let base = U128(radix)
-    let greatest: U128 = 340282366920938463463374607431768211455
+    let greatest: U128 = .max
     let cutoff = greatest / base
     var magnitude: U128 = 0
     var overflowed = false
     let digits = i
     // A digit is wanted first, and after each separator.
     var wanted = true
+    var wrong = -1
     while i < end {
-        let c = bytes.scalar(at: i)
-        let digit = digitValue(c)
+        let c = byte(i)
+        let digit = asciiDigitValue(Int(c))
         if digit < radix {
             let value = U128(digit)
             if overflowed || magnitude > cutoff || magnitude * base > greatest - value {
@@ -230,58 +319,38 @@ package fn readInteger(_ text: Substring, _ radix: Int, _ styles: NumberStyles) 
             }
 
             wanted = false
-        } else if !wanted && i + 1 < end && isSeparator(c, styles, true) {
+        } else if !wanted && i + 1 < end && (c == 95 && styles.contains(.Separators) || c == 44 && styles.contains(.Thousands)) {
             wanted = true
         } else {
-            throw .InvalidDigit(at: scalarPosition(text, i))
+            wrong = i
+            break
         }
 
-        i = i + 1
+        i += 1
     }
 
-    if wanted {
-        throw .InvalidDigit(at: scalarPosition(text, i))
+    if wanted && wrong < 0 {
+        wrong = i
     }
 
-    return IntegerText { negative: negative, magnitude: overflowed ? none : magnitude, start: digits, end: end }
+    return (IntegerText { negative: negative, magnitude: overflowed ? none : magnitude, start: digits, end: end }, wrong)
 }
 
-/// A signed integer type's value from a sign and magnitude: at most its
-/// greatest, or one past it when negative, which is its least.
-fn signedValue(_ negative: Bool, _ magnitude: U128, _ greatest: U128) throws(ParseError) -> I128 {
-    if !negative {
-        if magnitude > greatest {
-            throw .Overflow
+/// An integer type's value of what was read: at most its greatest, and where
+/// it is negative at least its least. "-0" is 0 of an unsigned type too.
+fn fitted<T: FixedWidthInteger>(_ number: IntegerText) throws(ParseError) -> T {
+    let greatest = T.max.wideBitPattern
+    if let magnitude = number.magnitude {
+        if !number.negative && magnitude <= greatest {
+            return T.fromWideBitPattern(magnitude)
         }
 
-        return I128(magnitude)
+        if number.negative && magnitude <= (T.isSigned ? greatest + 1 : 0) {
+            return T.fromWideBitPattern(0 &- magnitude)
+        }
     }
 
-    if magnitude > greatest + 1 {
-        throw .Underflow
-    }
-
-    if magnitude == 0 {
-        return 0
-    }
-
-    // Through one less, which is positive in every width: the least I128
-    // has no positive twin.
-    return 0 - I128(magnitude - 1) - 1
-}
-
-/// An unsigned integer type's value from a sign and magnitude: "-0" is 0,
-/// and any other negative number is below its least.
-fn unsignedValue(_ negative: Bool, _ magnitude: U128, _ greatest: U128) throws(ParseError) -> U128 {
-    if negative && magnitude != 0 {
-        throw .Underflow
-    }
-
-    if magnitude > greatest {
-        throw .Overflow
-    }
-
-    return magnitude
+    throw number.negative ? .Underflow : .Overflow
 }
 
 // ---- Floats -----------------------------------------------------------------
@@ -299,7 +368,7 @@ fn plainFloat(_ text: Substring, _ styles: NumberStyles) throws(ParseError) -> S
     let bytes = text.base
     let i = try afterSign(text, start, styles)
     if i < end && (bytes.scalar(at: i) == 'i' || bytes.scalar(at: i) == 'I' || bytes.scalar(at: i) == 'n' || bytes.scalar(at: i) == 'N') {
-        let word = asciiLowercased(.of(bytes, i, end))
+        let word = bytes.utf8Slice(i, end).asciiLowercased()
         if word == "inf" || word == "infinity" {
             return Substring(bytes.scalar(at: start) == '-' ? "-inf" : "inf")
         }
@@ -437,17 +506,6 @@ fn isDigitByte(_ byte: U8) -> Bool {
     return byte >= 48 && byte <= 57
 }
 
-/// ASCII letters in lower case: 'NaN' as 'nan'.
-fn asciiLowercased(_ text: Substring) -> String {
-    var pieces: String[] = []
-    for c in text {
-        let code = c.codePoint
-        pieces.append(code >= 65 && code <= 90 ? .fromChar(Char.fromCodePoint(code + 32)!) : .fromChar(c))
-    }
-
-    return Runtime.joinStrings(pieces, "")
-}
-
 /// The float a word plainFloat gave stands for, or none for a number.
 fn specialFloat(_ plain: Substring) -> F64? {
     if plain == "inf" {
@@ -461,9 +519,138 @@ fn specialFloat(_ plain: Substring) -> F64? {
     return plain == "nan" ? .nan : none
 }
 
-/// What a number too large for the type rounds to: infinity, of its sign.
-fn overflowedFloat(_ plain: Substring) -> F64 {
-    return plain.first == '-' ? -F64.infinity : .infinity
+/// The value a decimal number's text writes, rounded once to the nearest the
+/// type has, or none for what is more than that, or too large.
+@inline(always)
+fn finiteFloat<T: BinaryFloatingPoint>(_ text: Substring, as type: T.Type) -> T? {
+    if T.significandBitCount == 23 {
+        let (parsed, value) = text.base.parseF32(text.start, text.end)
+        return parsed ? T.rounding(wideValue: F64(value)) : none
+    }
+
+    let (parsed, wide) = text.base.parseF64(text.start, text.end)
+    if !parsed {
+        return none
+    }
+
+    return T.significandBitCount == 52 ? T.rounding(wideValue: wide) : nearest(text, wide)
+}
+
+/// The value of a type narrower than an F32 that is nearest the decimal, given
+/// the F64 nearest it. That F64 rounded again is it unless it lies exactly
+/// halfway between two of the type's while the decimal does not — rounding
+/// twice can land on a midpoint the decimal is only near — so then the
+/// decimal, compared exactly with the F64, says which side it is on.
+fn nearest<T: BinaryFloatingPoint>(_ text: Substring, _ wide: F64) -> T {
+    let rounded = T.rounding(wideValue: wide)
+    let magnitude = wide.abs()
+    let back = rounded.wideValue.abs()
+    if magnitude == back {
+        return rounded
+    }
+
+    // The other the F64 may lie halfway to, as far on its other side. Past the
+    // greatest, where 'back' is an infinity, that is the greatest, and halfway
+    // is half a step above it.
+    let greatest = T.greatestFiniteMagnitude.wideValue
+    let other = back.isFinite ? 2.0 * magnitude - back : greatest
+    let halfway = back.isFinite
+        ? T.rounding(wideValue: other).wideValue == other
+        : magnitude == greatest + (greatest - T.greatestFiniteMagnitude.nextDown.wideValue) / 2.0
+    if !halfway {
+        return rounded
+    }
+
+    let order = compareDecimal(text, with: magnitude)
+    if order == 0 || (order > 0) == (back > magnitude) {
+        return rounded
+    }
+
+    let chosen = T.rounding(wideValue: other)
+    return wide < 0.0 ? -chosen : chosen
+}
+
+/// Which is greater, the number a float's text writes, its sign aside, or a
+/// positive float: -1, 0 or 1.
+fn compareDecimal(_ text: Substring, with magnitude: F64) -> Int {
+    return compareShort(text, with: magnitude) ?? compareDecimals(decimalOf(text), exactDecimal(magnitude))
+}
+
+/// The same with no string made, from the text's first nineteen digits: none
+/// where they do not tell, or the two are too far from 1 for 128 bits.
+fn compareShort(_ text: Substring, with magnitude: F64) -> Int? {
+    var digits: U64 = 0
+    var count = 0
+    var places = 0
+    var fraction = false
+    var more = false
+    var i = text.start
+    while i < text.end {
+        let c = text.base.utf8Byte(i)
+        if isDigitByte(c) {
+            if count < 19 {
+                digits = digits * 10 + U64(c - 48)
+                count += digits == 0 ? 0 : 1
+                places += fraction ? 1 : 0
+            } else {
+                more = more || c != 48
+                places -= fraction ? 0 : 1
+            }
+        } else if c == 0x2E {
+            fraction = true
+        } else if (c | 0x20) == 0x65 {
+            guard let exponent = shortInteger(.of(text.base, i + 1, text.end), 10, .Sign) else {
+                return none
+            }
+
+            places -= exponent
+            break
+        }
+
+        i += 1
+    }
+
+    // digits / 10^places against mantissa × 2^exponent, each side times what
+    // the other is divided by.
+    let bits = magnitude.bits
+    let field = Int.truncating(bits >> 52)
+    let whole = field == 0 ? bits : bits & 0x000F_FFFF_FFFF_FFFF | 0x0010_0000_0000_0000
+    let even = whole.trailingZeroCount
+    let exponent = (field == 0 ? 1 : field) - 1075 + even
+    guard let left = scaledUp(digits, tens: -places, twos: -exponent), let right = scaledUp(whole >> U64(even), tens: places, twos: exponent) else {
+        return none
+    }
+
+    if left < right {
+        return more ? none : -1
+    }
+
+    return left > right || more ? 1 : 0
+}
+
+/// value × 10^tens × 2^twos, those below zero left out, or none past 128 bits.
+fn scaledUp(_ value: U64, tens: Int, twos: Int) -> U128? {
+    var result = U128(value)
+    if tens > 38 || twos > 127 {
+        return none
+    }
+
+    var left = tens
+    while left > 0 {
+        let step = left.min(19)
+        guard let next = result.checkedMul(U128(powerOfTen(step))) else {
+            return none
+        }
+
+        result = next
+        left -= step
+    }
+
+    if twos > 0 {
+        return twos <= result.leadingZeroCount ? result << U128(twos) : none
+    }
+
+    return result
 }
 
 /// The decimal a plain float's text writes, as NumberFormatting.sb's digits
@@ -471,23 +658,30 @@ fn overflowedFloat(_ plain: Substring) -> F64 {
 /// scalars.
 fn decimalOf(_ plain: Substring) -> (String, Int) {
     let bytes = plain.base
-    let first = bytes.scalar(at: plain.start)
-    let start = first == '+' || first == '-' ? plain.start + 1 : plain.start
-    var mantissaEnd = plain.end
+    let first = bytes.utf8Byte(plain.start)
+    let start = first == 43 || first == 45 ? plain.start + 1 : plain.start
+    var point = -1
     var exponent = 0
     var i = start
-    while i < plain.end {
-        let c = bytes.scalar(at: i)
-        if c == 'e' || c == 'E' {
-            mantissaEnd = i
-            exponent = Substring.of(bytes, i + 1, plain.end).toInt() ?? 0
-            break
+    unsafe {
+        var digits = StringWriter.allocate(capacity: plain.end - start)
+        while i < plain.end {
+            let c = bytes.utf8Byte(i)
+            if c == 0x2E {
+                point = digits.count
+            } else if (c | 0x20) == 0x65 {
+                exponent = Substring.of(bytes, i + 1, plain.end).toInt() ?? 0
+                break
+            } else {
+                digits.append(byte: c)
+            }
+
+            i += 1
         }
 
-        i = i + 1
+        let count = digits.count
+        return normalizedDecimal(digits.finish(), (point < 0 ? count : point) + exponent)
     }
-
-    return shortestDecimal(bytes.utf8Slice(start, mantissaEnd) + "e" + "\(exponent)")
 }
 
 /// Which of two decimals (digits and point, both positive) is greater: -1,

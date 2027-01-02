@@ -2,6 +2,7 @@ module Sable.Concurrency
 
 /// A value made the first time it is asked for, and the same one every
 /// time after, whichever thread asks: .NET's `Lazy<T>`, Rust's `LazyLock`.
+/// What makes it is let go of once it has, with all it captured.
 ///
 /// ```sable
 /// let table: Lazy<Int[]> = Lazy { [1, 2, 3] }
@@ -10,18 +11,48 @@ module Sable.Concurrency
 @immutable
 public final class Lazy<Value> {
     let cell: OnceCell<Value>
-    let make: @Sendable () -> Value
+
+    // What makes the value, until it is made: taken out by the one thread the
+    // cell has make it, which alone looks here.
+    let maker: RawPtr<(() -> Value)?>
 
     /// A value 'make' makes, when it is first asked for.
     public init(_ make: @escaping @Sendable () -> Value) {
         cell = OnceCell()
-        self.make = make
+        // What it captured is let go of on any thread.
+        Runtime.share(make)
+        unsafe {
+            maker = .allocate(count: 1)
+            maker.initialize(to: make)
+        }
+    }
+
+    deinit {
+        unsafe {
+            maker.deinitialize()
+            maker.deallocate()
+        }
     }
 
     /// The value, made now if this is the first time. Traps where what makes
     /// it asks for it too, which would wait for itself for ever.
-    public var value: Value => cell.getOrInit(make)
+    public var value: Value => cell.get() ?? made()
 
     /// Whether it has been made.
     public var isMade: Bool => cell.get() != none
+
+    @inline(never)
+    fn made() -> Value {
+        // Let go of once the value is there to be asked for, which a deinit
+        // of what it captured may do.
+        var spent: (() -> Value)? = none
+        return cell.getOrInit {
+            unsafe {
+                spent = maker.move()
+                maker.initialize(to: none)
+            }
+
+            return spent!()
+        }
+    }
 }

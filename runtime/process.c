@@ -647,16 +647,39 @@ int64_t sable_signal_watch(int64_t wanted) {
     return (int64_t)(intptr_t)watch;
 }
 
-// The event of a signal coming, to wait for.
+// The watch of a handle, looked for among those there are and never read
+// before it is found, under the lock: NULL for a handle that is none, or was
+// given back.
+static SignalWatch *signal_watch_of(int64_t handle) {
+    for (SignalWatch *watch = signal_watches; watch != NULL; watch = watch->next) {
+        if ((int64_t)(intptr_t)watch == handle) {
+            return watch;
+        }
+    }
+
+    return NULL;
+}
+
+// The event of a signal coming, to wait for; 0, which wakes at once, where no
+// one listens.
 int64_t sable_signal_event(int64_t handle) {
-    return ((SignalWatch *)(intptr_t)handle)->event;
+    spin_lock(&signals_lock);
+    SignalWatch *watch = signal_watch_of(handle);
+    int64_t event = watch == NULL ? 0 : watch->event;
+    spin_unlock(&signals_lock);
+    return event;
 }
 
 // A signal that came, taken, or 0: the next will be told of again.
 int64_t sable_signal_take(int64_t handle) {
-    SignalWatch *watch = (SignalWatch *)(intptr_t)handle;
     int64_t signal = 0;
     spin_lock(&signals_lock);
+    SignalWatch *watch = signal_watch_of(handle);
+    if (watch == NULL) {
+        spin_unlock(&signals_lock);
+        sable_trap("a signal is taken of a watch that is none, or has ended");
+    }
+
     if (watch->came != 0) {
         signal = __builtin_ctzll(watch->came);
         watch->came &= watch->came - 1;
@@ -670,10 +693,15 @@ int64_t sable_signal_take(int64_t handle) {
     return signal;
 }
 
-// No longer listening: a task waiting wakes.
+// No longer listening: a task waiting wakes. Nothing for one that is none.
 void sable_signal_unwatch(int64_t handle) {
-    SignalWatch *watch = (SignalWatch *)(intptr_t)handle;
     spin_lock(&signals_lock);
+    SignalWatch *watch = signal_watch_of(handle);
+    if (watch == NULL) {
+        spin_unlock(&signals_lock);
+        return;
+    }
+
     SignalWatch **at = &signal_watches;
     while (*at != watch) {
         at = &(*at)->next;

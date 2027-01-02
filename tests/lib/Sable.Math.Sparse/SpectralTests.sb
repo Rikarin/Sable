@@ -13,7 +13,8 @@ import SparseSupport
 fn lanczosFindsThePoissonGridsExtremeEigenvalues() {
     let extent = 12
     let a = poisson(extent)
-    let (values, vectors) = Lanczos.eigenpairs(of: a, count: 2, largest: false, steps: 60)
+    let least = Lanczos.eigenpairs(of: a, count: 2, steps: 60)
+    let (values, vectors) = (least.values, least.vectors)
     assertNear(values[0], eigenvalue(extent, 1, 1), 1e-10)
     assertNear(values[1], eigenvalue(extent, 1, 2), 1e-8)
     // The vector is the mode, up to its sign and length.
@@ -24,7 +25,7 @@ fn lanczosFindsThePoissonGridsExtremeEigenvalues() {
         assertNear(vectors[0][i] * sign, mode[i] / scale, 1e-8)
     }
 
-    let (top, _) = Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 60)
+    let top = Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 60).values
     assertNear(top[0], eigenvalue(extent, extent, extent), 1e-10)
     let bounds = Lanczos.bounds(of: a, steps: 60)
     assertNear(bounds.lower, values[0], 1e-10)
@@ -37,7 +38,9 @@ fn eigenpairsAreEigenpairs() {
     let size = 9
     let dense = indefiniteSymmetric(&random, size)
     let a = SparseMatrix(rows: size, columns: size, dense: dense)
-    let (values, vectors) = Lanczos.eigenpairs(of: a, count: size, largest: true, steps: size)
+    let report = Lanczos.eigenpairs(of: a, count: size, largest: true, steps: size)
+    let (values, vectors) = (report.values, report.vectors)
+    expect(report.converged && report.iterations == size)
     assertEqual(values.count, size)
     for k in 0..<size {
         let av = product(a, vectors[k])
@@ -54,7 +57,11 @@ fn anInvariantSpaceEndsTheProcessEarly() {
     // Two distinct eigenvalues: the Krylov space is two vectors whatever
     // the start.
     let a = SparseMatrix<F64>(diagonal: [2, 2, 2, 5, 5, 5])
-    let (values, _) = Lanczos.eigenpairs(of: a, count: 6, largest: false, steps: 6)
+    let report = Lanczos.eigenpairs(of: a, count: 6, steps: 6)
+    let values = report.values
+    // Two of six: each is exact, and four were not found.
+    expect(!report.converged && report.iterations == 2 && report.residuals.allSatisfy { $0 < 1e-12 })
+    expect(Lanczos.eigenpairs(of: a, count: 2).converged)
     assertEqual(values.count, 2)
     assertNear(values[0], 2, 1e-12)
     assertNear(values[1], 5, 1e-12)
@@ -358,4 +365,70 @@ fn aChebyshevStepTakesOneProduct(_ steps: Int) {
     let recorded = chebyshev.solve(right, &x, iterations: steps, recordingHistory: true)
     expect(recorded.residualHistory.count == steps + 1 && recorded.residual == report.residual)
     expect((recorded.residualHistory[steps] - report.residual).abs() < 1e-14)
+}
+
+// #5849.
+@test(arguments: [1, 3, 8, 20, 60])
+fn lanczosReportsTheResidualOfEachPair(_ steps: Int) {
+    let a = poisson(12)
+    for largest in [false, true] {
+        let report = Lanczos.eigenpairs(of: a, count: 3, largest: largest, steps: steps)
+        expect(report.iterations == steps && report.values.count == steps.min(3) && report.residuals.count == report.values.count)
+        for k in 0..<report.values.count {
+            let (av, scaled) = (product(a, report.vectors[k]), times(report.vectors[k], report.values[k]))
+            let left = norm2((0..<av.count).map { av[$0] - scaled[$0] })
+            expect((report.residuals[k] - left).abs() < 1e-12, "pair \(k): \(report.residuals[k]), not \(left)")
+        }
+
+        let bound = 1e-8 * eigenvalue(12, 12, 12)
+        expect(report.converged == (steps >= 3 && report.residuals.allSatisfy { $0 <= bound }))
+        expect(steps > 20 || !report.converged)
+    }
+
+    expect(Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 20, tolerance: 1).converged)
+    expectPanic("a tolerance of -1") { _ = Lanczos.eigenpairs(of: a, count: 1, tolerance: -1) }
+}
+
+// #5848.
+@test
+fn aChebyshevPreconditionerIsTheSameBitsAtAnyDegreeAndGrain() {
+    let a = poisson(120)
+    let right = smoothRight(a.rowCount)
+    var serial = F64[](repeating: 0, count: a.rowCount)
+    let one = Chebyshev(a, lower: 0.01, upper: 8, degree: 1)
+    one.apply(right, into: &serial)
+    expect(one.degree == 1 && Chebyshev(a, lower: 1, upper: 2).degree == 0)
+    for (degree, grain) in [(0, 0), (2, 1), (4, 37), (16, 512)] {
+        var x = F64[](repeating: 0, count: a.rowCount)
+        Chebyshev(a, lower: 0.01, upper: 8, degree: degree, grain: grain).apply(right, into: &x)
+        assertSameBits(x, serial)
+        let (smoothing, estimating) = (Chebyshev.smoothing(a, degree: degree, grain: grain), Chebyshev.estimating(a, degree: degree, grain: grain))
+        expect(smoothing.degree == degree && smoothing.grain == grain && estimating.degree == degree && estimating.grain == grain)
+        expect(smoothing.upper == Chebyshev.smoothing(a, degree: 1).upper && estimating.lower == Chebyshev.estimating(a, degree: 1).lower)
+    }
+
+    expectPanic("a degree of -1") { _ = Chebyshev(a, lower: 1, upper: 2, degree: -1) }
+}
+
+// The products ask for the degree and the grain they were given.
+@test
+fn aChebyshevPreconditionerSharesItsProductsOut() {
+    final class Asked: LinearOperator {
+        var degrees: Int[] = []
+        var rowCount: Int => 3
+        var columnCount: Int => 3
+
+        fn multiply(_ x: F64[:], into y: inout F64[:], degree: Int, grain: Int) {
+            degrees.append(degree * 100 + grain)
+            for i in 0..<3 {
+                y[i] = 2 * x[i]
+            }
+        }
+    }
+
+    let asked = Asked()
+    var x = F64[](repeating: 0, count: 3)
+    Chebyshev(asked, lower: 1, upper: 3, steps: 3).apply([1, 2, 3], into: &x)
+    Chebyshev(asked, lower: 1, upper: 3, steps: 2, degree: 4, grain: 5).apply([1, 2, 3], into: &x)
+    assertEqual(asked.degrees, [0, 0, 405])
 }

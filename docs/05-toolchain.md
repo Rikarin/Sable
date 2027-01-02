@@ -3116,6 +3116,47 @@ A function no library has is an error at the `@extern` function that names it
 its own, an error that says where it was looked for. In the canonical TOML each
 is a `[[linked-libraries]]`, with `name`, `paths` and `when`.
 
+### 5.2.19 Where a package of the graph comes from: `overrides:`
+
+A program has one copy of each package, and two dependencies that name another
+commit of the same one cannot be built together as they are. The package that is
+built says which it is, as it is the one that is tested:
+
+```sable
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [
+        .git("views", "https://example.com/views", rev: "4fb6d86"),
+        .git("pages", "https://example.com/pages", rev: "91c02ab"),    // names another 'views'
+    ],
+    overrides: [
+        .git("views", "https://example.com/views", rev: "4fb6d86"),
+    ],
+}
+```
+
+- An override holds for the whole graph: wherever a package depends on that
+  name, its own manifest's `dependencies:` too, it gets that source, and no
+  other version is asked of it than the override's. `sable.lock` has the result.
+- It is any source a dependency has: `.git`, `.path`, which is relative to the
+  manifest that says it, or `.registry`. With a path a change to a library is
+  tried in a program without an edit of what is between the two.
+- It says the source alone. `features:`, `when:`, `optional:` and the like stay
+  as each dependency has them, and are an error in an override.
+- Only those at the top are read: of the package that is built, or of
+  `workspace.sb` where there is one. Of a package that is used from a path or
+  from git, or is a member of the workspace, they do nothing, which is a warning,
+  unless the top overrides the same name.
+- One of a name that nothing depends on is a warning, and one of a member of the
+  workspace an error, as a member is built from where it is.
+- `sable publish` checks the package with them, and who depends on it has them
+  not: what it is published with is its `dependencies:`.
+
+In the canonical TOML they are `[overrides]`, each as a dependency is.
+
 ---
 
 ## 5.3 Resolution

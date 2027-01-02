@@ -812,14 +812,18 @@ comments and processing instructions, namespace declarations not compared;
 otherwise as text with white space runs made one. Cases compared by hand
 are skipped. Those `KNOWN` lists are run and are to fail, one that passes
 being a failure of the script until it is taken out of the list; `--only`
-says the answer to a case, listed or not. Each has why it is not claimed: errors
-XSLT 1.0 lets a processor recover from that the Microsoft cases want
-raised, encodings the reader does not read, external DTDs and URIs
-outside the suite, numbering and sorting by a language's rules, and
-serialization details (HTML entities, encodings, indentation) the
-references have otherwise. When those were skipped, 2724 passed, none failed and
-449 were skipped (Lotus 1626 of 1669, Microsoft 846 standard of 1073 and 252
-execution-error of 431).
+says the answer to a case, listed or not. A reference is read as UTF-16 by
+its byte order mark, or as UTF-8, or as Windows-1252 where it is none. Each
+known case has why it is not claimed: errors XSLT 1.0 lets a processor
+recover from that the Microsoft cases want raised (106), serialization
+details (HTML entities, white space in attributes, encodings, indentation,
+63), a stylesheet refused (29, nine of them for a `zero-digit` of `a`),
+numbering and sorting by a language's rules (46), white space MSXML strips
+as it reads (18), URIs outside the suite (15), encodings the reader does not
+read (14), external DTDs and entities (10), files of the suite that do not
+fit each other (9), `format-number()` (7) and characters a reference has lost
+(5). 2846 pass, none fails, 322 are known to fail and 5 are skipped (Lotus
+1636 of 1669, Microsoft 887 standard of 1073 and 323 execution-error of 431).
 
 ## xpath: System.Xml.XPath
 

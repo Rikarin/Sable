@@ -32,15 +32,15 @@ import Sable.Text
 @generator("json")
 fn json(_ declaration: Declaration, into output: inout Output) {
     let body = TextBuilder()
-    body.appendLine("extension \(declaration.name): JsonWritable {")
-    body.appendLine("    public fn writeJson(into w: inout JsonWriter) {")
-    body.appendLine("        w.beginObject()")
+    body.writeLine("extension \(declaration.name): JsonWritable {")
+    body.writeLine("    public fn writeJson(into w: inout JsonWriter) {")
+    body.writeLine("        w.beginObject()")
     for field in declaration.fields {
-        body.appendLine("        w.field(\"\(field.name)\", self.\(field.name))")
+        body.writeLine("        w.field(\"\(field.name)\", self.\(field.name))")
     }
-    body.appendLine("        w.endObject()")
-    body.appendLine("    }")
-    body.appendLine("}")
+    body.writeLine("        w.endObject()")
+    body.writeLine("    }")
+    body.writeLine("}")
     output.add(file: "\(declaration.name).json.sb", body.build())
 }
 ```
@@ -374,7 +374,7 @@ Text that comes from outside goes into what is written with
 `keywordEscaped()`, which puts a keyword in backticks:
 
 ```sable
-text.appendLine("    let \(field.name.keywordEscaped())Label = \(label.stringLiteral())")
+text.writeLine("    let \(field.name.keywordEscaped())Label = \(label.stringLiteral())")
 ```
 
 A message is reported at the attribute that started the run, unless it says

@@ -340,7 +340,8 @@ class WhatAChangeRuns(unittest.TestCase):
         self.assertIn("  AGENTS.md: nothing here maps it to tests", said)
 
     def test_every_step_tests_the_checkouts_library(self):
-        _, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run")
+        said, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run")
+        self.assertRegex(said, r"\nLibrary tests:\n  Sable\.Mediator +<- lib/Sable\.Mediator/Mediator\.sb\n")
         self.assertTrue(any("tests/lib/Sable.Mediator" in command for command, _ in commands))
         self.assertEqual({library for _, library in commands}, {str(affected_tests.ROOT)})
 
@@ -611,10 +612,72 @@ class WhichJobsAChangeRuns(unittest.TestCase):
 
     WORKFLOW = pathlib.Path(HERE).parent / ".github" / "workflows" / "ci.yml"
 
-    def outputs(self, file, module=None):
+    @classmethod
+    def setUpClass(cls):
+        # The repository is read once, not for each change.
+        index, imports, scripts = affected_tests.Index(), select.compiler_imports(), {"affected_tests": affected_tests, "compiler_tests": compiler_tests}
+        for patch in (mock.patch.object(affected_tests, "Index", lambda: index), mock.patch.object(select, "compiler_imports", lambda: imports),
+                      mock.patch.object(select, "_load", lambda name, path: scripts[name])):
+            patch.start()
+            cls.addClassCleanup(patch.stop)
+
+    def outputs(self, file, module=None, was=""):
         lib = {"tests": [{"name": f"tests/lib/{module}", "kind": "program", "reason": file}] if module else [], "everything": None}
-        modules = ["Sable.Math.Tensors", "Sable.Text"]
-        return select.matrices(select.choose([file], lib, {"tests": [], "reached": []}, modules), modules)
+        modules = ["Sable.Math.Tensors", "Sable.Security", "Sable.Text"]
+        return select.matrices(select.choose([file], lib, {"tests": [], "reached": []}, modules, lambda path: was), modules)
+
+    def test_what_a_changed_file_selects(self):
+        every = set(select.JOBS)
+        for file, module, was, files, modules, jobs, systems in (
+                ("runtime/arrays.c", None, "", None, None, every - {"vscode-windows"}, {"macos", "windows"}),
+                (".github/workflows/ci.yml", None, "", None, None, every, {"macos", "windows"}),
+                ("lib/Sable.Text/Hex.sb", "Sable.Text", "", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Text", {"test", "vectorized", "symbols-interface", "wasi"}, set()),
+                ("lib/Sable.Text/Gone.sb", "Sable.Text", "#if os(windows)\n#endif\n", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Text", {"test", "vectorized", "symbols-interface", "wasi"}, {"windows"}),
+                ("lib/Sable.Security/Passkeys.sb", "Sable.Security", "", "tests/compiler/cli/repository-lint-tests.sb", "Sable.Security", {"test", "symbols-interface", "webauthn"}, set()),
+                ("tools/conformance/webauthn/server.sb", None, "", "tests/compiler/cli/repository-lint-tests.sb", "", {"test", "webauthn"}, set()),
+                ("tests/compiler/codegen/arc-tests.sb", None, "", "tests/compiler/codegen/arc-tests.sb", "", {"test"}, set()),
+                ("tests/compiler/codegen/wasi-tests.sb", None, "", "tests/compiler/codegen/wasi-tests.sb", "", {"test", "wasi"}, {"macos", "windows"}),
+                ("examples/01-hello.sb", None, "", "tests/compiler/codegen/example-program-tests.sb", "", {"test", "wasi", "android", "cross"}, set()),
+                ("compiler/src/Driver/Sysroots.sb", None, "", "tests/compiler/cli", "", {"test", "cross", "browser", "wasi", "ios", "android"}, {"macos", "windows"}),
+                ("editors/vscode/src/sable.js", None, "", "", "", {"vscode", "vscode-windows"}, set()),
+                ("editors/vim/syntax/sable.vim", None, "", "", "", {"vscode"}, set())):
+            with self.subTest(file):
+                outputs = self.outputs(file, module, was)
+                self.assertEqual(outputs["full"], "true" if file.startswith(".github/") else "false")
+                # No paths and no modules, where there is a matrix, are all of them.
+                if files is None:
+                    self.assertEqual((outputs["compiler-paths"], outputs["library-modules"]), ("", ""))
+                    self.assertTrue(outputs["compiler-matrix"] and outputs["library-matrix"])
+                else:
+                    self.assertIn(files, outputs["compiler-paths"].split(" "))
+                    self.assertEqual(outputs["library-modules"], modules)
+                    self.assertEqual((outputs["compiler-matrix"] != "", outputs["library-matrix"] != ""), (files != "", modules != ""))
+                found = {job for job in every if outputs[job] == "true"}
+                # The compiler's unit tests are of the modules it imports, and
+                # the extension's of every Sable file.
+                self.assertEqual(found - {"unit-tests", "vscode"}, jobs - {"unit-tests", "vscode"})
+                self.assertIn("vscode", found)
+                self.assertEqual(outputs["macos"], "true" if "macos" in systems else "false")
+                self.assertEqual("windows-2025" in json.loads(outputs["oses"]), "windows" in systems)
+                for name in ("compiler-matrix", "library-matrix"):
+                    linux, macos = ({entry["os"] for entry in json.loads(text)["include"]} if text else set() for text in (outputs[name], outputs[name + "-macos"]))
+                    self.assertNotIn("macos-15", linux)
+                    self.assertEqual(macos, {"macos-15"} if linux and "macos" in systems else set())
+                    self.assertEqual("windows-2025" in linux, bool(linux) and "windows" in systems)
+                for name in ("oses", "test-oses"):
+                    self.assertNotIn("macos-15", json.loads(outputs[name]))
+
+    def test_what_select_writes_is_what_the_workflow_reads(self):
+        workflow = self.WORKFLOW.read_text(encoding="utf-8")
+        written = {name: name for name in self.outputs("docs/README.md")}
+        self.assertEqual(dict(re.findall(r"(?m)^      ([\w-]+): \$\{\{ steps\.select\.outputs\.([\w-]+) \}\}$", workflow)), written)
+        self.assertEqual({name for name in written if f"needs.select.outputs.{name}" not in workflow}, {"full"})
+
+    def test_the_modules_of_a_job_are_the_workflows(self):
+        workflow = self.WORKFLOW.read_text(encoding="utf-8")
+        for job, modules in (("wasi", select.WASI_MODULES), ("ios", select.MOBILE_MODULES), ("android", select.MOBILE_MODULES)):
+            steps = re.search(rf"(?m)^  {job}:\n((?:(?:   .*| *#.*)?\n)+)", workflow)[1]
+            self.assertEqual(set(re.findall(r"\btests/lib/(Sable(?:\.\w+)+)", re.sub(r"(?m)^ *#.*$", "", steps))), modules, job)
 
     def test_the_modules_run_at_each_width_are_the_workflows(self):
         modules = re.findall(r'(?m)^ +modules="(Sable\.[^"]+)"$', self.WORKFLOW.read_text(encoding="utf-8"))
@@ -638,7 +701,7 @@ class WhichJobsAChangeRuns(unittest.TestCase):
             steps = []
             plan = affected_tests.Plan()
             plan.fmt = True
-            affected_tests.run(plan, [])
+            affected_tests.run(plan)
         self.assertEqual(" ".join(steps[0][3:]), said)
         repository = (select.ROOT / "tests/compiler/syntax/formatter-repository.sb").read_text(encoding="utf-8")
         self.assertIn("{root}/tests/lib ", repository)
@@ -653,13 +716,25 @@ class AStepOfAffectedTests(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(affected_tests.run_gently([sys.executable, "-I", "-c", "raise SystemExit(4)"], dict(os.environ)), 4)
 
+    def test_the_conformance_servers_tests_run_for_what_they_drive(self):
+        index, steps = affected_tests.Index(), []
+        for file, runs in (("tools/conformance/webauthn/ServerTests.sb", True), ("lib/Sable.Web/Router.sb", True), ("lib/Sable.Text/Hex.sb", False), ("tools/conformance/webauthn/README.md", False)):
+            plan = affected_tests.plan_for([file], index, {})
+            self.assertEqual(plan.webauthn is not None, runs, file)
+        plan = affected_tests.Plan()
+        plan.webauthn = "a change"
+        with mock.patch.object(affected_tests, "run_gently", side_effect=lambda command, _: steps.append(command[1:]) or 0), \
+                mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(affected_tests.run(plan), 0)
+        self.assertEqual(steps, [["test", "tools/conformance/webauthn"]])
+
     def test_one_that_cannot_start_fails_and_the_rest_run(self):
         plan = affected_tests.Plan()
         plan.coverage, plan.fmt = {"Sable.Text"}, True
         said = io.StringIO()
         with mock.patch.object(affected_tests, "find_bash", lambda: None), mock.patch.object(affected_tests, "run_gently", side_effect=FileNotFoundError("none")), \
                 mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), contextlib.redirect_stdout(said):
-            self.assertEqual(affected_tests.run(plan, []), 1)
+            self.assertEqual(affected_tests.run(plan), 1)
         self.assertIn("there is no bash to run tools/stdlib-coverage.sh with", said.getvalue())
         self.assertIn("FAILED coverage", said.getvalue())
         self.assertIn("FAILED formatting", said.getvalue())
@@ -1348,6 +1423,89 @@ class ATimeTheSystemMeasuresAsNothing(unittest.TestCase):
             runner.whole(benchmark)
         self.assertEqual(benchmark.whole, {"sable": None})
         self.assertEqual(len(list(benchmark.unmeasured())), 1)
+
+
+class ABenchmarkThatHangs(unittest.TestCase):
+    """#6052: one that never ended cost the run every other's numbers."""
+
+    HANGS = [sys.executable, "-I", "-c", "import time; print('so far', flush=True); time.sleep(600)"]
+
+    def setUp(self):
+        for patch in (mock.patch.object(compare, "limit", 2), contextlib.redirect_stderr(io.StringIO())):
+            self.said = patch.__enter__()
+            self.addCleanup(patch.__exit__, None, None, None)
+
+    def runner(self, *languages):
+        return compare.Runner({language: language for language in ("sable", *languages)}, pathlib.Path("."), mock.MagicMock())
+
+    def test_its_row_says_so_and_the_rest_are_measured(self):
+        benchmark = compare.Benchmark(pathlib.Path("library/small"))
+        benchmark.ports["rust"], benchmark.ports["c"] = pathlib.Path("small.rs"), pathlib.Path("small.c")
+        runner = self.runner("rust", "c")
+        with (
+            mock.patch.object(runner, "sable", return_value=([8e6], [8e6], (64, 1), "same")),
+            mock.patch.object(runner, "port", side_effect=lambda _, language: compare.run_command(self.HANGS) if language == "rust" else ([4e6], [4e6], (64, 1), "same")),
+        ):
+            runner.measure(benchmark)
+        self.assertEqual(benchmark.errors, {"rust": "timed out"})
+        self.assertEqual(benchmark.ns, {"sable": 8e6, "c": 4e6})
+        self.assertRegex(self.said.getvalue(), r"stopped after 2 seconds: .*\n.*so far")
+        rows, _ = compare.table([benchmark], ["rust", "c"], lambda b: b.ns, compare.duration, "")
+        self.assertIn("timed out", rows[1])
+
+    def test_without_sables_numbers_no_port_is_asked(self):
+        benchmark = compare.Benchmark(pathlib.Path("library/small"))
+        benchmark.ports["rust"] = pathlib.Path("small.rs")
+        runner = self.runner("rust")
+        with mock.patch.object(runner, "sable", side_effect=lambda _: compare.run_command(self.HANGS)), mock.patch.object(runner, "port") as port:
+            runner.measure(benchmark)
+        self.assertEqual(benchmark.errors, {"sable": "timed out"})
+        port.assert_not_called()
+
+    def test_a_whole_process_is_run_no_more_once_it_hung(self):
+        benchmark = compare.Benchmark(pathlib.Path("programs/small"))
+        benchmark.ports["rust"] = pathlib.Path("small.rs")
+        runner = self.runner("rust")
+        ran = []
+        real = compare.run_timed
+        with (
+            mock.patch.object(runner, "executable", lambda _, language: self.HANGS if language == "rust" else [sys.executable, "-I", "-c", "sum(range(3_000_000))"]),
+            mock.patch.object(compare, "run_timed", lambda command, cwd: ran.append(command is not None and "so far" in command[-1]) or real(command, cwd)),
+        ):
+            runner.whole(benchmark)
+        self.assertEqual(benchmark.errors, {"rust": "timed out"})
+        self.assertEqual((ran.count(True), ran.count(False)), (1, compare.WHOLE_RUNS))
+        self.assertGreater(benchmark.whole["sable"], 0)
+
+    def test_a_build_that_hangs_builds_nothing(self):
+        real = compare.run_command
+        with mock.patch.object(compare, "harness_option", return_value="--output"), mock.patch.object(compare, "run_command", lambda command, **options: real(self.HANGS)):
+            self.assertIsNone(compare.build_side("sable", pathlib.Path("."), "base", pathlib.Path("library/small"), dict(os.environ)))
+        self.assertIn("the base's compiler does not build library/small: timed out", self.said.getvalue())
+
+
+class WhatABenchmarkScriptSaysOfItself(unittest.TestCase):
+    """#6054: --help named options and did not say what they are."""
+
+    def said(self, script, *arguments):
+        return subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(HERE, "bench", script), *arguments], capture_output=True, text=True, encoding="utf-8")
+
+    def test_help_has_the_description_and_a_line_for_each_option(self):
+        for script, module in (("compare.py", compare), ("arc_overhead.py", arc_overhead)):
+            with self.subTest(script=script):
+                done = self.said(script, "--help")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(module.__doc__.strip(), done.stdout)
+                options = done.stdout.split("\noptions:\n")[1]
+                # An option is followed by its help, on its line or the next.
+                for option in re.findall(r"(?m)^  (--.+(?:\n {10,}.+)*)", options):
+                    self.assertRegex(option, r"^--\S+ \S+\s{2,}\S", option)
+
+    def test_a_measuring_option_is_refused_with_a_base(self):
+        for name, value in (("--samples", "3"), ("--warm-up-ms", "0"), ("--sample-ms", "5"), ("--budget-ms", "9"), ("--require", "rust")):
+            done = self.said("compare.py", "--base", "sable", name, value)
+            self.assertEqual(done.returncode, 2, name)
+            self.assertIn(f"error: {name} is of the comparison with other languages", done.stderr)
 
 
 class EventsSeqHasAlready(unittest.TestCase):
@@ -2747,7 +2905,7 @@ class AGeneratorsFile(unittest.TestCase):
         script = load("shaping-tables.py")
         output = self.write("ShapingTables.sb", "the tables\n")
         self.write("IndicShapingInvalidCluster.txt", "").unlink()
-        with mock.patch.object(script, "OUTPUT", output), mock.patch.object(script, "general_categories", lambda directory: [0] * 0x110000), \
+        with mock.patch.object(script, "OUTPUT", output), mock.patch.object(script.ucd, "general_categories", lambda directory: ["Lu"] * 0x110000), \
                 mock.patch.object(script, "indic_properties", lambda directory: {}), mock.patch.object(script, "use_properties", lambda directory: {}), \
                 mock.patch.object(script, "right_to_left_scripts", lambda directory: ""):
             with self.assertRaisesRegex(SystemExit, "IndicShapingInvalidCluster.txt: no such file"):
@@ -2757,6 +2915,52 @@ class AGeneratorsFile(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 script.main([str(self.root)])
             self.assertTrue(output.read_text(encoding="utf-8").endswith("let vowelConstraints: Int[] = [\n    2, 0x905, 0x946,\n]\n"))
+
+    def test_the_committed_tables_are_the_shared_codes(self):
+        tables = load("tables.py")
+        for name in ("lib/Sable.Drawing/ShapingTables.sb", "lib/Sable.Net/IdnaTables.sb"):
+            text = (pathlib.Path(HERE).parent / name).read_text(encoding="utf-8")
+            found = 0
+            for made in re.finditer(r'^// ([^\n]*)\n// \d+ records of (\d+) digits\.\nconst (\w+)Count = \d+\nconst \w+ = """\n(.*?)\n    """\n', text, re.M | re.S):
+                comment, width, called, body = made[1], int(made[2]), made[3], [line[4:] for line in made[4].split("\n")]
+                whole = "".join(body)
+                records = [whole[i:i + width] for i in range(0, len(whole), width)]
+                self.assertEqual(tables.table(called, records, width, comment, len(body[0]) // width), made[0])
+                found += 1
+            staged = (r'(?:^// ([^\n]*)\n)?^// \d+ blocks of (\d+) named in (\w+)Index, \d+ distinct ones in \w+, (\d) digit\(s\) a value\.\n'
+                      r'const \w+ = \d+\nconst \w+ = \d+\n(const \w+Width = \d\n)?const \w+ = """\n(.*?)\n    """\nconst \w+ = """\n(.*?)\n    """\n')
+            for made in re.finditer(staged, text, re.M | re.S):
+                comment, size, called, width, says_width, index, blocks = made.groups()
+                index, blocks = ([line[4:].replace("\\\\", "\\") for line in part.split("\n")] for part in (index, blocks))
+                index, width = "".join(index), int(width)
+
+                def number(text):
+                    return sum((ord(c) - 48) << 6 * i for i, c in enumerate(text))
+
+                values = [number(blocks[number(index[i:i + 2])][j:j + width]) for i in range(0, len(index), 2) for j in range(0, int(size) * width, width)]
+                values += [0] * (0x110000 - len(values))
+                self.assertEqual(tables.staged_table(called, values, comment, (int(size).bit_length() - 1,), bool(says_width)), made[0])
+                found += 1
+            self.assertGreater(found, 1, name)
+
+    def test_a_range_of_unicode_data_is_one_line(self):
+        ucd = load("ucd.py")
+        self.write("UnicodeData.txt", "0041;LATIN CAPITAL LETTER A;Lu\n3400;<CJK Ideograph Extension A, First>;Lo\n4DBF;<CJK Ideograph Extension A, Last>;Lo\n")
+        self.assertEqual([(first, last) for first, last, _ in ucd.unicode_data(self.root)], [(0x41, 0x41), (0x3400, 0x4DBF)])
+        found = ucd.general_categories(self.root)
+        self.assertEqual([found[c] for c in (0x41, 0x42, 0x33FF, 0x3400, 0x4000, 0x4DBF, 0x4DC0)], ["Lu", "Cn", "Cn", "Lo", "Lo", "Lo", "Cn"])
+        self.assertEqual(ucd.code_range("0041"), (0x41, 0x41))
+        self.assertEqual(ucd.code_range("0041..005A"), (0x41, 0x5A))
+
+    def test_a_file_is_replaced_by_a_whole_one(self):
+        tables = load("tables.py")
+        path = self.write("Tables.sb", "the tables\n")
+        with self.assertRaises(UnicodeEncodeError):
+            tables.write(path, "half of them\n\ud800")
+        self.assertEqual(path.read_bytes(), b"the tables\n")
+        tables.write(path, "all of them, \u00e9\n")
+        self.assertEqual(path.read_bytes(), "all of them, \u00e9\n".encode())
+        self.assertEqual([file.name for file in self.root.iterdir()], ["Tables.sb"])
 
     def icu(self, directory, version, *endings):
         for name in ("libicudata", "libicuuc", "libicui18n"):
@@ -3065,6 +3269,40 @@ class AFontOrACanvasThatIsNotAsItShouldBe(unittest.TestCase):
             code, said = self.run_script("drawing/canvas.py", *arguments)
             self.assertEqual(code, 2)
             self.assertIn(why, said)
+
+    def test_a_png_is_read_as_every_type_says(self):
+        png = load("conformance/drawing/png.py")
+
+        def image(color, depth, rows, *more):
+            def chunk(kind, data):
+                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+            head = struct.pack(">IIBBBBB", 2, 1, depth, color, 0, 0, 0)
+            return png.SIGNATURE + b"".join(chunk(*one) for one in [(b"IHDR", head), *more, (b"IDAT", zlib.compress(rows)), (b"IEND", b"")])
+
+        two = [(1, 2, 3, 255), (4, 5, 6, 255)]
+        # The one color a tRNS of an image without a palette makes clear.
+        self.assertEqual(png.decoded(image(2, 8, bytes([0, 1, 2, 3, 4, 5, 6]), (b"tRNS", bytes([0, 1, 0, 2, 0, 3])))), (2, 1, [(1, 2, 3, 0), two[1]]))
+        self.assertEqual(png.decoded(image(0, 8, bytes([1, 7, 1]), (b"tRNS", bytes([0, 7])))), (2, 1, [(7, 7, 7, 0), (8, 8, 8, 255)]))
+        self.assertEqual(png.decoded(image(3, 1, bytes([0, 0x40]), (b"PLTE", bytes([1, 2, 3, 4, 5, 6])), (b"tRNS", bytes([9])))), (2, 1, [(1, 2, 3, 9), two[1]]))
+        self.assertEqual(png.decoded(image(2, 16, bytes([0, 1, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6, 9]))), (2, 1, two))
+        self.assertEqual(png.decoded(png.encoded(1, 2, two)), (1, 2, two))
+
+    def test_a_bitmap_glyph_has_the_key_of_its_png(self):
+        color = load("conformance/drawing/color.py")
+        png = sys.modules["png"]
+        rows = bytes([0, 1, 2, 3, 4, 5, 6])
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        data = (png.SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)) + chunk(b"tRNS", bytes([0, 1, 0, 2, 0, 3]))
+                + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        with mock.patch.object(color, "bitmap_paint", lambda width, height, pixels, local: pixels):
+            drawer = object.__new__(color.Drawer)
+            drawer.ops = []
+            drawer.font = mock.Mock(units=1, base_paint=lambda glyph: None, layers_v0=lambda glyph: None, bitmap=lambda glyph, size: (data, 1, 0, 0))
+            self.assertTrue(drawer.glyph(0, 0, 0, 1))
+        painted = [op for op in drawer.ops if [(1, 2, 3, 0), (4, 5, 6, 255)] in op]
+        self.assertEqual(len(painted), 1, drawer.ops)
 
     def test_an_image_of_another_size_fails(self):
         canvas = load("conformance/drawing/canvas.py")

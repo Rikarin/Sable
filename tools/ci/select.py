@@ -89,6 +89,7 @@ VECTOR_MODULES = {"Sable.Core", "Sable.Collections", "Sable.IO.Hashing", "Sable.
 CROSS_EXAMPLES = ("examples/01-hello.sb", "examples/02-shapes.sb")
 # What `sable target add` gets and a cross-build links with.
 SYSROOTS = ("compiler/src/Driver/Sysroots.sb", "compiler/src/Driver/TargetCommand.sb")
+EXTENSION = "editors/vscode/"
 # What makes shared libraries, whose programs the cross job builds for arm64.
 SHARED_LIBRARIES = (
     "compiler/src/CodeGen/SharedImages.sb", "compiler/src/Driver/Build/SharedLibraries.sb", "compiler/src/Driver/Build/InstalledLibraries.sb",
@@ -136,6 +137,7 @@ JOBS = {
     "test": "the runtime compiled, the formatting check and the steps below (Test)",
     "vectorized": "the library's vectorized code at each width (a step of Test)",
     "symbols-interface": "tests/compiler/symbols against the library's interface (a step of Test)",
+    "webauthn": "the FIDO2 conformance server's tests, tools/conformance/webauthn (a step of Test)",
     "unit-tests": "the compiler's unit tests (compiler/tests)",
     "browser": "the browser case on the compiler in Sable",
     "wasi": "WASI",
@@ -145,6 +147,7 @@ JOBS = {
     "tsan": "ThreadSanitizer",
     "numpy": "NumPy conformance",
     "vscode": "the VS Code extension",
+    "vscode-windows": "the VS Code extension's own tests on Windows",
 }
 
 
@@ -380,11 +383,13 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str], wa
     job("tsan", module_in(TSAN_MODULES) or changed_under("tools/tsan/"))
     job("vectorized", module_in(VECTOR_MODULES))
     job("symbols-interface", compiler_test("tests/compiler/symbols/core-library.sb") or changed_under("lib/"))
+    job("webauthn", rules.webauthn or module_in(affected_tests.WEBAUTHN_MODULES))
     job("numpy", changed_under("lib/Sable.Math.Tensors/", "tests/lib/Sable.Math.Tensors/", "tools/conformance/tensors/"))
     # The grammar's test reads every source file of the repository.
     job("vscode", changed_under("editors/") or next((f for f in changed if f.endswith(".sb")), None))
+    job("vscode-windows", changed_under(EXTENSION))
     job("test", next((f"{f} (formatting)" for f in changed if f.endswith(".sb")), None)
-        or plan.jobs["vectorized"] or plan.jobs["symbols-interface"])
+        or plan.jobs["vectorized"] or plan.jobs["symbols-interface"] or plan.jobs["webauthn"])
     return plan
 
 
@@ -457,6 +462,10 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
         outputs["ios"] = "false"
     if "windows" not in plan.platforms and not plan.cross_built:
         outputs["cross"] = "false"
+    # The extension's code runs no compiler, so what reaches every other job
+    # does not reach it.
+    if not plan.full and not any(f.startswith(EXTENSION) for f in plan.changed):
+        outputs["vscode-windows"] = "false"
     outputs["oses"] = json.dumps([o for o in ALL_OSES if o != MACOS and (o in LINUX or system_of(o) in plan.platforms)])
     outputs["test-oses"] = json.dumps([o for o in TEST_OSES if o != MACOS and (o in LINUX or system_of(o) in plan.platforms)])
     outputs["macos"] = "true" if "macos" in plan.platforms else "false"

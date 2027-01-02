@@ -1,0 +1,218 @@
+module Sable.Audio
+
+import Sable.Text
+
+// ID3 tags, which taggers put around the audio of a file (id3.org's ID3v2.2,
+// 2.3 and 2.4, and ID3v1).
+enum Id3 {
+    // How many bytes an ID3v2 tag at a place takes, which may be more than
+    // there are: 0 where there is none. "ID3", a version, flags (a footer adds
+    // 10 bytes) and a length of four bytes of seven bits.
+    static fn length(_ bytes: U8[:], at: Int) -> Int {
+        if at + 10 > bytes.count || bytes[at] != 0x49 || bytes[at + 1] != 0x44 || bytes[at + 2] != 0x33 {
+            return 0
+        }
+
+        return 10 + Id3.sevenBits(bytes, at + 6) + ((bytes[at + 5] & 0x10) != 0 ? 10 : 0)
+    }
+
+    // Four bytes of seven bits each, the first the most.
+    static fn sevenBits(_ bytes: U8[:], _ at: Int) -> Int {
+        var value = 0
+        for i in 0..<4 {
+            value = value << 7 | Int(bytes[at + i] & 0x7F)
+        }
+
+        return value
+    }
+
+    // Whether the 128 bytes before `end`, and not before `start`, are an
+    // ID3v1 tag: "TAG" and 125 bytes.
+    static fn endsIn1(_ bytes: U8[:], from start: Int, to end: Int) -> Bool {
+        return end - start >= 128 && bytes[end - 128] == 0x54 && bytes[end - 127] == 0x41 && bytes[end - 126] == 0x47
+    }
+
+    // The Vorbis comments' name for what a text frame holds, by its
+    // identifier in 2.3 and 2.4, or in 2.2; none of one that has no such name.
+    static fn name(of frame: String) -> String? {
+        return match frame {
+            case "TIT2" | "TT2"          => "TITLE"
+            case "TPE1" | "TP1"          => "ARTIST"
+            case "TALB" | "TAL"          => "ALBUM"
+            case "TPE2" | "TP2"          => "ALBUMARTIST"
+            case "TRCK" | "TRK"          => "TRACKNUMBER"
+            case "TPOS" | "TPA"          => "DISCNUMBER"
+            case "TDRC" | "TYER" | "TYE" => "DATE"
+            case "TCON" | "TCO"          => "GENRE"
+            case "TCOM" | "TCM"          => "COMPOSER"
+            case "TPE3" | "TP3"          => "CONDUCTOR"
+            case "TEXT" | "TXT"          => "LYRICIST"
+            case "TCOP" | "TCR"          => "COPYRIGHT"
+            case "TPUB" | "TPB"          => "ORGANIZATION"
+            case "TSRC" | "TRC"          => "ISRC"
+            case "TLAN" | "TLA"          => "LANGUAGE"
+            case "TBPM" | "TBP"          => "BPM"
+            case "TSSE" | "TSS"          => "ENCODER"
+            default                      => none
+        }
+    }
+
+    // The ID3v2 tag at a place as comments: its text frames, those of names
+    // of their own (TXXX) and its comments without a description (COMM). One
+    // of another version, or what is after damage, gives none.
+    static fn tags(_ bytes: U8[:], at start: Int) -> AudioTags {
+        let length = Id3.length(bytes, at: start)
+        let version = length > 0 ? Int(bytes[start + 3]) : 0
+        if version < 2 || version > 4 {
+            return AudioTags()
+        }
+
+        let flags = bytes[start + 5]
+        let footer = (flags & 0x10) != 0 ? 10 : 0
+        let whole = bytes[start + 10..<(start + length - footer).min(bytes.count)]
+        // Unsynchronization, a zero put after each 0xFF: 2.4 has it frame by
+        // frame.
+        let unsynchronized = (flags & 0x80) != 0
+        if unsynchronized && version < 4 {
+            return Id3.frames(Id3.synchronized(whole), version: version, flags: flags)
+        }
+
+        return Id3.frames(whole, version: version, flags: flags)
+    }
+
+    static fn frames(_ body: U8[:], version: Int, flags: U8) -> AudioTags {
+        var at = 0
+        if version > 2 && (flags & 0x40) != 0 && body.count >= 4 {
+            // An extended header: in 2.4 its size counts itself.
+            at = version == 4 ? Id3.sevenBits(body, 0) : 4 + Int(body.readU32(at: 0, endian: .Big))
+        } else if version == 2 && (flags & 0x40) != 0 {
+            // Compressed, in a way that was never said.
+            return AudioTags()
+        }
+
+        var comments: String[] = []
+        let idLength = version == 2 ? 3 : 4
+        let header = version == 2 ? 6 : 10
+        while at + header <= body.count && body[at] != 0 {
+            let id = String.fromLatin1(body[at..<at + idLength])
+            var size = 0
+            if version == 2 {
+                size = Int(body[at + 3]) << 16 | Int(body[at + 4]) << 8 | Int(body[at + 5])
+            } else if version == 3 {
+                size = Int(body.readU32(at: at + 4, endian: .Big))
+            } else {
+                size = Id3.sevenBits(body, at + 4)
+            }
+
+            let from = at + header
+            if size > body.count - from {
+                break
+            }
+
+            let form = version == 2 ? U8(0) : body[at + 9]
+            at = from + size
+            let own = id == "TXXX" || id == "TXX"
+            let comment = id == "COMM" || id == "COM"
+            let name = Id3.name(of: id)
+            if name == none && !own && !comment {
+                continue
+            }
+
+            // Compressed or encrypted frames are left out; a byte of a group
+            // and four of a length are before the text.
+            var skip = 0
+            if version == 3 {
+                if (form & 0xC0) != 0 {
+                    continue
+                }
+
+                skip = (form & 0x20) != 0 ? 1 : 0
+            } else if version == 4 {
+                if (form & 0x0C) != 0 {
+                    continue
+                }
+
+                skip = ((form & 0x40) != 0 ? 1 : 0) + ((form & 0x01) != 0 ? 4 : 0)
+            }
+
+            var text = body[from..<at]
+            if version == 4 && ((flags & 0x80) != 0 || (form & 0x02) != 0) {
+                text = Id3.synchronized(text)[0...]
+            }
+
+            if text.count <= skip + (comment ? 4 : 1) {
+                continue
+            }
+
+            // A language of three letters is before a comment's texts.
+            let parts = Id3.texts(text[skip + (comment ? 4 : 1)..<text.count], encoding: text[skip])
+            if let name = name {
+                for part in parts where !part.isEmpty {
+                    comments.append("\(name)=\(part)")
+                }
+            } else if (own && !parts[0].isEmpty && !parts[0].contains("=")) || (comment && parts[0].isEmpty) {
+                for part in parts[1...] where !part.isEmpty {
+                    comments.append("\(own ? parts[0] : "COMMENT")=\(part)")
+                }
+            }
+        }
+
+        return AudioTags(comments: comments)
+    }
+
+    // The bytes without the zeros that unsynchronization put in.
+    static fn synchronized(_ bytes: U8[:]) -> U8[] {
+        var plain: U8[] = []
+        plain.reserveCapacity(bytes.count)
+        for i in 0..<bytes.count {
+            if bytes[i] != 0 || i == 0 || bytes[i - 1] != 0xFF {
+                plain.append(bytes[i])
+            }
+        }
+
+        return plain
+    }
+
+    // The texts that zeros separate, one at least: in Latin-1 (0), UTF-16 with
+    // a byte order mark (1) or big-endian (2), or UTF-8 (3).
+    static fn texts(_ bytes: U8[:], encoding: U8) -> String[] {
+        let wide = encoding == 1 || encoding == 2
+        var texts: String[] = []
+        var units: U16[] = []
+        var from = 0
+        var at = 0
+        // UTF-16 of 1 is in the order that the last mark said.
+        var little = encoding == 1
+        let step = wide ? 2 : 1
+        while true {
+            let ended = at + step > bytes.count
+            if !ended && (bytes[at] != 0 || (wide && bytes[at + 1] != 0)) {
+                at += step
+                continue
+            }
+
+            if wide {
+                units.removeAll(keepingCapacity: true)
+                for k in 0..<(at - from) / 2 {
+                    let pair = bytes.readU16(at: from + 2 * k, endian: .Little)
+                    if k == 0 && encoding == 1 && (pair == 0xFEFF || pair == 0xFFFE) {
+                        little = pair == 0xFEFF
+                    } else {
+                        units.append(little ? pair : pair.byteSwapped)
+                    }
+                }
+
+                texts.append(.fromUtf16Lossy(units))
+            } else {
+                texts.append(encoding == 3 ? .fromUtf8Lossy(bytes[from..<at]) : .fromLatin1(bytes[from..<at]))
+            }
+
+            if ended {
+                return texts
+            }
+
+            at += step
+            from = at
+        }
+    }
+}

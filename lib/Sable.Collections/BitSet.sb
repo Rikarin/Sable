@@ -244,46 +244,23 @@ public struct BitSet {
 
     /// The values in this set or the other, or both.
     public fn union(_ other: BitSet) -> BitSet {
-        let (longer, shorter) = if words.count >= other.words.count { (words, other.words) } else { (other.words, words) }
-        var both = longer
-        var i = 0
-        let shared = shorter.count
-        while i < shared {
-            both[i] = longer[i] | shorter[i]
-            i = i + 1
-        }
-
-        return BitSet(words: both)
+        var (both, shorter) = words.count >= other.words.count ? (self, other) : (other, self)
+        both.formUnion(shorter)
+        return both
     }
 
     /// The values in both sets.
     public fn intersection(_ other: BitSet) -> BitSet {
-        let mine = words
-        let theirs = other.words
-        let shared = mine.count < theirs.count ? mine.count : theirs.count
-        var common = U64[](repeating: 0, count: shared)
-        var i = 0
-        while i < shared {
-            common[i] = mine[i] & theirs[i]
-            i = i + 1
-        }
-
-        return BitSet(words: common)
+        var (common, longer) = words.count <= other.words.count ? (self, other) : (other, self)
+        common.formIntersection(longer)
+        return common
     }
 
     /// The values in this set and not the other.
     public fn subtracting(_ other: BitSet) -> BitSet {
-        let mine = words
-        let theirs = other.words
-        let shared = mine.count < theirs.count ? mine.count : theirs.count
-        var left = mine
-        var i = 0
-        while i < shared {
-            left[i] = mine[i] & ~theirs[i]
-            i = i + 1
-        }
-
-        return BitSet(words: left)
+        var left = self
+        left.subtract(other)
+        return left
     }
 
     /// Whether every value in this set is in the other.
@@ -301,13 +278,48 @@ public struct BitSet {
         return true
     }
 
-    // A set of the bits of these words, counted.
-    init(words: U64[]) {
-        self.words = words
+    // The loops of the operations on two sets: each word of the one changed by
+    // the other's of the same place, the two slices of one length, and the bits
+    // that are then set counted. At most sixty-four for each eight bytes: no
+    // sum of them leaves an Int.
+
+    @vectorized
+    static fn unite(_ words: inout U64[:], _ other: U64[:]) -> Int => combine(&words, other) { $0 | $1 }
+
+    @vectorized
+    static fn intersect(_ words: inout U64[:], _ other: U64[:]) -> Int => combine(&words, other) { $0 & $1 }
+
+    @vectorized
+    static fn takeOut(_ words: inout U64[:], _ other: U64[:]) -> Int => combine(&words, other) { $0 & ~$1 }
+
+    @vectorized
+    static fn differ(_ words: inout U64[:], _ other: U64[:]) -> Int => combine(&words, other) { $0 ^ $1 }
+
+    @inline(always)
+    static fn combine(_ words: inout U64[:], _ other: U64[:], _ change: (U64, U64) -> U64) -> Int {
+        var total = 0
+        for i in 0..<shorter(words.count, other.count) {
+            let word = change(words[i], other[i])
+            words[i] = word
+            total = total &+ word.popCount
+        }
+
+        return total
+    }
+
+    // The same of a few words, where they are: to call the build for the
+    // processor costs more than they do.
+    @inline(always)
+    mutating fn combineFew(_ shared: Int, _ other: BitSet, _ change: (U64, U64) -> U64) {
+        for i in 0..<shared {
+            words[i] = change(words[i], other.words[i])
+        }
+
         members = BitSet.population(words)
     }
 
-    // At most sixty-four for each eight bytes: no sum of them leaves an Int.
+    static const few = 8
+
     @vectorized
     static fn population(_ words: U64[:]) -> Int {
         var total = 0
@@ -325,68 +337,60 @@ public struct BitSet {
     /// assert(a.symmetricDifference(BitSet([3, 4])).toArray() == [1, 2, 4])
     /// ```
     public fn symmetricDifference(_ other: BitSet) -> BitSet {
-        let (longer, shorter) = if words.count >= other.words.count { (words, other.words) } else { (other.words, words) }
-        var either = longer
-        var i = 0
-        let shared = shorter.count
-        while i < shared {
-            either[i] = longer[i] ^ shorter[i]
-            i = i + 1
-        }
-
-        return BitSet(words: either)
+        var (either, shorter) = words.count >= other.words.count ? (self, other) : (other, self)
+        either.formSymmetricDifference(shorter)
+        return either
     }
 
     /// Adds the other's members.
     public mutating fn formUnion(_ other: BitSet) {
-        if words.count < other.words.count {
-            extend(to: other.words.count)
+        let shared = reach(other)
+        if shared < BitSet.few {
+            combineFew(shared, other) { $0 | $1 }
+        } else {
+            members = BitSet.unite(&words[..<shared], other.words[..<shared]) + BitSet.population(words[shared...])
         }
-
-        var i = 0
-        while i < other.words.count {
-            words[i] = words[i] | other.words[i]
-            i += 1
-        }
-
-        members = BitSet.population(words)
     }
 
     /// Keeps only the members the other has too.
     public mutating fn formIntersection(_ other: BitSet) {
-        var i = 0
-        while i < words.count {
-            words[i] = i < other.words.count ? words[i] & other.words[i] : 0
-            i += 1
+        let shared = shorter(words.count, other.words.count)
+        words.removeLast(words.count - shared)
+        if shared < BitSet.few {
+            combineFew(shared, other) { $0 & $1 }
+        } else {
+            members = BitSet.intersect(&words[..<shared], other.words[..<shared])
         }
-
-        members = BitSet.population(words)
     }
 
     /// Removes the other's members.
     public mutating fn subtract(_ other: BitSet) {
-        var i = 0
-        while i < words.count && i < other.words.count {
-            words[i] = words[i] & ~other.words[i]
-            i += 1
+        let shared = shorter(words.count, other.words.count)
+        if shared < BitSet.few {
+            combineFew(shared, other) { $0 & ~$1 }
+        } else {
+            members = BitSet.takeOut(&words[..<shared], other.words[..<shared]) + BitSet.population(words[shared...])
         }
-
-        members = BitSet.population(words)
     }
 
     /// Keeps the members in one set or the other, not both.
     public mutating fn formSymmetricDifference(_ other: BitSet) {
-        if words.count < other.words.count {
-            extend(to: other.words.count)
+        let shared = reach(other)
+        if shared < BitSet.few {
+            combineFew(shared, other) { $0 ^ $1 }
+        } else {
+            members = BitSet.differ(&words[..<shared], other.words[..<shared]) + BitSet.population(words[shared...])
+        }
+    }
+
+    // At least as many words as the other has: how many that is.
+    mutating fn reach(_ other: BitSet) -> Int {
+        let count = other.words.count
+        if words.count < count {
+            extend(to: count)
         }
 
-        var i = 0
-        while i < other.words.count {
-            words[i] = words[i] ^ other.words[i]
-            i += 1
-        }
-
-        members = BitSet.population(words)
+        return count
     }
 
     /// Whether every member of the other is one of this set's.
@@ -529,6 +533,10 @@ extension BitSet: Sequence, FromSequence<Int> {
         return BitSetIterator { words: words, word: -1, bits: 0 }
     }
 }
+
+/// The smaller of two counts.
+@inline(always)
+fn shorter(_ a: Int, _ b: Int) -> Int => a < b ? a : b
 
 /// Gives a bit set's members, ascending, a word at a time. It holds the
 /// set's words as they were when it was made.

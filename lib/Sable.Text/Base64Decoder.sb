@@ -23,13 +23,35 @@ public struct Base64Decoder {
     var consumed: Int
     let values: U8[:]
 
+    // Where white space is ignored, how many bytes have been given, where
+    // among them each digit held back is, and room for a chunk's digits.
+    var given: Int
+    var places: Int[]
+    var digits: U8[]
+
     /// Whether the text must end with padding, may, or must not.
     public let padding: Padding
 
-    /// A decoder of that alphabet, under that padding rule.
-    public init(alphabet: Base64.Alphabet = .Standard, padding: Padding = .Either) {
+    /// Whether white space is passed over, wherever it is.
+    public let ignoringWhiteSpace: Bool
+
+    /// A decoder of that alphabet, under that padding rule, which refuses
+    /// white space or ignores it, as `Base64.decode` has it.
+    ///
+    /// ```sable
+    /// var decoder = Base64Decoder(ignoringWhiteSpace: true)
+    /// var bytes = try! decoder.decode("SGVs\nbG")
+    /// bytes.append(contentsOf: try! decoder.decode("8=\n"))
+    /// bytes.append(contentsOf: try! decoder.finish())
+    /// assert(bytes == "Hello".utf8Bytes())
+    /// ```
+    public init(alphabet: Base64.Alphabet = .Standard, padding: Padding = .Either, ignoringWhiteSpace: Bool = false) {
         self.pending = []
         self.consumed = 0
+        self.given = 0
+        self.places = []
+        self.digits = []
+        self.ignoringWhiteSpace = ignoringWhiteSpace
         self.values = Base64.values(alphabet)
         self.padding = padding
     }
@@ -55,102 +77,203 @@ public struct Base64Decoder {
     /// ```
     public mutating fn decode(bytes chunk: U8[:]) throws(DecodeError) -> U8[] {
         var decoded: U8[] = []
-        try self.decode(bytes: chunk, appendingTo: &decoded)
+        let most = self.decodedLength(with: chunk)
+        decoded.append(repeating: 0, count: most)
+        let end = try self.writeDecoded(chunk, to: &decoded, at: 0)
+        decoded.removeLast(most - end)
         return decoded
     }
 
     /// The bytes of the whole groups the chunk of ASCII digits completes
-    /// but the last, appended to the array, in its own room where it has
-    /// enough: a reader that decodes as it reads makes no array a chunk.
-    /// On a failure the array and the decoder are as they were, wherever
-    /// the bad digit is, so another chunk can be given in the place of the
-    /// one that failed. Digits held back are checked only with the chunk
-    /// that completes their group.
+    /// but the last, written at the end of the buffer, a ByteBuffer or any
+    /// other BufferWriter: a reader that decodes as it reads makes no array
+    /// a chunk. On a failure the buffer and the decoder are as they were,
+    /// wherever the bad digit is, so another chunk can be given in the place
+    /// of the one that failed. Digits held back are checked only with the
+    /// chunk that completes their group.
     ///
     /// ```sable
     /// var decoder = Base64Decoder()
-    /// var bytes: U8[] = [9]
-    /// try! decoder.decode(bytes: "SGVsbG8".utf8Bytes(), appendingTo: &bytes)
-    /// try! decoder.finish(appendingTo: &bytes)
-    /// assert(bytes == [9, 0x48, 0x65, 0x6C, 0x6C, 0x6F])
+    /// var buffer = ByteBuffer()
+    /// buffer.writeU8(9)
+    /// try! decoder.decode(bytes: "SGVsbG8".utf8Bytes(), into: &buffer)
+    /// try! decoder.finish(into: &buffer)
+    /// assert(buffer.bytes == [9, 0x48, 0x65, 0x6C, 0x6C, 0x6F])
     /// ```
-    public mutating fn decode(bytes chunk: U8[:], appendingTo output: inout U8[]) throws(DecodeError) {
-        let total = pending.count + chunk.count
-        if total <= 4 {
-            pending.append(contentsOf: chunk)
-            return
+    public mutating fn decode<W: BufferWriter>(bytes chunk: U8[:], into buffer: inout W) throws(DecodeError) {
+        try writeOrThrow(reserving: self.decodedLength(with: chunk), into: &buffer) { (decoded, start) throws(DecodeError) in
+            try self.writeDecoded(chunk, to: &decoded, at: start)
         }
-
-        // Everything but the last one to four digits is decoded now.
-        let keep = total % 4 == 0 ? 4 : total % 4
-        let had = output.count
-        makeRoom(for: Base64.decodedLength(total - keep), in: &output)
-        var start = 0
-        if !pending.isEmpty {
-            // They stay held until all of the chunk is decoded.
-            start = 4 - pending.count
-            pending.append(contentsOf: chunk[..<start])
-            do {
-                try self.decodeMiddle(pending, to: &output)
-            } catch {
-                pending.removeLast(start)
-                throw error
-            }
-        }
-
-        let end = chunk.count - keep
-        do {
-            try self.decodeMiddle(chunk[start..<end], to: &output)
-        } catch {
-            output.removeLast(output.count - had)
-            if !pending.isEmpty {
-                consumed -= 4
-                pending.removeLast(start)
-            }
-
-            throw error
-        }
-
-        pending.removeAll(keepingCapacity: true)
-        pending.append(contentsOf: chunk[end...])
     }
 
     /// The end of the text: the bytes of the group held back, its padding
     /// checked. The decoder is then empty, to begin again.
     public mutating fn finish() throws(DecodeError) -> U8[] {
         var decoded: U8[] = []
-        try self.finish(appendingTo: &decoded)
+        let most = Base64.decodedLength(pending.count)
+        decoded.append(repeating: 0, count: most)
+        let end = try self.writeEnd(to: &decoded, at: 0)
+        decoded.removeLast(most - end)
         return decoded
     }
 
-    /// The end of the text: the bytes of the group held back appended to
-    /// the array, its padding checked. The decoder is then empty, to begin
-    /// again, its room kept; on a failure the array is as it was.
-    public mutating fn finish(appendingTo output: inout U8[]) throws(DecodeError) {
-        let at = consumed
-        consumed = 0
-        let had = output.count
-        do {
-            try Base64.appendDecoded(pending, to: &output, values: values, padding: padding)
-        } catch {
-            pending.removeAll(keepingCapacity: true)
-            output.removeLast(output.count - had)
-            throw error.shifted(by: at)
+    /// The end of the text: the bytes of the group held back written at the
+    /// end of the buffer, its padding checked. The decoder is then empty, to
+    /// begin again, its room kept; on a failure the buffer is as it was.
+    public mutating fn finish<W: BufferWriter>(into buffer: inout W) throws(DecodeError) {
+        try writeOrThrow(reserving: Base64.decodedLength(pending.count), into: &buffer) { (decoded, start) throws(DecodeError) in
+            try self.writeEnd(to: &decoded, at: start)
         }
-
-        pending.removeAll(keepingCapacity: true)
     }
 
-    // The digits' bytes appended; on a failure the array is as it was.
-    mutating fn decodeMiddle(_ digits: U8[:], to decoded: inout U8[]) throws(DecodeError) {
-        let had = decoded.count
-        do {
-            try Base64.appendDecoded(digits, to: &decoded, values: values, padding: .Forbidden, last: false)
-        } catch {
-            decoded.removeLast(decoded.count - had)
-            throw error.shifted(by: consumed)
+    // How many digits are held back once so many have come: the last group,
+    // whole or not.
+    static fn held(of total: Int) -> Int {
+        return total <= 4 ? total : total % 4 == 0 ? 4 : total % 4
+    }
+
+    // How many bytes the chunk gives, or where white space is ignored the
+    // most it may.
+    fn decodedLength(with chunk: U8[:]) -> Int {
+        let total = pending.count + chunk.count
+        if ignoringWhiteSpace {
+            return Base64.decodedLength(total)
         }
 
-        consumed += digits.count
+        return Base64.decodedLength(total - Base64Decoder.held(of: total))
+    }
+
+    // The bytes of the groups the chunk completes but the last written in
+    // place from 'start', where there is room for them; where they end. On
+    // a failure the decoder is as it was.
+    mutating fn writeDecoded(_ chunk: U8[:], to decoded: inout U8[], at start: Int) throws(DecodeError) -> Int {
+        if !ignoringWhiteSpace {
+            return try self.writeDigits(chunk, to: &decoded, at: start)
+        }
+
+        // The digits alone, in the decoder's own room.
+        var digits = self.digits
+        self.digits = []
+        defer {
+            digits.removeAll(keepingCapacity: true)
+            self.digits = digits
+        }
+
+        for byte in chunk {
+            if !isAsciiWhiteSpace(byte) {
+                digits.append(byte)
+            }
+        }
+
+        var end = start
+        do {
+            end = try self.writeDigits(digits, to: &decoded, at: start)
+        } catch {
+            throw error.shifted(by: self.place(ofDigit: error.offset - consumed, in: chunk) - error.offset)
+        }
+
+        // The digits held back are the chunk's last, and where it has not so
+        // many, those held before too.
+        var held: Int[] = []
+        var at = chunk.count
+        while at > 0 && held.count < pending.count {
+            at -= 1
+            if !isAsciiWhiteSpace(chunk[at]) {
+                held.append(given + at)
+            }
+        }
+
+        if held.count == pending.count {
+            places.removeAll(keepingCapacity: true)
+        }
+
+        places.append(contentsOf: held.reversed())
+        given += chunk.count
+        return end
+    }
+
+    // Where the digit is, counted from the first that is held back, among
+    // all the bytes given, with the white space; past the last one's place
+    // for one that is not there.
+    fn place(ofDigit index: Int, in chunk: U8[:]) -> Int {
+        if index < places.count {
+            return places[index]
+        }
+
+        var left = index - places.count
+        for at in 0..<chunk.count {
+            if !isAsciiWhiteSpace(chunk[at]) {
+                if left == 0 {
+                    return given + at
+                }
+
+                left -= 1
+            }
+        }
+
+        return places.isEmpty ? given : places[places.count - 1] + 1
+    }
+
+    // `writeDecoded` of a chunk with no white space to ignore.
+    mutating fn writeDigits(_ chunk: U8[:], to decoded: inout U8[], at start: Int) throws(DecodeError) -> Int {
+        let total = pending.count + chunk.count
+        if total <= 4 {
+            pending.append(contentsOf: chunk)
+            return start
+        }
+
+        // Everything but the last one to four digits is decoded now.
+        var at = start
+        var from = 0
+        if !pending.isEmpty {
+            // They stay held until all of the chunk is decoded.
+            from = 4 - pending.count
+            pending.append(contentsOf: chunk[..<from])
+            do {
+                at = try Base64.writeDecoded(pending, to: &decoded, at: at, values: values, padding: .Forbidden, last: false)
+            } catch {
+                pending.removeLast(from)
+                throw error.shifted(by: consumed)
+            }
+        }
+
+        let end = chunk.count - Base64Decoder.held(of: total)
+        do {
+            at = try Base64.writeDecoded(chunk[from..<end], to: &decoded, at: at, values: values, padding: .Forbidden, last: false)
+        } catch {
+            let before = consumed + pending.count
+            if !pending.isEmpty {
+                pending.removeLast(from)
+            }
+
+            throw error.shifted(by: before)
+        }
+
+        consumed += pending.count + end - from
+        pending.removeAll(keepingCapacity: true)
+        pending.append(contentsOf: chunk[end...])
+        return at
+    }
+
+    // The bytes of the group held back written in place from 'start'; where
+    // they end. The decoder is empty after, whether or not it throws.
+    mutating fn writeEnd(to decoded: inout U8[], at start: Int) throws(DecodeError) -> Int {
+        let before = consumed
+        consumed = 0
+        defer {
+            pending.removeAll(keepingCapacity: true)
+            places.removeAll(keepingCapacity: true)
+            given = 0
+        }
+
+        do {
+            return try Base64.writeDecoded(pending, to: &decoded, at: start, values: values, padding: padding, last: true)
+        } catch {
+            if ignoringWhiteSpace {
+                throw error.shifted(by: self.place(ofDigit: error.offset, in: []) - error.offset)
+            }
+
+            throw error.shifted(by: before)
+        }
     }
 }

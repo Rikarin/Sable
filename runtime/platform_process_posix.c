@@ -653,6 +653,12 @@ static bool processor_set(const char *ids, cpu_set_t *set) {
 }
 #endif
 
+// A child's stream that could not be opened, errno saying why.
+static bool stream_refused(ProcessError *error, int which) {
+    file_failed(&error->file);
+    return process_failed(error, PROCESS_ERROR_FILE, which);
+}
+
 // A child's stream opened: nothing, a file, or its end of a pipe, whose
 // other is put in 'pipe'. The stream is -1 for one inherited; false when it
 // cannot be opened.
@@ -663,12 +669,14 @@ static bool open_stream(const ProcessSpec *spec, int which, int *stream, Platfor
     case STDIO_NULL:
     case STDIO_FILE: {
         bool null = spec->stdio[which] == STDIO_NULL;
-        int mode = null ? O_RDWR : which == 0 ? O_RDONLY : O_WRONLY | O_CREAT | O_TRUNC;
-        do {
-            *stream = open(null ? "/dev/null" : spec->files[which], mode | O_CLOEXEC, 0666);
-        } while (*stream < 0 && errno == EINTR);
-        *stream = clear_of_streams(*stream);
-        return *stream >= 0 || process_failed(error, PROCESS_ERROR_FILE, which);
+        int mode = null ? FILE_READ | FILE_WRITE : which == 0 ? FILE_READ : spec->appends[which] ? FILE_APPEND | FILE_CREATE : FILE_WRITE | FILE_CREATE | FILE_TRUNCATE;
+        int file = file_open(null ? "/dev/null" : spec->files[which], mode, 0666, &error->file);
+        if (file < 0) {
+            return process_failed(error, PROCESS_ERROR_FILE, which);
+        }
+
+        *stream = clear_of_streams(file);
+        return *stream >= 0 || stream_refused(error, which);
     }
     case STDIO_TERMINAL:
         *stream = fcntl((int)spec->terminal, F_DUPFD_CLOEXEC, 3);
@@ -676,7 +684,7 @@ static bool open_stream(const ProcessSpec *spec, int which, int *stream, Platfor
     case STDIO_HANDLE:
         // A copy, closed after as the others are: the handle stays this program's.
         *stream = fcntl((int)spec->handles[which], F_DUPFD_CLOEXEC, 3);
-        return *stream >= 0 || process_failed(error, PROCESS_ERROR_FILE, which);
+        return *stream >= 0 || stream_refused(error, which);
     default: {
         int ends[2];
         if (!make_pipe(ends)) {
@@ -792,7 +800,8 @@ static bool process_start(const ProcessSpec *asked, PlatformProcess *process, Pl
         // position, so that neither writes over the other.
         if (spec->stdio[i] != STDIO_FILE) {
             continue;
-        } else if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && strcmp(spec->files[1], spec->files[2]) == 0) {
+        } else if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && spec->appends[1] == spec->appends[2]
+            && strcmp(spec->files[1], spec->files[2]) == 0) {
             streams[2] = fcntl(streams[1], F_DUPFD_CLOEXEC, 3);
             started = streams[2] >= 0 || process_failed(error, PROCESS_ERROR_OTHER, errno);
         } else {
@@ -866,12 +875,146 @@ static void process_wait(const PlatformProcess *process) {
 #endif
 }
 
-static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal) {
+// Every process watched for its end, by one thread: on Linux by a descriptor of
+// each (5.3's pidfd_open), on macOS by the kqueue's own filter. The queue and
+// its thread are this process's: one forked of it has neither, and makes its
+// own.
+#if !SABLE_IOS && !defined(__ANDROID__)
+typedef struct ProcessEnd {
+    void (*ended)(void *context);
+    void *context;
+    int process; // Linux's descriptor
+} ProcessEnd;
+
+static pthread_mutex_t ends_lock = PTHREAD_MUTEX_INITIALIZER;
+static int ends_queue = -1;
+static pid_t ends_owner;
+
+static void ends_thread(void *argument) {
+    int queue = (int)(intptr_t)argument;
+    thread_rests(true);
+    for (;;) {
+#if defined(__APPLE__)
+        struct kevent told[16];
+        int count = kevent(queue, NULL, 0, told, 16, NULL);
+#else
+        struct epoll_event told[16];
+        int count = epoll_wait(queue, told, 16, -1);
+#endif
+        for (int i = 0; i < count; i++) {
+#if defined(__APPLE__)
+            ProcessEnd *end = told[i].udata;
+#else
+            ProcessEnd *end = told[i].data.ptr;
+            // A child at its exec may have a copy: closed alone, it would be
+            // watched on.
+            epoll_ctl(queue, EPOLL_CTL_DEL, end->process, NULL);
+            close(end->process);
+#endif
+            end->ended(end->context);
+            free(end);
+        }
+
+        if (count < 0 && errno != EINTR) {
+            sable_trap("the ends of this program's children cannot be waited for");
+        }
+    }
+}
+
+// The queue, made with its thread as it is first needed; -1 where the system
+// gives none now.
+static int ends_open(void) {
+    pthread_mutex_lock(&ends_lock);
+    if (ends_queue >= 0 && ends_owner != getpid()) {
+#if !defined(__APPLE__)
+        // A kqueue is not a forked process's: its number may be another's.
+        close(ends_queue);
+#endif
+        ends_queue = -1;
+    }
+
+    if (ends_queue < 0) {
+#if defined(__APPLE__)
+        int queue = kqueue();
+        if (queue >= 0) {
+            fcntl(queue, F_SETFD, FD_CLOEXEC);
+        }
+#else
+        int queue = epoll_create1(EPOLL_CLOEXEC);
+#endif
+        if (queue >= 0 && !thread_start_sized(ends_thread, (void *)(intptr_t)queue, 256 * 1024)) {
+            close(queue);
+            queue = -1;
+        }
+
+        ends_queue = queue;
+        ends_owner = getpid();
+    }
+
+    int queue = ends_queue;
+    pthread_mutex_unlock(&ends_lock);
+    return queue;
+}
+
+static bool process_on_end(const PlatformProcess *process, void (*ended)(void *context), void *context) {
+    int queue = ends_open();
+    if (queue < 0) {
+        return false;
+    }
+
+    ProcessEnd *end = malloc(sizeof *end);
+    if (end == NULL) {
+        sable_trap("out of memory");
+    }
+
+    *end = (ProcessEnd){ ended, context, -1 };
+#if defined(__APPLE__)
+    struct kevent asked;
+    EV_SET(&asked, (uintptr_t)process->id, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, end);
+    if (kevent(queue, &asked, 1, NULL, 0, NULL) == 0) {
+        return true;
+    }
+
+    bool over = errno == ESRCH;
+    free(end);
+    if (over) {
+        ended(context);
+    }
+
+    return over;
+#else
+    PlatformPipe descriptor = process_end(process->id);
+    if (descriptor != PIPE_NONE) {
+        end->process = (int)descriptor;
+        struct epoll_event event = { .events = EPOLLIN, .data.ptr = end };
+        if (epoll_ctl(queue, EPOLL_CTL_ADD, end->process, &event) == 0) {
+            return true;
+        }
+
+        close(end->process);
+    }
+
+    free(end);
+    return false;
+#endif
+}
+#else
+static bool process_on_end(const PlatformProcess *process, void (*ended)(void *context), void *context) {
+    (void)process, (void)ended, (void)context;
+    return false;
+}
+#endif
+
+static bool process_reap(PlatformProcess *process, bool waits, int64_t *code, int64_t *signal) {
     int ended = 0;
     pid_t reaped;
     do {
-        reaped = waitpid((pid_t)process->id, &ended, 0);
+        reaped = waitpid((pid_t)process->id, &ended, waits ? 0 : WNOHANG);
     } while (reaped < 0 && errno == EINTR);
+
+    if (reaped == 0) {
+        return false;
+    }
 
     if (reaped < 0) {
         // Reaped by something else in the program: how it ended is lost.
@@ -884,6 +1027,8 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
         *signal = 0;
         *code = WEXITSTATUS(ended);
     }
+
+    return true;
 }
 
 static void process_let_go(PlatformProcess *process) {

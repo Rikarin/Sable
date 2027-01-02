@@ -1,0 +1,145 @@
+module Base64LinesTests
+
+// Base64 with white space in it (Sable.Text), and Base64 checked without
+// decoding: each form against the text without the white space. Run with
+//     tools/stdlib-coverage.sh Sable.Text
+
+import Sable.Testing
+import Sable.Text
+import TextSupport
+
+@test(arguments: [
+    ("TWFu", "TWFu"),
+    ("T WFu", "TWFu"),
+    ("TW\nFu", "TWFu"),
+    ("TWF\r\nu", "TWFu"),
+    (" \t\n\u{0B}\u{0C}\r TWFuTWFu \n", "TWFuTWFu"),
+    ("TQ= =", "TQ=="),
+    ("TQ =\n= ", "TQ=="),
+    ("T Q", "TQ"),
+    ("TW E\n=", "TWE="),
+    (" \n ", ""),
+    ("", ""),
+])
+fn whiteSpaceIsPassedOver(_ text: String, _ plain: String) throws {
+    let bytes = try Base64.decode(plain)
+    assertBytes(try Base64.decode(text, ignoringWhiteSpace: true), bytes)
+    assertBytes(try Base64.decode(bytes: text.utf8Bytes(), ignoringWhiteSpace: true), bytes)
+    expect(Base64.decodedCount(text, ignoringWhiteSpace: true) == bytes.count)
+    expect(Base64.decodedCount(plain) == bytes.count)
+    var buffer = ByteBuffer()
+    buffer.writeU8(7)
+    try Base64.decode(bytes: text.utf8Bytes(), into: &buffer, ignoringWhiteSpace: true)
+    assertBytes(buffer.bytes[1...], bytes)
+    if text != plain {
+        expect((try? Base64.decode(text)) == none && Base64.decodedCount(text) == none, "only where it is asked for")
+    }
+}
+
+@test(arguments: [
+    (" TW*u", .Either, .InvalidCharacter(at: 3, byte: 0x2A)),
+    ("TWFu\nTWFuTW*u", .Either, .InvalidCharacter(at: 11, byte: 0x2A)),
+    ("TWFu\n\u{01}TWFu", .Either, .InvalidCharacter(at: 5, byte: 0x01)),
+    ("TWFu TWFu T", .Either, .InvalidLength(at: 10)),
+    ("TW Fu\nT R", .Either, .TrailingBits(at: 8)),
+    ("TW Fu\nT W\tF", .Either, .TrailingBits(at: 10)),
+    ("T Q =", .Either, .InvalidPadding(at: 4)),
+    ("T Q \n", .Required, .InvalidPadding(at: 3)),
+    ("T Q =\n=", .Forbidden, .InvalidPadding(at: 4)),
+    ("TQ==\nTWFu", .Either, .InvalidPadding(at: 2)),
+    ("TQ\n= = =", .Either, .InvalidPadding(at: 3)),
+    (" =", .Either, .InvalidPadding(at: 1)),
+])
+fn anErrorsOffsetCountsTheWhiteSpace(_ text: String, _ padding: Padding, _ error: DecodeError) {
+    expectThrows(error) { _ = try Base64.decode(text, padding: padding, ignoringWhiteSpace: true) }
+    expect(Base64.decodedCount(text, padding: padding, ignoringWhiteSpace: true) == none)
+    let bytes = text.utf8Bytes()
+    for cut in 0...bytes.count {
+        expectThrows(error) {
+            var decoder = Base64Decoder(padding: padding, ignoringWhiteSpace: true)
+            _ = try decoder.decode(bytes: bytes[..<cut])
+            _ = try decoder.decode(bytes: bytes[cut...])
+            _ = try decoder.finish()
+        }
+    }
+}
+
+// The bytes' digits in lines of so many.
+fn lines(_ bytes: U8[:], of width: Int, alphabet: Base64.Alphabet) -> U8[] {
+    var text: U8[] = []
+    for digit in Base64.encode(bytes, alphabet: alphabet).utf8 {
+        if text.count % (width + 2) == width {
+            text.append(0x0D)
+            text.append(0x0A)
+        }
+
+        text.append(digit)
+    }
+
+    return text
+}
+
+@test(arguments: [1, 3, 17, 64, 76, 77])
+fn linesOfEachWidthAreDecoded(_ width: Int) throws {
+    let bytes = sample(400)
+    for count in [0, 1, 2, 3, 47, 48, 49, 200, 399, 400] {
+        for alphabet in [Base64.Alphabet.Standard, .UrlSafe] {
+            let text = lines(bytes[..<count], of: width, alphabet: alphabet)
+            assertBytes(try Base64.decode(bytes: text, alphabet: alphabet, ignoringWhiteSpace: true), bytes[..<count])
+            expect(Base64.decodedCount(text.toString(), alphabet: alphabet, ignoringWhiteSpace: true) == count)
+            var decoder = Base64Decoder(alphabet: alphabet, ignoringWhiteSpace: true)
+            var buffer = ByteBuffer()
+            var at = 0
+            while at < text.count {
+                let end = (at + 29).min(text.count)
+                try decoder.decode(bytes: text[at..<end], into: &buffer)
+                at = end
+            }
+
+            try decoder.finish(into: &buffer)
+            assertBytes(buffer.bytes, bytes[..<count])
+        }
+    }
+}
+
+@test
+fn aCountIsThatOfWhatIsDecoded() {
+    forAll { (digits: U8[]) in
+        // Digits, padding and white space, and now and then another byte.
+        let letters = "AQgw+/9x= \nT".utf8Bytes()
+        let text = digits.map { $0 == 0 ? 0x2A : letters[Int($0) % letters.count] }.toString()
+        for padding in [Padding.Either, .Required, .Forbidden] {
+            for ignoring in [false, true] {
+                let decoded = try? Base64.decode(text, padding: padding, ignoringWhiteSpace: ignoring)
+                expect(Base64.decodedCount(text, padding: padding, ignoringWhiteSpace: ignoring) == decoded?.count)
+            }
+
+            // The errors are those of the text with none, but for the place.
+            let plain = text.replacing(where: { $0.isAsciiWhitespace }, with: "")
+            expect((try? Base64.decode(text, padding: padding, ignoringWhiteSpace: true)) == (try? Base64.decode(plain, padding: padding)))
+        }
+    }
+}
+
+@test
+fn aChunkWithWhiteSpaceThatFailsCanBeGivenAgain() throws {
+    var decoder = Base64Decoder(ignoringWhiteSpace: true)
+    expect(decoder.ignoringWhiteSpace)
+    var buffer = ByteBuffer()
+    try decoder.decode(bytes: " SG \n".utf8Bytes(), into: &buffer)
+    for _ in 0..<2 {
+        expectThrows(DecodeError.InvalidCharacter(at: 7, byte: 0x2A)) { try decoder.decode(bytes: "V *SGVs".utf8Bytes(), into: &buffer) }
+    }
+
+    expect(buffer.isEmpty)
+    try decoder.decode(bytes: "V sSGV".utf8Bytes(), into: &buffer)
+    try decoder.decode(bytes: " \n ".utf8Bytes(), into: &buffer)
+    try decoder.decode(bytes: "s\n".utf8Bytes(), into: &buffer)
+    try decoder.finish(into: &buffer)
+    expect(buffer.bytes == "HelHel".utf8Bytes())
+    // Empty, to begin again, its offsets from nothing.
+    expectThrows(DecodeError.InvalidLength(at: 1)) {
+        _ = try decoder.decode(" S")
+        _ = try decoder.finish()
+    }
+}

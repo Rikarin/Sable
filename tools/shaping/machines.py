@@ -1,4 +1,6 @@
-"""Syllable machines: HarfBuzz's Ragel grammars, compiled to DFAs."""
+"""Syllable machines: HarfBuzz's Ragel grammars, compiled to DFAs, for
+grammars.py, which tools/shaping-tables.py imports. What walks them is
+lib/Sable.Drawing/OpenTypeSyllabic.sb."""
 
 import re
 
@@ -157,26 +159,6 @@ def grammar(text, categories):
         name, _, expression = statement.partition("=")
         names[name.strip()] = parse(expression, names)
     return names
-
-
-def scan(rows, finals, cats):
-    """The syllables of the categories, as (start, end, token)."""
-    out = []
-    i = 0
-    while i < len(cats):
-        state, j, last = 1, i, None
-        while j < len(cats) and cats[j] < len(rows[0]):
-            state = rows[state - 1][cats[j]]
-            if state == 0:
-                break
-            j += 1
-            if finals[state - 1]:
-                last = (j, finals[state - 1] - 1)
-        if last is None:
-            last = (i + 1, None)
-        out.append((i, last[0], last[1]))
-        i = last[0]
-    return out
 
 
 def minimized(rows, finals):

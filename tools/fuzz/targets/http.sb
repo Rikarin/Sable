@@ -1,0 +1,352 @@
+module FuzzHttp
+
+// What Sable.Net.Http and Sable.Web read from a peer: the heads, bodies and
+// frames of each HTTP, the header blocks of HTTP/2 and HTTP/3, WebSockets,
+// header fields and multipart bodies. What a stream's reader reads is the same
+// however few bytes come at a time, and what has a writer reads the same again.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+import Sable.Web
+
+/// The bytes, so many a read at most.
+final class Parts: AsyncReader {
+    let data: U8[]
+    let size: Int
+    var at: Int = 0
+
+    init(_ data: U8[:], _ size: Int) {
+        self.data = data.toArray()
+        self.size = size
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let end = at + count.min(size).min(data.count - at)
+        let part = data[at..<end].toArray()
+        at = end
+        return part
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let part = try await read(upTo: bytes.count)
+        bytes[0..<part.count] = part
+        return part.count
+    }
+}
+
+/// Takes whatever is written.
+final class Sink: AsyncWriter {
+    fn write(_ bytes: U8[:]) async throws(IoError) { }
+}
+
+/// What is read of the bytes whole, and one to seven at a time, by how many
+/// there are: the same. Where it is refused only that is compared: of several
+/// things wrong the one come to first is told.
+fn sameInParts(_ data: U8[:], _ what: String, _ read: @Sendable async (Parts) -> String) {
+    let bytes = data.toArray()
+    let size = bytes.count % 7 + 1
+    let whole = Thread.blockOn { await read(Parts(bytes, .max)) }
+    let parts = Thread.blockOn { await read(Parts(bytes, size)) }
+    assert(whole == parts, "\(what) in parts is read otherwise: \(whole:?) and \(parts:?)")
+}
+
+// ---- HTTP/1 ------------------------------------------------------------------
+
+/// A request's head, and the requests of a connection with their bodies.
+@fuzz
+fn http1Requests(_ data: U8[:]) {
+    if let head = try? Http1.parseRequestHead(data) {
+        _ = try? Http1.requestFraming(head)
+        _ = Http1.keepsAlive(head.version, head.headers)
+        if let written = try? Http1.requestHead(head) {
+            assert((try? Http1.parseRequestHead(written)) == head, "a request's head reads otherwise than it is written")
+        }
+    }
+
+    sameInParts(data, "requests") { source in
+        let reader = Http1Reader(source)
+        var said = ""
+        do {
+            while let head = try await reader.readRequestHead() {
+                let framing = try Http1.requestFraming(head)
+                said += "\(head.method) \(head.target:?) \(head.version) \(head.headers.fields.map { ($0.name, $0.value) }:?) \(framing:?)\n"
+                let body = reader.body(framing)
+                said += "\(try await body.bytes():?) \(body.trailers:?)\n"
+            }
+
+            return said + "end"
+        } catch {
+            return said + "refused"
+        }
+    }
+}
+
+/// A response's head, and the responses to a GET with their bodies.
+@fuzz
+fn http1Responses(_ data: U8[:]) {
+    if let head = try? Http1.parseResponseHead(data) {
+        for method in [HttpMethod.get, .head, .connect] {
+            _ = try? Http1.responseFraming(head, method: method)
+        }
+
+        if let written = try? Http1.responseHead(head) {
+            assert((try? Http1.parseResponseHead(written)) == head, "a response's head reads otherwise than it is written")
+        }
+    }
+
+    sameInParts(data, "responses") { source in
+        let reader = Http1Reader(source)
+        var said = ""
+        do {
+            while try await reader.awaitBytes() {
+                let head = try await reader.readResponseHead()
+                let framing = try Http1.responseFraming(head, method: .get)
+                said += "\(head:?) \(framing:?)\n"
+                let body = reader.body(framing)
+                said += "\(try await body.bytes():?) \(body.trailers:?)\n"
+            }
+
+            return said + "end"
+        } catch {
+            return said + "refused"
+        }
+    }
+}
+
+// ---- Header blocks -------------------------------------------------------------
+
+/// Huffman's code: what decodes encodes as the same bytes.
+@fuzz
+fn huffman(_ data: U8[:]) {
+    if let text = try? Hpack.huffmanDecode(data) {
+        assert(Hpack.huffmanEncode(text) == data.toArray(), "Huffman's code encodes otherwise than it was")
+    }
+
+    let coded = Hpack.huffmanEncode(data)
+    assert(coded.count == Hpack.huffmanLength(data), "Huffman's code is longer or shorter than it says")
+    assert((try? Hpack.huffmanDecode(coded)) == data.toArray(), "Huffman's code decodes otherwise")
+}
+
+/// Two header blocks of a connection, the second after the length the first
+/// byte says: what the first put in the table is there for it.
+@fuzz
+fn hpack(_ data: U8[:]) {
+    if data.isEmpty {
+        return
+    }
+
+    let cut = 1 + Int(data[0]) % data.count
+    var decoder = HpackDecoder(maxHeaderListSize: 65536)
+    var encoder = HpackEncoder()
+    var again = HpackDecoder()
+    for block in [data[1..<cut], data[cut..<data.count]] {
+        guard let fields = try? decoder.decode(block) else {
+            return
+        }
+
+        assert((try? again.decode(encoder.encode(fields))) == fields, "a header block reads otherwise than it is written")
+    }
+}
+
+/// The encoder's instructions, as many bytes as the first byte says, and a
+/// field section that may use what they put in the table.
+@fuzz
+fn qpack(_ data: U8[:]) {
+    if data.isEmpty {
+        return
+    }
+
+    let cut = 1 + Int(data[0]) % data.count
+    var decoder = QpackDecoder(maxFieldSectionSize: 65536, maxTableCapacity: 4096)
+    var inParts = QpackDecoder(maxFieldSectionSize: 65536, maxTableCapacity: 4096)
+    let instructions = data[1..<cut]
+    let taken = (try? decoder.receive(instructions: instructions)) != none
+    var takenInParts = true
+    for byte in instructions where takenInParts {
+        takenInParts = (try? inParts.receive(instructions: [byte])) != none
+    }
+
+    assert(taken == takenInParts, "the encoder's instructions are refused only whole, or only in parts")
+    if !taken {
+        return
+    }
+
+    let section = data[cut..<data.count]
+    guard let required = try? decoder.requiredInsertCount(section) else {
+        return
+    }
+
+    assert((try? inParts.requiredInsertCount(section)) == required, "a field section needs another count after its instructions came in parts")
+    if required > decoder.insertCount {
+        return
+    }
+
+    let fields = try? decoder.decode(section)
+    assert((try? inParts.decode(section)) == fields, "a field section reads otherwise after its instructions came in parts")
+    _ = decoder.takeInstructions()
+    if let fields = fields {
+        var encoder = QpackEncoder()
+        var again = QpackDecoder()
+        assert((try? again.decode(encoder.encode(fields))) == fields, "a field section reads otherwise than it is written")
+    }
+
+    // What a decoder says to an encoder.
+    var encoder = QpackEncoder()
+    encoder.useDynamicTable(capacity: 4096, maximum: 4096)
+    _ = encoder.encode(HttpHeaders([HttpField("x-a", "b")]), stream: 4)
+    _ = try? encoder.receive(instructions: data)
+}
+
+// ---- Frames ------------------------------------------------------------------
+
+/// HTTP/2's frames, and what each is of.
+@fuzz
+fn http2Frames(_ data: U8[:]) {
+    sameInParts(data, "HTTP/2's frames") { source in
+        let reader = Http2FrameReader(source)
+        var said = ""
+        do {
+            while let frame = try await reader.next() {
+                said += "\(frame.type) \(frame.flags) \(frame.streamId) \(frame.payload:?)\n"
+            }
+
+            return said + "end"
+        } catch {
+            return said + "refused"
+        }
+    }
+
+    let bytes = data.toArray()
+    Thread.blockOn {
+        let reader = Http2FrameReader(Parts(bytes, .max))
+        var at = 0
+        var settings = Http2Settings()
+        while let frame = try? await reader.next() {
+            let written = frame.encoded()
+            // The bit before a stream's number is reserved, and not kept.
+            var given = bytes[at..<at + written.count].toArray()
+            given[5] = given[5] & 0x7F
+            assert(written == given, "a frame of HTTP/2 is written otherwise than it was")
+            at += written.count
+            _ = try? frame.unpadded()
+            _ = try? frame.headerBlock()
+            if frame.type == .settings && (try? settings.apply(frame.payload)) != none {
+                var same = Http2Settings()
+                assert((try? same.apply(settings.frame().payload)) != none && same == settings, "HTTP/2's settings read otherwise than they are written")
+            }
+        }
+    }
+}
+
+/// HTTP/3's frames, and its settings.
+@fuzz
+fn http3Frames(_ data: U8[:]) {
+    sameInParts(data, "HTTP/3's frames") { source in
+        let reader = Http3FrameReader(source)
+        reader.maxFrameSize = 4096
+        var said = ""
+        do {
+            while let frame = try await reader.next() {
+                said += "\(frame.type) \(frame.payload:?)\n"
+            }
+
+            return said + "end"
+        } catch {
+            return said + "refused"
+        }
+    }
+
+    if let settings = try? Http3Settings.parse(data) {
+        guard let again = try? Http3Settings.parse(settings.frame().payload) else {
+            fatalError("HTTP/3's settings do not read as they are written")
+        }
+
+        assert(again.qpackMaxTableCapacity == settings.qpackMaxTableCapacity && again.qpackBlockedStreams == settings.qpackBlockedStreams
+            && again.maxFieldSectionSize == settings.maxFieldSectionSize && again.enableConnectProtocol == settings.enableConnectProtocol,
+            "HTTP/3's settings read otherwise than they are written")
+    }
+}
+
+/// What a client sends over a WebSocket, compressed or not as the first byte
+/// says.
+@fuzz
+fn webSocket(_ data: U8[:]) {
+    if data.isEmpty {
+        return
+    }
+
+    var offer = HttpHeaders()
+    if (data[0] & 1) != 0 {
+        offer.add("Sec-WebSocket-Extensions", (data[0] & 2) != 0 ? "permessage-deflate; client_no_context_takeover" : "permessage-deflate")
+    }
+
+    let agreed = WebSocket.agree(offer, compression: true)
+    sameInParts(data[1..<data.count], "a WebSocket") { source in
+        let socket = WebSocket.over(source, writer: Sink(), agreed, maxMessageSize: 65536)
+        var said = ""
+        do {
+            while let message = try await socket.receive() {
+                match message {
+                    case .Text(let text)    => said += "\(text:?)\n"
+                    case .Binary(let bytes) => said += "\(bytes:?)\n"
+                }
+            }
+
+            return said + "closed"
+        } catch {
+            return said + "refused"
+        }
+    }
+}
+
+// ---- Fields and multipart bodies ------------------------------------------------
+
+// What parses is written as text that parses, and is written the same.
+fn field<T: Parsable & Formattable>(_ type: T.Type, _ text: String, _ name: String) {
+    if let value = try? T.parse(text) {
+        let written = "\(value)"
+        guard let again = try? T.parse(written) else {
+            fatalError("\(name) does not parse as it is written: \(written:?)")
+        }
+
+        assert("\(again)" == written, "\(name) is written otherwise the second time: \(written:?)")
+    }
+}
+
+/// The values of the fields that have types of their own.
+@fuzz
+fn fields(_ data: U8[:]) {
+    let text = String.fromUtf8Lossy(data)
+    field(MediaType.self, text, "a media type")
+    field(CacheControl.self, text, "Cache-Control")
+    field(ContentDisposition.self, text, "Content-Disposition")
+    field(HttpRange.self, text, "Range")
+    field(ContentRange.self, text, "Content-Range")
+    field(EntityTag.self, text, "an entity tag")
+    field(EntityTagCondition.self, text, "If-Match")
+    field(RetryAfter.self, text, "Retry-After")
+    field(AuthenticationHeader.self, text, "WWW-Authenticate")
+    _ = MediaType.list(text)
+    _ = MultipartReader.boundary(of: text)
+}
+
+/// A multipart body's parts, of the boundary "b".
+@fuzz
+fn multipart(_ data: U8[:]) {
+    sameInParts(data, "a multipart body") { source in
+        let reader = MultipartReader(source, boundary: "b")
+        var said = ""
+        do {
+            while let part = try await reader.nextPart() {
+                said += "\(part.headers:?) \(part.name:?) \(part.fileName:?) \(try await part.bytes(limit: 65536):?)\n"
+            }
+
+            return said + "end"
+        } catch {
+            return said + "refused"
+        }
+    }
+}

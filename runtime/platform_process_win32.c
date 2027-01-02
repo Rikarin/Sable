@@ -457,12 +457,18 @@ static bool open_pipe(int which, HANDLE *stream, PlatformPipe *pipe) {
     return true;
 }
 
+// A child's stream that could not be opened, GetLastError saying why.
+static bool stream_refused(ProcessError *error, int which) {
+    file_failed(&error->file);
+    return process_failed(error, PROCESS_ERROR_FILE, which);
+}
+
 // A child's stream opened, to be inherited: nothing, a file, its end of a
 // pipe, or a copy of this program's own, which may be none (NULL).
 static bool open_stream(const ProcessSpec *spec, int which, HANDLE *stream, PlatformPipe *pipe, ProcessError *error) {
     SECURITY_ATTRIBUTES inherited = { sizeof inherited, NULL, TRUE };
     DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    HANDLE opened = INVALID_HANDLE_VALUE;
+    HANDLE opened;
     switch (spec->stdio[which]) {
     case STDIO_INHERIT: {
         HANDLE own = GetStdHandle(which == 0 ? STD_INPUT_HANDLE : which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
@@ -475,13 +481,21 @@ static bool open_stream(const ProcessSpec *spec, int which, HANDLE *stream, Plat
     }
     case STDIO_NULL:
         opened = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, share, &inherited, OPEN_EXISTING, 0, NULL);
-        break;
+        if (opened == INVALID_HANDLE_VALUE) {
+            return stream_refused(error, which);
+        }
+
+        *stream = opened;
+        return true;
     case STDIO_FILE: {
-        wchar_t *name = to_wide(spec->files[which]);
-        opened = which == 0 ? CreateFileW(name, GENERIC_READ, share, &inherited, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
-                            : CreateFileW(name, GENERIC_WRITE, share, &inherited, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        free(name);
-        break;
+        int mode = which == 0 ? FILE_READ : spec->appends[which] ? FILE_APPEND | FILE_CREATE : FILE_WRITE | FILE_CREATE | FILE_TRUNCATE;
+        PlatformFile file = file_open(spec->files[which], mode, 0, &error->file);
+        if (file < 0) {
+            return process_failed(error, PROCESS_ERROR_FILE, which);
+        }
+
+        *stream = (HANDLE)(intptr_t)file;
+        return SetHandleInformation(*stream, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) || stream_refused(error, which);
     }
     case STDIO_TERMINAL:
         // The system gives it its console's as it starts.
@@ -490,17 +504,10 @@ static bool open_stream(const ProcessSpec *spec, int which, HANDLE *stream, Plat
     case STDIO_HANDLE:
         // A copy to be inherited, closed after as the others are: the handle stays this program's.
         return DuplicateHandle(GetCurrentProcess(), (HANDLE)spec->handles[which], GetCurrentProcess(), stream, 0, TRUE, DUPLICATE_SAME_ACCESS)
-               || process_failed(error, PROCESS_ERROR_FILE, which);
+               || stream_refused(error, which);
     default:
         return open_pipe(which, stream, pipe) || process_failed(error, PROCESS_ERROR_OTHER, (int64_t)GetLastError());
     }
-
-    if (opened == INVALID_HANDLE_VALUE) {
-        return process_failed(error, PROCESS_ERROR_FILE, which);
-    }
-
-    *stream = opened;
-    return true;
 }
 
 // A batch file: the system would run it with cmd.exe, which reads its
@@ -850,7 +857,8 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     for (int i = 0; i < 3 && started; i++) {
         // Output and errors to one file: one opening of it, and one
         // position, so that neither writes over the other.
-        if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && strcmp(spec->files[1], spec->files[2]) == 0) {
+        if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && spec->appends[1] == spec->appends[2]
+            && strcmp(spec->files[1], spec->files[2]) == 0) {
             started = DuplicateHandle(GetCurrentProcess(), streams[1], GetCurrentProcess(), &streams[2], 0, TRUE, DUPLICATE_SAME_ACCESS)
                       || process_failed(error, PROCESS_ERROR_OTHER, (int64_t)GetLastError());
         } else {
@@ -885,13 +893,58 @@ static void process_wait(const PlatformProcess *process) {
     WaitForSingleObject(process->process, INFINITE);
 }
 
-static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal) {
+// One process's end, heard by the thread pool, whose one thread waits for up
+// to 63 of them. What registers the wait and what it calls may come to its
+// end in either order: the later lets go of it.
+typedef struct ProcessEnd {
+    void (*ended)(void *context);
+    void *context;
+    HANDLE wait;
+    LONG done; // how many of the two are
+} ProcessEnd;
+
+static void process_end_done(ProcessEnd *end) {
+    if (InterlockedIncrement(&end->done) == 2) {
+        // It is called no more, and may be still at its call, this one.
+        UnregisterWaitEx(end->wait, NULL);
+        free(end);
+    }
+}
+
+static VOID CALLBACK process_signaled(PVOID context, BOOLEAN timed_out) {
+    (void)timed_out;
+    ProcessEnd *end = context;
+    end->ended(end->context);
+    process_end_done(end);
+}
+
+static bool process_on_end(const PlatformProcess *process, void (*ended)(void *context), void *context) {
+    ProcessEnd *end = malloc(sizeof *end);
+    if (end == NULL) {
+        sable_trap("out of memory");
+    }
+
+    *end = (ProcessEnd){ ended, context, NULL, 0 };
+    HANDLE wait;
+    if (!RegisterWaitForSingleObject(&wait, process->process, process_signaled, end, INFINITE, WT_EXECUTEONLYONCE)) {
+        free(end);
+        return false;
+    }
+
+    end->wait = wait;
+    process_end_done(end);
+    return true;
+}
+
+static bool process_reap(PlatformProcess *process, bool waits, int64_t *code, int64_t *signal) {
+    (void)waits;
     DWORD ended = 0;
     GetExitCodeProcess(process->process, &ended);
     *code = (int64_t)ended;
     *signal = 0;
     CloseHandle(process->process);
     process->process = NULL;
+    return true;
 }
 
 // The job closed, not ended: it has no limit that ends what is in it.
@@ -1651,7 +1704,9 @@ static HANDLE service_connected;
 static volatile LONG service_result = 2;
 static wchar_t service_name[] = L"";
 
-static bool service_report(DWORD state) {
+// 'failed', for a service stopped: the manager is told that it failed, with
+// the status 1 a program that fails ends with, and not that it was done.
+static bool service_report(DWORD state, bool failed) {
     if (service_handle == NULL) {
         return false;
     }
@@ -1662,7 +1717,8 @@ static bool service_report(DWORD state) {
     status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     status.dwCurrentState = state;
     status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
-    status.dwWin32ExitCode = NO_ERROR;
+    status.dwWin32ExitCode = failed ? ERROR_SERVICE_SPECIFIC_ERROR : NO_ERROR;
+    status.dwServiceSpecificExitCode = failed ? 1 : 0;
     status.dwCheckPoint = pending ? ++service_checkpoint : 0;
     status.dwWaitHint = pending ? 30000 : 0;
     return SetServiceStatus(service_handle, &status) != FALSE;
@@ -1673,7 +1729,7 @@ static DWORD WINAPI on_service_control(DWORD control, DWORD type, LPVOID data, L
     switch (control) {
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
-        service_report(SERVICE_STOP_PENDING);
+        service_report(SERVICE_STOP_PENDING, false);
         // The host's SIGTERM; a program that does not catch it ends.
         signal_raise(WIN_SIGTERM);
         return NO_ERROR;
@@ -1687,7 +1743,7 @@ static DWORD WINAPI on_service_control(DWORD control, DWORD type, LPVOID data, L
 static VOID WINAPI service_main(DWORD count, LPWSTR *names) {
     service_handle = RegisterServiceCtrlHandlerExW(count > 0 && names != NULL ? names[0] : service_name, on_service_control, NULL);
     if (service_handle != NULL) {
-        service_report(SERVICE_START_PENDING);
+        service_report(SERVICE_START_PENDING, false);
     }
 
     InterlockedExchange(&service_result, service_handle != NULL ? 0 : 2);
@@ -1731,5 +1787,5 @@ static int service_control(int call) {
     }
 
     DWORD state = call == 1 ? SERVICE_RUNNING : call == 2 ? SERVICE_STOP_PENDING : SERVICE_STOPPED;
-    return service_report(state) ? 0 : 2;
+    return service_report(state, call == 4) ? 0 : 2;
 }

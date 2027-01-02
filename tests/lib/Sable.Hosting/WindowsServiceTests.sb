@@ -3,7 +3,9 @@ module WindowsServiceTests
 // Sable.Hosting, tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Hosting
 
+import Sable.Concurrency
 import Sable.Hosting
+import Sable.IO
 import Sable.Testing
 
 import HostingSupport
@@ -29,4 +31,48 @@ async fn aHostThatIsNoServiceRunsAsAnyOther() {
     _ = host.lifetime.started.register { host.lifetime.requestStop() }
     assertEqual(await outcome(host), "")
     assertEqual(record.all, "start-a run-a end-a stop-a")
+}
+
+// What the host tells a manager of the test's own, in order.
+fn managed(_ builder: ApplicationBuilder) -> Mutex<WindowsService.State[]> {
+    let told = Mutex<WindowsService.State[]>([])
+    builder.useWindowsService { state in
+        told.withLock { $0.append(state) }
+        return true
+    }
+
+    return told
+}
+
+@test
+async fn aServiceStoppedAsAskedIsStoppedWithoutAnError() {
+    let builder = quietBuilder(FakeHostClock())
+    let told = managed(builder)
+    builder.services.add("a", Recorded("a", Record()))
+    let host = try! await builder.build()
+    _ = host.lifetime.started.register { host.lifetime.requestStop() }
+    assertEqual(await outcome(host), "")
+    assertEqual(told.withLock { $0 }, [.Running, .Stopping, .Stopped])
+}
+
+// #1974: or the manager takes no recovery action.
+@test
+async fn aServiceWhoseHostFailedIsStoppedWithAnError() {
+    let builder = quietBuilder(FakeHostClock())
+    let told = managed(builder)
+    builder.services.addWorker("broken") { _context, _cancellation in
+        throw IoError.TimedOut
+    }
+
+    let host = try! await builder.build()
+    expect((await outcome(host)).contains("the service 'broken' failed"))
+    assertEqual(told.withLock { $0 }.last, .Failed)
+}
+
+@test
+async fn aHostDisposedInsteadIsStoppedWithoutAnError() {
+    let builder = quietBuilder(FakeHostClock())
+    let told = managed(builder)
+    await (try! await builder.build()).disposeAsync()
+    assertEqual(told.withLock { $0 }, [.Stopped])
 }

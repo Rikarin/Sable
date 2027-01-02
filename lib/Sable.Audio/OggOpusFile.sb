@@ -1,5 +1,6 @@
 module Sable.Audio
 
+import Sable.IO.Hashing
 import Sable.Math
 import Sable.Text
 
@@ -10,8 +11,10 @@ import Sable.Text
 /// broadcast do: the end is as far from where they begin as the last says.
 /// Every page's CRC is checked, and that its number is the one after the last
 /// page's: a file with a page missing is AudioError.Corrupt, not audio with a
-/// stretch gone. Only the first logical stream is read, and
-/// only of one or two channels (mapping family 0, or 1 of no more than two).
+/// stretch gone. Streams chained one after another are decoded one after
+/// another, each with its own pre-skip, gain and end, if all have as many
+/// channels; of streams beside one another the first is. They are
+/// of one or two channels (mapping family 0, or 1 of no more than two).
 ///
 /// ```sable
 /// fn decodeFile(_ bytes: U8[:]) throws(AudioError) -> AudioBuffer {
@@ -25,7 +28,8 @@ public struct OggOpusFile {
     /// One or two.
     public let channels: Int
 
-    /// Frames at 48 kHz the decoder is to give before the stream's start.
+    /// Frames at 48 kHz the decoder is to give before the stream's start;
+    /// this, the rate and the gain are the first stream's.
     public let preSkip: Int
 
     /// The rate the encoder was given, for information: 0 where unknown.
@@ -34,63 +38,83 @@ public struct OggOpusFile {
     /// Gain to apply, in 1/256 dB (Q7.8).
     public let outputGain: Int
 
-    // The audio packets, and how many frames of what they decode to there
-    // are before the end, the pre-skip's included: Int.max where no page
-    // gave a position.
-    let packets: U8[][]
-    let end: Int
+    /// The first stream's tags, its OpusTags packet: `R128_TRACK_GAIN` among
+    /// them is what to add to `outputGain` for a track as loud as others.
+    public let tags: AudioTags
 
-    /// Reads the file's pages, checking each, and its headers.
+    /// How many streams are chained in the file, one after another, as a
+    /// recording of web radio has them.
+    public let streamCount: Int
+
+    let streams: OggOpusStream[]
+
+    /// Reads the file's pages, checking each, and its streams' headers.
     public init(parsing bytes: U8[:]) throws(AudioError) {
-        var reader = OggReader(bytes)
-        let head = try reader.next() ?? []
-        if head.count < 19 || !OggOpusFile.starts(head, "OpusHead") {
-            throw .Corrupt("no OpusHead first")
+        var reader = OggReader(bytes, chained: true)
+        var next = try reader.next()
+        let first = try OggOpusHead(next ?? [])
+        var head = first
+        var all: OggOpusStream[] = []
+        while true {
+            next = try OggOpusFile.stream(head, &reader, into: &all)
+            guard let packet = next else {
+                break
+            }
+
+            head = try OggOpusHead(packet)
+            if head.channels != first.channels {
+                throw .Unsupported("a chain of Opus streams of more than one channel count")
+            }
         }
 
-        if (Int(head[8]) >> 4) != 0 {
-            throw .Unsupported("Ogg Opus of version \(head[8])")
-        }
+        channels = first.channels
+        preSkip = first.preSkip
+        inputSampleRate = first.inputSampleRate
+        outputGain = first.outputGain
+        tags = all[0].tags
+        streams = all
+        streamCount = all.count
+    }
 
-        let count = Int(head[9])
-        let family = Int(head[18])
-        if count == 0 || count > 2 || family > 1 {
-            throw .Unsupported("Ogg Opus of \(count) channels in mapping family \(family)")
-        }
-
-        if family == 1 && (head.count < 21 + count || Int(head[19]) != 1 || Int(head[20]) != count - 1) {
-            throw .Unsupported("Ogg Opus of more than one stream")
-        }
-
-        channels = count
-        preSkip = Int(head[10]) | Int(head[11]) << 8
-        inputSampleRate = Int(head[12]) | Int(head[13]) << 8 | Int(head[14]) << 16 | Int(head[15]) << 24
-        outputGain = ((Int(head[16]) | Int(head[17]) << 8) ^ 0x8000) - 0x8000
+    // The rest of the stream whose head is read, added to those before it: the
+    // first packet of the next one, where there is another.
+    static fn stream(_ head: OggOpusHead, _ reader: inout OggReader, into all: inout OggOpusStream[]) throws(AudioError) -> U8[]? {
         let tags = try reader.next() ?? []
-        if !OggOpusFile.starts(tags, "OpusTags") {
+        if !OggOpusFile.starts(tags, "OpusTags") || reader.startsStream {
             throw .Corrupt("no OpusTags second")
         }
 
-        var all: U8[][] = []
+        let (read, whole) = AudioTags.read(tags, from: 8)
+        if !whole {
+            throw .Corrupt("OpusTags of comments longer than it is")
+        }
+
+        var packets: U8[][] = []
         // The first position, less the frames of the packets up to its
         // page's end, is where the stream starts (RFC 7845 §4); a last page
         // may say fewer than it has, and there the stream starts at 0.
         var start = -1
         var frames = 0
         var size = OggOpusFile.leastFrame
+        var following: U8[]? = none
         while let packet = try reader.next() {
-            if start < 0 {
-                frames += OggOpusFile.frames(of: packet, &size)
-                if reader.endsPage && reader.pageGranule >= 0 {
-                    start = (reader.pageGranule - frames).max(0)
-                }
+            if reader.startsStream {
+                following = packet
+                break
             }
 
-            all.append(packet)
+            frames += OggOpusFile.frames(of: packet, &size)
+            if start < 0 && reader.endsPage && reader.pageGranule >= 0 {
+                start = (reader.pageGranule - frames).max(0)
+            }
+
+            packets.append(packet)
         }
 
-        packets = all
-        end = start >= 0 && reader.granule >= 0 ? reader.granule - start : .max
+        let last = following == none ? reader.granule : reader.endedGranule
+        let end = start >= 0 && last >= 0 ? last - start : .max
+        all.append(OggOpusStream(tags: read, preSkip: head.preSkip, outputGain: head.outputGain, packets: packets, end: end, frameCount: (frames.min(end) - head.preSkip).max(0)))
+        return following
     }
 
     // A decoder's frame before it has had a packet: 2.5 ms.
@@ -132,7 +156,8 @@ public struct OggOpusFile {
         return try OggOpusReader(self)
     }
 
-    /// The stream decoded, at 48 kHz, as far as its last granule position.
+    /// Every stream decoded, at 48 kHz, each as far as its last granule
+    /// position, one after another.
     /// A packet of two bytes may be 120 ms, 5,760 frames, so a small file
     /// may be long audio (10 KB, five minutes): with more frames than the
     /// limit it throws AudioError.LimitExceeded, as soon as they are
@@ -148,6 +173,55 @@ public struct OggOpusFile {
 
         return AudioBuffer(samples: samples, channels: channels, sampleRate: 48000)
     }
+}
+
+// What an OpusHead packet says (RFC 7845 §5.1).
+struct OggOpusHead {
+    let channels: Int
+    let preSkip: Int
+    let inputSampleRate: Int
+    let outputGain: Int
+
+    init(_ head: U8[]) throws(AudioError) {
+        if head.count < 19 || !OggOpusFile.starts(head, "OpusHead") {
+            throw .Corrupt("no OpusHead first")
+        }
+
+        if (Int(head[8]) >> 4) != 0 {
+            throw .Unsupported("Ogg Opus of version \(head[8])")
+        }
+
+        let count = Int(head[9])
+        let family = Int(head[18])
+        if count == 0 || count > 2 || family > 1 {
+            throw .Unsupported("Ogg Opus of \(count) channels in mapping family \(family)")
+        }
+
+        if family == 1 && (head.count < 21 + count || Int(head[19]) != 1 || Int(head[20]) != count - 1) {
+            throw .Unsupported("Ogg Opus of more than one stream")
+        }
+
+        channels = count
+        preSkip = Int(head[10]) | Int(head[11]) << 8
+        inputSampleRate = Int(head[12]) | Int(head[13]) << 8 | Int(head[14]) << 16 | Int(head[15]) << 24
+        outputGain = ((Int(head[16]) | Int(head[17]) << 8) ^ 0x8000) - 0x8000
+    }
+}
+
+// One stream of a file.
+struct OggOpusStream {
+    let tags: AudioTags
+    let preSkip: Int
+    let outputGain: Int
+
+    // The audio packets, and how many frames of what they decode to there
+    // are before the end, the pre-skip's included: Int.max where no page
+    // gave a position.
+    let packets: U8[][]
+    let end: Int
+
+    // How many frames it gives, if no packet is refused.
+    let frameCount: Int
 }
 
 // Ogg's pages (RFC 3533) read, the packets of the first logical stream put
@@ -191,8 +265,10 @@ struct OggReader {
     var lacingEnd: Int
     var data: Int
 
-    // The last granule position a page of the stream gave; -1 before.
+    // The last granule position a page of the stream gave, and of the stream
+    // before it in a chain; -1 before.
     var granule: Int
+    var endedGranule: Int
 
     init(_ bytes: U8[:], chained: Bool = false, checked: Bool = true) {
         self.bytes = bytes
@@ -214,6 +290,7 @@ struct OggReader {
         lacingEnd = 0
         data = 0
         granule = -1
+        endedGranule = -1
     }
 
     // Puts a packet back, for next to give again.
@@ -231,6 +308,17 @@ struct OggReader {
         }
 
         var packet: U8[] = []
+        return try read(into: &packet, keeping: true) ? packet : none
+    }
+
+    // Passes over the next packet, none put back: false at the end.
+    mutating fn skip() throws(AudioError) -> Bool {
+        var unused: U8[] = []
+        return try read(into: &unused, keeping: false)
+    }
+
+    // The next packet's bytes, where they are to be kept: false at the end.
+    mutating fn read(into packet: inout U8[], keeping: Bool) throws(AudioError) -> Bool {
         var started = false
         while true {
             if lacing == lacingEnd {
@@ -239,7 +327,7 @@ struct OggReader {
                         throw .Truncated
                     }
 
-                    return none
+                    return false
                 }
 
                 continue
@@ -252,7 +340,10 @@ struct OggReader {
 
             let size = Int(bytes[lacing])
             lacing += 1
-            packet.append(contentsOf: bytes[data..<data + size])
+            if keeping {
+                packet.append(contentsOf: bytes[data..<data + size])
+            }
+
             data += size
             started = true
             if size < 255 {
@@ -266,7 +357,7 @@ struct OggReader {
 
                 pageGranule = pagePosition
                 endsStream = pageEndsStream
-                return packet
+                return true
             }
         }
     }
@@ -323,6 +414,8 @@ struct OggReader {
                     sequence = number
                     ended = false
                     begun = true
+                    endedGranule = granule
+                    granule = -1
                     if continuing {
                         throw .Truncated
                     }
@@ -376,17 +469,14 @@ struct OggReader {
     }
 
     // CRC-32 of polynomial 0x04C11DB7, not reflected, of the page with its
-    // CRC's bytes read as zeros.
+    // CRC's bytes read as zeros: bzip2's but for its register, which starts
+    // at 0, as after a CRC of all ones, and is not complemented.
     static fn crc(_ bytes: U8[:], _ at: Int, _ length: Int) -> Int {
-        var crc = 0
-        for i in 0..<length {
-            let byte = i >= 22 && i < 26 ? 0 : Int(bytes[at + i])
-            crc ^= byte << 24
-            for _ in 0..<8 {
-                crc = (crc & 0x8000_0000) != 0 ? ((crc << 1) ^ 0x04C1_1DB7) & 0xFFFF_FFFF : (crc << 1) & 0xFFFF_FFFF
-            }
-        }
-
-        return crc
+        var crc = Crc32(continuing: 0xFFFF_FFFF, polynomial: .Bzip2)
+        let zeros: U8[4] = [0, 0, 0, 0]
+        crc.update(bytes[at..<at + 22])
+        crc.update(zeros[0..<4])
+        crc.update(bytes[at + 26..<at + length])
+        return Int(~crc.value)
     }
 }

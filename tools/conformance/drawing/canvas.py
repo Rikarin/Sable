@@ -79,11 +79,13 @@ import math
 import os
 import pathlib
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
-import zlib
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import png  # noqa: E402
+from plane import IDENTITY, apply, bilinear, invert, multiply  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 GOLDEN = ROOT / "tests/lib/Sable.Drawing/golden"
@@ -553,29 +555,6 @@ def stroke_coverage(stroke, width, height):
 # Paints: each a function from a point of the device to a color,
 # premultiplied, from 0 to 1, or an 8-bit color for a solid one.
 
-IDENTITY = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-
-
-def multiply(a, b):
-    """The transform that is a, then b: row vectors, as Matrix3x2 and SVG's
-    matrix(a b c d e f) are."""
-    return [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3],
-            a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3],
-            a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
-
-
-def invert(m):
-    d = m[0] * m[3] - m[1] * m[2]
-    if d == 0:
-        return None
-    return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d,
-            (m[2] * m[5] - m[4] * m[3]) / d, (m[4] * m[1] - m[0] * m[5]) / d]
-
-
-def apply(m, x, y):
-    return (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
-
-
 def spread(kind, t):
     if kind == "pad":
         return min(1.0, max(0.0, t))
@@ -695,12 +674,7 @@ def paint(text, device):
         u, v = apply(back, x, y)
         if filt == "nearest":
             return texel(math.floor(u), math.floor(v))
-        u, v = u - 0.5, v - 0.5
-        i, j = math.floor(u), math.floor(v)
-        fx, fy = u - i, v - j
-        q = [texel(i, j), texel(i + 1, j), texel(i, j + 1), texel(i + 1, j + 1)]
-        wt = [(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy]
-        return tuple(sum(q[k][c] * wt[k] for k in range(4)) for c in range(4))
+        return bilinear(texel, u, v)
     return at
 
 
@@ -892,64 +866,19 @@ def straight(p):
     return tuple(min(255, int(v * 255 / a + 0.5)) for v in (r, g, b)) + (a,)
 
 
-# PNG, RGBA 8-bit only.
+# Premultiplied pixels, as PNGs of straight ones.
 
 def write_png(path, width, height, pixels):
     path.write_bytes(png_bytes(width, height, pixels))
 
 
 def png_bytes(width, height, pixels):
-    raw = bytearray()
-    for y in range(height):
-        raw.append(0)
-        for x in range(width):
-            raw.extend(straight(pixels[y * width + x]))
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    head = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+    return png.encoded(width, height, [straight(p) for p in pixels])
 
 
 def read_png(path):
-    """An RGBA 8-bit PNG without interlacing, as resvg and this script write
-    them, premultiplied."""
-    data = path.read_bytes()
-    at, idat, width, height = 8, b"", 0, 0
-    while at < len(data):
-        n, kind = struct.unpack(">I4s", data[at:at + 8])
-        body = data[at + 8:at + 8 + n]
-        if kind == b"IHDR":
-            width, height, depth, kind_, _, _, interlace = struct.unpack(">IIBBBBB", body)
-            if depth != 8 or kind_ != 6 or interlace:
-                sys.exit(f"{path}: only RGBA 8-bit PNGs without interlacing are read")
-        elif kind == b"IDAT":
-            idat += body
-        at += 12 + n
-    raw = zlib.decompress(idat)
-    stride = width * 4
-    rows, prev = [], bytearray(stride)
-    for y in range(height):
-        f = raw[y * (stride + 1)]
-        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
-        for i in range(stride):
-            a = line[i - 4] if i >= 4 else 0
-            b = prev[i]
-            c = prev[i - 4] if i >= 4 else 0
-            p = {0: 0, 1: a, 2: b, 3: (a + b) // 2, 4: paeth(a, b, c)}[f]
-            line[i] = (line[i] + p) & 255
-        rows.append(line)
-        prev = line
-    pixels = []
-    for line in rows:
-        for x in range(width):
-            pixels.append(list(premultiply(tuple(line[x * 4:x * 4 + 4]))))
-    return width, height, pixels
-
-
-def paeth(a, b, c):
-    p = a + b - c
-    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-    return a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+    width, height, pixels = png.decoded(path.read_bytes())
+    return width, height, [list(premultiply(p)) for p in pixels]
 
 
 # resvg.
@@ -1054,12 +983,12 @@ class Svg:
             k = i % (2 * n)
             return k if k < n else 2 * n - 1 - k
         pixels = [premultiply(texels[wrap(j, h, sy) * w + wrap(i, w, sx)]) for j in range(j0, j1) for i in range(i0, i1)]
-        png = base64.b64encode(png_bytes(i1 - i0, j1 - j0, pixels)).decode()
+        image = base64.b64encode(png_bytes(i1 - i0, j1 - j0, pixels)).decode()
         clip = self.ident()
         self.defs.append(f'<clipPath id="{clip}" clipPathUnits="userSpaceOnUse"><path transform="{matrix_text(device)}" clip-rule="{rule}" d="{data}"/></clipPath>')
         smooth = "optimizeSpeed" if parts[3] == "nearest" else "smooth"
         return (f'<g clip-path="url(#{clip})"><image transform="{matrix_text(m)}" x="{i0}" y="{j0}" width="{i1 - i0}" height="{j1 - j0}" '
-                f'preserveAspectRatio="none" style="image-rendering:{smooth}" href="data:image/png;base64,{png}"/></g>')
+                f'preserveAspectRatio="none" style="image-rendering:{smooth}" href="data:image/png;base64,{image}"/></g>')
 
     def document(self):
         scene = self.scene
@@ -1164,7 +1093,6 @@ def text_scenes():
     """golden/text.txt's strings as scenes: font.py lays each out (cmap,
     advances, `kern`, as the canvas's simple shaper does) as the path data
     of its glyphs' outlines, filled on white."""
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import font
     found = []
     for t in font.texts():
@@ -1176,7 +1104,6 @@ def text_scenes():
 
 def color_scenes():
     """golden/color.txt's color glyphs as scenes, by color.py."""
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import color as colorlib
     import font
 

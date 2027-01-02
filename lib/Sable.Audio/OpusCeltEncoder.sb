@@ -1,0 +1,831 @@
+module Sable.Audio
+
+import Sable.Math
+
+// CELT (RFC 6716 §5.3), encoded: pre-emphasis, the MDCT in one block or,
+// where a sound starts, in short ones, the band energies coarse, fine and
+// final, and the bands' shapes by a pulse search. What a decoder works out
+// for itself, the allocation and how each band's bits are split, is
+// OpusCelt's own, so that both agree to the eighth of a bit. What takes long
+// to choose is not: there is no pitch prefilter, and every frame has the same
+// tilt of its allocation and the same spreading.
+struct OpusCeltEncoder {
+    var celt: OpusCelt
+    let channels: Int
+
+    // 48 kHz over the input's rate.
+    let upsample: Int
+
+    // Each channel's 120 samples before the frame and the frame, after
+    // pre-emphasis; and the last sample of it, times the filter's pole.
+    var time: F32[]
+    var emphasis: F32[]
+
+    // The energies in base-2 logarithms less the bands' means, and what of
+    // them is not yet coded.
+    var wanted: F32[]
+    var left: F32[]
+
+    // How loud the last blocks of 40 samples were, each channel's.
+    var loudness: F32[]
+
+    // Whether no frame has been coded since the start.
+    var fresh: Bool
+    var pulseSearch: OpusPulseSearch
+
+    static let blocksHeard: Int = 12
+
+    init(sampleRate: Int, channels: Int) {
+        celt = OpusCelt(sampleRate: 48000, channels: channels)
+        self.channels = channels
+        upsample = 48000 / sampleRate
+        time = F32[](repeating: 0, count: channels * (960 + 120))
+        emphasis = F32[](repeating: 0, count: channels)
+        wanted = F32[](repeating: 0, count: 42)
+        left = F32[](repeating: 0, count: 42)
+        loudness = F32[](repeating: 0, count: channels * OpusCeltEncoder.blocksHeard)
+        fresh = true
+        pulseSearch = OpusPulseSearch()
+    }
+
+    mutating fn reset() {
+        celt.reset()
+        for i in 0..<time.count {
+            time[i] = 0
+        }
+
+        for c in 0..<channels {
+            emphasis[c] = 0
+        }
+
+        for i in 0..<loudness.count {
+            loudness[i] = 0
+        }
+
+        fresh = true
+    }
+
+    // The frame's samples, interleaved, into `time` after the last frame's
+    // end, in 16-bit scale: whether they are all zeros, and the last frame's
+    // too.
+    mutating fn take(_ samples: F32[:], _ n: Int) -> Bool {
+        let room = 960 + 120
+        var silent = true
+        for c in 0..<channels {
+            for i in 0..<120 {
+                silent = silent && time[c * room + i] == 0
+            }
+
+            var memory = emphasis[c]
+            var at = c
+            for i in 0..<n {
+                var x: F32 = 0
+                if i % upsample == 0 {
+                    x = samples[at]
+                    at += channels
+                    // Twice full scale at most, and no NaN.
+                    x = x >= -2 ? (x <= 2 ? x * 32768 : 65536) : (x < -2 ? -65536 : 0)
+                }
+
+                let v = x - memory
+                memory = 0.85000610 * x
+                time[c * room + 120 + i] = v
+                silent = silent && v == 0
+            }
+
+            emphasis[c] = memory
+        }
+
+        return silent
+    }
+
+    // Whether a sound starts in the frame, after ten times less: what one
+    // long block would smear over the silence before it. A voice's pulses
+    // are not starts, for the one before is among those heard.
+    mutating fn startsSound(_ n: Int) -> Bool {
+        let heard = OpusCeltEncoder.blocksHeard
+        var starts = false
+        for c in 0..<channels {
+            for k in 0..<n / 40 {
+                var energy: F32 = 0
+                let from = c * (960 + 120) + 120 + 40 * k
+                // Of differences, as starts are of high frequencies.
+                for i in from..<from + 40 {
+                    let d = time[i] - time[i - 1]
+                    energy = energy + d * d
+                }
+
+                var most: F32 = 0
+                for i in c * heard..<(c + 1) * heard {
+                    most = most.max(loudness[i])
+                }
+
+                // Less than a few steps of 16 bits is no sound.
+                if energy > 10 * most + 40 * 400 {
+                    starts = true
+                }
+
+                for i in c * heard..<(c + 1) * heard - 1 {
+                    loudness[i] = loudness[i + 1]
+                }
+
+                loudness[(c + 1) * heard - 1] = energy
+            }
+        }
+
+        return starts
+    }
+
+    // The frame's spectrum, its bands' energies and their shapes.
+    mutating fn analyze(_ n: Int, lm: Int, transient: Bool) {
+        let blocks = transient ? 1 << lm : 1
+        let size = n / blocks
+        for c in 0..<channels {
+            for b in 0..<blocks {
+                celt.mdct.forward(time, c * (960 + 120) + b * size, &celt.freq, c * n + b, celtWindow[0..<120], 120, transient ? 3 : 3 - lm, blocks)
+            }
+
+            if upsample != 1 {
+                // The zeros between the samples made images above them.
+                for i in 0..<n / upsample {
+                    celt.freq[c * n + i] = celt.freq[c * n + i] * F32(upsample)
+                }
+
+                for i in n / upsample..<n {
+                    celt.freq[c * n + i] = 0
+                }
+            }
+
+            for i in 0..<celt.end {
+                let from = c * n + (OpusCelt.band(i) << lm)
+                let to = c * n + (OpusCelt.band(i + 1) << lm)
+                var energy: F32 = 1e-27
+                for j in from..<to {
+                    energy = energy + celt.freq[j] * celt.freq[j]
+                }
+
+                let amplitude = energy.squareRoot()
+                celt.bandE[c * 21 + i] = amplitude
+                wanted[c * 21 + i] = F32(F64.log2(F64(amplitude))) - celtEnergyMeans[i]
+                let scale = 1 / amplitude
+                for j in from..<to {
+                    celt.w[j] = celt.freq[j] * scale
+                }
+            }
+        }
+    }
+
+    // The frame taken, of n samples a channel at 48 kHz, into the coder's
+    // bytes.
+    mutating fn encode(_ n: Int, silent: Bool, bitrate: Int, into enc: inout OpusRangeEncoder) {
+        let lm = n == 120 ? 0 : (n == 240 ? 1 : (n == 480 ? 2 : 3))
+        let c2 = channels
+        var transient = startsSound(n)
+        var total = enc.storage * 8
+        enc.bit(silent, logp: 15)
+        if silent {
+            for i in 0..<42 {
+                celt.oldBandE[i] = i % 21 < celt.end ? -28 : 0
+            }
+
+            celt.rng = enc.range
+            fresh = false
+            keepEnd(n)
+            return
+        }
+
+        if enc.tell + 16 <= total {
+            // No pitch post-filter.
+            enc.bit(false, logp: 1)
+        }
+
+        if lm > 0 && enc.tell + 3 <= total {
+            enc.bit(transient, logp: 3)
+        } else {
+            transient = false
+        }
+
+        analyze(n, lm: lm, transient: transient)
+        var intra = false
+        if enc.tell + 3 <= total {
+            intra = fresh || coarseCost(intra: true, lm: lm) < coarseCost(intra: false, lm: lm)
+            enc.bit(intra, logp: 3)
+        }
+
+        fresh = false
+        encodeCoarseEnergy(&enc, intra: intra, lm: lm)
+        encodeResolution(&enc, transient: transient, lm: lm)
+        if enc.tell + 4 <= total {
+            enc.icdf(2, celtSpreadIcdf[0..<4], bits: 5)
+        }
+
+        for i in 0..<21 {
+            let width = Int(celtBands[i + 1] - celtBands[i]) << lm
+            celt.caps[i] = (Int(celtCacheCaps[21 * (2 * lm + c2 - 1) + i]) + 64) * c2 * width >> 2
+        }
+
+        total <<= 3
+        encodeBoosts(&enc, &total, lm: lm, transient: transient)
+        if enc.tellFraction + (6 << 3) <= total {
+            enc.icdf(5, celtTrimIcdf[0..<11], bits: 7)
+        }
+
+        total = enc.storage * 8 << 3
+        var bits = total - enc.tellFraction - 1
+        let antiCollapseReserve = transient && lm >= 2 && bits >= ((lm + 2) << 3) ? 1 << 3 : 0
+        bits -= antiCollapseReserve
+        let codedBands = celt.computeAllocation(&enc, trim: 5, total: bits, channels: c2, lm: lm, intensityWanted: c2 == 1 ? 0 : 8 + bitrate / 10_000, dualWanted: c2 == 2 && isDual(n, lm: lm))
+        encodeFineEnergy(&enc)
+        celt.encodeBands(&enc, &pulseSearch, n: n, blocks: transient ? 1 << lm : 1, totalBits: total - antiCollapseReserve, lm: lm, codedBands: codedBands)
+        if antiCollapseReserve > 0 {
+            enc.raw(1, 1)
+        }
+
+        encodeFinalEnergy(&enc, bitsLeft: enc.storage * 8 - enc.tell)
+        for c in 0..<c2 {
+            for i in celt.end..<21 {
+                celt.oldBandE[c * 21 + i] = 0
+            }
+        }
+
+        celt.rng = enc.range
+        keepEnd(n)
+    }
+
+    // More bits for a band louder than those about it, as a tone's is: what
+    // is left of it is heard beside them. No more than half of all the bits.
+    mutating fn encodeBoosts(_ enc: inout OpusRangeEncoder, _ total: inout Int, lm: Int, transient: Bool) {
+        // How loud a band is taken to be by its neighbors, which rise and
+        // fall so much a band at most.
+        var around: F32[21] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..<celt.end {
+            let e = loudest(i)
+            around[i] = i == 0 ? e : e.min(around[i - 1] + 1.5)
+        }
+
+        var i = celt.end - 2
+        while i >= 0 {
+            around[i] = around[i].min(around[i + 1] + 2)
+            i -= 1
+        }
+
+        // In eighths of a bit, for each step of the logarithm and each line.
+        let each: F32 = lm >= 2 ? 8 : 4
+        var spare = total / 2
+        var logp = 6
+        for i in 0..<celt.end {
+            let width = channels * (OpusCelt.band(i + 1) - OpusCelt.band(i)) << lm
+            let quanta = (width << 3).min((6 << 3).max(width))
+            let over = transient ? 0 : (loudest(i) - around[i].max(-4)).max(0).min(4)
+            var wanted = Int(over * F32(width) * each).min(spare)
+            var loopLogp = logp
+            var boost = 0
+            while enc.tellFraction + (loopLogp << 3) < total && boost < celt.caps[i] {
+                let more = wanted >= quanta
+                enc.bit(more, logp: loopLogp)
+                if !more {
+                    break
+                }
+
+                wanted -= quanta
+                spare -= quanta
+                boost += quanta
+                total -= quanta
+                loopLogp = 1
+            }
+
+            celt.offsets[i] = boost
+            if boost > 0 {
+                logp = 2.max(logp - 1)
+            }
+        }
+    }
+
+    // A band's energy in the louder channel.
+    @inline(always)
+    fn loudest(_ i: Int) -> F32 {
+        return channels == 2 ? wanted[i].max(wanted[21 + i]) : wanted[i]
+    }
+
+    // The frame's last 120 samples, which the next one's window begins with.
+    mutating fn keepEnd(_ n: Int) {
+        for c in 0..<channels {
+            for i in 0..<120 {
+                time[c * (960 + 120) + i] = time[c * (960 + 120) + n + i]
+            }
+        }
+    }
+
+    // Whether the two channels are less alone than in their sum and
+    // difference: by the sum of their shapes' sizes, which is what pulses
+    // cost, up to band 13.
+    fn isDual(_ n: Int, lm: Int) -> Bool {
+        var apart: F32 = 1e-15
+        var together: F32 = 1e-15
+        for j in 0..<OpusCelt.band(13) << lm {
+            let l = celt.w[j]
+            let r = celt.w[n + j]
+            apart = apart + l.abs() + r.abs()
+            together = together + (l + r).abs() + (l - r).abs()
+        }
+
+        // The sum and difference are the square root of 2 longer, and have
+        // an angle to code.
+        return 0.7071 * together * 1.05 > apart
+    }
+
+    // ---- Energy ------------------------------------------------------------
+
+    // How far from 0 the coarse energies' codes are, for the cheaper of the
+    // two predictions.
+    fn coarseCost(intra: Bool, lm: Int) -> Int {
+        let coef: F32 = intra ? 0 : celtPredictionCoefficients[lm]
+        let beta = intra ? celtBetaIntra : celtBetaCoefficients[lm]
+        var cost = 0
+        for c in 0..<channels {
+            var prev: F32 = 0
+            for i in 0..<celt.end {
+                let at = c * 21 + i
+                let q = (wanted[at] - coef * celt.oldBandE[at].max(-9) - prev + 0.5).rounded(.Down)
+                cost += Int(q.abs())
+                prev = prev + q - beta * q
+            }
+        }
+
+        return cost
+    }
+
+    mutating fn encodeCoarseEnergy(_ enc: inout OpusRangeEncoder, intra: Bool, lm: Int) {
+        let model = lm * 84 + (intra ? 42 : 0)
+        var prev: F32[2] = [0, 0]
+        let coef: F32 = intra ? 0 : celtPredictionCoefficients[lm]
+        let beta = intra ? celtBetaIntra : celtBetaCoefficients[lm]
+        let budget = enc.storage * 8
+        // No faster down than this, so that a lost frame is not heard long
+        // after.
+        let fall = F32(16).min(F32(enc.storage) / 8)
+        for i in 0..<celt.end {
+            for c in 0..<channels {
+                let at = c * 21 + i
+                let before = celt.oldBandE[at].max(-9)
+                let off = wanted[at] - coef * before - prev[c]
+                var qi = Int((off + 0.5).rounded(.Down))
+                let least = celt.oldBandE[at].max(-28) - fall
+                if qi < 0 && wanted[at] < least {
+                    qi = (qi + Int(least - wanted[at])).min(0)
+                }
+
+                // Some bits are kept for the bands to come.
+                let tell = enc.tell
+                let spare = budget - tell - 3 * channels * (celt.end - i)
+                if i != 0 && spare < 24 {
+                    qi = qi.min(1)
+                    if spare < 16 {
+                        qi = qi.max(-1)
+                    }
+                }
+
+                if budget - tell >= 15 {
+                    let pi = 2 * i.min(20)
+                    qi = enc.laplace(qi, Int(celtEnergyModel[model + pi]) << 7, decay: Int(celtEnergyModel[model + pi + 1]) << 6)
+                } else if budget - tell >= 2 {
+                    qi = qi.max(-1).min(1)
+                    enc.icdf(qi < 0 ? 1 : 2 * qi, celtSmallEnergyIcdf[0..<3], bits: 2)
+                } else if budget - tell >= 1 {
+                    qi = qi.max(-1).min(0)
+                    enc.bit(qi < 0, logp: 1)
+                } else {
+                    qi = -1
+                }
+
+                let q = F32(qi)
+                left[at] = off - q
+                let t = coef * before + prev[c] + q
+                celt.oldBandE[at] = t
+                prev[c] = prev[c] + q - beta * q
+            }
+        }
+    }
+
+    mutating fn encodeFineEnergy(_ enc: inout OpusRangeEncoder) {
+        for i in 0..<celt.end {
+            let bits = celt.fineQuant[i]
+            if bits <= 0 {
+                continue
+            }
+
+            for c in 0..<channels {
+                let at = c * 21 + i
+                let q2 = Int(((left[at] + 0.5) * F32(1 << bits)).rounded(.Down).max(0)).min((1 << bits) - 1)
+                enc.raw(q2, bits)
+                let offset = (F32(q2) + 0.5) * F32(1 << (14 - bits)) * (1.0 / 16384) - 0.5
+                celt.oldBandE[at] = celt.oldBandE[at] + offset
+                left[at] = left[at] - offset
+            }
+        }
+    }
+
+    mutating fn encodeFinalEnergy(_ enc: inout OpusRangeEncoder, bitsLeft: Int) {
+        var spare = bitsLeft
+        for priority in 0..<2 {
+            var i = 0
+            while i < celt.end && spare >= channels {
+                if celt.fineQuant[i] < 8 && celt.finePriority[i] == priority {
+                    for c in 0..<channels {
+                        let at = c * 21 + i
+                        let q2 = left[at] < 0 ? 0 : 1
+                        enc.raw(q2, 1)
+                        let offset = (F32(q2) - 0.5) * F32(1 << (14 - celt.fineQuant[i] - 1)) * (1.0 / 16384)
+                        celt.oldBandE[at] = celt.oldBandE[at] + offset
+                        left[at] = left[at] - offset
+                        spare -= 1
+                    }
+                }
+
+                i += 1
+            }
+        }
+    }
+
+    // ---- Time and frequency resolution --------------------------------------
+
+    // Every band in the resolution its blocks have: of short blocks the
+    // choice 1, of a long one 0.
+    mutating fn encodeResolution(_ enc: inout OpusRangeEncoder, transient: Bool, lm: Int) {
+        var budget = enc.storage * 8
+        var logp = transient ? 2 : 4
+        let selectReserve = lm > 0 && enc.tell + logp + 1 <= budget ? 1 : 0
+        budget -= selectReserve
+        let wanted = transient ? 1 : 0
+        var current = 0
+        for i in 0..<celt.end {
+            if enc.tell + logp <= budget {
+                enc.bit(wanted != current, logp: logp)
+                current = wanted
+            }
+
+            celt.tfRes[i] = current
+            logp = transient ? 4 : 5
+        }
+
+        let row = lm * 8 + 4 * wanted
+        if selectReserve == 1 && celtTfSelect[row + current] != celtTfSelect[row + 2 + current] {
+            enc.bit(false, logp: 1)
+        }
+
+        for i in 0..<celt.end {
+            celt.tfRes[i] = Int(celtTfSelect[row + celt.tfRes[i]])
+        }
+    }
+}
+
+// ---- Bands ----------------------------------------------------------------------
+
+extension OpusCelt {
+    // quantAllBands, encoding: the shapes in `w`, which are not kept, the
+    // second channel's from n on.
+    mutating fn encodeBands(_ enc: inout OpusRangeEncoder, _ search: inout OpusPulseSearch, n nAll: Int, blocks: Int, totalBits: Int, lm: Int, codedBands: Int) {
+        for i in start..<end {
+            let xAt = OpusCelt.band(i) << lm
+            let yAt = channels == 2 ? nAll + xAt : -1
+            let n = (OpusCelt.band(i + 1) << lm) - xAt
+            let tell = enc.tellFraction
+            if i != start {
+                balance -= tell
+            }
+
+            var remainingBits = totalBits - tell - 1
+            var b = 0
+            if i <= codedBands - 1 {
+                let currentBalance = balance / 3.min(codedBands - i)
+                b = 0.max(16383.min((remainingBits + 1).min(pulses[i] + currentBalance)))
+            }
+
+            if dualStereo && i < intensity {
+                encodeBand(&enc, &search, i, xAt, -1, n, b / 2, blocks, tfRes[i], &remainingBits, lm, 0)
+                encodeBand(&enc, &search, i, yAt, -1, n, b / 2, blocks, tfRes[i], &remainingBits, lm, 0)
+            } else {
+                encodeBand(&enc, &search, i, xAt, yAt, n, b, blocks, tfRes[i], &remainingBits, lm, 0)
+            }
+
+            balance += pulses[i] + tell
+        }
+    }
+
+    // quantBand, encoding: what it folds and fills where there are no
+    // pulses is the decoder's alone.
+    mutating fn encodeBand(_ enc: inout OpusRangeEncoder, _ search: inout OpusPulseSearch, _ i: Int, _ xAt: Int, _ yIn: Int, _ nIn: Int, _ bIn: Int, _ blocks: Int, _ tfIn: Int, _ remainingBits: inout Int, _ lmIn: Int, _ level: Int) {
+        var n = nIn
+        var b = bIn
+        var bb = blocks
+        var lm = lmIn
+        var yAt = yIn
+        let stereo = yAt >= 0
+        var split = stereo
+        if n == 1 {
+            var at = xAt
+            for _ in 0..<(stereo ? 2 : 1) {
+                if remainingBits >= 1 << 3 {
+                    enc.raw(w[at] < 0 ? 1 : 0, 1)
+                    remainingBits -= 1 << 3
+                }
+
+                at = yAt
+            }
+
+            return
+        }
+
+        if !stereo && level == 0 {
+            let recombine = tfIn.max(0)
+            var tfChange = tfIn
+            var nb = n / bb
+            for k in 0..<recombine {
+                haar1(xAt, n >> k, 1 << k)
+            }
+
+            bb >>= recombine
+            nb <<= recombine
+            while (nb & 1) == 0 && tfChange < 0 {
+                haar1(xAt, nb, bb)
+                bb <<= 1
+                nb >>= 1
+                tfChange += 1
+            }
+
+            if bb > 1 {
+                deinterleaveHadamard(xAt, nb >> recombine, bb << recombine, blocks == 1)
+            }
+        }
+
+        let b0 = bb
+        let cache = OpusCelt.cacheAt(lm, i)
+        if !stereo && lm != -1 && b > Int(celtCacheBits[cache + Int(celtCacheBits[cache])]) + 12 && n > 2 {
+            n >>= 1
+            yAt = xAt + n
+            split = true
+            lm -= 1
+            bb = (bb + 1) >> 1
+        }
+
+        if !split {
+            var q = OpusCelt.bitsToPulses(i, lm, b)
+            var currentBits = OpusCelt.pulsesToBits(i, lm, q)
+            remainingBits -= currentBits
+            while remainingBits < 0 && q > 0 {
+                remainingBits += currentBits
+                q -= 1
+                currentBits = OpusCelt.pulsesToBits(i, lm, q)
+                remainingBits -= currentBits
+            }
+
+            if q != 0 {
+                let k = OpusCelt.pulseCount(q)
+                expRotation(xAt, n, 1, bb, k, 2)
+                search.find(w[xAt..<xAt + n], k, &iy)
+                encodePulses(&enc, n, k)
+            }
+
+            return
+        }
+
+        let pulseCap = Int(celtLogN[i]) + lm * (1 << 3)
+        let offset = (pulseCap >> 1) - (stereo && n == 2 ? 16 : 4)
+        var qn = OpusCelt.computeQn(n, b, offset, pulseCap, stereo)
+        if stereo && i >= intensity {
+            qn = 1
+        }
+
+        var itheta = angle(xAt, yAt, n, stereo: stereo)
+        let tell = enc.tellFraction
+        if qn != 1 {
+            let q = (itheta * qn + 8192) >> 14
+            if stereo && n > 2 {
+                let x0 = qn / 2
+                let ft = 3 * (x0 + 1) + x0
+                let low = q <= x0 ? 3 * q : (q - 1 - x0) + (x0 + 1) * 3
+                enc.encode(low, q <= x0 ? low + 3 : low + 1, ft)
+            } else if b0 > 1 || stereo {
+                enc.uint(q, qn + 1)
+            } else {
+                let half = qn >> 1
+                let ft = (half + 1) * (half + 1)
+                let fs = q <= half ? q + 1 : qn + 1 - q
+                let fl = q <= half ? q * (q + 1) >> 1 : ft - ((qn + 1 - q) * (qn + 2 - q) >> 1)
+                enc.encode(fl, fl + fs, ft)
+            }
+
+            itheta = q * 16384 / qn
+            if stereo {
+                if itheta == 0 {
+                    toOne(i, xAt, yAt, n, inverted: false)
+                } else {
+                    // The sum and the difference.
+                    for j in 0..<n {
+                        let l = 0.70710678 * w[xAt + j]
+                        let r = 0.70710678 * w[yAt + j]
+                        w[xAt + j] = l + r
+                        w[yAt + j] = r - l
+                    }
+                }
+            }
+        } else if stereo {
+            var inverted = false
+            if b > 2 << 3 && remainingBits > 2 << 3 {
+                inverted = itheta > 8192
+                enc.bit(inverted, logp: 2)
+            }
+
+            toOne(i, xAt, yAt, n, inverted: inverted)
+            itheta = 0
+        }
+
+        let qalloc = enc.tellFraction - tell
+        b -= qalloc
+        if n == 2 && stereo {
+            let sbits = itheta != 0 && itheta != 16384 ? 1 << 3 : 0
+            remainingBits -= qalloc + sbits
+            let x2 = itheta > 8192 ? yAt : xAt
+            let y2 = itheta > 8192 ? xAt : yAt
+            if sbits != 0 {
+                enc.raw(w[x2] * w[y2 + 1] - w[x2 + 1] * w[y2] < 0 ? 1 : 0, 1)
+            }
+
+            encodeBand(&enc, &search, i, x2, -1, n, b - sbits, bb, tfIn, &remainingBits, lm, level)
+            return
+        }
+
+        var delta = itheta == 0 ? -16384 : 16384
+        if itheta != 0 && itheta != 16384 {
+            delta = fracMul16((n - 1) << 7, bitexactLog2Tan(bitexactCos(16384 - itheta), bitexactCos(itheta)))
+        }
+
+        if b0 > 1 && !stereo && (itheta & 0x3FFF) != 0 {
+            if itheta > 8192 {
+                delta -= delta >> (4 - lm)
+            } else {
+                delta = 0.min(delta + (n << 3 >> (5 - lm)))
+            }
+        }
+
+        var mbits = 0.max(b.min((b - delta) / 2))
+        var sbits = b - mbits
+        remainingBits -= qalloc
+        let before = remainingBits
+        let next = stereo ? 0 : level + 1
+        if mbits >= sbits {
+            encodeBand(&enc, &search, i, xAt, -1, n, mbits, bb, tfIn, &remainingBits, lm, next)
+            let over = mbits - (before - remainingBits)
+            if over > 3 << 3 && itheta != 0 {
+                sbits += over - (3 << 3)
+            }
+
+            encodeBand(&enc, &search, i, yAt, -1, n, sbits, bb, tfIn, &remainingBits, lm, next)
+        } else {
+            encodeBand(&enc, &search, i, yAt, -1, n, sbits, bb, tfIn, &remainingBits, lm, next)
+            let over = sbits - (before - remainingBits)
+            if over > 3 << 3 && itheta != 16384 {
+                mbits += over - (3 << 3)
+            }
+
+            encodeBand(&enc, &search, i, xAt, -1, n, mbits, bb, tfIn, &remainingBits, lm, next)
+        }
+    }
+
+    // How much is in the second half, or the difference, and how much in the
+    // first, or the sum: 0 for none to 16384 for all.
+    fn angle(_ xAt: Int, _ yAt: Int, _ n: Int, stereo: Bool) -> Int {
+        var mid: F32 = 1e-15
+        var side: F32 = 1e-15
+        for j in 0..<n {
+            let x = w[xAt + j]
+            let y = w[yAt + j]
+            let m = stereo ? x + y : x
+            let s = stereo ? x - y : y
+            mid = mid + m * m
+            side = side + s * s
+        }
+
+        return Int((0.5 + 16384 * 2 / F64.pi * F64.atan2(F64(side).squareRoot(), F64(mid).squareRoot())).rounded(.Down)).max(0).min(16384)
+    }
+
+    // Both channels as one, each by its loudness, in the first's place.
+    mutating fn toOne(_ i: Int, _ xAt: Int, _ yAt: Int, _ n: Int, inverted: Bool) {
+        let l = bandE[i]
+        let r = inverted ? -bandE[21 + i] : bandE[21 + i]
+        for j in 0..<n {
+            w[xAt + j] = l * w[xAt + j] + r * w[yAt + j]
+        }
+    }
+
+    // The index of the n pulses of iy, k in all, among all there are
+    // (cwrs.c), which decodePulses reads.
+    mutating fn encodePulses(_ enc: inout OpusRangeEncoder, _ n: Int, _ k: Int) {
+        // U(j, 0...k+1), from U(2, ·), as j dimensions are counted from the
+        // last.
+        u[0] = 0
+        for j in 1..<k + 2 {
+            u[j] = (j << 1) - 1
+        }
+
+        var index = iy[n - 1] < 0 ? 1 : 0
+        var sum = iy[n - 1].abs()
+        var j = n - 2
+        while true {
+            index += u[sum]
+            sum += iy[j].abs()
+            if iy[j] < 0 {
+                index += u[sum + 1]
+            }
+
+            if j == 0 {
+                break
+            }
+
+            j -= 1
+            var u0 = 0
+            for t in 1..<k + 2 {
+                let next = (u[t] + u[t - 1] + u0) & 0xFFFF_FFFF
+                u[t - 1] = u0
+                u0 = next
+            }
+
+            u[k + 1] = u0
+        }
+
+        enc.uint(index & 0xFFFF_FFFF, (u[k] + u[k + 1]) & 0xFFFF_FFFF)
+    }
+}
+
+// The k pulses nearest a shape: as many as fit by its own proportions, and
+// each of the rest where it brings them nearest.
+struct OpusPulseSearch {
+    var sizes: F32[]
+    var counts: F32[]
+
+    init() {
+        sizes = F32[](repeating: 0, count: 176)
+        counts = F32[](repeating: 0, count: 176)
+    }
+
+    mutating fn find(_ x: F32[:], _ k: Int, _ iy: inout Int[]) {
+        let n = x.count
+        var sum: F32 = 0
+        for j in 0..<n {
+            sizes[j] = x[j].abs()
+            sum = sum + sizes[j]
+        }
+
+        // Nothing, or not numbers, is a pulse in the first place.
+        if !(sum > 1e-15 && sum < 1e15) {
+            for j in 0..<n {
+                iy[j] = 0
+            }
+
+            iy[0] = k
+            return
+        }
+
+        var xy: F32 = 0
+        var yy: F32 = 0
+        var rest = k
+        // Less than k and one, so that no more than k are placed.
+        let scale = (F32(k) + 0.8) / sum
+        for j in 0..<n {
+            let count = Int(scale * sizes[j]).min(rest)
+            rest -= count
+            let y = F32(count)
+            counts[j] = y
+            iy[j] = count
+            xy = xy + sizes[j] * y
+            yy = yy + y * y
+        }
+
+        while rest > 0 {
+            // (xy + x)² / (yy + 2y + 1) the greatest, compared across.
+            var best = 0
+            var bestNumber: F32 = -1
+            var bestBelow: F32 = 1
+            for j in 0..<n {
+                let near = xy + sizes[j]
+                let number = near * near
+                let below = yy + 2 * counts[j] + 1
+                if number * bestBelow > bestNumber * below {
+                    best = j
+                    bestNumber = number
+                    bestBelow = below
+                }
+            }
+
+            xy = xy + sizes[best]
+            yy = yy + 2 * counts[best] + 1
+            counts[best] = counts[best] + 1
+            iy[best] += 1
+            rest -= 1
+        }
+
+        for j in 0..<n where x[j] < 0 {
+            iy[j] = -iy[j]
+        }
+    }
+}

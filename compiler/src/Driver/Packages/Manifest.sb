@@ -197,41 +197,94 @@ struct DependencySpec {
     }
 }
 
-/// A dependency's 'when' (docs/05 §5.2.4): 'os(macos|linux|windows)' or
-/// 'arch(arm64|x64)', applied to the target being built.
-struct DependencyCondition {
+/// A dependency's 'when' (docs/05 §5.2.4): 'os(macos|linux|windows|...)' or
+/// 'arch(arm64|x64|wasm32)', or 'any(...)', 'all(...)' or 'not(...)' of such,
+/// applied to the target being built.
+union DependencyCondition {
+    Os(name: String)
+    Arch(name: String)
+    AnyOf(conditions: DependencyCondition[])
+    All(conditions: DependencyCondition[])
+
+    /// Holds where none of its conditions does; it is written with one.
+    Not(conditions: DependencyCondition[])
+
+    /// How deep one may be in others: a manifest is somebody else's too.
+    static let deepest: Int = 16
+
     static fn isValid(_ text: String) -> Bool => DependencyCondition.parse(text) != none
 
     /// Whether the condition holds for a target, its operating system and
-    /// architecture as '#if' names them: the manifest's 'x64' is '#if''s
-    /// 'x86_64'.
+    /// architecture as '#if' names them; one that is not valid does not.
     static fn holds(_ text: String, _ os: String, _ arch: String) -> Bool {
-        guard let (kind, value) = DependencyCondition.parse(text) else {
-            return false
-        }
-
-        if kind == "os" {
-            return value == os
-        }
-
-        return value == "x64" ? arch == "x86_64" : value == arch
+        return DependencyCondition.parse(text)?.holds(os, arch) ?? false
     }
 
-    static fn parse(_ text: String) -> (String, String)? {
-        guard let (kind, inside) = text.splitOnce("("), !kind.isEmpty, text.hasSuffix(")") else {
+    /// The manifest's 'x64' is '#if''s 'x86_64'.
+    fn holds(_ os: String, _ arch: String) -> Bool => match self {
+        case .Os(let name)      => name == os
+        case .Arch(let name)    => name == "x64" ? arch == "x86_64" : name == arch
+        case .AnyOf(let inside) => inside.contains(where: { $0.holds(os, arch) })
+        case .All(let inside)   => inside.allSatisfy { $0.holds(os, arch) }
+        case .Not(let inside)   => !inside.contains(where: { $0.holds(os, arch) })
+    }
+
+    static fn parse(_ text: String) -> DependencyCondition? {
+        var rest = text[text.startIndex...]
+        let found = DependencyCondition.read(&rest, depth: 0)
+        return rest.isEmpty ? found : none
+    }
+
+    /// The condition 'rest' begins with, which is then past it.
+    private static fn read(_ rest: inout Substring, depth: Int) -> DependencyCondition? {
+        guard depth < deepest, let open = rest.firstIndex(of: '(') else {
             return none
         }
 
-        let value = String(inside.prefix(inside.count - 1))
-        if kind == "os" && ["macos", "linux", "windows", "wasi", "browser", "ios", "android"].contains(value) {
-            return (kind, value)
+        let word = String(rest[..<open])
+        rest = rest[rest.index(after: open)...]
+        if word == "os" || word == "arch" {
+            guard let close = rest.firstIndex(of: ')') else {
+                return none
+            }
+
+            let name = String(rest[..<close])
+            rest = rest[rest.index(after: close)...]
+            if word == "os" {
+                return ["macos", "linux", "windows", "wasi", "browser", "ios", "android"].contains(name) ? .Os(name: name) : none
+            }
+
+            return ["arm64", "x64", "wasm32"].contains(name) ? .Arch(name: name) : none
         }
 
-        if kind == "arch" && ["arm64", "x64", "wasm32"].contains(value) {
-            return (kind, value)
+        if word != "any" && word != "all" && word != "not" {
+            return none
         }
 
-        return none
+        var inside: DependencyCondition[] = []
+        while true {
+            guard let next = read(&rest, depth: depth + 1) else {
+                return none
+            }
+
+            inside.append(next)
+            if rest.hasPrefix(")") {
+                break
+            }
+
+            guard rest.hasPrefix(",") else {
+                return none
+            }
+
+            rest = rest.trimmingPrefix(",").trimmingPrefix(" ")
+        }
+
+        rest = rest.trimmingPrefix(")")
+        if word == "not" {
+            return inside.count == 1 ? .Not(conditions: inside) : none
+        }
+
+        return word == "any" ? .AnyOf(conditions: inside) : .All(conditions: inside)
     }
 }
 
@@ -1425,7 +1478,7 @@ final class ManifestReader {
         return found
     }
 
-    static var conditionMessage: String => "is not a condition: os(macos), os(linux), os(windows), os(wasi), os(browser), arch(arm64), arch(x64) or arch(wasm32)"
+    static var conditionMessage: String => "is not a condition: os(macos), os(linux), os(windows), os(wasi), os(browser), os(ios), os(android), arch(arm64), arch(x64), arch(wasm32), or any(...), all(...) or not(...) of such"
 
     fn readDependencies(_ root: TomlValue, _ section: String, fullName given: String? = none, tools: Bool = false) -> DependencySpec[] {
         var result: DependencySpec[] = []

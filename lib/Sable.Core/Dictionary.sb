@@ -133,15 +133,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// assert(totals["fig"]! == 7 && totals.count == 2)
     /// ```
     public init<S: Sequence>(_ pairs: S, uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows(S.Failure) where S.Element == (Key, Value) {
-        // It grows as keys come: many of the pairs may have the same one, as
-        // where they are summed, and room for a key each would be kept.
-        for try (key, value) in pairs {
-            if let held = self[key] {
-                self[key] = try combine(held, value)
-            } else {
-                self[key] = value
-            }
-        }
+        try merge(pairs, uniquingKeysWith: combine)
     }
 
     /// The values grouped by the key each one gives: each key with the
@@ -575,23 +567,18 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     // Rust's 'entry(key)' API, as methods: a handle on a dictionary's slot
     // would have to refer into the dictionary, which a value cannot.
 
-    /// The key's value, first set to this one if the key had none: Rust's
-    /// `entry(key).or_insert(value)`.
-    public mutating fn orInsert(_ key: Key, _ value: Value) -> Value {
-        let hash = Dictionary.hashOf(key)
-        let found = place(key, hash)
-        if found >= 0 {
-            return entries[found >> 32].value
-        }
-
-        _ = add(-1 &- found, key, value, hash)
-        return value
-    }
-
     /// The key's value, first set to what `make` gives if the key had none:
     /// `make` is called only then, and where it throws the key is not added.
-    /// Rust's `entry(key).or_insert_with(make)`.
-    public mutating fn orInsertWith(_ key: Key, _ make: () throws -> Value) rethrows -> Value {
+    /// Rust's `entry(key).or_insert_with(make)`, and the one name for it of
+    /// every dictionary that has it. `insert(_:forKey:)` adds a value and says
+    /// whether it did.
+    ///
+    /// ```sable
+    /// var lengths: [String: Int] = [:]
+    /// assert(lengths.getOrInsert("fig", with: { 3 }) == 3)
+    /// assert(lengths.getOrInsert("fig", with: { 0 }) == 3)
+    /// ```
+    public mutating fn getOrInsert(_ key: Key, with make: () throws -> Value) rethrows -> Value {
         let hash = Dictionary.hashOf(key)
         let found = place(key, hash)
         if found >= 0 {
@@ -654,10 +641,47 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         }
     }
 
+    /// Adds the pairs, whatever sequence they come from: the value of a key
+    /// that is there, or came before among them, becomes what `combine` makes
+    /// of it and the new one, in that order. Each key is looked up once. Where
+    /// `combine` or going through the pairs throws, those merged before stay so.
+    ///
+    /// ```sable
+    /// var stock = ["fig": 1]
+    /// stock.merge([("pear", 2), ("fig", 3), ("pear", 4)], uniquingKeysWith: { $0 + $1 })
+    /// assert(stock == ["fig": 4, "pear": 6])
+    /// ```
+    public mutating fn merge<S: Sequence>(_ pairs: S, uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows(S.Failure) where S.Element == (Key, Value) {
+        // It grows as keys come: many of the pairs may have the same one, as
+        // where they are summed, and room for a key each would be kept.
+        for try (key, value) in pairs {
+            let hash = Dictionary.hashOf(key)
+            let found = place(key, hash)
+            if found < 0 {
+                _ = add(-1 &- found, key, value, hash)
+            } else {
+                entries[found >> 32].value = try combine(entries[found >> 32].value, value)
+            }
+        }
+    }
+
     /// This dictionary with the other's keys added, as `merge` adds them.
     public fn merging(_ other: [Key: Value], uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows -> [Key: Value] {
         var merged = self
         try merged.merge(other, uniquingKeysWith: combine)
+        return merged
+    }
+
+    /// This dictionary with the pairs added, as `merge` adds them.
+    ///
+    /// ```sable
+    /// let base = ["level": "info", "color": "auto"]
+    /// let given = [("level", "debug")]
+    /// assert(base.merging(given, uniquingKeysWith: { _, new in new })["level"] == "debug")
+    /// ```
+    public fn merging<S: Sequence>(_ pairs: S, uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows(S.Failure) -> [Key: Value] where S.Element == (Key, Value) {
+        var merged = self
+        try merged.merge(pairs, uniquingKeysWith: combine)
         return merged
     }
 
@@ -800,6 +824,33 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
                 if found < 0 {
                     _ = add(-1 &- found, other.entries[i], hash)
                 }
+            }
+        }
+    }
+
+    /// Takes out the keys the other has; the rest stay in their order. It goes
+    /// through the smaller of the two.
+    package mutating fn subtract(_ other: [Key: Value]) {
+        if other.live <= live {
+            let base = other.slotCount
+            for i in 0..<other.entries.count {
+                let word = other.table[base &+ i]
+                if Dictionary.holds(word) {
+                    let found = find(other.entries[i].key, Dictionary.widen(word))
+                    if found >= 0 {
+                        _ = removeEntry(found)
+                    }
+                }
+            }
+
+            return
+        }
+
+        let base = slotCount
+        for i in 0..<entries.count {
+            let word = table[base &+ i]
+            if Dictionary.holds(word) && other.find(entries[i].key, Dictionary.widen(word)) >= 0 {
+                removeEntry(at: i)
             }
         }
     }

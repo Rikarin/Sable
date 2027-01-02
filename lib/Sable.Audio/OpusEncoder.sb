@@ -1,0 +1,103 @@
+module Sable.Audio
+
+/// An encoder of Opus packets (RFC 6716), by CELT, Opus's transform layer:
+/// low delay, and for music and voice from about 32 kbit/s a channel up. It
+/// does not write SILK's or hybrid packets, which are better for speech below
+/// that, nor in-band error correction.
+///
+/// Each call takes one frame, of 2.5, 5, 10 or 20 ms, interleaved, and adds
+/// one packet to the bytes given, of as many bytes as the bitrate has for the
+/// frame: what an RTP payload or an Ogg packet carries. A frame of nothing but
+/// zeros is a packet of three. Any Opus decoder reads them.
+///
+/// ```sable
+/// var encoder = try! OpusEncoder(sampleRate: 48000, channels: 1, bitrate: 64_000)
+/// var decoder = try! OpusDecoder(sampleRate: 48000, channels: 1)
+/// // 20 ms from a microphone, to a packet and back.
+/// let frame = F32[](repeating: 0.1, count: 960)
+/// var packet: U8[] = []
+/// assert(try! encoder.encode(frame, into: &packet) == 160)
+/// var heard: F32[] = []
+/// assert(try! decoder.decode(packet, into: &heard) == 960)
+/// ```
+public struct OpusEncoder {
+    /// Frames a second of what is encoded.
+    public let sampleRate: Int
+
+    /// How many channels each frame has.
+    public let channels: Int
+
+    /// Bits a second of the packets; it may be changed between them. Below
+    /// 6,000 it is taken as that, above 510,000 as that. At fewer than 40,000
+    /// a channel the highest frequencies are left out.
+    public var bitrate: Int
+
+    /// The range coder's state after the last packet, as
+    /// `OpusDecoder.finalRange` is after decoding it.
+    public var finalRange: Int => celt.celt.rng
+
+    var celt: OpusCeltEncoder
+
+    /// An encoder of frames at `sampleRate` (8, 12, 16, 24 or 48 kHz) of one
+    /// or two channels.
+    public init(sampleRate: Int = 48000, channels: Int = 2, bitrate: Int = 128_000) throws(AudioError) {
+        if sampleRate != 48000 && sampleRate != 24000 && sampleRate != 16000 && sampleRate != 12000 && sampleRate != 8000 {
+            throw .Unsupported("Opus at \(sampleRate) Hz: 8000, 12000, 16000, 24000 or 48000")
+        }
+
+        if channels != 1 && channels != 2 {
+            throw .Unsupported("Opus in \(channels) channels: 1 or 2")
+        }
+
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.bitrate = bitrate
+        celt = OpusCeltEncoder(sampleRate: sampleRate, channels: channels)
+    }
+
+    /// How many frames late what is decoded is, 2.5 ms: an Ogg Opus file's
+    /// pre-skip, which counts at 48 kHz, is 120.
+    public var delay: Int => sampleRate / 400
+
+    /// Forgets every frame encoded, as if it were new.
+    public mutating fn reset() {
+        celt.reset()
+    }
+
+    /// Encodes one frame, adding its packet to `packet`: how many bytes.
+    /// `AudioError.Unsupported` if the samples are not 2.5, 5, 10 or 20 ms.
+    /// Samples past twice full scale are taken as that, and what is not a
+    /// number as silence.
+    @discardable
+    public mutating fn encode(_ samples: F32[:], into packet: inout U8[]) throws(AudioError) -> Int {
+        let frames = samples.count / channels
+        let n = frames * celt.upsample
+        if samples.count % channels != 0 || (n != 120 && n != 240 && n != 480 && n != 960) {
+            throw .Unsupported("an Opus frame of \(samples.count) samples: 2.5, 5, 10 or 20 ms in each channel")
+        }
+
+        let rate = bitrate.max(6000).min(510_000)
+        // Narrow, wide, superwide or full: what the rate has bits for, and
+        // no more than the input has.
+        let each = rate / channels
+        var bandwidth = each >= 40_000 ? 3 : (each >= 28_000 ? 2 : (each >= 14_000 ? 1 : 0))
+        bandwidth = bandwidth.min(sampleRate == 48000 ? 3 : (sampleRate == 24000 ? 2 : (sampleRate == 8000 ? 0 : 1)))
+        celt.celt.end = bandwidth == 3 ? 21 : (bandwidth == 2 ? 19 : (bandwidth == 1 ? 17 : 13))
+        let size = n == 120 ? 0 : (n == 240 ? 1 : (n == 480 ? 2 : 3))
+        var count = (rate * n / 384_000).max(3).min(1276)
+        let silent = celt.take(samples, n)
+        if silent {
+            count = 3
+        }
+
+        packet.append(U8(0x80 | bandwidth << 5 | size << 3 | (channels == 2 ? 4 : 0)))
+        packet.append(repeating: 0, count: count - 1)
+        // The bytes are the coder's alone meanwhile, so that none is copied.
+        var coder = OpusRangeEncoder(packet, count: count - 1)
+        packet = []
+        celt.encode(n, silent: silent, bitrate: rate, into: &coder)
+        coder.finish()
+        packet = coder.bytes
+        return count
+    }
+}

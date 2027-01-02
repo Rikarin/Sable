@@ -24,6 +24,8 @@ import sys
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import process_tree  # noqa: E402
 GROUPS = ("code", "data", "debug", "other")
 # What a part may grow by: --size-tolerance percent, or this many bytes
 # where that is more, as one check more in 'print' is not 1% of any program
@@ -48,6 +50,8 @@ BUILDS = {
     "linux shared -O0 -g": ["--shared-libraries", "--target", LINUX, "-O0", "-g"],
 }
 LINKED = ("linux linked -O2", "linux shared -O0 -g")
+# The seconds a build may take: several times what the whole standard library's does.
+LIMIT = 1800
 # The whole standard library, compiled at once by every thread there is.
 ONE_AT_A_TIME = threading.Lock()
 OBJECTS = [build for build in BUILDS if build not in LINKED]
@@ -400,10 +404,13 @@ def make(sable, folder, source, build, environment):
     folder.mkdir(parents=True)
     output = folder / "program"
     with ONE_AT_A_TIME if "--shared-libraries" in BUILDS[build] else contextlib.nullcontext():
-        done = subprocess.run([str(sable), "build", str(source), *BUILDS[build], "-o", str(output)], cwd=ROOT, env=environment,
-                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        command = [str(sable), "build", str(source), *BUILDS[build], "-o", str(output)]
+        try:
+            done = process_tree.run(command, LIMIT, cwd=ROOT, env=environment)
+        except subprocess.TimeoutExpired:
+            raise subprocess.CalledProcessError(1, command, "", f"stopped after {LIMIT} seconds\n") from None
     if done.returncode:
-        raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
+        raise subprocess.CalledProcessError(done.returncode, command, *(text.decode("utf-8", errors="replace") for text in (done.stdout, done.stderr)))
     made = next(path for path in (output, output.with_suffix(".o"), output.with_suffix(".obj")) if path.is_file())
     files = {"": read(made)}
     # Its name has a key in it, which is another for each compiler.

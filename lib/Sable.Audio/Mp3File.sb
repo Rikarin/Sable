@@ -2,9 +2,14 @@ module Sable.Audio
 
 /// An MP3 file: MPEG audio Layer III frames one after another, every frame
 /// of one rate and channel count. Free format, whose frames do not give
-/// their length, is found by where the next frame starts. A frame that only
-/// tells of the file (as LAME's and Xing's do) decodes as the silence it
-/// codes, and a CRC, where a frame has one, is checked.
+/// their length, is found by where the next frame starts. A CRC, where a
+/// frame has one, is checked.
+///
+/// A first frame that only tells of the file ("Xing" or "Info" after its side
+/// information) is no sound and left out. Where LAME, or an encoder that
+/// writes as it does, says there how much silence it put at the track's ends,
+/// that is cut, with the 529 frames that a decoder is late by: what comes out
+/// is what the encoder was given, to the frame, so that a loop has no gap.
 ///
 /// What is not a frame is passed over, as files often have some: ID3v2,
 /// ID3v1 and APEv2 tags, a last frame cut short, bytes after the last frame,
@@ -26,14 +31,29 @@ public struct Mp3File {
     /// How many channels each frame has.
     public let channels: Int
 
-    /// How many frames of samples the file decodes to.
+    /// How many frames of samples the file decodes to, those cut at its ends
+    /// not among them.
     public let totalFrames: Int
+
+    /// How many frames of silence the encoder put before the track and after
+    /// it, as it says: 0 where it does not.
+    public let encoderDelay: Int
+    public let encoderPadding: Int
+
+    // How many frames of samples are cut at the front.
+    let cut: Int
+
+    /// The text of an ID3v2 tag (2.2 to 2.4) at the file's start, under the
+    /// names Vorbis comments have: the title, TIT2, as `TITLE`, the artist,
+    /// TPE1, as `ARTIST`, a text of its own name, TXXX, under that. None where
+    /// there is no such tag; ID3v1's and APEv2's are not read.
+    public let tags: AudioTags
 
     // How many of those each MPEG frame has: 1152 or 576.
     let samplesPerFrame: Int
 
     // The file, and where each MPEG frame starts and ends.
-    let bytes: U8[]
+    let bytes: U8[:]
     let starts: Int[]
     let ends: Int[]
 
@@ -41,7 +61,8 @@ public struct Mp3File {
     /// a whole frame is never refused for what is between its frames or after
     /// them, but for a change of rate or channels.
     public init(parsing bytes: U8[:]) throws(AudioError) {
-        self.bytes = U8[](bytes)
+        self.bytes = bytes
+        tags = Id3.tags(bytes, at: 0)
         let (from, end) = Mp3File.withoutTags(bytes)
         var at = from
         var starts: Int[] = []
@@ -115,12 +136,69 @@ public struct Mp3File {
             throw .Corrupt("no MPEG audio frame where the file should start")
         }
 
+        var about: (Int, Int)? = none
+        if let found = Mp3File.information(bytes[starts[0]..<ends[0]]) {
+            about = found
+            starts.remove(at: 0)
+            ends.remove(at: 0)
+            frames -= header.samplesPerFrame
+        }
+
+        (encoderDelay, encoderPadding) = about ?? (0, 0)
+        // No delay and no padding is nothing said of them.
+        let says = encoderDelay > 0 || encoderPadding > 0
+        cut = says ? (encoderDelay + Mp3File.decoderDelay).min(frames) : 0
+        totalFrames = frames - cut - (says ? (encoderPadding - Mp3File.decoderDelay).max(0).min(frames - cut) : 0)
         sampleRate = header.sampleRate
         channels = header.channels
-        totalFrames = frames
         samplesPerFrame = header.samplesPerFrame
         self.starts = starts
         self.ends = ends
+    }
+
+    // How late a decoder gives what was coded: the filter bank's 528 frames
+    // and one.
+    static let decoderDelay: Int = 529
+
+    // Whether a frame tells of the file, and the delay and the padding it
+    // says, 0 where it says none: "Xing", or "Info" where the bitrate is one,
+    // then flags for a count of frames, one of bytes, a table of 100 bytes to
+    // seek by and a quality, and after those LAME's own 36 bytes.
+    static fn information(_ frame: U8[:]) -> (Int, Int)? {
+        guard let header = Mp3FrameHeader.read(frame) else {
+            return none
+        }
+
+        // LAME writes it where it is in a frame without a CRC though there is
+        // one, others after that.
+        let plain = 4 + header.sideLength
+        let at = header.protected && !Mp3File.isNamed(frame, at: plain) ? plain + 2 : plain
+        if !Mp3File.isNamed(frame, at: at) {
+            return none
+        }
+
+        let flags = frame[at + 7]
+        var own = at + 8
+        for (bit, size) in [(1, 4), (2, 4), (4, 100), (8, 4)] as (U8, Int)[] {
+            own += (flags & bit) != 0 ? size : 0
+        }
+
+        // LAME's, FFmpeg's formats' and FFmpeg's codecs'.
+        if own + 24 > frame.count || !([0x4C41_4D45, 0x4C61_7666, 0x4C61_7663] as U32[]).contains(frame.readU32(at: own, endian: .Big)) {
+            return (0, 0)
+        }
+
+        let both = Int(frame[own + 21]) << 16 | Int(frame[own + 22]) << 8 | Int(frame[own + 23])
+        return (both >> 12, both & 0xFFF)
+    }
+
+    static fn isNamed(_ frame: U8[:], at place: Int) -> Bool {
+        if place + 8 > frame.count {
+            return false
+        }
+
+        let name = frame.readU32(at: place, endian: .Big)
+        return name == 0x5869_6E67 || name == 0x496E_666F
     }
 
     // How many bytes before the first frame are passed over.
@@ -130,15 +208,9 @@ public struct Mp3File {
     static fn withoutTags(_ bytes: U8[:]) -> (Int, Int) {
         var at = 0
         while true {
-            if at + 10 <= bytes.count && bytes[at] == 0x49 && bytes[at + 1] == 0x44 && bytes[at + 2] == 0x33 {
-                // ID3v2: "ID3", a version, flags (a footer adds 10 bytes) and a
-                // length of four bytes of seven bits.
-                var length = 0
-                for i in 6..<10 {
-                    length = length << 7 | Int(bytes[at + i] & 0x7F)
-                }
-
-                at += 10 + length + ((bytes[at + 5] & 0x10) != 0 ? 10 : 0)
+            let tag = Id3.length(bytes, at: at)
+            if tag > 0 {
+                at += tag
             } else if Mp3File.isApe(bytes, at) {
                 // Its header of 32 bytes is not among those it counts.
                 at += 32 + Int(bytes.readU32(at: at + 12, endian: .Little))
@@ -149,8 +221,7 @@ public struct Mp3File {
 
         var end = bytes.count
         while true {
-            if end - at >= 128 && bytes[end - 128] == 0x54 && bytes[end - 127] == 0x41 && bytes[end - 126] == 0x47 {
-                // ID3v1: "TAG" and 125 bytes.
+            if Id3.endsIn1(bytes, from: at, to: end) {
                 end -= 128
             } else if Mp3File.isApe(bytes, end - 32) && end - 32 >= at {
                 // APEv2, its footer's 32 bytes counted, and a header's not.
@@ -235,8 +306,9 @@ public struct Mp3File {
         var samples: F32[] = []
         // 48 samples a byte are the most a bitrate gives (MPEG-2's 8 kbit/s
         // at 24 kHz, both channels); a free format's headers may stand
-        // closer than the frames they claim.
-        samples.reserveCapacity((totalFrames * channels).min(bytes.count * 48))
+        // closer than the frames they claim. A frame more is for one whose end
+        // is cut after it is decoded.
+        samples.reserveCapacity(((totalFrames + samplesPerFrame) * channels).min(bytes.count * 48))
         var reader = reader()
         while try reader.next(into: &samples) { }
 

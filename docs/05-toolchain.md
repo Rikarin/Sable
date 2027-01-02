@@ -1677,6 +1677,8 @@ let manifest = Package {
   (`source = "git+<url>?tag=v2.1.0#<commit>"`); a moving branch stays at
   that commit until `sable update <name>`, or until the manifest names
   another reference. A pinned commit already checked out builds offline.
+  One `sable` at a time fetches a repository and checks it out: a second
+  says that it waits, by the lock file beside the clone in the cache.
   Each package of the lock file is held to what sable writes there: a git
   source ends in a commit's id (40 or 64 hex digits, not a branch, a short
   commit or a path), a checksum is `sha256:` and 64 hex digits, a name is a
@@ -2022,7 +2024,9 @@ surprise later:
   manifest, because a manifest that branched on the machine evaluating it
   would give a different lock file on each one. Platform-specific choices are
   data that the build applies per target: `when: .os(.MacOS)`,
-  `when: .arch(.Wasm32)`. A choice by feature is an optional dependency that
+  `when: .arch(.Wasm32)`, and of such `.any(.os(.Linux), .os(.MacOS))`,
+  `.all(.os(.MacOS), .arch(.Arm64))` and `.not(.os(.Wasi))`: one dependency
+  is written once, with one condition. A choice by feature is an optional dependency that
   the feature turns on (`dep:`, §5.2.2).
 - **Bounded.** 20,000,000 steps, and 64 MB for what its strings, arrays and
   objects hold together; a manifest past either is an error of the manifest.
@@ -2087,9 +2091,12 @@ error of the file as a whole has no line:
    the package and version the entry claims. What a package depends on is
    in the registry's index entry (its dependencies and features), so the
    resolver and any third-party tool learn it without running Sable.
-4. A dependency's `when:` is kept as data (`when = "os(macos)"`): the resolver
-   and the lock file keep it on every machine, and only the build leaves out
-   what does not apply to the target.
+4. A dependency's `when:` is kept as data (`when = "os(macos)"`,
+   `when = "any(os(linux), os(macos))"`), at most 16 conditions deep: the
+   resolver and the lock file keep the dependency on every machine, as if it
+   had none, and only the build, which reads the condition from the manifest,
+   leaves out what does not apply to the target. A registry's index entry
+   names the dependency without its condition.
 5. The language server compiles each manifest in a module of its own, so the
    editor has completion, hover and type errors in `package.sb`. It reads the
    packages through the toolchain, evaluating their manifests, and compiles
@@ -2192,7 +2199,8 @@ being TOML and to the same values.
 - Workspace inheritance in `package.sb` and `workspace.sb`: `shared` (but
   its `lints:`) and `.workspace` (§5.2.3); the canonical TOML's reader has
   what they will evaluate to.
-- `when:` covers `os()` and `arch()` only. `sable build --target <triple>`
+- `when:` covers `os()` and `arch()`, and `any()`, `all()` and `not()` of
+  them, only. `sable build --target <triple>`
   builds for another machine, into `target/<triple>/<profile>/`, and `when:` is
   tested against that target.
   The per-target settings are built: `reflection = false` builds for that
@@ -2238,7 +2246,7 @@ error.
 | `codegen-units` | — | `1` compiles the program whole even in a dev build; the units are otherwise the packages (a workspace package's cut into units of about 1 MB of source, §5.4), so another count is warned about |
 | `incremental` | `true` | `false` compiles the program whole each time, keeping no unit's object; an unchanged build is still skipped |
 | `panic` | `"abort"` | a trap always aborts; `"unwind"` is warned about |
-| `strip` | `"none"` | `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
+| `strip` | `"none"` | `"none"` (`.off` in `package.sb`) strips nothing, as a profile says whose inherited one strips; `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
 | `rpath` | `false` | the executable looks for shared libraries beside itself (`$ORIGIN`, `@executable_path`); a warning on Windows, which does already |
 | `shared-libraries` | `false` | the standard library with the runtime, and every package the program depends on, are linked as shared libraries, put beside the executable (§5.4, "Shared libraries"); Linux only |
 | `exclusivity` | `"checked"` / `"unchecked"` | keeps or drops the dynamic exclusivity checks (docs/02 §2.3) |
@@ -6630,7 +6638,12 @@ libunwind among it, and is not done.
 link with no entry point) returns with what lld said (#1646):
 `SableLlvmLink` runs it under LLVM's `CrashRecoveryContext`, enabled for the
 link alone. The compiler says the link failed, and leaves any later link of
-the process to clang, as lld cannot run again after one.
+the process to clang, as lld cannot run again after one. That context is the
+calling thread's alone, and lld for ELF reads its inputs on several: an error
+met on another ends the process with nothing said. So the libraries a program
+names are looked through first (`LinkInputs`: an archive's members, an ELF
+file's sections), and a link of one that is damaged has `--threads=1`. Damage
+it does not see, as in a system's own library, still ends the compiler so.
 
 **Archives.** A static library is written in the process: a Windows
 target's by lld's `llvm-lib` (`lld-link /lib` through `SableLlvmLink`),

@@ -61,18 +61,19 @@ public struct PlainData {
     }
 
     /// Why a type is not PlainData, or none when it is.
-    public static fn why(_ type: TypeSymbol) -> String? {
+    /// 'context': what the code around requires of its type parameters.
+    public static fn why(_ type: TypeSymbol, _ context: TypeEquivalence? = none) -> String? {
         var seen = Set<Symbol>()
-        return PlainData.layout(type, &seen).why
+        return PlainData.layout(type, &seen, context).why
     }
 
-    static fn layout(_ type: TypeSymbol, _ seen: inout Set<Symbol>) -> PlainDataShape {
+    static fn layout(_ type: TypeSymbol, _ seen: inout Set<Symbol>, _ context: TypeEquivalence?) -> PlainDataShape {
         if type is ErrorTypeSymbol {
             return PlainDataShape(1, 1, none)
         }
 
         if let parameter = type as? TypeParameterSymbol {
-            if parameter.constraints.contains(where: { PlainData.refines($0) }) {
+            if AssociatedTypes.constraintsOf(parameter, context).contains(where: { PlainData.refines($0) }) {
                 return PlainDataShape(0, 0, none)
             }
 
@@ -81,7 +82,7 @@ public struct PlainData {
 
         if let array = type as? ArrayTypeSymbol {
             if array.arrayKind == .Fixed, let count = array.capacity {
-                let element = PlainData.layout(array.elementType, &seen)
+                let element = PlainData.layout(array.elementType, &seen, context)
                 if let why = element.why {
                     return .refused("its elements are '\(array.elementType.toDisplayString())': \(why)")
                 }
@@ -113,7 +114,7 @@ public struct PlainData {
                 return PlainData.refines(named) ? PlainDataShape(0, 0, none) : .refused("'\(named.toDisplayString())' does not refine PlainData")
             }
 
-            return PlainData.named(named, &seen)
+            return PlainData.named(named, &seen, context)
         }
 
         return .refused("'\(type.toDisplayString())' is not made of plain bytes")
@@ -153,7 +154,7 @@ public struct PlainData {
         return .refused("'\(name)' is not made of plain bytes")
     }
 
-    static fn named(_ type: NamedTypeSymbol, _ seen: inout Set<Symbol>) -> PlainDataShape {
+    static fn named(_ type: NamedTypeSymbol, _ seen: inout Set<Symbol>, _ context: TypeEquivalence?) -> PlainDataShape {
         if type.typeKind == .Builtin && type.typeArguments.isEmpty {
             return PlainData.builtin(type)
         }
@@ -191,7 +192,7 @@ public struct PlainData {
             seen.remove(definition)
         }
 
-        if let vector = PlainData.vector(type, &seen) {
+        if let vector = PlainData.vector(type, &seen, context) {
             return vector
         }
 
@@ -208,7 +209,7 @@ public struct PlainData {
         var generic = false
         for field in fields {
             let fieldType = substitution.apply(field.type)
-            let part = PlainData.layout(fieldType, &seen)
+            let part = PlainData.layout(fieldType, &seen, context)
             if let why = part.why {
                 return .refused("its field '\(field.displayName)' is '\(fieldType.toDisplayString())': \(why)")
             }
@@ -270,13 +271,13 @@ public struct PlainData {
     /// A 'SIMD<T, N>': N lanes with nothing between them, aligned as its size
     /// is; none for any other type. It declares no field, as the compiler
     /// knows it by name (CoreTypes.simd).
-    static fn vector(_ type: NamedTypeSymbol, _ seen: inout Set<Symbol>) -> PlainDataShape? {
+    static fn vector(_ type: NamedTypeSymbol, _ seen: inout Set<Symbol>, _ context: TypeEquivalence?) -> PlainDataShape? {
         guard type.name == "SIMD" && type.isConstructed && type.typeArguments.count == 2, let home = type.originalDefinition.containingSymbol as? ModuleSymbol,
             home.name == "Sable.Core" else {
             return none
         }
 
-        let lane = PlainData.layout(type.typeArguments[0], &seen)
+        let lane = PlainData.layout(type.typeArguments[0], &seen, context)
         if let why = lane.why {
             return .refused("its lanes are '\(type.typeArguments[0].toDisplayString())': \(why)")
         }
@@ -304,12 +305,15 @@ public struct PlainData {
     }
 
     /// Why a type that declares ': PlainData', or a protocol that refines
-    /// it, is not; none when it is.
-    public static fn whyNotAsDeclared(_ type: NamedTypeSymbol) -> String? {
-        guard let reason = PlainData.why(type) else {
+    /// it, is not; none when it is. One an extension declares is asked of the
+    /// types its 'where' clause covers: 'pinned' is what that makes the
+    /// type's parameters, and 'context' what it requires of them.
+    static fn whyNotAsDeclared(_ type: NamedTypeSymbol, _ pinned: TypeSubstitution, _ context: TypeEquivalence) -> String? {
+        let covered = pinned.isEmpty ? type : pinned.apply(TypeBinder.ownConstruction(type))
+        guard let reason = PlainData.why(covered, context) else {
             return none
         }
 
-        return "'\(ConformanceChecker.written(type))' cannot be PlainData: \(reason)"
+        return "'\(ConformanceChecker.written(type, pinned))' cannot be PlainData: \(reason)"
     }
 }

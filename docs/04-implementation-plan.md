@@ -537,9 +537,9 @@ Status:
       came with the concurrency runtime's pool: the flag bit of docs/02
       §2.8, set where a value crosses tasks (see "Async, as implemented").
 
-Measured by `tools/bench/run.py` (`benchmarks/history.tsv`): against naive
-insertion, retains fall by 75% (binary trees), 92% (sort), 77% (shapes),
-71% (JSON), 49% (words) and 100% (n-body), and time by 7–44%; since then,
+Measured on the programs of `benchmarks/programs` and the JSON exit program:
+against naive insertion, retains fall by 75% (binary trees), 92% (sort), 77%
+(shapes), 71% (JSON), 49% (words) and 100% (n-body), and time by 7–44%; since then,
 by 100% (binary trees), 99.7% (shapes), 90% (words), 29% (sort) and 40%
 (JSON) more — see §3.8 for how, and for the overhead that is left.
 
@@ -1141,9 +1141,10 @@ allocations stay as they are; reuse across frames would be its own change.
 
 - [x] A benchmark suite exists and is tracked per-commit — `benchmarks/`
       (binary trees, n-body, shapes, sort, words, and the JSON exit
-      program), run by `tools/bench/run.py --record`, which appends time,
-      allocations, retains and releases per commit to
-      `benchmarks/history.tsv`
+      program): `sable bench --history` keeps a run's time, allocations,
+      retains and releases by commit, and the *Benchmarks* workflow holds a
+      branch's counts to its base's (benchmarks/README.md, "Branch over
+      base")
 - [x] ARC overhead on the suite < 5% vs a manually-managed equivalent —
       under 0.5% across the suite (`tools/bench/arc_overhead.py`, measured
       2026-12-30 on Windows x64: about 2% on sort, which counts 614K times in
@@ -1463,7 +1464,7 @@ Written so far (`tests/compiler/codegen/library-tests.sb`):
   `find`, `contains`, `replacing`, `splitting`, padding, case mapping, and
   `TextBuilder`. Formatting and parsing (`text-library-tests.sb`): integers
   in any radix from 2 to 36 with a width, a fill (a '0' goes after the
-  sign) and a letter case, `parseInt` in a radix (none on overflow), and
+  sign) and a letter case, and
   `formatted(x, decimals: n)` for F64 — the digits of `%.*f`, rounded half
   to even on the value's exact binary expansion, worked out in Sable with
   base-10^9 limbs rather than asked of printf or .NET, so native and
@@ -1472,7 +1473,7 @@ Written so far (`tests/compiler/codegen/library-tests.sb`):
   `removingPrefix`/`removingSuffix`, `findLast`, `occurrences` and
   `escapedHtml`. (Since removed: the string functions are String's own
   members, and `format`/`formatted` gave way to interpolation's format
-  specs, `"\(x:.2f)"`; `escapedHtml`, `parseInt` and `TextBuilder` stay.)
+  specs, `"\(x:.2f)"`; `TextBuilder` stays.)
 - `Sable.Collections`: `Stack`, `Queue` (since removed, #1168: `Deque` does it), `Set` (a `[Element: Bool]`
   underneath, iterating in insertion order; the `HashMap` that was here
   became the built-in dictionary, docs/06 "Dictionaries and hashing"), `Deque` (a ring
@@ -1558,11 +1559,8 @@ extension String {
     @builtin("string_count")
     public var count: Int { get }
 
-    @builtin("string_concat")
-    public fn appending(other: String) -> String
-
-    /// Sable over a raw builtin: -1 becomes none.
-    public fn indexOf(character: Char) -> Int? { … }
+    @builtin("string_slice")
+    public fn slice(from: Int, to: Int) -> String
 }
 ```
 
@@ -4378,9 +4376,11 @@ what fails (minimized, summed up by distinct failure) are kept under
 `target/fuzz/<target>/`, `--replay` runs them again with any clang, and `sable
 test` runs each once. The nightly workflow fuzzes the repository's `@fuzz`
 targets: the library's readers (`tools/fuzz/targets`: JSON, TOML, YAML, CBOR,
-MessagePack, ASN.1, certificates, keys, the decompressors, zip and tar, URLs,
-names and addresses, regular expressions, numbers and text, images, fonts and
-audio) and `fromBytes`
+MessagePack, XML, XPath and XSLT, CSV, Protocol Buffers and packed bits, ASN.1,
+certificates, keys, JOSE, COSE, CMS, PKCS #12, OCSP and timestamps, the
+decompressors, zip and tar, URLs, names and addresses, TLS, QUIC, HTTP/1 to 3
+with their header compression, WebSocket, multipart bodies and header fields,
+regular expressions, numbers and text, images, fonts and audio) and `fromBytes`
 (`tools/fuzz/inline_layout.sb`).
 
 Two things are ready here and wait for a compiler that is a native program:

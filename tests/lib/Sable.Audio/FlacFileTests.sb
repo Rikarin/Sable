@@ -925,3 +925,50 @@ fn aReaderOfADamagedFileThrows() throws(AudioError) {
     assertEqual(try reader.read(into: &block[0..<1000]), 100)
     expect(block[0..<100] == buffer.samples[given - 100..<given])
 }
+
+// ---- Tags around the stream ------------------------------------------------------
+
+// An ID3v2.4 tag of so many bytes after its header, and a footer if so.
+fn id3v2(_ length: Int, footer: Bool = false) -> U8[] {
+    var bytes = [0x49, 0x44, 0x33, 4, 0, footer ? 0x10 : 0, 0, 0, U8(length >> 7), U8(length & 0x7F)]
+    bytes.append(repeating: 0x66, count: length + (footer ? 10 : 0))
+    return bytes
+}
+
+fn joined(_ parts: U8[][]) -> U8[] {
+    var bytes: U8[] = []
+    for part in parts {
+        bytes.append(contentsOf: part)
+    }
+
+    return bytes
+}
+
+@test
+fn id3TagsAroundAStreamArePassedOver() throws(AudioError) {
+    let buffer = samples(5, channels: 2, depth: 16, frames: 640)
+    let plain = flac(buffer, Options())
+    let trailer = joined([[0x54, 0x41, 0x47], U8[](repeating: 0x20, count: 125)])
+    for before in [id3v2(20), id3v2(200, footer: true), joined([id3v2(0), id3v2(3)])] {
+        expect(try FlacFile(parsing: joined([before, plain])).decode() == buffer)
+        expect(try FlacFile(parsing: joined([before, plain, trailer])).decode() == buffer)
+    }
+
+    // A stream that does not say how long it is ends with its frames.
+    var unknown = plain
+    for i in 22...25 {
+        unknown[i] = 0
+    }
+
+    unknown[21] = unknown[21] & 0xF0
+    expect(try FlacFile(parsing: unknown).streamInfo.totalFrames == 0)
+    expect(try FlacFile(parsing: joined([id3v2(20), unknown, trailer])).decode() == buffer)
+    var reader = try FlacFile(parsing: joined([id3v2(20), unknown, trailer])).reader()
+    try reader.seek(toFrame: 600)
+    expect(try readAll(&reader, by: 64).count == 40 * 2)
+
+    // A tag and no stream, one that is longer than the file, and one cut.
+    expectThrows(AudioError.Truncated) { _ = try FlacFile(parsing: id3v2(20)) }
+    expectThrows(AudioError.Truncated) { _ = try FlacFile(parsing: joined([id3v2(2000)[..<30].toArray(), plain])) }
+    expectThrows(AudioError.Corrupt("no fLaC marker")) { _ = try FlacFile(parsing: [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0]) }
+}

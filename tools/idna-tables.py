@@ -34,52 +34,21 @@ r * width + r / RECORDS_PER_LINE.
 """
 
 import argparse
+import functools
 import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+import tables  # noqa: E402
 import ucd  # noqa: E402
+from tables import digits, write  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "lib" / "Sable.Net" / "IdnaTables.sb"
-DIGITS = "".join(chr(0x30 + i) for i in range(32))  # '0'..'O'
 RECORDS_PER_LINE = 24
+table = functools.partial(tables.table, per_line=RECORDS_PER_LINE)
 STATUSES = ["valid", "ignored", "mapped", "deviation", "disallowed"]
-
-
-def digits(value, width):
-    if value < 0 or value >= 32 ** width:
-        raise ValueError(f"{value} does not fit {width} base-32 digits")
-    out = []
-    for _ in range(width):
-        out.append(DIGITS[value % 32])
-        value //= 32
-    return "".join(reversed(out))
-
-
-def code_range(field):
-    if ".." in field:
-        low, high = field.split("..")
-        return int(low, 16), int(high, 16)
-    return int(field, 16), int(field, 16)
-
-
-def literal(records):
-    lines = []
-    for i in range(0, len(records), RECORDS_PER_LINE):
-        lines.append("    " + "".join(records[i:i + RECORDS_PER_LINE]))
-    return '"""\n' + "\n".join(lines) + '\n    """'
-
-
-def table(name, records, width, comment):
-    assert all(len(r) == width for r in records)
-    return (
-        f"// {comment}\n"
-        f"// {len(records)} records of {width} digits.\n"
-        f"const {name}Count = {len(records)}\n"
-        f"const {name} = {literal(records)}\n"
-    )
 
 
 def runs(values):
@@ -97,7 +66,7 @@ def main(arguments=None):
     status = [None] * 0x110000
     mapping = {}
     for fields in ucd.data_lines(ucd.DIRECTORY / "IdnaMappingTable.txt"):
-        low, high = code_range(fields[0])
+        low, high = ucd.code_range(fields[0])
         kind = fields[1]
         assert kind in STATUSES, kind
         for code in range(low, high + 1):
@@ -118,18 +87,10 @@ def main(arguments=None):
 
     combining = {}
     marks = [False] * 0x110000
-    pending = None
-    for fields in ucd.data_lines(ucd.DIRECTORY / "UnicodeData.txt"):
-        code = int(fields[0], 16)
-        name, category, ccc = fields[1], fields[2], int(fields[3])
-        if name.endswith(", First>"):
-            pending = code
-            continue
-        first = pending if name.endswith(", Last>") else code
-        pending = None
-        for c in range(first, code + 1):
-            combining[c] = ccc
-            marks[c] = category.startswith("M")
+    for first, last, fields in ucd.unicode_data(ucd.DIRECTORY):
+        for c in range(first, last + 1):
+            combining[c] = int(fields[3])
+            marks[c] = fields[2].startswith("M")
 
     status_records = [digits(code, 5) + digits(value, 1) for code, value in runs(status)]
     virama_records = [digits(code, 5) for code in sorted(c for c, v in combining.items() if v == 9)]
@@ -157,7 +118,7 @@ def main(arguments=None):
         + table("markTable", mark_records, 5, "Where General_Category M turns on and off.")
     )
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text(text, encoding="utf-8", newline="\n")
+    write(OUT, text)
     print(f"{OUT}: {len(status_records)} status runs, {len(mapping_records)} mappings, {len(pool)} pooled, "
           f"{len(virama_records)} viramas, {len(mark_records)} mark toggles")
 

@@ -47,46 +47,36 @@ const MAIN = "module Demo\n\nfn main() {\n    print(1)\n}\n";
 
 /**
  * A `sable` that answers as the real one does to what the extension asks:
- * `test --list`, a test run with one pass and one failure, the rest a success.
+ * `test --list`, a test run with one pass and one failure, the harness of a
+ * debugged test, and the debugger's plugin. It is node (answering()).
  */
 function fakeSable(directory) {
-  const script = path.join(directory, "fake-sable");
-  fs.writeFileSync(script, `#!/bin/sh
-if [ "$1" = "test" ] && [ "$2" = "--list" ]; then
-  printf '%s\\n' '{"type":"test","name":"Demo.adds","file":"src/main.sb","line":3,"suite":"Demo","tags":["fast"]}'
-  printf '%s\\n' '{"type":"test","name":"Demo.fails","file":"src/main.sb","line":7,"suite":"Demo","tags":[]}'
-  printf '%s\\n' '{"type":"test","name":"Demo.Orders.places","file":"src/main.sb","line":9,"suite":"Demo.Orders","tags":[],"skip":"no database"}'
-  printf '%s\\n' '{"type":"testList","filteredOut":0}'
-  exit 0
-fi
-if [ "$1" = "test" ] && [ "$2" = "-g" ] && [ "$3" = "--output" ]; then
-  echo "harness" > "$4"
-  exit 0
-fi
-if [ "$1" = "test" ]; then
-  case " $* " in
-    *" --coverage "*) coverage=1 ;;
-    *) coverage= ;;
-  esac
-  printf '%s\\n' '{"type":"testRun","count":3}'
-  printf '%s\\n' '{"type":"testFinished","name":"Demo.Orders.places","outcome":"skipped","milliseconds":0,"reason":"no database"}'
-  printf '%s\\n' '{"type":"testStarted","name":"Demo.adds"}'
-  printf '%s\\n' '{"type":"testFinished","name":"Demo.adds","outcome":"passed","milliseconds":1.5,"output":"two lines\\nof it","attempts":2,"attachments":["/t/log.txt"]}'
-  printf '%s\\n' '{"type":"testStarted","name":"Demo.fails"}'
-  printf '%s\\n' '{"type":"testFinished","name":"Demo.fails","outcome":"failed","milliseconds":0.002,"message":"  expectation failed: a == b (main.sb:8)\\n    the values differ\\n      left: 3\\n     right: 4"}'
-  printf '%s\\n' '{"type":"testRunEnded","passed":1,"failed":1,"skipped":1,"filteredOut":0,"milliseconds":100}'
-  if [ -n "$coverage" ]; then
-    mkdir -p target/coverage
-    printf 'SF:src/main.sb\nDA:3,2\nDA:4,2\nDA:7,0\nLF:3\nLH:2\nBRDA:3,0,0,2\nBRDA:3,0,1,0\nBRF:2\nBRH:1\nend_of_record\n' > target/coverage/lcov.info
-    echo ""
-    echo "coverage: 66.7% of lines (2 of 3), 50% of branches (1 of 2); target/coverage/lcov.info"
-  fi
-  exit 1
-fi
-exit 0
-`);
-  fs.chmodSync(script, 0o755);
-  return script;
+  answering(directory, {
+    debug: "",
+    test: `if (args[0] === "--list") {
+  print({ type: "test", name: "Demo.adds", file: "src/main.sb", line: 3, suite: "Demo", tags: ["fast"] });
+  print({ type: "test", name: "Demo.fails", file: "src/main.sb", line: 7, suite: "Demo", tags: [] });
+  print({ type: "test", name: "Demo.Orders.places", file: "src/main.sb", line: 9, suite: "Demo.Orders", tags: [], skip: "no database" });
+  print({ type: "testList", filteredOut: 0 });
+} else if (args[0] === "-g" && args[1] === "--output") {
+  fs.writeFileSync(args[2], "harness\\n");
+} else {
+  print({ type: "testRun", count: 3 });
+  print({ type: "testFinished", name: "Demo.Orders.places", outcome: "skipped", milliseconds: 0, reason: "no database" });
+  print({ type: "testStarted", name: "Demo.adds" });
+  print({ type: "testFinished", name: "Demo.adds", outcome: "passed", milliseconds: 1.5, output: "two lines\\nof it", attempts: 2, attachments: ["/t/log.txt"] });
+  print({ type: "testStarted", name: "Demo.fails" });
+  print({ type: "testFinished", name: "Demo.fails", outcome: "failed", milliseconds: 0.002, message: "  expectation failed: a == b (main.sb:8)\\n    the values differ\\n      left: 3\\n     right: 4" });
+  print({ type: "testRunEnded", passed: 1, failed: 1, skipped: 1, filteredOut: 0, milliseconds: 100 });
+  if (args.includes("--coverage")) {
+    fs.mkdirSync("target/coverage", { recursive: true });
+    fs.writeFileSync("target/coverage/lcov.info", "SF:src/main.sb\\nDA:3,2\\nDA:4,2\\nDA:7,0\\nLF:3\\nLH:2\\nBRDA:3,0,0,2\\nBRDA:3,0,1,0\\nBRF:2\\nBRH:1\\nend_of_record\\n");
+    fs.writeSync(1, "\\ncoverage: 66.7% of lines (2 of 3), 50% of branches (1 of 2); target/coverage/lcov.info\\n");
+  }
+  process.exitCode = 1;
+}`,
+  });
+  return process.execPath;
 }
 
 function document(file, text) {
@@ -1180,15 +1170,24 @@ test("debugging without an lldb adapter says which to install", async () => {
   assert.deepEqual(recorded.messages[0].choices, ["Find LLDB DAP", "Find CodeLLDB"]);
 });
 
-test("a built program becomes lldb-dap's configuration, with the formatters", { skip: !posix && "needs a shell script for sable" }, async () => {
+test("a built program becomes lldb-dap's configuration, with the formatters", async () => {
   const storage = tree({});
   const sablePath = fakeSable(storage);
   const { modules, recorded } = load({ folders: [storage], settings: { "sable.path": sablePath }, extensions: ["llvm-vs-code-extensions.lldb-dap", "vadimcn.vscode-lldb"] });
   modules.debug.register(context(storage));
   const resolver = recorded.debugProviders[0].provider;
-  const result = await resolver.resolveDebugConfigurationWithSubstitutedVariables(undefined, {
-    type: "sable", request: "launch", name: "x", program: "/bin/true", args: ["a"], initCommands: ["mine"],
-  });
+  // `sable debug` runs in this process's directory, where node looks for the script.
+  const before = process.cwd();
+  process.chdir(storage);
+  let result;
+  try {
+    result = await resolver.resolveDebugConfigurationWithSubstitutedVariables(undefined, {
+      type: "sable", request: "launch", name: "x", program: "/bin/true", args: ["a"], initCommands: ["mine"],
+    });
+  } finally {
+    process.chdir(before);
+  }
+
   assert.equal(result.type, "lldb-dap", "LLVM's adapter is preferred");
   assert.equal(result.program, "/bin/true");
   assert.deepEqual(result.args, ["a"]);
@@ -1226,7 +1225,7 @@ test("a package without a manifest cannot be debugged, and says so", async () =>
   assert.match(recorded.messages[0].text, /no package to debug/);
 });
 
-test("the Test Explorer lists a package's tests and reports a run", { skip: !posix && "needs a shell script for sable" }, async () => {
+test("the Test Explorer lists a package's tests and reports a run", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
   const sablePath = fakeSable(root);
   const { modules, recorded } = load({ folders: [root], settings: { "sable.path": sablePath } });
@@ -1273,25 +1272,24 @@ test("the Test Explorer lists a package's tests and reports a run", { skip: !pos
   assert.match(run.output, /Demo\.Orders\.places \.\.\. skipped: no database/);
 });
 
-test("a test's cases are items under it, run and debugged one by one", { skip: !posix && "needs a shell script for sable" }, async () => {
+test("a test's cases are items under it, run and debugged one by one", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
-  const script = path.join(root, "cases-sable");
-  fs.writeFileSync(script, `#!/bin/sh
-if [ "$2" = "--list" ]; then
-  printf '%s\\n' '{"type":"test","name":"Demo.adds","file":"src/main.sb","line":3,"suite":"Demo","tags":[]}'
-  printf '%s\\n' '{"type":"test","name":"Demo.S.parses(\\"a.b (c)\\", 1.5)","file":"src/main.sb","line":7,"function":"Demo.S.parses","suite":"Demo.S","tags":[]}'
-  printf '%s\\n' '{"type":"test","name":"Demo.S.parses(\\"\\", 0)","file":"src/main.sb","line":7,"function":"Demo.S.parses","suite":"Demo.S","tags":[]}'
-  printf '%s\\n' '{"type":"test","name":"Demo.S.parses(\\"c\\", 2)","file":"src/main.sb","line":7,"function":"Demo.S.parses","suite":"Demo.S","tags":[]}'
-  printf '%s\\n' '{"type":"test","name":"Demo.S.adds 1.5 (fast)","file":"src/main.sb","line":9,"suite":"Demo.S","tags":[]}'
-  exit 0
-fi
-printf '%s\\n' "$@" > '${root}/arguments'
-printf '%s\\n' '{"type":"testFinished","name":"Demo.S.parses(\\"a.b (c)\\", 1.5)","outcome":"failed","milliseconds":0.002,"message":"    expectation failed: x == 1 (src/main.sb:8)"}'
-printf '%s\\n' '{"type":"testFinished","name":"Demo.S.parses(\\"\\", 0)","outcome":"passed","milliseconds":1}'
-printf '%s\\n' '{"type":"testFinished","name":"Demo.S.parses(\\"c\\", 2)","outcome":"unfinished","milliseconds":1,"message":"the run was stopped"}'
-exit 1
-`, { mode: 0o755 });
-  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": script } });
+  const calls = answering(root, {
+    test: `if (args[0] === "--list") {
+  const parses = { type: "test", file: "src/main.sb", line: 7, function: "Demo.S.parses", suite: "Demo.S", tags: [] };
+  print({ type: "test", name: "Demo.adds", file: "src/main.sb", line: 3, suite: "Demo", tags: [] });
+  print({ ...parses, name: 'Demo.S.parses("a.b (c)", 1.5)' });
+  print({ ...parses, name: 'Demo.S.parses("", 0)' });
+  print({ ...parses, name: 'Demo.S.parses("c", 2)' });
+  print({ type: "test", name: "Demo.S.adds 1.5 (fast)", file: "src/main.sb", line: 9, suite: "Demo.S", tags: [] });
+} else {
+  print({ type: "testFinished", name: 'Demo.S.parses("a.b (c)", 1.5)', outcome: "failed", milliseconds: 0.002, message: "    expectation failed: x == 1 (src/main.sb:8)" });
+  print({ type: "testFinished", name: 'Demo.S.parses("", 0)', outcome: "passed", milliseconds: 1 });
+  print({ type: "testFinished", name: 'Demo.S.parses("c", 2)', outcome: "unfinished", milliseconds: 1, message: "the run was stopped" });
+  process.exitCode = 1;
+}`,
+  });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
   modules.testing.register(context(root));
   const controller = recorded.controllers[0];
   await controller.resolveHandler(undefined);
@@ -1313,7 +1311,7 @@ exit 1
   const profile = controller.profiles.find((p) => p.isDefault);
   const token = cancellation().token;
   await profile.handler({ include: [parses], exclude: [] }, token);
-  assert.deepEqual(fs.readFileSync(path.join(root, "arguments"), "utf8").trim().split("\n"), ["test", 'Demo.S.parses("a.b (c)", 1.5)', 'Demo.S.parses("", 0)', 'Demo.S.parses("c", 2)', "--exact", "--json"]);
+  assert.deepEqual(calls().at(-1), ["test", 'Demo.S.parses("a.b (c)", 1.5)', 'Demo.S.parses("", 0)', 'Demo.S.parses("c", 2)', "--exact", "--json"]);
   const run = controller.runs[0];
   const outcome = (id) => run.events.filter((e) => e.id === `${root}::${id}` && !["enqueued", "started"].includes(e.event)).map((e) => e.event);
   assert.deepEqual(outcome('Demo.S.parses("a.b (c)", 1.5)'), ["failed"]);
@@ -1322,7 +1320,7 @@ exit 1
   assert.match(run.events.find((e) => e.event === "failed").rest[0].message, /expectation failed: x == 1/);
 });
 
-test("the Test Explorer debugs a test in a harness built with debug information", { skip: !posix && "needs a shell script for sable" }, async () => {
+test("the Test Explorer debugs a test in a harness built with debug information", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
   const sablePath = fakeSable(root);
   const { modules, recorded } = load({ folders: [root], settings: { "sable.path": sablePath } });
@@ -1418,7 +1416,7 @@ test("the report is the one the run's summary names, and none without a summary"
   assert.equal(modules.coverage.lcovPath(root, "error[S2002]: no symbol named 'x'\n"), undefined);
 });
 
-test("the Coverage profile runs the selected tests with --coverage and reports each file", { skip: !posix && "needs a shell script for sable" }, async () => {
+test("the Coverage profile runs the selected tests with --coverage and reports each file", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
   const sablePath = fakeSable(root);
   const { modules, recorded } = load({ folders: [root], settings: { "sable.path": sablePath } });
@@ -1448,7 +1446,7 @@ test("the Coverage profile runs the selected tests with --coverage and reports e
   assert.deepEqual(details[0].branches.map((b) => b.executed), [2, 0]);
 });
 
-test("without VS Code's coverage API there is no Coverage profile", { skip: !posix && "needs a shell script for sable" }, async () => {
+test("without VS Code's coverage API there is no Coverage profile", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
   const { modules, recorded, vscode } = load({ folders: [root], settings: { "sable.path": fakeSable(root) } });
   delete vscode.FileCoverage;

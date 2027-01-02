@@ -296,7 +296,7 @@ fn decodeAll(_ frames: U8[][]) throws(AudioError) -> F32[] {
     var decoder = Mp3Decoder()
     var samples: F32[] = []
     for f in frames {
-        _ = try decoder.decode(f, into: &samples)
+        try decoder.decode(f, into: &samples)
     }
 
     return samples
@@ -643,12 +643,12 @@ fn resetForgetsWhatWasDecoded() throws(AudioError) {
     let f = frame(granules: alike(Granule(lines: line(70))))
     var decoder = Mp3Decoder()
     var first: F32[] = []
-    _ = try decoder.decode(f, into: &first)
+    try decoder.decode(f, into: &first)
     var ignored: F32[] = []
-    _ = try decoder.decode(f, into: &ignored)
+    try decoder.decode(f, into: &ignored)
     decoder.reset()
     var again: F32[] = []
-    _ = try decoder.decode(f, into: &again)
+    try decoder.decode(f, into: &again)
     expect(first == again)
 }
 
@@ -884,13 +884,13 @@ fn aFrameAfterARefusedOneDecodesItsOwnDataOrSilence() throws(AudioError) {
     fn last(after given: U8[], refused: Bool, reachBack: Int = 417 - 21) throws(AudioError) -> F32[] {
         var decoder = Mp3Decoder()
         var samples: F32[] = []
-        _ = try decoder.decode(holding(300), into: &samples)
+        try decoder.decode(holding(300), into: &samples)
         var nothing: F32[] = []
         if refused {
-            expect(expectThrows(AudioError.self) { _ = try decoder.decode(given, into: &nothing) } != none)
+            expect(expectThrows(AudioError.self) { try decoder.decode(given, into: &nothing) } != none)
             expect(nothing.isEmpty)
         } else {
-            _ = try decoder.decode(given, into: &nothing)
+            try decoder.decode(given, into: &nothing)
         }
 
         samples = []
@@ -1071,15 +1071,15 @@ fn aSteadyStreamOfFramesAllocatesNothing() throws(AudioError) {
     let long = frame(mode: 1, modeExtension: 2, protected: true, granules: alike(Granule(lines: line(70)), channels: 2))
     let short = frame(mode: 1, modeExtension: 1, granules: alike(Granule(lines: line(70), blockType: 2), channels: 2))
     for _ in 0..<4 {
-        _ = try decoder.decode(long, into: &samples)
-        _ = try decoder.decode(short, into: &samples)
+        try decoder.decode(long, into: &samples)
+        try decoder.decode(short, into: &samples)
     }
 
     try assertNoAllocations {
         for _ in 0..<4 {
             samples.removeAll(keepingCapacity: true)
-            _ = try decoder.decode(long, into: &samples)
-            _ = try decoder.decode(short, into: &samples)
+            try decoder.decode(long, into: &samples)
+            try decoder.decode(short, into: &samples)
         }
     }
 }
@@ -1177,4 +1177,110 @@ fn aReaderGivesWhatIsBeforeTheDamage() throws(AudioError) {
     try reader.seek(toFrame: 6 * 1152)
     assertEqual(try reader.read(into: &block[0..<block.count]), 1152)
     expect(block[0..<1152] == (try decodeAll([tone, tone, tone, tone]))[3 * 1152..<4 * 1152])
+}
+
+// ---- A frame that tells of the file -----------------------------------------------
+
+// A mono frame of silence with "Info" or "Xing", the fields its flags name,
+// and after them an encoder's name with the delay and the padding it says.
+fn info(_ name: String = "Info", version: Int = 1, flags: Int = 15, encoder: String = "LAME3.100", delay: Int = 576, padding: Int = 1000, protected: Bool = false, afterCrc: Bool = false) -> U8[] {
+    var bytes = frame(version: version, protected: protected, granules: alike(Granule(), version: version))
+    var at = 4 + (version == 1 ? 17 : 9) + (afterCrc ? 2 : 0)
+
+    fn put(_ values: U8[]) {
+        for byte in values {
+            bytes[at] = byte
+            at += 1
+        }
+    }
+
+    put(name.utf8Bytes())
+    put([0, 0, 0, U8(flags)])
+    for (bit, size) in [(1, 4), (2, 4), (4, 100), (8, 4)] {
+        put(U8[](repeating: 0x4C, count: (flags & bit) != 0 ? size : 0))
+    }
+
+    put(encoder.utf8Bytes())
+    put(U8[](repeating: 0x11, count: 21 - encoder.utf8Bytes().count))
+    put([U8(delay >> 4), U8((delay & 15) << 4 | padding >> 8), U8(padding & 0xFF)])
+    return bytes
+}
+
+fn tones(_ count: Int, version: Int = 1) -> U8[][] {
+    var frames: U8[][] = []
+    for k in 0..<count {
+        frames.append(frame(version: version, granules: alike(Granule(lines: line(20 + 9 * k)), version: version)))
+    }
+
+    return frames
+}
+
+@test(arguments: [
+    (1, "Info", 15, "LAME3.100", 576, 1000),
+    (1, "Xing", 0, "Lavf58.76", 1105, 529),
+    (1, "Xing", 5, "Lavc58.13", 0, 530),
+    (1, "Info", 8, "LAME3.99r", 1, 0),
+    (2, "Info", 15, "LAME3.100", 576, 1200),
+    (2, "Xing", 2, "LAME3.100", 2000, 1700),
+] as (Int, String, Int, String, Int, Int)[])
+fn whatTheEncoderAddedIsCut(_ version: Int, _ name: String, _ flags: Int, _ encoder: String, _ delay: Int, _ padding: Int) throws(AudioError) {
+    let frames = tones(8, version: version)
+    let all = try decodeAll(frames)
+    let first = info(name, version: version, flags: flags, encoder: encoder, delay: delay, padding: padding)
+    let file = try Mp3File(parsing: joined([first, joined(frames)]))
+    expect(file.encoderDelay == delay && file.encoderPadding == padding)
+    let want = all[delay + 529..<all.count - (padding - 529).max(0)].toArray()
+    assertEqual(file.totalFrames, want.count)
+    expect(try file.decode().samples == want)
+    expectThrows(AudioError.LimitExceeded(want.count - 1)) { _ = try file.decode(limit: want.count - 1) }
+    for size in [1, 700, 100_000] {
+        var reader = file.reader()
+        expect(try readAll(&reader, by: size) == want)
+    }
+
+    var reader = file.reader()
+    for at in [want.count - 1, 0, 1, 46, 47, 48, 575, 900, want.count / 2, want.count - 700, want.count] {
+        try reader.seek(toFrame: at)
+        assertEqual(reader.position, at)
+        expect(try readAll(&reader, by: 333) == want[at...].toArray())
+    }
+}
+
+@test
+fn aFrameThatSaysNoDelayIsLeftOutAlone() throws(AudioError) {
+    let frames = tones(3)
+    let all = try decodeAll(frames)
+    for first in [info(encoder: "Other1.00"), info(delay: 0, padding: 0), info("Xing", flags: 0, encoder: "")] {
+        let file = try Mp3File(parsing: joined([first, joined(frames)]))
+        expect(file.encoderDelay == 0 && file.encoderPadding == 0 && file.totalFrames == 3 * 1152)
+        expect(try file.decode().samples == all)
+    }
+
+    // Not the first, or of another name: sound as any.
+    let second = try Mp3File(parsing: joined([frames[0], info()]))
+    expect(second.totalFrames == 2 * 1152 && second.encoderDelay == 0)
+    expect(try Mp3File(parsing: joined([info("Xinh"), frames[0]])).totalFrames == 2 * 1152)
+}
+
+// LAME puts it over the place of the side information's end; others after.
+@test
+fn aFrameWithACrcTellsOfTheFileInEitherPlace() throws(AudioError) {
+    let frames = joined(tones(4))
+    for after in [false, true] {
+        let file = try Mp3File(parsing: joined([info(protected: true, afterCrc: after), frames]))
+        expect(file.encoderDelay == 576 && file.totalFrames == 4 * 1152 - 576 - 529 - 471)
+    }
+}
+
+@test
+fn aDelayLongerThanTheFileLeavesNothing() throws(AudioError) {
+    for (count, delay, padding) in [(0, 576, 1000), (1, 4095, 4095), (1, 600, 4095), (4, 4095, 0), (0, 0, 0)] {
+        let file = try Mp3File(parsing: joined([info(delay: delay, padding: padding), joined(tones(count))]))
+        expect(file.totalFrames == 0)
+        expect(try file.decode().samples.isEmpty)
+        var reader = file.reader()
+        expect(try readAll(&reader, by: 10).isEmpty)
+        try reader.seek(toFrame: 5)
+        expect(reader.position == 0 && (try readAll(&reader, by: 10)).isEmpty)
+    }
 }

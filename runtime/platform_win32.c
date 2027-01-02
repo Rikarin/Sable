@@ -602,6 +602,10 @@ _Noreturn static void stop_at_once(int status) {
     _exit(status);
 }
 
+static void trap_note(const char *message, size_t length, const char *site) {
+    (void)message, (void)length, (void)site;
+}
+
 // abort() would end the program with status 3, after offering it to
 // Windows Error Reporting; a trap ends it as POSIX reports an abort. But a
 // handler of SIGABRT, as libFuzzer's is ('sable fuzz', #909), hears of it

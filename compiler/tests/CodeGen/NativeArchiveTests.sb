@@ -203,3 +203,81 @@ fn aNumberOfSectionsPastTheEndOfTheFileIsNotBelieved() {
     bytes[sectionsAt + 0x20 + 5] = 0x7F
     expect(NativeArchive.elfSymbols(bytes) == ["answer"])
 }
+
+/// A 64-bit ELF object of the sections given, each its type, offset, size and
+/// link, after the first and before the one of the names, 16 bytes at 64.
+fn elfObject(_ given: (kind: Int, offset: Int, size: Int, link: Int)[]) -> U8[] {
+    var sections = given
+    sections.append((kind: 3, offset: 64, size: 16, link: 0))
+    fn put(_ bytes: inout U8[], _ value: Int, _ count: Int) {
+        for i in 0..<count {
+            bytes.append(i < 8 ? U8(value >> (8 * i) & 0xFF) : 0)
+        }
+    }
+
+    var bytes: U8[] = [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1]
+    put(&bytes, 0, 33)
+    put(&bytes, 80, 8)
+    put(&bytes, 0, 10)
+    put(&bytes, 64, 2)
+    put(&bytes, sections.count + 1, 2)
+    put(&bytes, sections.count, 2)
+    put(&bytes, 0, 80)
+    for section in sections {
+        put(&bytes, 1, 4)
+        put(&bytes, section.kind, 4)
+        put(&bytes, 0, 16)
+        put(&bytes, section.offset, 8)
+        put(&bytes, section.size, 8)
+        put(&bytes, section.link, 4)
+        put(&bytes, 0, 20)
+    }
+
+    return bytes
+}
+
+/// What lld would end the process for, on a thread of its own, is seen
+/// before (#1646), in a library by its path or by its name.
+@test
+fn aDamagedLibraryIsSeenBeforeTheLink() throws {
+    try withTemporaryDirectory({ root in
+        let good = elfObject([(kind: 1, offset: 64, size: 8, link: 0), (kind: 8, offset: 64, size: 1 << 40, link: 0), (kind: 2, offset: 64, size: 0, link: 4)])
+        let damaged: (String, U8[])[] = [
+            ("cut short", good[..<(good.count / 2)].toArray()),
+            ("only a header", good[..<40].toArray()),
+            ("a section past the end", elfObject([(kind: 1, offset: 64, size: 1 << 40, link: 0)])),
+            ("a section at no offset", elfObject([(kind: 1, offset: -1, size: 8, link: 0)])),
+            ("symbols of another size", elfObject([(kind: 2, offset: 64, size: 7, link: 2)])),
+            ("symbols of no names", elfObject([(kind: 2, offset: 64, size: 0, link: 9)])),
+        ]
+
+        fn see(_ bytes: U8[], _ name: String = "libx.a") -> Bool {
+            try! File.writeBytes(Path.join(root, name), bytes)
+            let byPath = LinkInputs.anyDamaged(["-o", "out", "a.o", name], in: root)
+            expect(LinkInputs.anyDamaged(["-L/nowhere", "-L.", "-lx"], in: root) == byPath)
+            return byPath
+        }
+
+        fn archive(_ object: U8[]) -> U8[] => NativeArchive.write([(name: "first.o", data: [1, 2, 3]), (name: "a-long-member-name.o", data: object)], .Gnu, defined: { _ in ["f"] })
+
+        expect(!see(archive(good)))
+        expect(!see("!<arch>\n".utf8Bytes()))
+        expect(!see("!<thin>\nwhatever".utf8Bytes()))
+        expect(!see([]))
+        for (what, object) in damaged {
+            expect(see(archive(object)), what)
+        }
+
+        let whole = archive(good)
+        expect(see(whole[..<(whole.count - 9)].toArray()))
+        expect(see("!<arch>\na line of text that is no member's header, and is longer than one".utf8Bytes()))
+
+        try File.remove(Path.join(root, "libx.a"))
+        expect(!LinkInputs.anyDamaged(["-L.", "-lx", "libx.a"], in: root))
+        try File.write(Path.join(root, "libx.so"), "INPUT(-lc)")
+        expect(!LinkInputs.anyDamaged(["-L.", "-lx", "libx.so"], in: root))
+        try File.writeBytes(Path.join(root, "libx.so"), damaged[0].1)
+        expect(LinkInputs.anyDamaged(["-L.", "-lx"], in: root))
+        expect(LinkInputs.anyDamaged(["-L.", "-l:libx.so"], in: root))
+    })
+}

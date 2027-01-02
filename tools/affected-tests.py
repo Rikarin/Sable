@@ -7,8 +7,6 @@
                                              merge base with origin/master)
     tools/affected-tests.py --files A B ...  for these files instead (their
                                              paths from where it is run)
-    tools/affected-tests.py --modes default  library modes to run (default:
-                                             default)
     tools/affected-tests.py --benchmarks     the benchmarks it can reach
 
 A change is what differs from the base: commits, staged and unstaged edits,
@@ -35,16 +33,18 @@ and new files. Each changed file is mapped to what tests it:
   minutes);
 - a runtime file to the codegen/ test files that build native code, those
   its name matches, and the library modules it serves;
-- a library module's file (lib/Sable.<M>/...) to that module's tests in each
-  mode, the tests of the modules that depend on it (default mode), its doc
-  examples, its coverage and the test files that hold the library's
-  interface; Sable.Core is imported by every module, so a change there runs
-  Sable.Core alone. Which tests depend on it is `sable test --affected <base>
+- a library module's file (lib/Sable.<M>/...) to that module's tests, the
+  tests of the modules that depend on it, its doc examples, its coverage and
+  the test files that hold the library's interface; Sable.Core is imported
+  by every module, so a change there runs Sable.Core alone. Which tests depend on it is `sable test --affected <base>
   --list --json`'s selection, run in lib/ (docs/05 §5.2.17), when a
   compiler is built and the change is a branch's; else this script's own
   scan of the library's imports;
 - a file a reach of lib/package.sb names to the tests of the modules it
   names;
+- a file of the FIDO2 conformance server's, or a module it is a test of
+  (WEBAUTHN_MODULES) whose tests are reached, to the server's tests,
+  tools/conformance/webauthn;
 - a file a case of tests/compiler names, `{root}/<path>` in it or in its
   '//@ files:', itself, by a directory it is in or by a pattern, to that
   case's file (#4196); but for the cases marked nightly and the one that
@@ -103,9 +103,6 @@ LAYERS = {
     "LanguageServer": ["lsp"],
 }
 SABLE = Path(sable_executable.sable("Debug", missing_ok=True))
-MODES = {
-    "default": {},
-}
 
 # What every change to the front end or the back end can break: the library
 # built and checked, from its source and its interface, and whole programs.
@@ -122,7 +119,7 @@ RUNTIME_SMOKE = ["codegen/native-tests.sb", "codegen/panic-tests.sb",
 # The library modules a runtime file serves, by the first word of its name
 # (runtime_word). Those of CORE_RUNTIME serve Sable.Core.
 RUNTIME_MODULES = {
-    "net": ["Sable.Net"],
+    "net": ["Sable.Net"], "sockets": ["Sable.Net"],
     "ipc": ["Sable.IO.Ipc", "Sable.IO.Ports"],
     "fs": ["Sable.IO"], "files": ["Sable.IO"], "watch": ["Sable.IO"],
     "io": ["Sable.IO", "Sable.Core"],
@@ -143,7 +140,7 @@ RUNTIME_MODULES = {
 }
 # The runtime files that serve Sable.Core, by the same word: what every program
 # has, and what the compiler calls for it.
-CORE_RUNTIME = {"arrays", "console", "coverage", "exclusivity", "executors", "hashing", "inline", "internal", "leaks", "lines",
+CORE_RUNTIME = {"arrays", "console", "coverage", "exclusivity", "executors", "hashing", "inline", "internal", "leaks", "libc", "lines",
                 "memory", "metadata", "objects", "page", "parent", "platform", "posix", "profile", "random", "references",
                 "runtime", "session", "streams", "strings", "symbols", "traps", "wasi", "wide", "win32"}
 
@@ -363,11 +360,12 @@ class Plan:
         self.unit_tests: dict[str, set[str]] = defaultdict(set)  # a test module of compiler/tests, or EVERY_UNIT_TEST
         self.tests: dict[str, set[str]] = defaultdict(set)       # a file or a directory of tests/compiler
         self.modules: dict[str, set[str]] = defaultdict(set)
-        self.importers: dict[str, set[str]] = defaultdict(set)   # default mode only
+        self.importers: dict[str, set[str]] = defaultdict(set)
         self.docs: set[str] = set()
         self.coverage: set[str] = set()
         self.fmt = False
         self.generated = False
+        self.webauthn: str | None = None                         # why the FIDO2 server's tests run
         self.unmapped: list[str] = []
 
     def add_test(self, test: str, why: str) -> None:
@@ -382,6 +380,11 @@ class Plan:
         if (ROOT / "tests/lib" / module).is_dir():
             self.importers[module].add(why)
 
+
+# The FIDO2 conformance server, whose tests drive these modules' passkeys
+# from end to end.
+WEBAUTHN = "tools/conformance/webauthn"
+WEBAUTHN_MODULES = {"Sable.Security", "Sable.Web"}
 
 # The compiler's unit tests, where no selection says which modules of them.
 EVERY_UNIT_TEST = "compiler/tests"
@@ -525,6 +528,10 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
             plan.add_module(m.group(1), f)
             mapped = True
 
+        if f.startswith(f"{WEBAUTHN}/") and f.endswith(".sb"):
+            plan.webauthn = plan.webauthn or f
+            mapped = True
+
         if f in ("tools/stdlib-coverage.sh", "tools/stdlib-coverage.thresholds"):
             mapped = True   # checked by the coverage runs the plan has, if any
         if not mapped:
@@ -536,6 +543,9 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
     for module in list(plan.importers):
         if module in plan.modules:
             del plan.importers[module]
+    for module, whys in sorted({**plan.modules, **plan.importers}.items()):
+        if module in WEBAUTHN_MODULES:
+            plan.webauthn = plan.webauthn or f"{module}'s tests: {sorted(whys)[0]}"
     # A file in a directory the plan runs whole needs no run of its own.
     for test in list(plan.tests):
         if "/" in test and test.split("/")[0] in plan.tests:
@@ -594,7 +604,7 @@ def benchmarks_for(files: list[str], index: Index) -> Reach:
     return reach
 
 
-def show(plan: Plan, modes: list[str]) -> None:
+def show(plan: Plan) -> None:
     def section(title: str) -> None:
         print(f"\n{title}")
 
@@ -610,23 +620,25 @@ def show(plan: Plan, modes: list[str]) -> None:
             more = f" (+{len(why) - 1} more)" if len(why) > 1 else ""
             print(f"  {'every module' if module == EVERY_UNIT_TEST else module:<28} <- {sorted(why)[0]}{more}")
     if plan.modules:
-        section(f"Library tests ({', '.join(modes)}):")
+        section("Library tests:")
         for module, why in sorted(plan.modules.items()):
             more = f" (+{len(why) - 1} more)" if len(why) > 1 else ""
             print(f"  {module:<28} <- {sorted(why)[0]}{more}")
     if plan.importers:
-        section("Library tests of the modules importing those (default mode):")
+        section("Library tests of the modules importing those:")
         for module, why in sorted(plan.importers.items()):
             print(f"  {module:<28} <- {sorted(why)[0]}")
     if plan.docs:
         section("Doc examples:  " + " ".join(sorted(plan.docs)))
     if plan.coverage:
         section("Coverage:      " + " ".join(sorted(plan.coverage)))
+    if plan.webauthn:
+        section(f"The FIDO2 conformance server's tests ({WEBAUTHN}) <- {plan.webauthn}")
     if plan.generated:
         section("Generated:     sable run tools/syntax/generate.sb -- --check")
     if plan.fmt:
         section("Formatting:    sable fmt --check")
-    if not (plan.tests or plan.unit_tests or plan.modules or plan.importers or plan.docs or plan.coverage or plan.generated or plan.fmt):
+    if not (plan.tests or plan.unit_tests or plan.modules or plan.importers or plan.docs or plan.coverage or plan.webauthn or plan.generated or plan.fmt):
         section("Nothing to run: no test here is mapped to the change.")
     if plan.unmapped:
         section("Not mapped, or not checked here:")
@@ -653,7 +665,7 @@ def run_gently(cmd: list[str], env: dict[str, str]) -> int:
     return subprocess.run([*(["nice"] if shutil.which("nice") else []), *cmd], cwd=ROOT, env=env).returncode
 
 
-def run(plan: Plan, modes: list[str]) -> int:
+def run(plan: Plan) -> int:
     results: list[tuple[str, bool]] = []
 
     def step(label: str, cmd: list[str], env: dict[str, str] | None = None) -> bool:
@@ -680,10 +692,9 @@ def run(plan: Plan, modes: list[str]) -> int:
         # whose tests see no module's internals; as CI's job has it.
         step("the compiler's unit tests", [str(SABLE), "test", "compiler/fuzz", "compiler/src", "compiler/tests"])
     for module in sorted(plan.modules):
-        for mode in modes:
-            step(f"{module} ({mode})", [str(SABLE), "test", f"tests/lib/{module}"], MODES[mode])
+        step(module, [str(SABLE), "test", f"tests/lib/{module}"])
     for module in sorted(plan.importers):
-        step(f"{module} (default, imports a changed module)", [str(SABLE), "test", f"tests/lib/{module}"])
+        step(f"{module} (imports a changed module)", [str(SABLE), "test", f"tests/lib/{module}"])
     for module in sorted(plan.docs):
         step(f"{module} doc examples", [str(SABLE), "test", "--doc", f"lib/{module}"])
     if plan.coverage:
@@ -692,6 +703,8 @@ def run(plan: Plan, modes: list[str]) -> int:
         else:
             print("\n==> coverage\nthere is no bash to run tools/stdlib-coverage.sh with", flush=True)
             results.append(("coverage (there is no bash)", False))
+    if plan.webauthn:
+        step("the FIDO2 conformance server's tests", [str(SABLE), "test", WEBAUTHN])
     if plan.generated:
         step("the syntax's generated files", [str(SABLE), "run", "tools/syntax/generate.sb", "--", "--check"])
     if plan.fmt:
@@ -710,14 +723,8 @@ def main() -> int:
     parser.add_argument("--run", action="store_true", help="run the plan")
     parser.add_argument("--benchmarks", action="store_true",
                         help="print the benchmarks the change can reach instead")
-    parser.add_argument("--modes", default="default",
-                        help="library test modes, comma-separated: default")
     args = parser.parse_args()
 
-    modes = [m for m in args.modes.split(",") if m]
-    unknown = [m for m in modes if m not in MODES]
-    if unknown:
-        parser.error(f"unknown mode {unknown[0]!r}: the modes are {', '.join(MODES)}")
     # What `sable` embeds is the library it was built with, not the changed one.
     os.environ.setdefault("SABLE_LIBRARY_SOURCE", str(ROOT))
     try:
@@ -748,8 +755,8 @@ def main() -> int:
         print(f"(the end-to-end set: {end_to_end})")
     plan = plan_for(files, Index(), selection, end_to_end, unit_tests)
     print(f"{len(files)} changed file(s).", end="")
-    show(plan, modes)
-    return run(plan, modes) if args.run else 0
+    show(plan)
+    return run(plan) if args.run else 0
 
 
 if __name__ == "__main__":

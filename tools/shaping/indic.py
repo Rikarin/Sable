@@ -1,5 +1,5 @@
 """HarfBuzz's Indic, Khmer and Myanmar categories and positions, as
-gen-indic-table.py derives them (to be folded into tools/shaping-tables.py)."""
+gen-indic-table.py derives them. tools/shaping-tables.py imports this module."""
 
 import os
 
@@ -71,8 +71,8 @@ def ranged(path):
     for fields in ucd.data_lines(path):
         if len(fields) < 2:
             continue
-        first, _, last = fields[0].partition("..")
-        for u in range(int(first, 16), int(last or first, 16) + 1):
+        first, last = ucd.code_range(fields[0])
+        for u in range(first, last + 1):
             out[u] = fields[1]
     return out
 

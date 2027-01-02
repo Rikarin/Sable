@@ -1724,11 +1724,11 @@ Sable.Collections   Dictionary Set Deque OrderedDictionary
                     OrderedSet, FrozenDictionary FrozenSet,
                     WeakKeyDictionary (below)
 Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
-                    by its CRCs and MD5), OpusDecoder (RFC 6716 and
+                    by its CRCs and MD5), OpusEncoder, OpusDecoder (RFC 6716 and
                     8251), OggOpusFile (RFC 7845), VorbisDecoder and
                     OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
                     Mp3FrameHeader (MPEG audio Layer III), AudioReader
-                    (each file a block at a time), SampleBuffer
+                    (each file a block at a time), AudioTags, SampleBuffer
                     AudioBuffer, AudioResampler, AudioMixer, AudioOutput
                     and AudioInput (WASAPI, Audio Queue Services, ALSA)
 Sable.Drawing       2D drawing: Canvas (paths filled and stroked,
@@ -1780,6 +1780,8 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     PDF's Ascii85, a DecodeError naming the offset,
                     encoded in place; CodePage (the WHATWG Encoding
                     Standard's legacy encodings, read and written);
+                    PercentEncoding with the URL standard's encode sets,
+                    or a set of the caller's to leave as it is;
                     escaping: Html (and its character references read
                     back), Css, and TextEncoder for HTML, JavaScript, CSS
                     and URLs with the characters its settings let through
@@ -1943,8 +1945,7 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     urltestdata.json passes whole; resolution, setters,
                     origin, query items; a path's file URL and back, by
                     either PathStyle), Host (domain, IPv4, IPv6,
-                    opaque), PercentEncoding with the standard's encode
-                    sets, application/x-www-form-urlencoded (QueryItem),
+                    opaque), application/x-www-form-urlencoded (QueryItem),
                     Idna (UTS #46 toASCII/toUnicode, tables from
                     tools/idna-tables.py) and Punycode (RFC 3492);
                     IpAddress (strict parsing, RFC 5952, scopes, IANA's
@@ -3340,7 +3341,9 @@ bound.
 - **WAV.** `WavFile(parsing:)` reads RIFF WAVE: integer PCM of 8, 16, 24 and
   32 bits and IEEE floats of 32 and 64, plain or WAVE_FORMAT_EXTENSIBLE,
   other chunks passed over, a `data` chunk longer than the file (as a
-  recorder leaves it) cut to what is there. `samples()` gives the integers
+  recorder leaves it) cut to what is there, and what follows a `data` chunk of
+  no size read where the whole file has none either, as a recorder that was
+  stopped leaves them. `samples()` gives the integers
   exactly, `floats()` any of them as floats; `WavFile.encode` writes either,
   samples of other bits (12, 20) in the high bits of whole bytes, the count
   that is valid written and read back. Past two channels, or with fewer bits
@@ -3352,8 +3355,15 @@ bound.
   block sizes, up to 8 channels and 32 bits a sample. Every frame's CRC-8
   and CRC-16 are checked, and the samples' MD5 against STREAMINFO's, so a
   stream that decodes is bit-exact. The IETF CELLAR testbench's subset (54
-  files, tools/conformance/audio) all decode with their MD5s matching.
+  files, tools/conformance/audio) all decode with their MD5s matching. ID3
+  tags, which are not FLAC's but some taggers write, are passed over.
   Ogg FLAC is not read; nothing is encoded but WAV.
+- **Tags.** `tags` of each compressed file is an `AudioTags`: the comments
+  of Vorbis, Opus and FLAC, `NAME=text` as written, and `values(of:)`, a
+  name's texts whatever its case. An MP3's ID3v2 text frames (2.2 to 2.4) come
+  under the same names. A FLAC or Opus file whose comments are longer than
+  what holds them is refused; a Vorbis stream keeps those before the cut, as
+  its specification has it, and so does an ID3v2 tag.
 - **How long a file is.** Silence is next to nothing in a file, so a few KB
   of FLAC, Opus, Vorbis or MP3 may be gigabytes decoded. `decode(limit:)` of
   each file takes the most frames there may be, and throws
@@ -3376,14 +3386,23 @@ bound.
   short-term prediction, stereo, its resampler), CELT (in float: energies,
   allocation, PVQ, the inverse MDCT by a mixed-radix FFT, the post-filter),
   hybrid, the moves between them with redundant frames, and packets lost,
-  concealed by pitch or noise. `OggOpusFile(parsing:)` reads Ogg pages
+  concealed by pitch or noise. `recover(frames:from:into:)` gives back a
+  packet lost from the copy that the packet after it may carry (forward error
+  correction, SILK's LBRR frames), `carriesRecovery` says whether it has one,
+  and what no copy covers is concealed: packets older than the last, and any
+  before a CELT packet. `OggOpusFile(parsing:)` reads Ogg pages
   (RFC 3533, each CRC checked, and none missing by their numbers) and OpusHead (RFC 7845), and decodes at
   48 kHz less the pre-skip, cut at the last granule position, counted from
-  where the positions begin, at the output gain; one or two channels, the first logical stream. RFC 6716's twelve
+  where the positions begin, at the output gain, in one or two channels; the
+  streams of a chain are decoded one after another. RFC 6716's twelve
   test vectors (tools/conformance/audio) decode with every packet's final
   range the encoder's, in stereo and in mono, and pass `opus_compare`
-  against RFC 8251's outputs; SILK alone matches them exactly. Nothing is
-  encoded.
+  against RFC 8251's outputs; SILK alone matches them exactly.
+  `OpusEncoder` writes CELT packets, of 2.5 to 20 ms at a constant bitrate:
+  low delay, for music, and for voice from about 32 kbit/s. It has short
+  blocks where a sound starts, intensity and dual stereo, and more bits for a
+  band that stands out, and allocates nothing a frame. It does not write SILK
+  or hybrid packets, nor in-band error correction (#3221).
 - **Vorbis.** `VorbisDecoder` reads the three headers (codebooks ordered,
   sparse or not, of lookup types 1 and 2; floors 0 and 1; residues 0, 1 and
   2; mappings with coupling and submaps) and decodes packets into floats,
@@ -3414,7 +3433,11 @@ bound.
   one band edge for MPEG-2 at 24 kHz that minimp3 has not (330 for 332),
   taken as dist10's error. `Mp3File(parsing:)` finds free format's frames
   by the next header, and refuses Layer I and II and a stream that changes
-  its rate or channels. It passes over what is not a frame: ID3v2, ID3v1 and
+  its rate or channels. A first frame that only tells of the file ("Xing" or
+  "Info") is left out, and where LAME's extension in it says how much silence
+  the encoder put at the track's ends (`encoderDelay`, `encoderPadding`),
+  that and the 529 frames of a decoder's delay are cut, so that as many
+  frames come out as went in. It passes over what is not a frame: ID3v2, ID3v1 and
   APEv2 tags, a last frame cut short, whatever follows the last frame
   (Lyrics3, zeros), bytes between two frames, up to the next header of the
   stream that another follows, and up to 64 KiB before the first, such as
@@ -3432,7 +3455,9 @@ bound.
   range. The channels are in a WAV's order, which is FLAC's too
   (left, right, center, LFE, back left, back right for six; `AudioBuffer`'s
   doc comment has all): `OggVorbisFile` brings Vorbis's into it, and
-  `VorbisDecoder` leaves them as the packet has them. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
+  `VorbisDecoder` leaves them as the packet has them. Both have `seconds`, a
+  silent one, `sample(_:channel:)`, and `channel(_:)`, a channel on its own,
+  which `init(channels:)` joins again. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
   joins, and `converted(toChannels:)` goes from a file's channels to
   another number of them by the speaker each is for.
 - **Resampling.** `resampled(to:quality:)` filters by a Blackman-windowed
@@ -4057,8 +4082,10 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   compresses blocks at once where it is given `threads`, and writes those
   before it takes more.
 - **Lzw** and **RunLength** are what PDF and TIFF have, all at once: each says
-  where the data ended (`CompressionProgress.consumed`), and `packBits: true`
-  is TIFF's kind of run-length, with no end of its own.
+  where the data ended (`CompressionProgress.consumed`) and whether its end marker
+  was there (`status`), keeps in the caller's buffer what it decoded before an
+  error, and `packBits: true` is TIFF's kind of run-length, with no end of its
+  own. `Ascii85.decode(bytes:into:maximumLength:)` does as much.
 - A program that chooses the format as it runs goes through `Compression`:
   `compress`, `decompress`, `detect`, and `reader`, `writer`, `asyncReader`
   and `asyncWriter`, which give existentials (a writer is a
@@ -4920,17 +4947,23 @@ place.
   as a socket is, so a task reading or writing one suspends (§6.7); Windows'
   are overlapped named pipes whose events the thread pool hears. Both of a
   child's outputs are read at once by `output`, so neither fills. A write to
-  a child that has stopped reading throws, and raises no SIGPIPE here.
-- **Ending.** A thread per child waits for it without reaping it, then reaps
-  it under the child's lock, the lock a signal is sent under: a signal never
-  goes to an identifier that may be another process's. A child is reaped
-  whether or not it is waited for. `kill(tree: true)` ends the job a child
-  was put in before it ran on Windows; elsewhere it stops each process, waits
-  until nothing of it runs (one in a `fork` goes on to the end of it), and
-  lists what they started until nothing new comes, then ends them all. It does
-  not reach one whose parent had ended before. A process is signaled only
-  while it is the one that was listed: by its start, and on Linux through a
-  descriptor of it.
+  a child that has stopped reading throws, and raises no SIGPIPE here. A
+  stream's file is opened as Sable.IO opens one, and refused with the error
+  it gives; `Stdio.AppendedFile` is opened to append (O_APPEND,
+  FILE_APPEND_DATA), so that what several write to it is all kept.
+- **Ending.** One thread hears every child end: of a pidfd of each on Linux
+  (5.3), of a kqueue's EVFILT_PROC on macOS, the thread pool's on Windows
+  (`RegisterWaitForSingleObject`). On an older Linux, on Android and with no
+  descriptor left, a thread of the child's own waits for it. It is heard
+  before the child is reaped, and then reaped under the child's lock, the lock
+  a signal is sent under: a signal never goes to an identifier that may be
+  another process's. A child is reaped whether or not it is waited for.
+  `kill(tree: true)` ends the job a child was put in before it ran on Windows;
+  elsewhere it stops each process, waits until nothing of it runs (one in a
+  `fork` goes on to the end of it), and lists what they started until nothing
+  new comes, then ends them all. It does not reach one whose parent had ended
+  before. A process is signaled only while it is the one that was listed: by
+  its start, and on Linux through a descriptor of it.
 - **Signals.** The handler notes the signal and writes to a pipe; a thread
   reads it and wakes the tasks listening. What the signal did before is put
   back when the last of them goes. A task waiting for a signal does not keep
@@ -7186,7 +7219,8 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   dispatcher on a thread of its own, which it keeps for the service's life,
   and wait until the manager has called the service's main or said that the
   program is not a service; the host then reports running, stop-pending and
-  stopped, and a stop or shutdown control is raised as SIGTERM, which the
+  stopped, with an error (`ERROR_SERVICE_SPECIFIC_ERROR`, 1) where it
+  failed, and a stop or shutdown control is raised as SIGTERM, which the
   host hears as it hears a console's. There are no services but on Windows:
   elsewhere, WASI with it, the call says so and the host does nothing. Only
   the path of a program the manager did not start is tested; a service's
@@ -8839,7 +8873,7 @@ struct Account {
     var accountNumber: Int
     @serialize(key: 3)              // the integer 3 in CBOR and MessagePack, "3" in the others
     var region: Int
-    @serialize(skip)                // never written; its initial value when read
+    @serialize(skip)                // never written, whatever its type; its initial value when read
     var session: String = ""
     @serialize(defaulted)           // its initial value when the key is missing
     var retries: Int = 3
@@ -9053,6 +9087,9 @@ Panics (`fatalError`, a failed `precondition`, `todo()`, `unimplemented()`,
 print `fatal error: ` and the message, the caller's place, a backtrace with
 `SABLE_BACKTRACE` set (each frame by its line in a `-g` build), and call `abort()` — or
 run the program's panic hook in place of the report (`Panic.setHook`, Sable.Diagnostics).
+On macOS the message and the place are also in the crash report the system writes, as its
+`asi` (the annotations of the program's `__DATA,__crash_info` section, `trap_note`), for a
+program whose standard error nobody reads.
 An error that leaves `main` is reported the same way, as `uncaught error: `, and ends the
 program with status 1. Supervisors and test harnesses that must survive a
 panic run the code in `Task.catchingPanic { … }` (SYNTAX.md §18): the

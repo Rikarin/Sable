@@ -1,6 +1,6 @@
 """What the scripts of tools/ that read the Unicode Character Database share:
-the version the tables are made from, and the reading of a file, which is held
-to it. The files are downloaded by hand into tools/unicode/, which is not
+the version the tables are made from, and the reading of its files, which are
+held to it. The files are downloaded by hand into tools/unicode/, which is not
 committed, so that one of an older download may be among them.
 
 To move to a new version, fetch that version's files, set VERSION, and run
@@ -57,3 +57,42 @@ def data_lines(path):
         line = line.split("#", 1)[0].strip()
         if line:
             yield [field.strip() for field in line.split(";")]
+
+
+def code_range(field):
+    """The first and the last code point of a field, "0041" or "0041..005A"."""
+    first, _, last = field.partition("..")
+    return int(first, 16), int(last or first, 16)
+
+
+def unicode_data(directory):
+    """The first and the last code point and the fields of each line of
+    UnicodeData.txt, whose ranges are two lines there ("<CJK Ideograph,
+    First>" and "<CJK Ideograph, Last>") and one here."""
+    first = None
+    for fields in data_lines(pathlib.Path(directory) / "UnicodeData.txt"):
+        code = int(fields[0], 16)
+        if fields[1].endswith(", First>"):
+            first = code
+            continue
+        yield (first if fields[1].endswith(", Last>") else code), code, fields
+
+
+# The general categories, in the order GeneralCategory's cases are in.
+CATEGORIES = [
+    "Lu", "Ll", "Lt", "Lm", "Lo",
+    "Mn", "Mc", "Me",
+    "Nd", "Nl", "No",
+    "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+    "Sm", "Sc", "Sk", "So",
+    "Zs", "Zl", "Zp",
+    "Cc", "Cf", "Cs", "Co", "Cn",
+]
+
+
+def general_categories(directory):
+    """Every code point's general category."""
+    category = ["Cn"] * 0x110000
+    for first, last, fields in unicode_data(directory):
+        category[first:last + 1] = [fields[2]] * (last - first + 1)
+    return category

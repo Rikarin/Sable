@@ -25,9 +25,10 @@ straight, rounded to 8 bits. Only the standard library is used."""
 import argparse
 import math
 import pathlib
-import struct
 import sys
-import zlib
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import png  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 GOLDEN = ROOT / "tests" / "lib" / "Sable.Drawing" / "golden"
@@ -230,20 +231,6 @@ OPERATIONS = {
 }
 
 
-def png(width, height, pixels):
-    """An RGBA 8-bit PNG of the straight pixels."""
-    raw = bytearray()
-    for y in range(height):
-        raw.append(0)
-        for x in range(width):
-            raw.extend(pixels[y * width + x])
-
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    head = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
-
-
 def main(arguments):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--check", action="store_true", help="write nothing, and fail where an image differs")
@@ -255,7 +242,7 @@ def main(arguments):
     differ = 0
     for name, (w, h, pixels) in outputs.items():
         target = GOLDEN / f"process-{name}.png"
-        data = png(w, h, pixels)
+        data = png.encoded(w, h, pixels)
         if check:
             same = target.exists() and target.read_bytes() == data
             differ += not same

@@ -1196,3 +1196,96 @@ import Util
 fn main() {
     print(utilValue())
 }
+//=== fetching-leaves-no-git-tidying-the-cache
+//@ steps
+//@ requires: git
+//@ env: GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z
+//@ env: GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=url.{case}/repos/util.insteadOf GIT_CONFIG_VALUE_0=https://example.invalid/util GIT_CONFIG_KEY_1=commit.gpgsign GIT_CONFIG_VALUE_1=false GIT_CONFIG_KEY_2=tag.gpgsign GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3=core.autocrlf GIT_CONFIG_VALUE_3=false
+// #4767: 'git fetch' starts 'git maintenance run --auto' as it ends, which
+// goes on in the background, its lock in the directory the clone for the
+// checkout copies. git writes each command it starts to GIT_TRACE's file:
+// the clone is there, and no maintenance.
+cd repos/util
+$ git -c init.defaultBranch=main init -q
+$ git add -A
+$ git commit -q -m one
+cd app
+env GIT_TRACE={case}/trace.txt
+sable run -q
+file {case}/trace.txt | grep -o (?<=built-in: git )(fetch|clone)|maintenance run|gc --auto
+//--- repos/util/package.sb
+import Sable.Build
+
+let manifest = Package { name: "util", version: "0.1.0" }
+//--- repos/util/src/lib.sb
+module Util
+
+public fn utilValue() -> Int => 1
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0", dependencies: [.git("util", "https://example.invalid/util")] }
+//--- app/src/main.sb
+module App
+
+import Util
+
+fn main() {
+    print(utilValue())
+}
+//=== one-process-at-a-time-fetches-a-git-dependency
+//@ steps
+//@ requires: git
+//@ env: GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z
+//@ env: GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=url.{case}/repos/util.insteadOf GIT_CONFIG_VALUE_0=https://example.invalid/util GIT_CONFIG_KEY_1=commit.gpgsign GIT_CONFIG_VALUE_1=false GIT_CONFIG_KEY_2=tag.gpgsign GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3=core.autocrlf GIT_CONFIG_VALUE_3=false
+// #6351: two that fetch into one clone at once each find a ref moved by the
+// other. 'holder' stands for the other process: it has the clone's lock until
+// it is told to let go, and the second says that it waits, and then goes on.
+cd repos/util
+$ git -c init.defaultBranch=main init -q
+$ git add -A
+$ git commit -q -m one
+cd {case}
+sable build holder.sb -o holder | -
+start holder $ ./holder home/cache/git/db/util-f63b7e6e7a0e68d4.lock
+wait holder ^held$
+cd app
+start app sable tree | grep ^util|^ +(Waiting|Updating|Checking)|util v
+wait app ^ +Waiting for .*
+send holder "go on\n"
+end holder
+end app
+//--- holder.sb
+module Holder
+
+import Sable.IO
+
+fn main() {
+    let path = Environment.arguments()[0]
+    try! Directory.create(Path.directory(path), recursive: true)
+    let file = try! File.open(path, options: .writing)
+    try! file.lock()
+    print("held")
+    _ = try! Console.readLine()
+    file.close()
+}
+//--- repos/util/package.sb
+import Sable.Build
+
+let manifest = Package { name: "util", version: "0.1.0" }
+//--- repos/util/src/lib.sb
+module Util
+
+public fn utilValue() -> Int => 1
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0", dependencies: [.git("util", "https://example.invalid/util")] }
+//--- app/src/main.sb
+module App
+
+import Util
+
+fn main() {
+    print(utilValue())
+}

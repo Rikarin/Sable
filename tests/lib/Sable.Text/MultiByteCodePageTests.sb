@@ -110,12 +110,12 @@ fn iso2022JpWritesEscapesAsItNeedsThem() {
     expect("a\u{0E}".codePageBytes(.Iso2022Jp) == none)
     expect("日\u{1B}".codePageBytes(.Iso2022Jp) == none)
     var encoder = CodePageEncoder(.Iso2022Jp)
-    var bytes: U8[] = []
-    expect(encoder.encode('日', into: &bytes))
+    var buffer = ByteBuffer()
+    expect(encoder.encode('日', into: &buffer))
     // What JIS X 0208 has not goes back to ASCII first.
-    expect(!encoder.encode('😀', into: &bytes))
-    encoder.finish(into: &bytes)
-    assertEqual(bytes, [0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
+    expect(!encoder.encode('😀', into: &buffer))
+    encoder.finish(into: &buffer)
+    assertEqual(buffer.bytes, [0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
     assertEqual("".codePageBytes(.Iso2022Jp)!.count, 0)
     expect(encoder.page == .Iso2022Jp)
 }
@@ -168,12 +168,13 @@ fn aTextIsWrittenAsItsScalarsAreAndReadBackInPieces(_ page: CodePage) {
     // two, three and four bytes of UTF-8, some the page has not.
     let text = "plain ASCII words, then ¥é α Привет 日本語 中文 한국 ｶﾅ 😀 € — and ASCII again: 0123456789. ".repeated(5)
     var whole = CodePageEncoder(page)
-    var bytes: U8[] = []
-    expect(whole.encode(text, into: &bytes, replacement: 0x3F))
-    whole.finish(into: &bytes)
+    var buffer = ByteBuffer()
+    expect(whole.encode(text, into: &buffer, replacement: 0x3F))
+    whole.finish(into: &buffer)
+    let bytes = buffer.bytes
 
     var alone = CodePageEncoder(page)
-    var expected: U8[] = []
+    var expected = ByteBuffer()
     for scalar in text {
         if !alone.encode(scalar, into: &expected) {
             expect(alone.encode('?', into: &expected))
@@ -181,7 +182,7 @@ fn aTextIsWrittenAsItsScalarsAreAndReadBackInPieces(_ page: CodePage) {
     }
 
     alone.finish(into: &expected)
-    assertEqual(bytes, expected, page.name)
+    assertEqual(bytes, expected.bytes, page.name)
 
     // Read back whole, and in pieces of three and of seven bytes, which cut
     // sequences: the same text.
@@ -203,15 +204,32 @@ fn aTextIsWrittenAsItsScalarsAreAndReadBackInPieces(_ page: CodePage) {
 @test
 fn aTextStopsAtWhatTheCodePageHasNotOrHasItsReplacement() {
     var encoder = CodePageEncoder(.ShiftJis)
-    var bytes: U8[] = []
-    expect(!encoder.encode("日本😀語", into: &bytes))
+    var buffer = ByteBuffer()
+    expect(!encoder.encode("日本😀語", into: &buffer))
     // What came before it is written.
-    assertEqual(bytes, [0x93, 0xFA, 0x96, 0x7B])
+    assertEqual(buffer.bytes, [0x93, 0xFA, 0x96, 0x7B])
 
     var iso = CodePageEncoder(.Iso2022Jp)
-    bytes = []
-    expect(iso.encode("a😀日", into: &bytes, replacement: 0x3F))
-    iso.finish(into: &bytes)
-    assertEqual(bytes, [0x61, 0x3F, 0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
+    buffer.removeAll()
+    expect(iso.encode("a😀日", into: &buffer, replacement: 0x3F))
+    iso.finish(into: &buffer)
+    assertEqual(buffer.bytes, [0x61, 0x3F, 0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
     expect("".codePageBytes(.Big5)! == [] && String.fromCodePage([], .Big5) == "")
+}
+
+// The replacement is ASCII, which ISO-2022-JP must escape back to first.
+@test(arguments: [
+    ("日😀本", 0x3F, [0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42, 0x3F, 0x1B, 0x24, 0x42, 0x4B, 0x5C, 0x1B, 0x28, 0x42]),
+    ("日😀", 0x3F, [0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42, 0x3F]),
+    ("😀", 0x3F, [0x3F]),
+    ("¥😀", 0x3F, [0x1B, 0x28, 0x4A, 0x5C, 0x3F, 0x1B, 0x28, 0x42]),
+    ("¥😀", 0x5C, [0x1B, 0x28, 0x4A, 0x5C, 0x1B, 0x28, 0x42, 0x5C]),
+])
+fn iso2022JpWritesAReplacementInAscii(_ text: String, _ replacement: U8, _ bytes: U8[]) {
+    assertEqual(text.codePageBytes(.Iso2022Jp, replacement: replacement), bytes)
+    assertEqual(text.firstPlaceIn(.Iso2022Jp), text.firstIndex(of: '😀')!.utf8Offset)
+}
+
+extension String {
+    fn firstPlaceIn(_ page: CodePage) -> Int => page.firstUnencodable(in: self)?.utf8Offset ?? -1
 }

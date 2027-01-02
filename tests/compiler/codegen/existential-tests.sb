@@ -5537,3 +5537,83 @@ fn main() {
     let shape: any Shape = Square.self
     _ = shape
 }
+//=== a-class-existential-a-shared-closure-holds-is-changed-in-its-own-box
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// #5404: a change through an existential of a class made its box anew and put
+// it in the closure, which others may hold, counted by one thread. The box
+// holds a reference, and what changes is the object. Of a requirement and of an
+// extension's member, by a 'let' captured and by a 'let' field of an object
+// that is shared; an 'any Window' the lock has is a variable as any other.
+module App
+
+import Sable.Concurrency
+
+protocol Window: AnyObject, Sendable {
+    var width: Int { get set }
+    var sizes: Int[] { get set }
+    mutating fn bump(_ n: Int)
+}
+
+extension Window {
+    var twice: Int {
+        get => width * 2
+        set { width = newValue / 2 }
+    }
+
+    mutating fn grow(_ n: Int) { width += n }
+}
+
+@immutable
+final class Pane: Window {
+    let state = Mutex<Int>(0)
+    let all = Mutex<Int[]>([])
+
+    var width: Int {
+        get => state.withLock { $0 }
+        set { state.withLock { $0 = newValue } }
+    }
+
+    var sizes: Int[] {
+        get => all.withLock { $0 }
+        set { all.withLock { $0 = newValue } }
+    }
+
+    fn bump(_ n: Int) { width += n }
+}
+
+@immutable
+final class Holder: Sendable {
+    let window: any Window = Pane()
+}
+
+fn main() {
+    let window: any Window = Pane()
+    let other = window
+    let held = Mutex<(() -> ())?>(none)
+    held.withLock { $0 = { window.width = 5 } }
+    held.withLock { $0?() }
+    held.withLock { $0 = { window.width += 10 } }
+    held.withLock { $0?() }
+    held.withLock { $0 = { window.sizes.append(1) } }
+    held.withLock { $0?() }
+    held.withLock { $0 = { window.bump(100) } }
+    held.withLock { $0?() }
+    print("\(other.width) \(other.sizes)")
+    held.withLock { $0 = { window.twice += 2 } }
+    held.withLock { $0?() }
+    held.withLock { $0 = { window.grow(1000) } }
+    held.withLock { $0?() }
+    print("\(other.width)")
+
+    let holder = Holder()
+    held.withLock { $0 = { holder.window.width = 7 } }
+    held.withLock { $0?() }
+    held.withLock { $0 = { holder.window.grow(7) } }
+    held.withLock { $0?() }
+    print("\(holder.window.width)")
+
+    let locked = Mutex<any Window>(Pane())
+    locked.withLock { $0.width = 3 }
+    locked.withLock { $0.grow(3) }
+    print("\(locked.withLock { $0.width })")
+}

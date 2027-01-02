@@ -636,6 +636,35 @@ _Noreturn static void stop_at_once(int status) {
     _exit(status);
 }
 
+#if defined(__APPLE__)
+// What ReportCrash reads of each image in the process that crashed, and shows
+// as its "asi" (Application Specific Information): the layout is the system's
+// (CrashReporterClient.h), which Swift's and Rust's runtimes fill in too.
+static struct {
+    uint64_t version, message, signature, backtrace, message2, thread, dialog_mode, abort_cause;
+} crash_annotations __attribute__((used, section("__DATA,__crash_info"))) = { .version = 5 };
+#endif
+
+// Called from a signal's handler too: no memory is made, no lock taken.
+static void trap_note(const char *message, size_t length, const char *site) {
+#if defined(__APPLE__)
+    static char told[4096];
+    size_t at = 0;
+    const char *parts[] = { "fatal error: ", message, site == NULL ? "" : "\n  at ", site == NULL ? "" : site };
+    for (int i = 0; i < 4; i++) {
+        size_t count = i == 1 ? length : strlen(parts[i]);
+        for (size_t j = 0; j < count && at < sizeof told - 1; j++) {
+            told[at++] = parts[i][j] == '\0' ? ' ' : parts[i][j];
+        }
+    }
+
+    told[at] = '\0';
+    __atomic_store_n(&crash_annotations.message, (uint64_t)(uintptr_t)told, __ATOMIC_RELEASE);
+#else
+    (void)message, (void)length, (void)site;
+#endif
+}
+
 // abort() has the system hear of the crash: macOS's ReportCrash writes a
 // report, and shows a dialog where the process has a window; Linux's
 // systemd-coredump or apport keeps a core. A trap the program expects ends
@@ -1065,6 +1094,8 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         static const char message[] = "fatal error: stack overflow: calls nested too deeply\n";
         ssize_t written = write(STDERR_FILENO, message, sizeof message - 1);
         (void)written;
+        static const char said[] = "stack overflow: calls nested too deeply";
+        trap_note(said, sizeof said - 1, NULL);
         signal(SIGABRT, SIG_DFL);
         stop_trapped();
     }
@@ -1207,22 +1238,7 @@ static void unmap_slab(void *slab, size_t size) {
     munmap(slab, size);
 }
 
-static inline void *alloc_aligned(size_t alignment, size_t size) {
-    void *block = NULL;
-    return posix_memalign(&block, alignment, size) == 0 ? block : NULL;
-}
-
-static inline void free_aligned(void *block) {
-    free(block);
-}
-
-static inline size_t block_size(void *block) {
-#if defined(__APPLE__)
-    return malloc_size(block);
-#else
-    return malloc_usable_size(block);
-#endif
-}
+#include "platform_libc_posix.c"
 
 // The most this program's memory has held. On Linux, getrusage's ru_maxrss
 // is the wrong measure: it survives execve, and exec sets it from the memory
@@ -1415,211 +1431,9 @@ static int64_t hardware_counter(bool cycles) {
 #endif
 }
 
-// ---- Time (Sable.Time's floor) ------------------------------------------
-
-// macOS has CLOCK_MONOTONIC in whole microseconds, and CLOCK_MONOTONIC_RAW,
-// which counts through a sleep as it does, as fine as the processor's counter.
-int64_t sable_time_monotonic(void) {
-#if defined(__APPLE__)
-    return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-#else
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-#endif
-}
-
-// macOS counts CLOCK_MONOTONIC_RAW through a sleep, and CLOCK_UPTIME_RAW not;
-// Linux's CLOCK_MONOTONIC already stops while the machine is suspended (its
-// CLOCK_BOOTTIME is the one that does not).
-int64_t sable_time_suspending(void) {
-#if defined(__APPLE__)
-    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-#else
-    return sable_time_monotonic();
-#endif
-}
-
-int64_t sable_time_wall_clock(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-}
-
-// At least as long as asked: nanosleep resumes after a signal.
-void sable_time_sleep(int64_t nanoseconds) {
-    if (nanoseconds <= 0) {
-        return;
-    }
-
-    struct timespec wait = { (time_t)(nanoseconds / 1000000000), (long)(nanoseconds % 1000000000) };
-    while (nanosleep(&wait, &wait) != 0 && errno == EINTR) {
-    }
-}
-
 // ---- Threads ---------------------------------------------------------------
 
-static void mutex_init(PlatformMutex *mutex) {
-    pthread_mutex_init(mutex, NULL);
-}
-
-static void mutex_lock(PlatformMutex *mutex) {
-    pthread_mutex_lock(mutex);
-}
-
-static void mutex_unlock(PlatformMutex *mutex) {
-    pthread_mutex_unlock(mutex);
-}
-
-static bool mutex_try_lock(PlatformMutex *mutex) {
-    return pthread_mutex_trylock(mutex) == 0;
-}
-
-// What it looks like now, without taking its cache line from the thread that
-// holds it; true where the system's mutex does not say.
-static bool mutex_looks_free(PlatformMutex *mutex) {
-#if defined(__GLIBC__)
-    return __atomic_load_n(&mutex->__data.__lock, __ATOMIC_RELAXED) == 0;
-#else
-    (void)mutex;
-    return true;
-#endif
-}
-
-// A timed wait counts on the monotonic clock: macOS waits for a relative
-// time, and elsewhere the condition is made to use that clock.
-static void condition_init(PlatformCondition *condition) {
-#if defined(__APPLE__)
-    pthread_cond_init(condition, NULL);
-#else
-    pthread_condattr_t attributes;
-    pthread_condattr_init(&attributes);
-    pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
-    pthread_cond_init(condition, &attributes);
-    pthread_condattr_destroy(&attributes);
-#endif
-}
-
-static void condition_wait(PlatformCondition *condition, PlatformMutex *mutex, int64_t until) {
-    if (until < 0) {
-        pthread_cond_wait(condition, mutex);
-        return;
-    }
-
-#if defined(__APPLE__)
-    int64_t left = until - sable_time_monotonic();
-    if (left <= 0) {
-        return;
-    }
-
-    if (left > 86400000000000) {
-        left = 86400000000000; // a day at most: the caller waits again
-    }
-
-    struct timespec wait = { (time_t)(left / 1000000000), (long)(left % 1000000000) };
-    pthread_cond_timedwait_relative_np(condition, mutex, &wait);
-#else
-    struct timespec deadline = { (time_t)(until / 1000000000), (long)(until % 1000000000) };
-    pthread_cond_timedwait(condition, mutex, &deadline);
-#endif
-}
-
-static void condition_signal(PlatformCondition *condition) {
-    pthread_cond_signal(condition);
-}
-
-static void condition_broadcast(PlatformCondition *condition) {
-    pthread_cond_broadcast(condition);
-}
-
-// What macOS's kernel keeps of them by their address goes too (#1249).
-static void mutex_destroy(PlatformMutex *mutex) {
-    pthread_mutex_destroy(mutex);
-}
-
-static void condition_destroy(PlatformCondition *condition) {
-    pthread_cond_destroy(condition);
-}
-
-// Whether the calling thread was given processors, or a priority, of its own.
-// On Linux a thread it starts would have them too.
-typedef struct Placed {
-    bool bound, ranked;
-} Placed;
-
-static _Thread_local Placed placed_here;
-
-// The calling thread, just started by one so placed, is where the program
-// started, and as urgent: as on every other system.
-static void placement_undo(Placed starter);
-
-typedef struct ThreadStart {
-    void (*run)(void *argument);
-    void *argument;
-    Placed starter;
-} ThreadStart;
-
-static void *thread_main(void *pointer) {
-    ThreadStart start = *(ThreadStart *)pointer;
-    free(pointer);
-    placement_undo(start.starter);
-    // A stack for the overflow handler, for as long as the thread runs.
-    char *memory = malloc(SIGNAL_STACK);
-    stack_low = thread_stack_low();
-    bool given = give_signal_stack(memory);
-    start.run(start.argument);
-    if (given) {
-        stack_t none = { .ss_flags = SS_DISABLE, .ss_size = SIGNAL_STACK };
-        sigaltstack(&none, NULL);
-    }
-
-    free(memory);
-    return NULL;
-}
-
-static _Thread_local int thread_start_failure;
-
-static int thread_start_error(char **text) {
-    *text = copy_text(strerror(thread_start_failure));
-    return thread_start_failure;
-}
-
-static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
-    ThreadStart *start = malloc(sizeof *start);
-    if (start == NULL) {
-        thread_start_failure = ENOMEM;
-        return false;
-    }
-
-    start->run = run;
-    start->argument = argument;
-    start->starter = placed_here;
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    // Whole pages, and room for a handler's frames and the runtime's own.
-    enum { LEAST = 256 * 1024 };
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    stack = stack < LEAST ? LEAST : stack;
-    stack = stack > SIZE_MAX - page ? SIZE_MAX / page * page : (stack + page - 1) / page * page;
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    pthread_t thread;
-    thread_start_failure = pthread_attr_setstacksize(&attributes, stack);
-    if (thread_start_failure == 0) {
-        thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
-    }
-
-    pthread_attr_destroy(&attributes);
-    if (thread_start_failure != 0) {
-        free(start);
-    }
-
-    return thread_start_failure == 0;
-}
-
-// As large as the main thread's usually is: a task's calls run here.
-static bool thread_start(void (*run)(void *argument), void *argument) {
-    return thread_start_sized(run, argument, THREAD_STACK);
-}
+#include "platform_threads_posix.c"
 
 #if defined(__APPLE__)
 static void placement_note(void) { }
@@ -2305,10 +2119,6 @@ static int processor_count(void) {
 }
 #endif
 
-static void thread_yield(void) {
-    sched_yield();
-}
-
 #if defined(__linux__)
 // The futexes of this process alone (PRIVATE), which the kernel finds by
 // address. The wait fails where the word has changed (EAGAIN) or a signal
@@ -2340,32 +2150,6 @@ static bool process_barrier(void) {
             && syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0);
     errno = saved;
     return done;
-}
-#endif
-
-static void foreign_thread_end(void *pointer); // foreign.c
-
-#if defined(__APPLE__)
-// Run while the thread's own variables are still there, which a pthread key's
-// destructor may come after.
-void _tlv_atexit(void (*run)(void *value), void *value);
-
-static void platform_at_thread_exit(void *value) {
-    _tlv_atexit(foreign_thread_end, value);
-}
-#else
-static pthread_key_t foreign_key;
-
-static void foreign_key_make(void) {
-    if (pthread_key_create(&foreign_key, foreign_thread_end) != 0) {
-        sable_trap("no thread key is left");
-    }
-}
-
-static void platform_at_thread_exit(void *value) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, foreign_key_make);
-    pthread_setspecific(foreign_key, value);
 }
 #endif
 
@@ -2682,21 +2466,7 @@ static int socket_error_kind(int code) {
     }
 }
 
-static int socket_fail(void) {
-    net_last_failure.code = errno;
-    net_last_failure.kind = socket_error_kind(errno);
-    return IO_FAILED;
-}
-
-static int socket_fail_as(int kind) {
-    net_last_failure.code = 0;
-    net_last_failure.kind = kind;
-    return IO_FAILED;
-}
-
-static bool socket_blocks(void) {
-    return errno == EAGAIN || errno == EWOULDBLOCK;
-}
+#include "platform_sockets_posix.c"
 
 // Nonblocking, closed on exec, and never a SIGPIPE: a write to a closed
 // connection fails instead.
@@ -2837,12 +2607,6 @@ static PlatformSocket socket_adopt(int fd, int kind) {
     return fd;
 }
 
-#ifdef MSG_NOSIGNAL
-#define SOCKET_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define SOCKET_SEND_FLAGS 0
-#endif
-
 // A socket closed on exec: from the start on Linux; elsewhere in
 // socket_prepare, and a program the runtime starts inherits none anyway.
 #ifdef SOCK_CLOEXEC
@@ -2850,82 +2614,6 @@ static PlatformSocket socket_adopt(int fd, int kind) {
 #else
 #define SOCKET_CLOEXEC 0
 #endif
-
-// The address as the system takes it: its length, or 0 for one it cannot.
-static socklen_t socket_address(const PlatformAddress *address, struct sockaddr_storage *to) {
-    memset(to, 0, sizeof *to);
-    if (address->family == NET_IPV4) {
-        struct sockaddr_in *at = (struct sockaddr_in *)to;
-        at->sin_family = AF_INET;
-        at->sin_port = htons((uint16_t)address->port);
-        at->sin_addr.s_addr = htonl((uint32_t)address->low);
-        return sizeof *at;
-    }
-
-    if (address->family == NET_IPV6) {
-        struct sockaddr_in6 *at = (struct sockaddr_in6 *)to;
-        at->sin6_family = AF_INET6;
-        at->sin6_port = htons((uint16_t)address->port);
-        at->sin6_scope_id = address->scope;
-        for (int i = 0; i < 8; i++) {
-            at->sin6_addr.s6_addr[i] = (uint8_t)(address->high >> (56 - 8 * i));
-            at->sin6_addr.s6_addr[8 + i] = (uint8_t)(address->low >> (56 - 8 * i));
-        }
-
-        return sizeof *at;
-    }
-
-    struct sockaddr_un *at = (struct sockaddr_un *)to;
-    at->sun_family = AF_UNIX;
-    size_t length = address->path_length;
-    bool abstract = length > 0 && address->path[0] == '\0';
-#if !defined(__linux__)
-    if (abstract) {
-        return 0;
-    }
-#endif
-    // A name ends at its first zero byte, but for an abstract one.
-    if (length == 0 || length + (abstract ? 0 : 1) > sizeof at->sun_path || (!abstract && memchr(address->path, '\0', length) != NULL)) {
-        return 0;
-    }
-
-    memcpy(at->sun_path, address->path, length);
-    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length + (abstract ? 0 : 1));
-}
-
-static void socket_address_from(const struct sockaddr_storage *from, socklen_t length, PlatformAddress *address) {
-    memset(address, 0, sizeof *address);
-    if (length >= (socklen_t)sizeof(struct sockaddr_in) && from->ss_family == AF_INET) {
-        const struct sockaddr_in *at = (const struct sockaddr_in *)from;
-        address->family = NET_IPV4;
-        address->port = ntohs(at->sin_port);
-        address->low = ntohl(at->sin_addr.s_addr);
-    } else if (length >= (socklen_t)sizeof(struct sockaddr_in6) && from->ss_family == AF_INET6) {
-        const struct sockaddr_in6 *at = (const struct sockaddr_in6 *)from;
-        address->family = NET_IPV6;
-        address->port = ntohs(at->sin6_port);
-        address->scope = at->sin6_scope_id;
-        for (int i = 0; i < 8; i++) {
-            address->high = address->high << 8 | at->sin6_addr.s6_addr[i];
-            address->low = address->low << 8 | at->sin6_addr.s6_addr[8 + i];
-        }
-    } else if (length >= (socklen_t)offsetof(struct sockaddr_un, sun_path) && from->ss_family == AF_UNIX) {
-        const struct sockaddr_un *at = (const struct sockaddr_un *)from;
-        size_t most = (size_t)length - offsetof(struct sockaddr_un, sun_path);
-        if (most > sizeof at->sun_path) {
-            most = sizeof at->sun_path;
-        }
-
-        address->family = NET_UNIX;
-        address->path_length = most > 0 && at->sun_path[0] == '\0' ? most : strnlen(at->sun_path, most);
-#if !defined(__linux__)
-        if (most > 0 && at->sun_path[0] == '\0') {
-            address->path_length = 0;
-        }
-#endif
-        memcpy(address->path, at->sun_path, address->path_length);
-    }
-}
 
 // A socket for the address, prepared; or -1.
 static int socket_open(const PlatformAddress *address, int kind) {
@@ -2949,17 +2637,6 @@ static int socket_open(const PlatformAddress *address, int kind) {
 
     return fd;
 #endif
-}
-
-static int socket_give_up(int fd) {
-    int code = errno;
-    close(fd);
-    errno = code;
-    return socket_fail();
-}
-
-static bool socket_set(int fd, int level, int name, int value) {
-    return setsockopt(fd, level, name, &value, sizeof value) == 0;
 }
 
 // What is settled before a socket is bound. An IPv6 socket takes IPv4 too
@@ -3195,41 +2872,6 @@ static int socket_connect_datagram(PlatformSocket socket, const PlatformAddress 
     }
 
     return connect((int)socket, (struct sockaddr *)&to, length) == 0 ? 0 : socket_fail();
-}
-
-static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
-#if defined(__APPLE__)
-    // Descriptors that come with the bytes of a Unix domain socket are closed,
-    // as the other systems' kernels do where a read has no room for them:
-    // macOS's leaves them open, with no one to know of them.
-    int none;
-    bool lost;
-    return socket_read_descriptors(socket, bytes, size, NULL, 0, &none, &lost, NULL, NULL);
-#else
-    for (;;) {
-        ssize_t got = recv((int)socket, bytes, (size_t)size, 0);
-        if (got >= 0) {
-            return got;
-        }
-
-        if (errno != EINTR) {
-            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
-        }
-    }
-#endif
-}
-
-static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size) {
-    for (;;) {
-        ssize_t sent = send((int)socket, bytes, (size_t)size, SOCKET_SEND_FLAGS);
-        if (sent >= 0) {
-            return sent;
-        }
-
-        if (errno != EINTR) {
-            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
-        }
-    }
 }
 
 static int64_t socket_peek(PlatformSocket socket, void *bytes, int64_t size) {
@@ -3752,19 +3394,6 @@ static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t s
 }
 #endif
 
-static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address) {
-    struct sockaddr_storage at;
-    socklen_t length = sizeof at;
-    memset(&at, 0, sizeof at);
-    if ((peer ? getpeername : getsockname)((int)socket, (struct sockaddr *)&at, &length) != 0) {
-        socket_fail();
-        return false;
-    }
-
-    socket_address_from(&at, length, address);
-    return true;
-}
-
 // macOS names it only for RFC 3542's API; it is the same number on Linux.
 #ifndef IPV6_DONTFRAG
 #define IPV6_DONTFRAG 62
@@ -4055,14 +3684,6 @@ static bool socket_membership(PlatformSocket socket, bool join, const PlatformAd
     return true;
 }
 
-static void socket_shutdown(PlatformSocket socket, bool writing) {
-    shutdown((int)socket, writing ? SHUT_WR : SHUT_RD);
-}
-
-static void socket_close(PlatformSocket socket) {
-    close((int)socket);
-}
-
 static int unix_datagram_send(const char *name, size_t name_length, const void *bytes, size_t length) {
     bool abstract = name_length > 0 && name[0] == '@';
 #if !defined(__linux__)
@@ -4106,66 +3727,6 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
 }
 
 // ---- Names and interfaces ------------------------------------------------------
-
-static NetFailure resolver_failure(int error, int number) {
-    switch (error) {
-        case EAI_NONAME:
-#ifdef EAI_NODATA
-#if EAI_NODATA != EAI_NONAME
-        case EAI_NODATA:
-#endif
-#endif
-        case EAI_FAMILY:
-            return (NetFailure) { NET_ERROR_NOT_FOUND, error };
-        case EAI_AGAIN:
-            return (NetFailure) { NET_ERROR_TRY_LATER, error };
-        case EAI_SYSTEM: {
-            // Out of descriptors is no lookup that ran out of time.
-            int kind = socket_error_kind(number);
-            return (NetFailure) { kind == NET_ERROR_TRY_LATER ? NET_ERROR_OTHER : kind, number };
-        }
-        default:
-            return (NetFailure) { NET_ERROR_RESOLVER, error };
-    }
-}
-
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
-    *addresses = NULL;
-    struct addrinfo hints = { 0 };
-    hints.ai_family = family == NET_IPV4 ? AF_INET : family == NET_IPV6 ? AF_INET6 : AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo *found = NULL;
-    int error = getaddrinfo(host, NULL, &hints, &found);
-    if (error != 0) {
-        *failure = resolver_failure(error, errno);
-        return -1;
-    }
-
-    int count = 0;
-    for (struct addrinfo *at = found; at != NULL; at = at->ai_next) {
-        count++;
-    }
-
-    PlatformAddress *all = calloc((size_t)count + 1, sizeof *all);
-    if (all == NULL) {
-        sable_trap("out of memory");
-    }
-
-    int n = 0;
-    for (struct addrinfo *at = found; at != NULL; at = at->ai_next) {
-        struct sockaddr_storage address;
-        memset(&address, 0, sizeof address);
-        if (at->ai_addrlen <= sizeof address) {
-            memcpy(&address, at->ai_addr, at->ai_addrlen);
-            socket_address_from(&address, at->ai_addrlen, &all[n]);
-            n += all[n].family == NET_IPV4 || all[n].family == NET_IPV6 ? 1 : 0;
-        }
-    }
-
-    freeaddrinfo(found);
-    *addresses = all;
-    return n;
-}
 
 static int host_name_of(const PlatformAddress *address, char **name, NetFailure *failure) {
     *name = NULL;
@@ -4288,12 +3849,7 @@ static int interfaces_list(PlatformInterface **interfaces) {
     return n;
 }
 
-// ---- Arguments, files and the environment ----------------------------------
-
-static char **platform_arguments(int argc, char **argv, int *count) {
-    *count = argc;
-    return argv;
-}
+// ---- Files -----------------------------------------------------------------
 
 static FILE *open_file(const char *name, const char *mode) {
     // Closed on exec ("e"), as every descriptor the runtime opens is.
@@ -4323,33 +3879,7 @@ static bool is_directory(const char *name) {
     return stat(name, &info) == 0 && S_ISDIR(info.st_mode);
 }
 
-static char *environment_variable(const char *name) {
-    const char *value = getenv(name);
-    return value == NULL ? NULL : copy_text(value);
-}
-
 // ---- Processes (Sable.Process's floor) ----------------------------------
-
-static char *current_directory(void) {
-    // Of any length: a path walked down to may be longer than one that a
-    // call takes.
-    for (size_t size = 4096;; size *= 2) {
-        char *path = malloc(size);
-        if (path == NULL) {
-            sable_trap("out of memory");
-        }
-
-        if (getcwd(path, size) != NULL) {
-            return path;
-        }
-
-        // ENOENT: the directory is there no more.
-        free(path);
-        if (errno != ERANGE) {
-            return NULL;
-        }
-    }
-}
 
 static int64_t process_id(void) {
     return (int64_t)getpid();

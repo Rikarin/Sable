@@ -51,7 +51,9 @@ import pathlib
 import subprocess
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1]), str(pathlib.Path(__file__).resolve().parents[2])]
+
+from tables import digits, write  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 OUTPUT = ROOT / "lib" / "Sable.Text" / "CodePageTables.sb"
@@ -95,7 +97,6 @@ DIGESTS = {
     "index-gb18030-ranges.txt": "874c6b6f6f74cf7d427ad228d5b41ddd9354fffd92a2259bf429f86e6baa7a1e",
     "index-iso-2022-jp-katakana.txt": "185c3c20c896eca514cde0aabf570523d3ae3624d0a3d39f71455f2d3ff0e207",
 }
-DIGITS = "".join(chr(0x30 + i) for i in range(32))
 
 # CodePage's single-byte cases, in order, with the WHATWG name of each.
 SINGLE = [
@@ -150,16 +151,6 @@ INDEXES = [("jis0208", "Jis0208"), ("jis0212", "Jis0212"), ("gb18030", "Gb18030"
 def index_name(name):
     """The index an encoding's bytes are read by: ISO-8859-8-I has ISO-8859-8's."""
     return "iso-8859-8" if name == "ISO-8859-8-I" else name.lower()
-
-
-def digits(value, width):
-    out = []
-    for _ in range(width):
-        out.append(DIGITS[value % 32])
-        value //= 32
-    if value:
-        raise ValueError("does not fit")
-    return "".join(reversed(out))
 
 
 def read_pairs(data, name):
@@ -287,8 +278,7 @@ def tables(data):
         sys.exit("index-iso-2022-jp-katakana.txt is not pointers 0 to 62")
     text += ("\n// Index ISO-2022-JP katakana: U+FF61 to U+FF9F's fullwidth code points, 4 digits each.\n"
              f'const codePageIso2022JpKatakana = "{"".join(digits(code, 4) for _, code in katakana)}"\n')
-    with open(OUTPUT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    write(OUTPUT, text)
     print(f"wrote {OUTPUT.relative_to(ROOT)}: {len(PAGES)} code pages, {len(found)} labels; {', '.join(sizes)} bytes")
 
 

@@ -1507,13 +1507,13 @@ struct SilkChannel {
 
     // ---- A frame (decode_frame.c) ----
 
-    // A frame into `dst` from outAt, or one concealed where `lost`: how
-    // many samples.
-    mutating fn decodeFrame(_ dec: inout OpusRangeDecoder, _ dst: inout Int[], _ outAt: Int, lost: Bool, conditional: Int) -> Int {
+    // A frame into `dst` from outAt, or one concealed where it is lost, or
+    // has no copy to be decoded from: how many samples.
+    mutating fn decodeFrame(_ dec: inout OpusRangeDecoder, _ dst: inout Int[], _ outAt: Int, from source: SilkSource, conditional: Int) -> Int {
         var length = frameLength
         ltpScale = 0
-        if !lost {
-            decodeIndices(&dec, frame: framesDecoded, lbrr: false, coding: conditional)
+        if source == .Frame || (source == .Copy && lbrrFlags[framesDecoded] != 0) {
+            decodeIndices(&dec, frame: framesDecoded, lbrr: source == .Copy, coding: conditional)
 
             decodePulses(&dec)
             decodeParameters(conditional: conditional == 2)
@@ -1889,6 +1889,15 @@ struct SilkChannel {
 
 // ---- The decoder (dec_API.c) ----------------------------------------------------
 
+// What a frame is decoded from: its own coding, nothing, as it is lost, or
+// the copy of it in the packet after it (LBRR, RFC 6716 §4.2.4).
+@derive(Equatable)
+enum SilkSource {
+    Frame
+    Lost
+    Copy
+}
+
 struct OpusSilk {
     // The output's channels and rate.
     let channels: Int
@@ -2006,8 +2015,8 @@ struct OpusSilk {
     // A SILK frame of `payloadMs` into pcm from `at`, interleaved, at the
     // output's rate (silk_Decode): how many samples a channel, or -1 where
     // it cannot be.
-    mutating fn decode(_ dec: inout OpusRangeDecoder, lost: Int, firstFrame: Bool, streamChannels: Int, internalRate: Int, payloadMs: Int, into pcm: inout I16[], at: Int) -> Int {
-        let isLost = lost == 1
+    mutating fn decode(_ dec: inout OpusRangeDecoder, from source: SilkSource, firstFrame: Bool, streamChannels: Int, internalRate: Int, payloadMs: Int, into pcm: inout I16[], at: Int) -> Int {
+        let isLost = source == .Lost
         if firstFrame {
             left.framesDecoded = 0
             right.framesDecoded = 0
@@ -2057,7 +2066,8 @@ struct OpusSilk {
         channelsApi = channels
         channelsInternal = streamChannels
 
-        // The packet's VAD and LBRR flags, and its LBRR frames read past.
+        // The packet's VAD and LBRR flags, and its LBRR frames read past
+        // where they are not what is decoded.
         var onlyMiddle = false
         if !isLost && left.framesDecoded == 0 {
             for n in 0..<streamChannels {
@@ -2101,7 +2111,7 @@ struct OpusSilk {
                 }
             }
 
-            for i in 0..<left.framesPerPacket {
+            for i in 0..<(source == .Frame ? left.framesPerPacket : 0) {
                 for n in 0..<streamChannels {
                     let flags = n == 0 ? left.lbrrFlags : right.lbrrFlags
                     if flags[i] != 0 {
@@ -2124,9 +2134,10 @@ struct OpusSilk {
         }
 
         if streamChannels == 2 {
-            if !isLost {
+            let frame = left.framesDecoded
+            if source == .Frame || (source == .Copy && left.lbrrFlags[frame] != 0) {
                 decodeStereoPrediction(&dec)
-                if right.vadFlags[left.framesDecoded] == 0 {
+                if (source == .Frame ? right.vadFlags[frame] : right.lbrrFlags[frame]) == 0 {
                     onlyMiddle = dec.icdf(silkStereoOnlyCodeMidIcdf[0..<2], bits: 8) == 1
                 } else {
                     onlyMiddle = false
@@ -2152,7 +2163,11 @@ struct OpusSilk {
             right.firstFrameAfterReset = true
         }
 
-        let hasSide = isLost ? !previousDecodeOnlyMiddle : !onlyMiddle
+        var hasSide = !onlyMiddle
+        if source != .Frame {
+            hasSide = !previousDecodeOnlyMiddle || (source == .Copy && streamChannels == 2 && right.lbrrFlags[left.framesDecoded] != 0)
+        }
+
         var decodedSamples = 0
         for n in 0..<streamChannels {
             if n == 0 || hasSide {
@@ -2160,14 +2175,16 @@ struct OpusSilk {
                 var conditional = 2
                 if index <= 0 {
                     conditional = 0
+                } else if source == .Copy {
+                    conditional = (n == 0 ? left.lbrrFlags[index - 1] : right.lbrrFlags[index - 1]) != 0 ? 2 : 0
                 } else if n > 0 && previousDecodeOnlyMiddle {
                     conditional = 1
                 }
 
                 if n == 0 {
-                    decodedSamples = left.decodeFrame(&dec, &frame0, 2, lost: isLost, conditional: conditional)
+                    decodedSamples = left.decodeFrame(&dec, &frame0, 2, from: source, conditional: conditional)
                 } else {
-                    _ = right.decodeFrame(&dec, &frame1, 2, lost: isLost, conditional: conditional)
+                    _ = right.decodeFrame(&dec, &frame1, 2, from: source, conditional: conditional)
                 }
             } else {
                 for i in 0..<decodedSamples {

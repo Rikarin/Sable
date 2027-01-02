@@ -73,9 +73,10 @@ fn anUnpairedSurrogateThrowsWhereItIs() {
 @test
 fn utf32BecomesTextWhenEachCodeIsAScalar() {
     var codes: U32[] = [0x61, 0x20AC, 0x1F600]
-    assertEqual(String.fromUtf32(codes) ?? "?", "a€😀")
+    assertEqual(try! String.fromUtf32(codes), "a€😀")
     codes.append(0xD800)
-    expect(String.fromUtf32(codes) == none, "a surrogate is no scalar")
+    expectThrows(Utf32Error(index: 3)) { _ = try String.fromUtf32(codes) }
+    expect(try! String.fromUtf32([]) == "" && String.fromUtf32Lossy([]) == "")
 }
 
 @test
@@ -87,8 +88,9 @@ fn latin1BytesAreTheirOwnScalars() {
 
 @test
 fn asciiBytesBecomeTextOnlyWhenAscii() {
-    assertEqual(String.fromAscii([0x6F, 0x6B]) ?? "?", "ok")
-    expect(String.fromAscii([0x6F, 0xE9]) == none, "0xE9 is not ASCII")
+    assertEqual(try! String.fromAscii([0x6F, 0x6B]), "ok")
+    expectThrows(AsciiError(offset: 1)) { _ = try String.fromAscii([0x6F, 0xE9]) }
+    expect(try! String.fromAscii([]) == "" && String.fromAsciiLossy([0x6F, 0x6B]) == "ok")
 }
 
 @test
@@ -110,7 +112,7 @@ fn encodingAndDecodingRoundTrip() throws {
     let text = "Grüße, 世界 😀\u{0}"
     expect(try String.fromUtf8(text.utf8Bytes()) == text)
     expect(try String.fromUtf16(text.utf16Units()) == text)
-    assertEqual(String.fromUtf32(text.utf32Units()) ?? "?", text)
+    expect(try String.fromUtf32(text.utf32Units()) == text)
 }
 
 @test
@@ -118,7 +120,7 @@ fn anyTextRoundTripsThroughEachForm() {
     forAll { (text: String) in
         expect(try String.fromUtf8(text.utf8Bytes()) == text)
         expect(try String.fromUtf16(text.utf16Units()) == text)
-        expect(String.fromUtf32(text.utf32Units()) == text)
+        expect(try String.fromUtf32(text.utf32Units()) == text)
         expect(text.utf16Count == text.utf16Units().count)
     }
 }
@@ -135,4 +137,42 @@ fn anErrorOfUtf16IsAnyError() {
     } catch {
         expect("\(error)" == "unpaired surrogate at code unit 0" && error.description() == "unpaired surrogate at code unit 0")
     }
+}
+
+@test(arguments: [0xD800, 0xDFFF, 0x11_0000, 0xFFFF_FFFF])
+fn aCodeThatIsNoScalarIsSaidWhereItIs(_ code: U32) {
+    for (codes, at, lossy) in [
+        ([code, 0x61, 0x62], 0, "\u{FFFD}ab"),
+        ([0x61, 0x62, code], 2, "ab\u{FFFD}"),
+        ([0x61, code, code], 1, "a\u{FFFD}\u{FFFD}"),
+    ] {
+        let error = expectThrows(Utf32Error.self) { _ = try String.fromUtf32(codes) }
+        expect(error?.index == at)
+        expect(error?.description() == "no Unicode scalar value at code \(at)")
+        expect(String.fromUtf32Lossy(codes) == lossy)
+    }
+}
+
+@test(arguments: [0x80, 0xFF])
+fn aByteThatIsNotAsciiIsSaidWhereItIs(_ byte: U8) {
+    for (bytes, at, lossy) in [
+        ([byte, 0x61, 0x62], 0, "\u{FFFD}ab"),
+        ([0x61, 0x62, byte], 2, "ab\u{FFFD}"),
+        ([0x61, byte, byte], 1, "a\u{FFFD}\u{FFFD}"),
+    ] {
+        let error = expectThrows(AsciiError.self) { _ = try String.fromAscii(bytes) }
+        expect(error?.offset == at)
+        expect(error?.description() == "not ASCII at byte \(at)")
+        expect(String.fromAsciiLossy(bytes) == lossy)
+    }
+}
+
+@test
+fn aReplacementStandsForWhatLatin1AndAsciiHaveNot() {
+    let text = "é €😀."
+    expect(text.latin1Bytes(replacement: 0x3F) == [0xE9, 0x20, 0x3F, 0x3F, 0x2E])
+    expect(text.asciiBytes(replacement: 0x3F) == [0x3F, 0x20, 0x3F, 0x3F, 0x2E])
+    expect("ok".latin1Bytes(replacement: 0x3F) == "ok".utf8Bytes() && "ok".asciiBytes(replacement: 0x3F) == "ok".utf8Bytes())
+    expect("".asciiBytes(replacement: 0x3F).isEmpty)
+    expectPanic("must be ASCII") { _ = "ok".latin1Bytes(replacement: 0xBF) }
 }

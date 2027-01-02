@@ -60,6 +60,7 @@ python3 -I tools/conformance/semver/run.py run data/node-semver
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/opus_excerpts.py data/opus_newvectors
 python3 -I tools/conformance/audio/opus_tone.py path/to/libopus.so.0
+python3 -I tools/conformance/audio/opus_recovery.py path/to/libopus.so.0
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
 python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
@@ -312,7 +313,7 @@ library is from the reference, on the machine it runs on.
 unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
 color type, bit depth, interlacing, filter, chunk order and size, and 14
 corrupt ones; free to use. Each good image is decoded and compared with what a
-small PNG reader in `run.py`, on Python's zlib, makes of it, and encoded again
+small PNG reader in `png.py`, on Python's zlib, makes of it, and encoded again
 as PNG, QOI and BMP; each corrupt one must be refused. Each good one's
 `ImageInfo` must give its color type, interlacing and color chunks (gAMA,
 cHRM, sRGB and iCCP, each the first well formed before PLTE and IDAT, as
@@ -535,8 +536,8 @@ their `.expected`.
 ## drawing: color fonts
 
 `color.py` reads COLR (versions 0 and 1), CPAL, CBDT/CBLC and sbix, written
-apart from Sable's reader from OpenType 1.9's chapters on them, with a PNG
-decoder of its own, and makes `golden/color.txt`'s lines scenes of
+apart from Sable's reader from OpenType 1.9's chapters on them, with the PNG
+decoder of `png.py`, and makes `golden/color.txt`'s lines scenes of
 `canvas.py`'s reference renderer: `canvas.py` writes them as
 `golden/color-<name>.png` (`--check` compares, as for the other scenes;
 `--resvg` leaves them out, as SVG cannot say a sweep or a paint graph's
@@ -1042,7 +1043,9 @@ checked against them (#528).
 packets of those vectors that the module's own tests decode, which are in the
 repository, and prints the MD5 of the reference's output for those the tests
 hold to it. `opus_tone.py` writes `tone.bit` there, a steady tone coded by
-libopus, for the tests of concealment.
+libopus, for the tests of concealment, and `opus_recovery.py` the
+`recovery-*.bit`, a voice coded with forward error correction, printing the
+MD5 of what libopus recovers of it.
 
 `mp3_tables.py` writes `lib/Sable.Audio/Mp3Tables.sb` from ISO's reference
 software, dist10 (http://www.mp3-tech.org/programmer/sources/dist10.tgz,

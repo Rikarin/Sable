@@ -15,35 +15,24 @@ import pathlib
 import subprocess
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1]), str(pathlib.Path(__file__).resolve().parents[2])]
+import ucd
 from common import Tally, build, parser
-
-
-def data_lines(path):
-    for line in path.read_text(encoding="utf-8").split("\n"):
-        line = line.split("#", 1)[0].strip()
-        if line:
-            yield [field.strip() for field in line.split(";")]
-
-
-def code_range(field):
-    low, _, high = field.partition("..")
-    return int(low, 16), int(high or low, 16)
 
 
 def expected(data):
     """Every code point's (Script, Script_Extensions), as ISO 15924 codes."""
     codes = {}
-    for fields in data_lines(data / "PropertyValueAliases.txt"):
+    for fields in ucd.data_lines(data / "PropertyValueAliases.txt"):
         if fields[0] == "sc":
             codes[fields[2]] = fields[1]
     script = ["Zzzz"] * 0x110000
-    for fields in data_lines(data / "Scripts.txt"):
-        low, high = code_range(fields[0])
+    for fields in ucd.data_lines(data / "Scripts.txt"):
+        low, high = ucd.code_range(fields[0])
         script[low:high + 1] = [codes[fields[1]]] * (high - low + 1)
     extensions = [None] * 0x110000
-    for fields in data_lines(data / "ScriptExtensions.txt"):
-        low, high = code_range(fields[0])
+    for fields in ucd.data_lines(data / "ScriptExtensions.txt"):
+        low, high = ucd.code_range(fields[0])
         for c in range(low, high + 1):
             members = fields[1].split()
             own = [script[c]] if script[c] in members else []

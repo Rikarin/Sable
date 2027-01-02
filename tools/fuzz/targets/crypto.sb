@@ -1,10 +1,11 @@
 module FuzzCrypto
 
-// ASN.1, certificates and keys as others write them: refused, or read whole,
-// and written back as they were.
+// ASN.1, certificates, keys, and signed and encrypted messages as others write
+// them: refused, or read whole, and written back as they were.
 
 import Sable.Testing
 import Sable.Crypto
+import Sable.Crypto.Jose
 import Sable.Crypto.X509
 import Sable.Serialize.Asn1
 import Sable.Text
@@ -137,5 +138,121 @@ fn jwk(_ data: U8[:]) {
     _ = try? PublicKey.parse(jwk: text)
     if let key = try? PrivateKey.parse(jwk: text) {
         assert((try? PrivateKey.parse(jwk: key.jwk())) == key, "a key is another after JWK")
+    }
+}
+
+// ---- JOSE and COSE --------------------------------------------------------------
+
+/// A JSON Web Signature, Encryption and Token, compact or in JSON, and the
+/// sets of keys: what reads writes as what writes the same again.
+@fuzz
+fn jose(_ data: U8[:]) {
+    let text = String.fromUtf8Lossy(data)
+    if let signed = try? JsonWebSignature.parse(compact: text) {
+        assert((try? signed.compact()) == text, "a compact signature is written otherwise than it was")
+    }
+
+    if let signed = try? JsonWebSignature.parse(json: text) {
+        if let written = try? signed.json() {
+            guard let again = try? JsonWebSignature.parse(json: written) else {
+                fatalError("a signature's JSON does not read as it is written: \(written)")
+            }
+
+            assert((try? again.json()) == written, "a signature's JSON is written otherwise the second time")
+        }
+    }
+
+    if let sealed = try? JsonWebEncryption.parse(compact: text) {
+        assert((try? sealed.compact()) == text, "a compact encryption is written otherwise than it was")
+    }
+
+    if let sealed = try? JsonWebEncryption.parse(json: text) {
+        if let written = try? sealed.json() {
+            guard let again = try? JsonWebEncryption.parse(json: written) else {
+                fatalError("an encryption's JSON does not read as it is written: \(written)")
+            }
+
+            assert((try? again.json()) == written, "an encryption's JSON is written otherwise the second time")
+        }
+    }
+
+    _ = try? JsonWebToken.parse(text)
+    _ = try? JwtClaims.parse(json: text)
+    _ = try? JoseHeader.parse(json: text)
+    _ = try? JsonWebKeySet.parse(text)
+    _ = try? OpenIdConfiguration.parse(text)
+}
+
+// What reads is written as bytes that read, and are written the same.
+fn message<T>(_ data: U8[:], _ name: String, _ parse: (U8[]) throws(JoseError) -> T, _ bytes: (T) -> U8[]) {
+    if let value = try? parse(data.toArray()) {
+        let written = bytes(value)
+        guard let again = try? parse(written) else {
+            fatalError("\(name) does not read as it is written")
+        }
+
+        assert(bytes(again) == written, "\(name) is written otherwise the second time")
+    }
+}
+
+/// The messages of COSE, and its keys.
+@fuzz
+fn cose(_ data: U8[:]) {
+    message(data, "COSE_Sign1", { try CoseSign1.parse($0) }, { $0.bytes })
+    message(data, "COSE_Sign", { try CoseSign.parse($0) }, { $0.bytes })
+    message(data, "COSE_Mac0", { try CoseMac0.parse($0) }, { $0.bytes })
+    message(data, "COSE_Mac", { try CoseMac.parse($0) }, { $0.bytes })
+    message(data, "COSE_Encrypt0", { try CoseEncrypt0.parse($0) }, { $0.bytes })
+    message(data, "COSE_Encrypt", { try CoseEncrypt.parse($0) }, { $0.bytes })
+    _ = try? CoseKey.parse(data.toArray())
+    _ = try? CoseKeySet.parse(data.toArray())
+}
+
+// ---- Messages in DER ------------------------------------------------------------
+
+/// CMS: signed data, verified, and enveloped data.
+@fuzz
+fn cms(_ data: U8[:]) {
+    if let signed = try? CmsSignedData.parse(der: data) {
+        assert((try? CmsSignedData.parse(der: signed.der)) == signed, "signed data is another after DER")
+        _ = "\(signed:?)"
+        _ = try? signed.verify()
+        for signer in signed.signers {
+            _ = signer.timestamp
+        }
+    }
+
+    if let sealed = try? CmsEnvelopedData.parse(der: data) {
+        assert((try? CmsEnvelopedData.parse(der: sealed.der)) == sealed, "enveloped data is another after DER")
+    }
+}
+
+/// A PKCS#12 file of the password "fuzz", of few rounds of its key derivation.
+@fuzz
+fn pkcs12(_ data: U8[:]) {
+    _ = try? Pkcs12.parse(der: data, password: "fuzz", iterationLimit: 100)
+}
+
+/// What a revocation responder and a timestamp authority are asked, and say.
+@fuzz
+fn responses(_ data: U8[:]) {
+    if let response = try? OcspResponse.parse(der: data) {
+        assert((try? OcspResponse.parse(der: response.der)) == response, "an OCSP response is another after DER")
+    }
+
+    if let request = try? OcspRequest.parse(der: data) {
+        assert((try? OcspRequest.parse(der: request.der))?.der == request.der, "an OCSP request is another after DER")
+    }
+
+    if let token = try? TimestampToken.parse(der: data) {
+        assert((try? TimestampToken.parse(der: token.der)) == token, "a timestamp is another after DER")
+    }
+
+    if let request = try? TimestampRequest.parse(der: data) {
+        assert((try? TimestampRequest.parse(der: request.der))?.der == request.der, "a timestamp request is another after DER")
+    }
+
+    if let response = try? TimestampResponse.parse(der: data) {
+        assert((try? TimestampResponse.parse(der: response.der))?.der == response.der, "a timestamp response is another after DER")
     }
 }

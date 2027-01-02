@@ -57,6 +57,7 @@ public final class ApplicationBuilder {
     public var clock: HostClock
     var systemd: Bool = false
     var windowsService: Bool = false
+    var manager: ServiceManager? = none
     var abandoning: ReloadHandler[] = []
 
     // The environment's settings file as it was added, by the name the
@@ -107,13 +108,37 @@ public final class ApplicationBuilder {
 
     /// Runs the host as a Windows service when the Service Control Manager
     /// started the program (`WindowsService`): it is told when the host is
-    /// running, stopping and stopped, and the stop it asks for is the
-    /// host's SIGTERM, which `HostOptions.handleSignals` has it hear. Its
+    /// running, stopping and stopped, and whether it failed, and the stop it
+    /// asks for is the host's SIGTERM, which `HostOptions.handleSignals` has it hear. Its
     /// settings files are then found beside the program's own, unless
     /// `HostEnvironment.contentRoot` says where.
     /// Anywhere else, and in a program the manager did not start, nothing.
     public fn useWindowsService() {
         windowsService = true
+    }
+
+    /// The same, for a program's test, and on any system: the host is a
+    /// service's, whoever started the program, and 'tell' is given each
+    /// state in place of the Service Control Manager, and says whether it
+    /// took it.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    /// let told = Mutex<WindowsService.State[]>([])
+    /// let builder = ApplicationBuilder()
+    /// builder.options.handleSignals = false
+    /// builder.useWindowsService { state in
+    ///     told.withLock { $0.append(state) }
+    ///     return true
+    /// }
+    /// let host = try! await builder.build()
+    /// _ = host.lifetime.started.register { host.lifetime.requestStop() }
+    /// try! await host.run()
+    /// assert(told.withLock { $0 } == [.Running, .Stopping, .Stopped])
+    /// ```
+    public fn useWindowsService(telling tell: @escaping @Sendable (WindowsService.State) -> Bool) {
+        windowsService = true
+        manager = ServiceManager(tell: tell)
     }
 
     /// What is done, in order, where the host is not run after all: its
@@ -156,7 +181,7 @@ public final class ApplicationBuilder {
         // First: where the settings are is not the same in a service.
         var isService = false
         if windowsService {
-            isService = await Task.blocking { WindowsService.connect() }
+            isService = manager != none || (await Task.blocking { WindowsService.connect() })
         }
 
         let lifetime = ApplicationLifetime(abandoning: abandoning)
@@ -234,6 +259,6 @@ public final class ApplicationBuilder {
             runs.append(ServiceRun(name: entry.name, service: service, onFailure: entry.onFailure ?? options.onServiceFailure))
         }
 
-        return Host(context: context, options: options, runs: runs, systemd: systemd && Systemd.isActive, isService: isService)
+        return Host(context: context, options: options, runs: runs, systemd: systemd && Systemd.isActive, manager: isService ? manager ?? ServiceManager(tell: { WindowsService.tell($0) }) : none)
     }
 }

@@ -298,7 +298,7 @@ struct OpusCelt {
         var bits = ((length * 8) << 3) - dec.tellFraction - 1
         let antiCollapseReserve = isTransient && lm >= 2 && bits >= ((lm + 2) << 3) ? 1 << 3 : 0
         bits -= antiCollapseReserve
-        let codedBands = computeAllocation(&dec, trim: allocTrim, total: bits, channels: c2, lm: lm)
+        let codedBands = computeAllocation(&dec, trim: allocTrim, total: bits, channels: c2, lm: lm, intensityWanted: 0, dualWanted: false)
         unquantFineEnergy(&dec, channels: c2)
         quantAllBands(&dec, yAt: c2 == 2 ? n : -1, n: n, shortBlocks: shortBlocks, spread: spread, totalBits: length * (8 << 3) - antiCollapseReserve, lm: lm, codedBands: codedBands)
         var antiCollapseOn = false
@@ -1024,8 +1024,10 @@ struct OpusCelt {
     }
 
     // compute_allocation: the bits of each band into `pulses`, their fine
-    // energy bits into `fineQuant`; the coded bands' count.
-    mutating fn computeAllocation(_ dec: inout OpusRangeDecoder, trim: Int, total totalIn: Int, channels c2: Int, lm: Int) -> Int {
+    // energy bits into `fineQuant`; the coded bands' count. What an encoder
+    // chooses, and a decoder reads, goes through the coder: the bands left
+    // out, the one intensity stereo starts at, and dual stereo.
+    mutating fn computeAllocation<C: OpusRangeCoder>(_ coder: inout C, trim: Int, total totalIn: Int, channels c2: Int, lm: Int, intensityWanted: Int, dualWanted: Bool) -> Int {
         var total = totalIn.max(0)
         var skipStart = start
         let skipReserve = total >= 1 << 3 ? 1 << 3 : 0
@@ -1110,10 +1112,10 @@ struct OpusCelt {
             bits2[j] = (b2 - b1).max(0)
         }
 
-        return interpolateBits(&dec, skipStart: skipStart, total: total, skipReserve: skipReserve, intensityReserve: intensityReserve, dualStereoReserve: dualStereoReserve, channels: c2, lm: lm)
+        return interpolateBits(&coder, skipStart: skipStart, total: total, skipReserve: skipReserve, intensityReserve: intensityReserve, dualStereoReserve: dualStereoReserve, channels: c2, lm: lm, intensityWanted: intensityWanted, dualWanted: dualWanted)
     }
 
-    mutating fn interpolateBits(_ dec: inout OpusRangeDecoder, skipStart: Int, total totalIn: Int, skipReserve: Int, intensityReserve intensityIn: Int, dualStereoReserve dualIn: Int, channels c2: Int, lm: Int) -> Int {
+    mutating fn interpolateBits<C: OpusRangeCoder>(_ coder: inout C, skipStart: Int, total totalIn: Int, skipReserve: Int, intensityReserve intensityIn: Int, dualStereoReserve dualIn: Int, channels c2: Int, lm: Int, intensityWanted: Int, dualWanted: Bool) -> Int {
         var total = totalIn
         var intensityReserve = intensityIn
         var dualStereoReserve = dualIn
@@ -1177,7 +1179,9 @@ struct OpusCelt {
             let bandWidth = OpusCelt.band(codedBands) - OpusCelt.band(j)
             var bandBits = pulses[j] + percoeff * bandWidth + rem
             if bandBits >= thresh[j].max(allocFloor + (1 << 3)) {
-                if dec.bit(logp: 1) {
+                // Worth coding: half a bit a coefficient, of the top bands.
+                let worth = codedBands <= start + 2 || codedBands <= 17 || bandBits > (bandWidth << lm << 3) >> 1
+                if coder.code(worth, logp: 1) {
                     break
                 }
 
@@ -1202,7 +1206,7 @@ struct OpusCelt {
         }
 
         if intensityReserve > 0 {
-            intensity = start + dec.uint(codedBands + 1 - start)
+            intensity = start + coder.code(intensityWanted.min(codedBands).max(start) - start, below: codedBands + 1 - start)
         } else {
             intensity = 0
         }
@@ -1212,7 +1216,7 @@ struct OpusCelt {
             dualStereoReserve = 0
         }
 
-        dualStereo = dualStereoReserve > 0 ? dec.bit(logp: 1) : false
+        dualStereo = dualStereoReserve > 0 ? coder.code(dualWanted, logp: 1) : false
         var left = total - psum
         let percoeff = left / (OpusCelt.band(codedBands) - OpusCelt.band(start))
         left -= (OpusCelt.band(codedBands) - OpusCelt.band(start)) * percoeff

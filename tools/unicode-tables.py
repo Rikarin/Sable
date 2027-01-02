@@ -12,7 +12,7 @@ named below, fetched by hand once, never at build time:
     GraphemeBreakProperty.txt  WordBreakProperty.txt
     SentenceBreakProperty.txt  (from auxiliary/)
     emoji-data.txt  (from emoji/)
-    DerivedBidiClass.txt  (from extracted/)
+    DerivedBidiClass.txt  DerivedNumericValues.txt  (from extracted/)
     BidiBrackets.txt  BidiMirroring.txt  ArabicShaping.txt
     Scripts.txt  ScriptExtensions.txt  PropertyValueAliases.txt
     VerticalOrientation.txt
@@ -54,7 +54,7 @@ The tables:
 
 - generalCategoryTable: the general category of every scalar, as runs. A
   record is the first code point of a run (5 digits) and the category (1
-  digit, its place in CATEGORIES); a run lasts until the next one starts.
+  digit, its place in tools/ucd.py's CATEGORIES); a run lasts until the next one starts.
 - <property>Table (White_Space, Alphabetic, Uppercase, Lowercase,
   Case_Ignorable, Default_Ignorable_Code_Point, XID_Start, XID_Continue):
   where the property turns on and off, alternately, from off below
@@ -79,6 +79,13 @@ The tables:
   Char.titlecased() falls back on the upper case for any other.
 - fullFoldingTable: the case foldings to more than one scalar (status F of
   CaseFolding.txt, 'ß' to "ss"), as the two above: String.caseFolded()'s.
+- numericTable: Numeric_Value (DerivedNumericValues.txt), as runs of scalars
+  whose numbers are alike or count up. A record is the first code point of a
+  run (5), how many it has (2), and the number of the first as a numerator
+  plus one (2), a power of ten (1) and a denominator (2), then what each
+  scalar adds to the numerator of the one before it (1, 0 or 1). A decimal
+  digit's value is its place in its run of category Nd, modulo ten (the
+  script checks), so has no table.
 
 The text tables (Sable.Text):
 
@@ -89,6 +96,8 @@ The text tables (Sable.Text):
   64 for East_Asian_Width F, W or H, plus 128 for an Extended_Pictographic
   code point not yet assigned), staged. Each value's number is a constant
   written beside them.
+- emoji, staged: 1 for Emoji, plus 2 for Emoji_Presentation, plus 4 for
+  Emoji_Modifier_Base (emoji-data.txt).
 - lineBreakProperty, staged: Line_Break as LineBreak.txt has it, before
   LB1 (its place in LINE_BREAK_PROPERTY, LineBreakClass's order), plus 64
   times East_Asian_Width (its place in EAST_ASIAN_WIDTH, EastAsianWidth's
@@ -172,6 +181,8 @@ and NFC from Sable.Text.
 """
 
 import argparse
+import fractions
+import functools
 import os
 import pathlib
 import sys
@@ -179,59 +190,18 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import tables  # noqa: E402
 import ucd  # noqa: E402
+from tables import digits, digits64, lines_literal, staged_table, write  # noqa: E402
 
 ROOT = HERE.parent
 RECORDS_PER_LINE = 12
 TEXT_OUTPUT = ROOT / "lib/Sable.Text/UnicodeTextTables.sb"
-DIGITS = "".join(chr(0x30 + i) for i in range(32))  # '0'..'O'
 OUTPUT = ROOT / "lib/Sable.Core/UnicodeTables.sb"
 ARABIC_OUTPUT = ROOT / "lib/Sable.Drawing/ArabicFallbackTables.sb"
 
-# The order Char.generalCategory's GeneralCategory cases are in.
-CATEGORIES = [
-    "Lu", "Ll", "Lt", "Lm", "Lo",
-    "Mn", "Mc", "Me",
-    "Nd", "Nl", "No",
-    "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
-    "Sm", "Sc", "Sk", "So",
-    "Zs", "Zl", "Zp",
-    "Cc", "Cf", "Cs", "Co", "Cn",
-]
-
-
-def digits(value, width):
-    if value < 0 or value >= 32 ** width:
-        raise ValueError(f"{value} does not fit {width} base-32 digits")
-    out = []
-    for _ in range(width):
-        out.append(DIGITS[value % 32])
-        value //= 32
-    return "".join(reversed(out))
-
-
-def code_range(field):
-    if ".." in field:
-        low, high = field.split("..")
-        return int(low, 16), int(high, 16)
-    return int(field, 16), int(field, 16)
-
-
-def general_categories(directory):
-    category = ["Cn"] * 0x110000
-    first = None
-    for fields in ucd.data_lines(os.path.join(directory, "UnicodeData.txt")):
-        code = int(fields[0], 16)
-        name = fields[1]
-        if name.endswith(", First>"):
-            first = code
-            continue
-        if name.endswith(", Last>"):
-            for c in range(first, code + 1):
-                category[c] = fields[2]
-            continue
-        category[code] = fields[2]
-    return category
+# A table of this file's lines.
+table = functools.partial(tables.table, per_line=RECORDS_PER_LINE)
 
 
 def simple_mappings(directory):
@@ -292,7 +262,7 @@ def property_set(directory, file, name):
     members = set()
     for fields in ucd.data_lines(os.path.join(directory, file)):
         if fields[1] == name:
-            low, high = code_range(fields[0])
+            low, high = ucd.code_range(fields[0])
             members.update(range(low, high + 1))
     return members
 
@@ -316,45 +286,62 @@ def category_runs(category):
     return runs
 
 
-def digits64(value, width):
-    """The value's digits of base 64, the lowest first."""
-    assert 0 <= value < 64 ** width, (value, width)
-    return "".join(chr(0x30 + (value >> 6 * i & 63)) for i in range(width))
+def numeric_values(directory):
+    """The Numeric_Value of each scalar that has one."""
+    values = {}
+    for fields in ucd.data_lines(os.path.join(directory, "DerivedNumericValues.txt")):
+        low, high = ucd.code_range(fields[0])
+        for c in range(low, high + 1):
+            values[c] = fractions.Fraction(fields[3])
+    return values
 
 
-def lines_literal(lines):
-    return '"""\n' + "\n".join("    " + line.replace("\\", "\\\\") for line in lines) + '\n    """'
+def numeric_table(values, category):
+    """The table of the numbers of 'values', by code point."""
+    start = None
+    for c in range(0x110000):
+        start = (c if start is None else start) if category[c] == "Nd" else None
+        assert start is None or values[c] == (c - start) % 10, hex(c)
+
+    def parts(number):
+        power = 0
+        while number.denominator == 1 and number != 0 and number % 10 == 0:
+            number, power = number / 10, power + 1
+        return number.numerator, power, number.denominator
+
+    # Each run: the first code point, how many, the numerator, the power of
+    # ten, the denominator and the step. A number is tried as itself and with
+    # each lower power of ten, so that 9, 10, 11 are one run.
+    runs, codes, i = [], sorted(values), 0
+    while i < len(codes):
+        best = None
+        numerator, power, denominator = parts(values[codes[i]])
+        for lower in range(power + 1):
+            first, exponent = numerator * 10 ** lower, power - lower
+            if first > 1000:
+                break
+            for step in (0, 1):
+                n = 1
+                while (n < 1000 and i + n < len(codes) and codes[i + n] == codes[i] + n
+                       and values[codes[i + n]] == fractions.Fraction((first + step * n) * 10 ** exponent, denominator)):
+                    n += 1
+                if best is None or n > best[1]:
+                    best = codes[i], n, first, exponent, denominator, step
+        runs.append(best)
+        i += best[1]
+    return table(
+        "numericTable",
+        [digits(c, 5) + digits(n, 2) + digits(first + 1, 2) + digits(exponent, 1) + digits(denominator, 2) + digits(step, 1)
+         for c, n, first, exponent, denominator, step in runs],
+        13, "Numeric_Value (DerivedNumericValues.txt): runs of (first code point, how many, numerator + 1, "
+            "power of ten, denominator, step).")
 
 
-def staged_table(name, values, comment, shifts=(4, 5, 6, 7, 8)):
-    """A table of every code point's value in two stages, in the shape that is smallest."""
-    width = next(w for w in range(1, 6) if max(values) < 64 ** w)
-    best = None
-    for shift in shifts:
-        blocks, index = {}, []
-        size = 1 << shift
-        for start in range(0, len(values), size):
-            block = tuple(values[start:start + size])
-            index.append(blocks.setdefault(block, len(blocks)))
-        zero = blocks.get((0,) * size)
-        while index and index[-1] == zero:
-            index.pop()
-        cost = len(index) * 2 + len(blocks) * size * width
-        if best is None or cost < best[0]:
-            best = cost, shift, index, list(blocks)
-    cost, shift, index, blocks = best
-    entries = [digits64(i, 2) for i in index]
-    index_lines = ["".join(entries[i:i + 64]) for i in range(0, len(entries), 64)]
-    block_lines = ["".join(digits64(v, width) for v in block) for block in blocks] + ["0" * 8]
-    return (
-        f"// {comment}\n"
-        f"// {len(index)} blocks of {1 << shift} named in {name}Index, "
-        f"{len(blocks)} distinct ones in {name}Blocks, {width} digit(s) a value.\n"
-        f"const {name}Shift = {shift}\n"
-        f"const {name}Limit = {len(index)}\n"
-        f"const {name}Index = {lines_literal(index_lines)}\n"
-        f"const {name}Blocks = {lines_literal(block_lines)}\n"
-    )
+def emoji_table(directory):
+    sets = [property_set(directory, "emoji-data.txt", name)
+            for name in ("Emoji", "Emoji_Presentation", "Emoji_Modifier_Base")]
+    return staged_table("emoji", [sum(1 << i for i, members in enumerate(sets) if c in members) for c in range(0x110000)],
+                        "Emoji, + 2 for Emoji_Presentation, + 4 for Emoji_Modifier_Base (emoji-data.txt).")
 
 
 def case_table(name, mapping, special, what):
@@ -376,23 +363,6 @@ def case_table(name, mapping, special, what):
     return staged_table(name, values, f"{what}: what is added, modulo 2^16, + 2^16 for a special one.", shifts=(6,)) + (
         "\n// The same for U+0080 to U+07FF, as the bits of the two bytes that change.\n"
         f"const {name}Pairs = {lines_literal([''.join(pairs) + '0' * 8])}\n"
-    )
-
-
-def literal(records):
-    lines = []
-    for i in range(0, len(records), RECORDS_PER_LINE):
-        lines.append("    " + "".join(records[i:i + RECORDS_PER_LINE]))
-    return '"""\n' + "\n".join(lines) + '\n    """'
-
-
-def table(name, records, width, comment):
-    assert all(len(r) == width for r in records)
-    return (
-        f"// {comment}\n"
-        f"// {len(records)} records of {width} digits.\n"
-        f"const {name}Count = {len(records)}\n"
-        f"const {name} = {literal(records)}\n"
     )
 
 
@@ -438,7 +408,7 @@ def ranged(directory, file, default, field=1, where=None):
     for fields in ucd.data_lines(os.path.join(directory, file)):
         if where is not None and fields[1] != where:
             continue
-        low, high = code_range(fields[0])
+        low, high = ucd.code_range(fields[0])
         for c in range(low, high + 1):
             values[c] = fields[field]
     return values
@@ -552,10 +522,10 @@ def bidi_values(directory):
     for line in ucd.read(os.path.join(directory, "DerivedBidiClass.txt")).split("\n"):
         if line.startswith("# @missing:"):
             field, name = (part.strip() for part in line[len("# @missing:"):].split(";"))
-            low, high = code_range(field)
+            low, high = ucd.code_range(field)
             classes[low:high + 1] = [BIDI_CLASS_NAMES.index(name)] * (high - low + 1)
     for fields in ucd.data_lines(os.path.join(directory, "DerivedBidiClass.txt")):
-        low, high = code_range(fields[0])
+        low, high = ucd.code_range(fields[0])
         classes[low:high + 1] = [BIDI_CLASS.index(fields[1])] * (high - low + 1)
     mirrors = [0] * 0x110000
     for fields in ucd.data_lines(os.path.join(directory, "BidiMirroring.txt")):
@@ -655,8 +625,7 @@ def write_bidi_port(classes, brackets, rows):
     with open(BIDI_PORT, encoding="utf-8") as f:
         port = f.read()
     start, end = port.index(BIDI_PORT_START), port.index(BIDI_PORT_END) + len(BIDI_PORT_END)
-    with open(BIDI_PORT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(port[:start] + text + port[end:])
+    write(BIDI_PORT, port[:start] + text + port[end:])
     print(f"wrote {BIDI_PORT}'s tables")
 
 
@@ -686,8 +655,7 @@ def write_line_port(values):
     with open(LINE_PORT, encoding="utf-8") as f:
         port = f.read()
     start, end = port.index(LINE_PORT_START), port.index(LINE_PORT_END) + len(LINE_PORT_END)
-    with open(LINE_PORT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(port[:start] + text + port[end:])
+    write(LINE_PORT, port[:start] + text + port[end:])
     print(f"wrote {LINE_PORT}'s table")
 
 
@@ -706,7 +674,7 @@ def line_low_table(values):
 
 def text_tables(directory):
     rows = unicode_data(directory)
-    category = general_categories(directory)
+    category = ucd.general_categories(directory)
     pictographic = property_set(directory, "emoji-data.txt", "Extended_Pictographic")
 
     grapheme = ranged(directory, "GraphemeBreakProperty.txt", "Other")
@@ -763,6 +731,7 @@ def text_tables(directory):
                      "(emoji-data.txt), + 32 x Indic_Conjunct_Break (DerivedCoreProperties.txt)."),
         named("graphemeBreak", GRAPHEME_BREAK),
         "".join(f"const indicConjunct{n} = {i}\n" for i, n in enumerate(INCB)),
+        emoji_table(directory),
         staged_table("wordBreak", word_values,
                      "Word_Break (WordBreakProperty.txt), + 32 for Extended_Pictographic."),
         named("wordBreak", WORD_BREAK),
@@ -797,8 +766,7 @@ def text_tables(directory):
         "// these tables are laid out. UnicodeLookup.sb reads them.\n"
         "// licenses/unicode.txt has the license of the data.\n\n"
     )
-    with open(TEXT_OUTPUT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(header + "\n".join(parts))
+    write(TEXT_OUTPUT, header + "\n".join(parts))
     print(f"wrote {TEXT_OUTPUT}: {os.path.getsize(TEXT_OUTPUT)} bytes")
     write_bidi_port(bidi_classes, brackets, rows)
     write_line_port(line_values)
@@ -828,11 +796,11 @@ def script_values(directory, scripts):
     by_name = {n: i for i, (_, n) in enumerate(scripts)}
     values = [by_code["Zzzz"]] * 0x110000
     for fields in ucd.data_lines(os.path.join(directory, "Scripts.txt")):
-        low, high = code_range(fields[0])
+        low, high = ucd.code_range(fields[0])
         values[low:high + 1] = [by_name[fields[1]]] * (high - low + 1)
     extensions = {}
     for fields in ucd.data_lines(os.path.join(directory, "ScriptExtensions.txt")):
-        low, high = code_range(fields[0])
+        low, high = ucd.code_range(fields[0])
         members = [by_code[c] for c in fields[1].split()]
         for c in range(low, high + 1):
             own = values[c]
@@ -898,8 +866,7 @@ def write_script_enum(scripts):
         + "\n".join(cases)
         + "}\n"
     )
-    with open(SCRIPT_OUTPUT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    write(SCRIPT_OUTPUT, text)
     print(f"wrote {SCRIPT_OUTPUT}: {len(scripts)} scripts")
 
 
@@ -997,8 +964,7 @@ def arabic_fallback_tables(directory):
               "The ligatures of presentation forms: a kind (0 three letters, 1 two, 2 two marks), "
               "three components (0 for none) and the ligature."),
     ]
-    with open(ARABIC_OUTPUT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(header + "\n".join(parts))
+    write(ARABIC_OUTPUT, header + "\n".join(parts))
     print(f"wrote {ARABIC_OUTPUT}: {os.path.getsize(ARABIC_OUTPUT)} bytes")
 
 
@@ -1006,7 +972,7 @@ def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("ucd", nargs="?", type=pathlib.Path, default=ucd.DIRECTORY, help="the directory of the database's files")
     directory = parser.parse_args(arguments).ucd
-    category = general_categories(directory)
+    category = ucd.general_categories(directory)
     upper, lower = simple_mappings(directory)
     fold = folding(directory)
     special_upper, special_lower = special_casing(directory)
@@ -1015,7 +981,7 @@ def main(arguments=None):
     runs = category_runs(category)
     parts.append(table(
         "generalCategoryTable",
-        [digits(start, 5) + digits(CATEGORIES.index(cat), 1) for start, cat in runs],
+        [digits(start, 5) + digits(ucd.CATEGORIES.index(cat), 1) for start, cat in runs],
         6, "The general category: runs of (first code point, category).",
     ))
 
@@ -1057,6 +1023,8 @@ def main(arguments=None):
             records.append(digits(code, 5) + "".join(digits(s, 5) for s in scalars))
         parts.append(table(name, records, 20, what))
 
+    parts.append(numeric_table(numeric_values(directory), category))
+
     header = (
         "module Sable.Core\n\n"
         f"// Generated by tools/unicode-tables.py from the Unicode Character Database\n"
@@ -1069,8 +1037,7 @@ def main(arguments=None):
         f"// Records per line of each table: record r starts at byte r * width + r / {RECORDS_PER_LINE}.\n"
         f"const unicodeRecordsPerLine = {RECORDS_PER_LINE}\n\n"
     )
-    with open(OUTPUT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(header + "\n".join(parts))
+    write(OUTPUT, header + "\n".join(parts))
     size = os.path.getsize(OUTPUT)
     print(f"wrote {OUTPUT}: {size} bytes")
     text_tables(directory)

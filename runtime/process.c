@@ -137,7 +137,7 @@ SableString *sable_process_run(const SableString *program, const SableArray *arg
 
     free(chunk);
     process_wait(&child);
-    process_reap(&child, &process_last_status, &process_last_signal);
+    process_reap(&child, true, &process_last_status, &process_last_signal);
     process_let_go(&child);
     free(process_last_errors);
     process_last_errors = gathered[2].bytes;
@@ -150,15 +150,16 @@ SableString *sable_process_run(const SableString *program, const SableArray *arg
 
 // ---- Children -----------------------------------------------------------------
 
-// A program started and left running (Sable.Process's Child). A thread of
-// its own waits for it and reaps it, whether or not the program asks how
-// it ended, so that no child stays a zombie. It is signaled and reaped
-// under the lock: a signal never goes to an identifier that has been let
-// go, which might by then be another process's.
+// A program started and left running (Sable.Process's Child). The platform
+// says when it has ended (process_on_end), or else a thread of its own waits
+// for that, and it is reaped there, whether or not the program asks how it
+// ended, so that no child stays a zombie. It is signaled and reaped under the
+// lock: a signal never goes to an identifier that has been let go, which
+// might by then be another process's.
 typedef struct ChildProcess {
     PlatformMutex lock;
     PlatformProcess process;
-    int64_t references; // the Child's, and the thread's
+    int64_t references; // the Child's, and that of who hears it end
     bool ended;
     int64_t code, signal;
     int64_t *events; // told once it has ended
@@ -175,11 +176,14 @@ static void child_release(ChildProcess *child) {
     }
 }
 
-static void child_main(void *argument) {
-    ChildProcess *child = argument;
-    process_wait(&child->process);
+// Reaps the child and tells who waits for it; false where it is not over yet.
+static bool child_reap(ChildProcess *child) {
     mutex_lock(&child->lock);
-    process_reap(&child->process, &child->code, &child->signal);
+    if (!process_reap(&child->process, false, &child->code, &child->signal)) {
+        mutex_unlock(&child->lock);
+        return false;
+    }
+
     child->ended = true;
     int64_t *events = child->events;
     int64_t count = child->event_count;
@@ -192,10 +196,34 @@ static void child_main(void *argument) {
 
     free(events);
     child_release(child);
+    return true;
+}
+
+static void child_reap_soon(void *argument) {
+    while (!child_reap(argument)) {
+        sable_time_sleep(1000000);
+    }
+}
+
+// macOS says that a child ends while it still closes its terminal, which
+// waits for what it wrote to be read, maybe by who asks after the child: to
+// wait for it under its lock, or on the thread that hears of every child,
+// might be for ever.
+static void child_ended(void *context) {
+    if (!child_reap(context) && !thread_start(child_reap_soon, context)) {
+        child_reap_soon(context);
+    }
+}
+
+static void child_main(void *argument) {
+    ChildProcess *child = argument;
+    process_wait(&child->process);
+    child_reap_soon(child);
 }
 
 // The program started: its handle, or 0, with sable_process_error saying
-// why not. Two bits of 'flags' for each stream, what it is (STDIO_); the
+// why not, and for a stream's file sable_file_error too. Two bits of 'flags'
+// for each stream, what it is (STDIO_); the
 // next, whether the environment is the one given rather than this
 // program's; and one for each stream (128 for the first) that is a handle
 // of this program's (STDIO_HANDLE), its number in 'files'. An empty
@@ -209,6 +237,7 @@ static void child_main(void *argument) {
 // is not. 16384: the last of 'files' is the terminal it is started in, and a
 // stream that is a handle and has no number is that. 32768: the first of
 // 'arguments' is no argument but the ProcessSpec's 'raw', of those after it.
+// One bit for each stream (65536 for the first) that is a file to append to.
 int64_t sable_process_spawn(const SableString *program, const SableArray *arguments, const SableArray *environment, int64_t flags,
     const SableString *directory, const SableArray *files) {
     ProcessSpec spec = { .argv = c_strings(program, arguments) };
@@ -229,6 +258,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
     for (int i = 0; i < 3; i++) {
         spec.stdio[i] = (flags & (128 << i)) != 0 ? STDIO_HANDLE : (int)(flags >> (2 * i)) & 3;
         spec.files[i] = names[i];
+        spec.appends[i] = (flags & (65536 << i)) != 0;
         spec.handles[i] = spec.stdio[i] == STDIO_HANDLE ? (intptr_t)strtoll(names[i], NULL, 10) : -1;
         if (spec.stdio[i] == STDIO_HANDLE && names[i][0] == '\0') {
             spec.stdio[i] = STDIO_TERMINAL;
@@ -286,6 +316,10 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
     }
 
     if (!started) {
+        if (process_last_failure.kind == PROCESS_ERROR_FILE) {
+            file_last_error = process_last_failure.file;
+        }
+
         free(child);
         return 0;
     }
@@ -311,7 +345,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
     }
 
     int refused = reactor_refusal;
-    if (watched && !thread_start(child_main, child)) {
+    if (watched && !process_on_end(&child->process, child_ended, child) && !thread_start(child_main, child)) {
         char *why = NULL;
         refused = thread_start_error(&why);
         free(why);
@@ -322,7 +356,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
         // Nothing to hear of it by: it is ended, as if it never began.
         process_signal(&child->process, 9);
         process_wait(&child->process);
-        process_reap(&child->process, &child->code, &child->signal);
+        process_reap(&child->process, true, &child->code, &child->signal);
         process_let_go(&child->process);
         for (int i = 0; i < 3; i++) {
             io_source_close(child->pipes[i]);

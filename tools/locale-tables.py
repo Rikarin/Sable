@@ -165,6 +165,10 @@ import sys
 import unicodedata
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+from tables import digits, write  # noqa: E402
+
 RECORDS_PER_LINE = 48
 UNICODE_AGE = 16
 MAX_TAILORING = 2000
@@ -563,7 +567,7 @@ def write_calendars(base):
         size += len(lines)
         out.append(block(var(t), lines or [""]) + "\n")
     path = os.path.join(lib, "CalendarTables.sb")
-    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
+    write(path, "".join(out).rstrip() + "\n")
     print(path, os.path.getsize(path), "fields", size)
 
 
@@ -603,7 +607,7 @@ def write_aliases(base):
             "/// region that became several, what it is in a language not of the first. In the\n"
             "/// order of the keys' bytes.\n"
             + block("replacedSubtags", [f"{k}={v}" for k, v in sorted(lines.items())]))
-    open(path, "w", encoding="utf-8", newline="\n").write(text[:start] + made + "\n" + text[end:])
+    write(path, text[:start] + made + "\n" + text[end:])
     print(path, "replaced subtags", len(lines))
 
 
@@ -730,7 +734,7 @@ def write_names(base):
             rendered.append(f"{key}=" + "|".join(items))
         out.append(block(var(t), rendered or [""]) + "\n")
     path = os.path.join(lib, "LocaleNameTables.sb")
-    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
+    write(path, "".join(out).rstrip() + "\n")
     print(path, os.path.getsize(path), len(languages), len(regions), len(scripts), len(currencies))
 
 
@@ -796,7 +800,7 @@ def write_records(base, flag, name, doc, function, prefix, tags, emitted):
         if emitted[tag]:
             out.append(block(var(tag), [f"{k}={line}" for k, line in emitted[tag].items()]) + "\n")
     path = os.path.join(ROOT, "lib/Sable.Globalization", name)
-    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
+    write(path, "".join(out).rstrip() + "\n")
     print(path, os.path.getsize(path))
 
 
@@ -1401,7 +1405,7 @@ def write_locales(full):
     out.append(matched([(i, name) for i, (_, name) in enumerate(cases)], "index", "invariantRecord"))
     out.append("\n".join(records))
     path = os.path.join(ROOT, "lib/Sable.Globalization/LocaleTables.sb")
-    open(path, "w", encoding="utf-8", newline="\n").write("".join(out))
+    write(path, "".join(out))
     print(path, os.path.getsize(path))
 
 
@@ -1428,15 +1432,6 @@ unorm2_normalize = icu("unorm2_normalize", INT, VP, STR, INT, VP, INT, VP)
 def nfd(text):
     b, n = u16(text)
     return text_of(lambda o, m, e: unorm2_normalize(NFD, b, n, o, m, e))
-
-
-def base32(value, width):
-    out = ""
-    for _ in range(width):
-        out = chr(48 + value % 32) + out
-        value //= 32
-    assert value == 0
-    return out
 
 
 def age(cp):
@@ -1579,7 +1574,7 @@ def write_collation(full):
     def packed(e):
         assert e[0] in primary, hex(e[0])
         assert e[2] == 0 or e[3] < 3
-        return base32(primary[e[0]], 4) + base32(secondary[e[1]], 2) + base32(tertiary[e[2]] * 4 + e[3], 2)
+        return digits(primary[e[0]], 4) + digits(secondary[e[1]], 2) + digits(tertiary[e[2]] * 4 + e[3], 2)
 
     pool, pool_at = [], {}
 
@@ -1588,7 +1583,7 @@ def write_collation(full):
         if key not in pool_at:
             pool_at[key] = len(pool)
             pool.extend(key)
-        return base32(pool_at[key], 4) + base32(len(key), 2)
+        return digits(pool_at[key], 4) + digits(len(key), 2)
 
     runs = []  # (first, length, text of the first, (primary, rest) to go on from)
     for cp in sorted(plain):
@@ -1612,13 +1607,13 @@ def write_collation(full):
     for b in range(0x1100):
         while at < len(runs) and runs[at][0] + runs[at][1] <= b << 8:
             at += 1
-        index.append(base32(at, 3))
-    table = [base32(f, 4) + base32(n, 3) + t for f, n, t, _ in runs]
+        index.append(digits(at, 3))
+    table = [digits(f, 4) + digits(n, 3) + t for f, n, t, _ in runs]
     pairs = []
     for s in sorted(contracted, key=lambda s: [ord(c) for c in s]):
         assert len(s) <= 3, s
         codes = [ord(c) for c in s] + [0] * (3 - len(s))
-        pairs.append("".join(base32(c, 4) for c in codes) + pooled(contracted[s]))
+        pairs.append("".join(digits(c, 4) for c in codes) + pooled(contracted[s]))
 
     begins = {c for s in contracted for c in s[:-1]}
     goes_on = {c for s in contracted for c in s[1:]}
@@ -1629,10 +1624,10 @@ def write_collation(full):
         alone = all(c in plain for c in map(ord, d)) and unicodedata.combining(d[0]) == 0 and len(es) <= 4
         assert len(d) <= 3 and d[0] != "\0" or cp == 0
         flags = any(c in begins for c in d) + 2 * (d[0] in goes_on)
-        rest = pooled(es[1:]) if alone and len(es) > 1 else base32(0, 6)
-        first = packed(es[0]) if alone and es else base32(0, 8)
-        common.append(first + (rest[5] if alone else "O") + rest[:4] + base32(flags, 1))
-        decomposed.append("".join(base32(ord(c), 4) for c in d) + base32(0, 4 * (3 - len(d))))
+        rest = pooled(es[1:]) if alone and len(es) > 1 else digits(0, 6)
+        first = packed(es[0]) if alone and es else digits(0, 8)
+        common.append(first + (rest[5] if alone else "O") + rest[:4] + digits(flags, 1))
+        decomposed.append("".join(digits(ord(c), 4) for c in d) + digits(0, 4 * (3 - len(d))))
 
     def lines(records):
         return ["".join(records[i:i + RECORDS_PER_LINE]) for i in range(0, len(records), RECORDS_PER_LINE)]
@@ -1668,7 +1663,7 @@ def write_collation(full):
                 cases.append((tag, var("reorder", tag)))
         out.append(matched(cases))
     for tag in tag_names:
-        entries = [base32(len(s), 1) + "".join(base32(ord(c), 4) for c in s) + "".join(packed(e) for e in es)
+        entries = [digits(len(s), 1) + "".join(digits(ord(c), 4) for c in s) + "".join(packed(e) for e in es)
                    for s, es in sorted(tailored[tag].items())]
         out.append(block(var("tailoring", tag), entries or [""]) + "\n")
     # A character for each primary of the root, to ask the order of.
@@ -1694,9 +1689,9 @@ def write_collation(full):
             end = ranks[place[ordered[j]] + 1] if place[ordered[j]] + 1 < len(ranks) else 0x10000
             found.append((ordered[i] if place[ordered[i]] else 2, end))
             i = j + 1
-        out.append(block(var("reorder", tag), ["".join(base32(a, 4) + base32(b, 4) for a, b in found[i:i + 12]) for i in range(0, len(found), 12)]) + "\n")
+        out.append(block(var("reorder", tag), ["".join(digits(a, 4) + digits(b, 4) for a, b in found[i:i + 12]) for i in range(0, len(found), 12)]) + "\n")
     path = os.path.join(ROOT, "lib/Sable.Globalization/CollationTables.sb")
-    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
+    write(path, "".join(out).rstrip() + "\n")
     print(path, os.path.getsize(path), "runs", len(table), "pool", len(pool), "contractions", len(pairs))
 
 

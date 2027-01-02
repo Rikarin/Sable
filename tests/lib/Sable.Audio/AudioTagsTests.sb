@@ -1,0 +1,223 @@
+module AudioTagsTests
+
+// AudioTags (Sable.Audio): what a FLAC, an Opus, a Vorbis and an MP3 file say
+// of themselves, written here as each format has it, and tags that are cut or
+// lie about their lengths.
+
+import Sable.Audio
+import Sable.Testing
+import Sable.Text
+
+fn little(_ value: Int) -> U8[] => [U8(value & 0xFF), U8((value >> 8) & 0xFF), U8((value >> 16) & 0xFF), U8((value >> 24) & 0xFF)]
+
+fn joined(_ parts: U8[][]) -> U8[] {
+    var bytes: U8[] = []
+    for part in parts {
+        bytes.append(contentsOf: part)
+    }
+
+    return bytes
+}
+
+// A vendor and comments as Vorbis's comment header has them.
+fn block(_ vendor: String, _ comments: String[]) -> U8[] {
+    var parts = [little(vendor.utf8Bytes().count), vendor.utf8Bytes(), little(comments.count)]
+    for comment in comments {
+        parts.append(little(comment.utf8Bytes().count))
+        parts.append(comment.utf8Bytes())
+    }
+
+    return joined(parts)
+}
+
+@test
+fn valuesAreFoundByNamesInAnyCase() {
+    let tags = AudioTags(vendor: "x", comments: ["Artist=A=B", "ARTIST=", "no name", "=nothing", "ARTISTS=C", "artist=D", "TÉ=e"])
+    expect(tags.values(of: "ARTIST") == ["A=B", "", "D"])
+    expect(tags.values(of: "aRtIsT") == ["A=B", "", "D"])
+    expect(tags.values(of: "") == ["nothing"] && tags.values(of: "title") == [] && tags.values(of: "TÉ") == ["e"])
+    expect(AudioTags() == AudioTags(vendor: "", comments: []))
+}
+
+// ---- FLAC -----------------------------------------------------------------------
+
+// A FLAC file of one block of silence, with metadata blocks between its
+// STREAMINFO and its frame.
+fn flac(_ blocks: (Int, U8[])[]) -> U8[] {
+    var bytes: U8[] = [
+        0x66, 0x4C, 0x61, 0x43, blocks.isEmpty ? 0x80 : 0x00, 0x00, 0x00, 0x22, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0xF4, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x10,
+    ]
+    bytes.append(repeating: 0, count: 16)
+    for (k, block) in blocks.enumerated() {
+        let (kind, body) = block
+        bytes.append(contentsOf: [U8(kind) | (k == blocks.count - 1 ? 0x80 : 0), U8(body.count >> 16), U8(body.count >> 8 & 0xFF), U8(body.count & 0xFF)])
+        bytes.append(contentsOf: body)
+    }
+
+    bytes.append(contentsOf: [0xFF, 0xF8, 0x64, 0x08, 0x00, 0x0F, 0xCE, 0x00, 0x03, 0xE8, 0x06, 0xF5])
+    return bytes
+}
+
+@test
+fn aFlacFilesCommentsAreRead() throws(AudioError) {
+    let comments = ["TITLE=Für Elise", "artist=Ludwig", "REPLAYGAIN_TRACK_GAIN=-7.03 dB"]
+    let file = try FlacFile(parsing: flac([(1, [0, 0]), (4, block("an encoder", comments)), (4, block("another", []))]))
+    expect(file.tags == AudioTags(vendor: "an encoder", comments: comments))
+    expect(file.tags.values(of: "title") == ["Für Elise"])
+    expect(try file.decode().frameCount == 16)
+    expect(try FlacFile(parsing: flac([])).tags == AudioTags())
+}
+
+@test
+fn commentsLongerThanTheirBlockAreRefused() {
+    let whole = block("v", ["A=1", "B=2"])
+    let wrong = AudioError.Corrupt("a VORBIS_COMMENT block of comments longer than it is")
+    for cut in 0..<whole.count {
+        expectThrows(wrong, "\(cut)") { _ = try FlacFile(parsing: flac([(4, whole[..<cut].toArray())])) }
+    }
+
+    // A vendor, a count and a comment of 4 GiB.
+    for at in [3, 8, 12] {
+        var lying = whole
+        lying[at] = 0xFF
+        expectThrows(wrong, "\(at)") { _ = try FlacFile(parsing: flac([(4, lying)])) }
+    }
+}
+
+// ---- Ogg ---------------------------------------------------------------------------
+
+fn page(_ packet: U8[], type: Int, sequence: Int) -> U8[] {
+    var bytes = joined([[0x4F, 0x67, 0x67, 0x53, 0, U8(type)], little(0), little(0), little(1), little(sequence), little(0)])
+    bytes.append(U8(packet.count / 255 + 1))
+    bytes.append(repeating: 255, count: packet.count / 255)
+    bytes.append(U8(packet.count % 255))
+    bytes.append(contentsOf: packet)
+    var crc: U32 = 0
+    for byte in bytes {
+        crc ^= U32(byte) << 24
+        for _ in 0..<8 {
+            crc = (crc & 0x8000_0000) != 0 ? (crc << 1) ^ 0x04C1_1DB7 : crc << 1
+        }
+    }
+
+    for (k, byte) in little(Int(crc)).enumerated() {
+        bytes[22 + k] = byte
+    }
+
+    return bytes
+}
+
+fn opus(_ tags: U8[]) -> U8[] {
+    let head = joined(["OpusHead".utf8Bytes(), [1, 1, 0, 0], little(48000), [0, 0, 0]])
+    return joined([page(head, type: 2, sequence: 0), page(joined(["OpusTags".utf8Bytes(), tags]), type: 4, sequence: 1)])
+}
+
+@test
+fn anOpusFilesCommentsAreRead() throws(AudioError) {
+    let comments = ["TITLE=\("long ".repeated(200))", "R128_TRACK_GAIN=-1541"]
+    let file = try OggOpusFile(parsing: opus(block("libopus", comments)))
+    expect(file.tags == AudioTags(vendor: "libopus", comments: comments))
+    expect(file.tags.values(of: "r128_track_gain") == ["-1541"])
+    // What pads the packet is not a comment.
+    expect(try OggOpusFile(parsing: opus(joined([block("v", ["A=1"]), [0, 1, 2]]))).tags.comments == ["A=1"])
+    let whole = block("v", ["A=1"])
+    for cut in 0..<whole.count {
+        expectThrows(AudioError.Corrupt("OpusTags of comments longer than it is"), "\(cut)") {
+            _ = try OggOpusFile(parsing: opus(whole[..<cut].toArray()))
+        }
+    }
+}
+
+// ---- MP3 -----------------------------------------------------------------------------
+
+// A file of one frame of silence, after an ID3v2 tag's bytes.
+fn mp3(_ tag: U8[]) throws(AudioError) -> AudioTags {
+    var frame = U8[](repeating: 0, count: 96)
+    for (k, byte) in [0xFF, 0xFB, 0x14, 0xC0].enumerated() {
+        frame[k] = U8(byte)
+    }
+
+    let file = try Mp3File(parsing: joined([tag, frame]))
+    expect(file.totalFrames == 1152)
+    return file.tags
+}
+
+fn big(_ value: Int, bits: Int = 8) -> U8[] {
+    let mask = (1 << bits) - 1
+    return [U8(value >> (3 * bits) & mask), U8(value >> (2 * bits) & mask), U8(value >> bits & mask), U8(value & mask)]
+}
+
+fn id3(_ version: Int, flags: Int = 0, _ body: U8[]) -> U8[] {
+    return joined([[0x49, 0x44, 0x33, U8(version), 0, U8(flags)], big(body.count, bits: 7), body])
+}
+
+fn frame(_ version: Int, _ id: String, form: Int = 0, _ body: U8[]) -> U8[] {
+    if version == 2 {
+        return joined([id.utf8Bytes(), big(body.count)[1...].toArray(), body])
+    }
+
+    return joined([id.utf8Bytes(), big(body.count, bits: version == 4 ? 7 : 8), [0, U8(form)], body])
+}
+
+// Text after the byte that says it is Latin-1 or UTF-8.
+fn plain(_ text: String) -> U8[] => joined([[0], text.utf8Bytes()])
+
+@test
+fn anId3TagsTextsAreReadUnderVorbisNames() throws(AudioError) {
+    let three = id3(3, joined([
+        frame(3, "TIT2", plain("Tone")),
+        frame(3, "TPE1", [1, 0xFF, 0xFE, 0x41, 0, 0xE9, 0, 0, 0]),
+        frame(3, "APIC", [0, 1, 2, 3]),
+        frame(3, "TYER", plain("1999\0")),
+        frame(3, "TXXX", plain("REPLAYGAIN_TRACK_GAIN\0-3 dB")),
+        frame(3, "COMM", plain("eng\0hello")),
+        frame(3, "COMM", plain("engiTunNORM\0 0000")),
+        frame(3, "TLEN", plain("1234")),
+        frame(3, "TRCK", form: 0x20, [9, 0, 0x33, 0x2F, 0x31, 0x32]),
+        frame(3, "TALB", form: 0x80, plain("compressed")),
+        U8[](repeating: 0, count: 30),
+    ]))
+    expect(try mp3(three).comments == ["TITLE=Tone", "ARTIST=Aé", "DATE=1999", "REPLAYGAIN_TRACK_GAIN=-3 dB", "COMMENT=hello", "TRACKNUMBER=3/12"])
+    let four = id3(4, joined([
+        frame(4, "TPE1", joined([[3], "Erik\0Ünal".utf8Bytes()])),
+        frame(4, "TALB", [2, 0x00, 0x41, 0xD8, 0x3D, 0xDE, 0x00]),
+        frame(4, "TDRC", form: 0x01, joined([[0, 0, 0, 5], plain("2026")])),
+        frame(4, "TCON", form: 0x04, plain("encrypted")),
+        frame(4, "TIT2", [1, 0xFE, 0xFF, 0, 0x42, 0, 0, 0xFF, 0xFE, 0x43, 0]),
+        frame(4, "TPE2", []),
+        frame(4, "TXXX", plain("\0no name")),
+    ]))
+    expect(try mp3(four).comments == ["ARTIST=Erik", "ARTIST=Ünal", "ALBUM=A\u{1F600}", "DATE=2026", "TITLE=B", "TITLE=C"])
+    let two = id3(2, joined([frame(2, "TT2", plain("Old")), frame(2, "COM", plain("eng\0one")), frame(2, "TXX", plain("MOOD\0calm"))]))
+    expect(try mp3(two).comments == ["TITLE=Old", "COMMENT=one", "MOOD=calm"])
+    expect(try mp3([]) == AudioTags())
+}
+
+@test
+fn anId3TagsFlagsAreKept() throws(AudioError) {
+    // Latin-1's ÿ and a zero, unsynchronized in the whole tag and in a frame.
+    let text: U8[] = [0, 0xFF, 0, 0x41]
+    expect(try mp3(id3(3, flags: 0x80, joined([frame(3, "TIT2", [0, 0xFF, 0x41])[..<10].toArray(), text]))).comments == ["TITLE=ÿA"])
+    expect(try mp3(id3(4, frame(4, "TIT2", form: 2, text))).comments == ["TITLE=ÿA"])
+    expect(try mp3(id3(4, flags: 0x80, frame(4, "TIT2", text))).comments == ["TITLE=ÿA"])
+    // Extended headers, 2.4's size counting itself, and a footer.
+    expect(try mp3(id3(3, flags: 0x40, joined([big(6), [0, 0, 0, 0, 0, 0], frame(3, "TIT2", plain("x"))]))).comments == ["TITLE=x"])
+    expect(try mp3(id3(4, flags: 0x40, joined([big(6, bits: 7), [1, 0], frame(4, "TIT2", plain("x"))]))).comments == ["TITLE=x"])
+    expect(try mp3(joined([id3(4, flags: 0x10, frame(4, "TIT2", plain("x"))), U8[](repeating: 0x33, count: 10)])).comments == ["TITLE=x"])
+    // Versions that are none of these, and 2.2's compression.
+    expect(try mp3(id3(5, frame(4, "TIT2", plain("x")))) == AudioTags())
+    expect(try mp3(id3(2, flags: 0x40, frame(2, "TT2", plain("x")))) == AudioTags())
+}
+
+@test
+fn aDamagedId3TagGivesWhatIsBeforeTheDamage() throws(AudioError) {
+    let first = frame(3, "TIT2", plain("x"))
+    expect(try mp3(id3(3, joined([first, "TPE1".utf8Bytes(), big(0xFFFF_FFFF), [0, 0, 0]]))).comments == ["TITLE=x"])
+    expect(try mp3(id3(3, joined([first, [0x54, 0x50]]))).comments == ["TITLE=x"])
+    expect(try mp3(id3(3, flags: 0x40, joined([big(0xFFFF_FFFF), first]))) == AudioTags())
+    forAll(cases: 300) { (bytes: U8[], version: U8, flags: U8) in
+        let tag = joined([frame(3, "TIT2", bytes), frame(4, "COMM", bytes), bytes])
+        _ = try? mp3(id3(2 + Int(version % 3), flags: Int(flags & 0xEF), tag))
+    }
+}

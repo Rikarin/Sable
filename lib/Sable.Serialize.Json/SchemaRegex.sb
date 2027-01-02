@@ -1,0 +1,130 @@
+module Sable.Serialize.Json
+
+import Sable.Text
+
+// The pattern of a schema, a regular expression of ECMA-262's Unicode mode,
+// as the library's regex: by the automaton where that can match it, in time
+// linear in the text, and otherwise by the backtracker, held to a number of
+// steps. An error's offset is a place in the pattern as the schema has it.
+fn schemaRegex(_ pattern: String) throws(RegexError) -> Regex {
+    let (written, added) = schemaPattern(pattern)
+    do {
+        do {
+            return try Regex(written)
+        } catch {
+            if error.kind != .NeedsBacktracking {
+                throw error
+            }
+        }
+
+        return try Regex(written, options: .Backtracking, stepLimit: 1_000_000)
+    } catch {
+        var offset = error.offset
+        for (place, count) in added.reversed() where place < offset {
+            offset = (offset - count).max(place)
+        }
+
+        throw RegexError(error.kind, at: offset, error.message)
+    }
+}
+
+// The pattern in the library's syntax, whose classes are read otherwise: in
+// ECMA-262's, a ']' always ends one, so that '[]' has no character and '[^]'
+// each, and a '[', '&&', '~~' and '--' in one are characters, where the library
+// has a class inside another and operations on them. And what was added, in
+// order: at which byte of what is written, and how many bytes.
+fn schemaPattern(_ pattern: String) -> (String, (Int, Int)[]) {
+    if !pattern.contains('[') {
+        return (pattern, [])
+    }
+
+    let bytes = pattern.utf8
+    var written: U8[] = []
+    // Up to where the pattern is in 'written': nothing is copied of one that
+    // stays as it is.
+    var copied = 0
+    var added: (Int, Int)[] = []
+    var inClass = false
+    // Whether the '-' of a range may come next in the class, and whether one
+    // has just come.
+    var mayRange = false
+    var inRange = false
+    var at = 0
+    while at < bytes.count {
+        let byte = bytes[at]
+        let next = at + 1 < bytes.count ? bytes[at + 1] : 0
+        if !inClass {
+            if byte == 0x5B {
+                let isNegated = next == 0x5E
+                let first = at + (isNegated ? 2 : 1)
+                if first < bytes.count && bytes[first] == 0x5D {
+                    let whole = isNegated ? "[\\s\\S]" : "[^\\s\\S]"
+                    written.append(contentsOf: pattern.utf8Slice()[copied..<at])
+                    added.append((written.count, whole.utf8Count - (first + 1 - at)))
+                    written.append(utf8: whole)
+                    at = first + 1
+                    copied = at
+                    continue
+                }
+
+                inClass = true
+                mayRange = false
+                inRange = false
+                at = first
+                continue
+            }
+        } else if byte == 0x5D {
+            inClass = false
+        } else if byte == 0x2D && mayRange && next != 0x5D {
+            mayRange = false
+            inRange = true
+            at += 1
+            continue
+        } else {
+            if byte == 0x5B || byte == 0x26 || byte == 0x7E || byte == 0x2D {
+                written.append(contentsOf: pattern.utf8Slice()[copied..<at])
+                added.append((written.count, 1))
+                written.append(0x5C)
+                copied = at
+            }
+
+            mayRange = !inRange
+            inRange = false
+        }
+
+        at = byte < 0x80 && byte != 0x5C ? at + 1 : characterEnd(bytes, at)
+    }
+
+    if added.isEmpty {
+        return (pattern, added)
+    }
+
+    written.append(contentsOf: pattern.utf8Slice()[copied..<at])
+    return (.fromUtf8Lossy(written), added)
+}
+
+// Where the character or the escape at 'start' ends, as '\x41', '\u{1F600}',
+// '\p{Lu}' and '\cA' do after more than one character; at the pattern's end for
+// one that is not whole, which the library refuses.
+fn characterEnd(_ bytes: Utf8View, _ start: Int) -> Int {
+    var at = start + 1
+    if bytes[start] == 0x5C && at < bytes.count {
+        let letter = bytes[at]
+        at += 1
+        if (letter == 0x75 || letter == 0x70 || letter == 0x50) && at < bytes.count && bytes[at] == 0x7B {
+            while at < bytes.count && bytes[at] != 0x7D {
+                at += 1
+            }
+
+            at += 1
+        } else {
+            at += letter == 0x78 ? 2 : letter == 0x75 ? 4 : letter == 0x63 ? 1 : 0
+        }
+    }
+
+    while at < bytes.count && (bytes[at] & 0xC0) == 0x80 {
+        at += 1
+    }
+
+    return at.min(bytes.count)
+}

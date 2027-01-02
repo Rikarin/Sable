@@ -69,9 +69,11 @@ extension Binder {
         if let named = wanted as? NamedTypeSymbol {
             // Of static functions, those a protocol's extension or a base
             // adds are overloads of the type's own, as 'Meters.make(3)' has
-            // them: looked up below (#6821).
+            // them: looked up below (#6821). Of a 'Req<T>' whose T the call
+            // has yet to settle, the own alone: whether an extension is for
+            // that T cannot be said yet (#6555).
             let members = reached(named.members(named: name))
-            if !members.isEmpty && (name == "init" || !members.allSatisfy({ $0 is FunctionSymbol && Binder.isStaticMember($0) })) {
+            if !members.isEmpty && (name == "init" || TypeSubstitution.containsError(named) || !members.allSatisfy({ $0 is FunctionSymbol && Binder.isStaticMember($0) })) {
                 // '.init(…)' and '.made' are held to what 'K(…)' and 'K.made'
                 // are. A class's implicit initializer is seen as the class is.
                 let seen = members.filter { $0.isSynthesized && !(($0 as? FunctionSymbol).map({ Binder.isMemberwise($0) }) ?? false) || isAccessible($0) }
@@ -171,6 +173,34 @@ extension Binder {
 
         error(.ERR_NoContextualType, node.span, "cannot infer what '.\(name)' refers to here")
         return BoundError(node)
+    }
+
+    /// What '.incr("a")' gives, for a 'Req<T>' whose T the call it is an
+    /// argument of has yet to settle ('said'): a member's result is of the
+    /// type it is a member of, so that what it gives, a Req<Int>, says it was
+    /// Req<Int>'s (#6555).
+    fn ofOwnType(_ made: BoundExpression, _ context: TypeSymbol?) -> BoundExpression {
+        guard let asked = context, TypeSubstitution.containsError(asked), !made.hasError, let wanted = Binder.expand(Binder.readAs(asked)) as? NamedTypeSymbol, !wanted.typeArguments.isEmpty,
+            let owner = Binder.expand(made.type) as? NamedTypeSymbol, owner.originalDefinition === wanted.originalDefinition, !TypeSubstitution.containsError(owner) else {
+            return made
+        }
+
+        let call = made as? BoundCall
+        let access = made as? BoundFieldAccess
+        guard let substitution = call?.substitution ?? access?.substitution, substitution.parameters.contains(where: { TypeSubstitution.containsError(substitution.apply($0)) }) else {
+            return made
+        }
+
+        let settled = TypeSubstitution.forType(owner)
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in substitution.parameters {
+            let known = substitution.apply(parameter)
+            map[parameter] = TypeSubstitution.containsError(known) ? settled.apply(parameter) : known
+        }
+
+        call?.substitution = TypeSubstitution(map, through: substitution.openAlias)
+        access?.substitution = TypeSubstitution(map, through: substitution.openAlias)
+        return made
     }
 
     /// '.Circle' where a function that gives a Shape is wanted: the case that

@@ -55,7 +55,7 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
 
     /// The dictionary of the pairs, each key with its value; a key given
     /// twice keeps the last. Pairs already in order of their keys are made
-    /// into the tree in linear time.
+    /// into the tree in linear time, and others are sorted first.
     public init<S: Sequence>(_ pairs: S) throws(S.Failure) where S.Element == (Key, Value) {
         var keys: Key[] = []
         var values: Value[] = []
@@ -75,13 +75,36 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         if ordered {
             tree = .build(keys, values)
         } else {
-            tree = BTree()
-            var i = 0
-            while i < keys.count {
-                tree.insert(keys[i], values[i])
-                i = i + 1
+            let (inOrder, last) = SortedDictionary.arranged(keys, values)
+            tree = .build(inOrder, last)
+        }
+    }
+
+    /// The keys, which are out of order and have a value each, in order, each
+    /// once: one given more than once has the last of its values. The sort is
+    /// stable.
+    static fn arranged(_ keys: Key[:], _ values: Value[:]) -> (Key[], Value[]) {
+        var all: (Key, Value)[] = []
+        all.reserveCapacity(keys.count)
+        for i in 0..<keys.count {
+            all.append((keys[i], values[i]))
+        }
+
+        all.sort(by: { $0.0.sortsBefore($1.0) })
+        var inOrder: Key[] = []
+        var last: Value[] = []
+        inOrder.reserveCapacity(all.count)
+        last.reserveCapacity(all.count)
+        for (key, value) in all {
+            if let held = inOrder.last, !held.sortsBefore(key) {
+                last[last.count - 1] = value
+            } else {
+                inOrder.append(key)
+                last.append(value)
             }
         }
+
+        return (inOrder, last)
     }
 
     /// A dictionary of the pairs, `combine` called with the value so far and
@@ -95,15 +118,7 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
     /// ```
     public init<S: Sequence>(_ pairs: S, uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows(S.Failure) where S.Element == (Key, Value) {
         tree = BTree()
-        for try (key, value) in pairs {
-            let way = tree.find(key)
-            if way.found {
-                let at = tree.place(way.node, way.path & 15)
-                tree.values[at] = try combine(tree.values[at], value)
-            } else {
-                tree.add(way, key, value)
-            }
-        }
+        try merge(pairs, uniquingKeysWith: combine)
     }
 
     /// How many entries there are.
@@ -211,21 +226,15 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         return !way.found
     }
 
-    /// The key's value, first set to this one if the key had none.
-    public mutating fn orInsert(_ key: Key, _ value: Value) -> Value {
-        let at = place(of: key, orAdding: value)
-        return tree.values[at]
-    }
-
     /// The key's value, first set to what `make` gives if the key had none:
     /// `make` is called only then, and where it throws the key is not added.
     ///
     /// ```sable
     /// var squares = SortedDictionary<Int, Int>()
-    /// assert(squares.orInsertWith(3) { 9 } == 9)
-    /// assert(squares.orInsertWith(3) { 0 } == 9)
+    /// assert(squares.getOrInsert(3, with: { 9 }) == 9)
+    /// assert(squares.getOrInsert(3, with: { 0 }) == 9)
     /// ```
-    public mutating fn orInsertWith(_ key: Key, _ make: () throws -> Value) rethrows -> Value {
+    public mutating fn getOrInsert(_ key: Key, with make: () throws -> Value) rethrows -> Value {
         tree.makeWhole()
         let way = tree.find(key)
         if way.found {
@@ -265,18 +274,20 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         try change(&tree.values[at])
     }
 
-    /// Adds the other's keys: a key both have gets what `combine` makes of
-    /// this one's value and the other's, in that order. Where `combine`
-    /// throws, the keys merged before stay so.
+    /// Adds the pairs, another dictionary's or any sequence's: the value of a
+    /// key that is there, or came before among them, becomes what `combine`
+    /// makes of it and the new one, in that order. Where `combine` or going
+    /// through the pairs throws, those merged before stay so.
     ///
     /// ```sable
     /// var stock = SortedDictionary([("fig", 1), ("pear", 2)])
     /// stock.merge(SortedDictionary([("apple", 5), ("fig", 3)]), uniquingKeysWith: { $0 + $1 })
-    /// assert(stock.values == [5, 4, 2])
+    /// stock.merge([("pear", 1), ("pear", 1)], uniquingKeysWith: { $0 + $1 })
+    /// assert(stock.values == [5, 4, 4])
     /// ```
-    public mutating fn merge(_ other: SortedDictionary<Key, Value>, uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows {
+    public mutating fn merge<S: Sequence>(_ pairs: S, uniquingKeysWith combine: (Value, Value) throws -> Value) rethrows(S.Failure) where S.Element == (Key, Value) {
         tree.makeWhole()
-        for (key, value) in other {
+        for try (key, value) in pairs {
             let way = tree.find(key)
             if way.found {
                 let at = tree.place(way.node, way.path & 15)
@@ -505,9 +516,10 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
         return high
     }
 
-    /// Adds each pair, a key already here given the new value. Pairs in
-    /// order whose keys all come after the last one here are added in
-    /// linear time, the tree made again with them.
+    /// Adds each pair, a key already here given the new value. As many
+    /// pairs as there are entries, or more, are put in order and the tree made
+    /// again with them, in linear time where they are in order already. Where
+    /// going through the pairs throws, nothing is added.
     public mutating fn append<S: Sequence>(contentsOf pairs: S) throws(S.Failure) where S.Element == (Key, Value) {
         var keys: Key[] = []
         var values: Value[] = []
@@ -524,36 +536,51 @@ public struct SortedDictionary<Key: Comparable, Value>: Sequence {
             values.append(value)
         }
 
-        if keys.isEmpty {
+        if keys.count < count {
+            for i in 0..<keys.count {
+                tree.insert(keys[i], values[i])
+            }
+
             return
         }
 
-        if ordered && (tree.count == 0 || last!.key.sortsBefore(keys[0])) && keys.count >= tree.count {
-            var allKeys: Key[] = []
-            var allValues: Value[] = []
-            allKeys.reserveCapacity(count + keys.count)
-            allValues.reserveCapacity(count + keys.count)
-            for (key, value) in self {
-                allKeys.append(key)
+        if !ordered {
+            (keys, values) = SortedDictionary.arranged(keys, values)
+        }
+
+        if isEmpty {
+            tree = .build(keys, values)
+            return
+        }
+
+        var allKeys: Key[] = []
+        var allValues: Value[] = []
+        allKeys.reserveCapacity(count + keys.count)
+        allValues.reserveCapacity(count + keys.count)
+        var next = 0
+        for (key, value) in self {
+            while next < keys.count && keys[next].sortsBefore(key) {
+                allKeys.append(keys[next])
+                allValues.append(values[next])
+                next += 1
+            }
+
+            allKeys.append(key)
+            if next < keys.count && !key.sortsBefore(keys[next]) {
+                allValues.append(values[next])
+                next += 1
+            } else {
                 allValues.append(value)
             }
-
-            var i = 0
-            while i < keys.count {
-                allKeys.append(keys[i])
-                allValues.append(values[i])
-                i = i + 1
-            }
-
-            tree = .build(allKeys, allValues)
-            return
         }
 
-        var i = 0
-        while i < keys.count {
-            tree.insert(keys[i], values[i])
-            i = i + 1
+        while next < keys.count {
+            allKeys.append(keys[next])
+            allValues.append(values[next])
+            next += 1
         }
+
+        tree = .build(allKeys, allValues)
     }
 
     /// The keys, in order.

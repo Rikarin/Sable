@@ -10,11 +10,14 @@ module Sable.Text
 /// a URL or a file name. A last group of fewer than three bytes is padded
 /// to four digits with '=' unless `padding` is false.
 ///
-/// Decoding is strict: every byte must be a digit of the alphabet — no
-/// white space — padding may only end the text, and the last digit may not
-/// have bits set that the bytes do not use; what is wrong throws a
-/// DecodeError saying where. Whether padding must be there is the
-/// `padding` rule's to say, and by default it may or may not be.
+/// Decoding is strict: every byte must be a digit of the alphabet, padding
+/// may only end the text, and the last digit may not have bits set that the
+/// bytes do not use; what is wrong throws a DecodeError saying where.
+/// Whether padding must be there is the `padding` rule's to say, and by
+/// default it may or may not be. White space is as wrong as any other
+/// character unless `ignoringWhiteSpace` is asked for: e-mail, PEM, XML and
+/// YAML break Base64 into lines. It is ASCII's: space, tab, line feed,
+/// vertical tab, form feed and carriage return.
 /// `Base64Encoder` and `Base64Decoder` do the same a chunk at a time.
 ///
 /// ```sable
@@ -28,7 +31,7 @@ public struct Base64 {
     private init() { }
 
     /// Which 64 digits a Base64 text is written in.
-    @derive(Equatable, Debug)
+    @derive(Equatable, Hashable, Debug)
     public enum Alphabet {
         /// RFC 4648 §4: A–Z, a–z, 0–9, '+' and '/'.
         Standard
@@ -109,8 +112,8 @@ public struct Base64 {
     }
 
     /// The bytes' Base64 digits written at the end of the buffer, as ASCII
-    /// bytes, with no String made: `System.Buffers.Text.Base64`'s
-    /// `EncodeToUtf8`.
+    /// bytes, with no String made: a ByteBuffer, or any other BufferWriter.
+    /// `System.Buffers.Text.Base64`'s `EncodeToUtf8`.
     ///
     /// ```sable
     /// var buffer = ByteBuffer()
@@ -118,7 +121,7 @@ public struct Base64 {
     /// Base64.encode(bytes, into: &buffer)
     /// assert(buffer.bytes == [0x54, 0x57, 0x45, 0x3D])
     /// ```
-    public static fn encode(_ bytes: U8[:], into buffer: inout ByteBuffer, alphabet: Alphabet = .Standard, padding: Bool = true) {
+    public static fn encode<W: BufferWriter>(_ bytes: U8[:], into buffer: inout W, alphabet: Alphabet = .Standard, padding: Bool = true) {
         let length = Base64.encodedLength(bytes.count, padding: padding)
         let digits = Base64.digits(alphabet)
         buffer.write(reserving: length) { text, start in
@@ -141,9 +144,15 @@ public struct Base64 {
     /// } catch {
     ///     assert(error == .InvalidCharacter(at: 0, byte: 0x2D))
     /// }
+    ///
+    /// assert(try! Base64.decode("+/\r\n8 =", ignoringWhiteSpace: true) == [0xFB, 0xFF])
     /// ```
-    public static fn decode<S: StringProtocol>(_ text: S, alphabet: Alphabet = .Standard, padding: Padding = .Either) throws(DecodeError) -> U8[] {
+    public static fn decode<S: StringProtocol>(_ text: S, alphabet: Alphabet = .Standard, padding: Padding = .Either, ignoringWhiteSpace: Bool = false) throws(DecodeError) -> U8[] {
         let piece = text.asSubstring
+        if ignoringWhiteSpace {
+            return try Base64.decodeLines(piece, Base64.values(alphabet), padding)
+        }
+
         let start = piece.startIndex.utf8Offset
         let count = piece.endIndex.utf8Offset - start
         if count >= 64 {
@@ -174,10 +183,74 @@ public struct Base64 {
     /// let digits: U8[] = [0x54, 0x57, 0x45, 0x3D]
     /// assert(try! Base64.decode(bytes: digits) == [0x4D, 0x61])
     /// ```
-    public static fn decode(bytes: U8[:], alphabet: Alphabet = .Standard, padding: Padding = .Either) throws(DecodeError) -> U8[] {
+    public static fn decode(bytes: U8[:], alphabet: Alphabet = .Standard, padding: Padding = .Either, ignoringWhiteSpace: Bool = false) throws(DecodeError) -> U8[] {
         var decoded: U8[] = []
-        try Base64.appendDecoded(bytes, to: &decoded, values: Base64.values(alphabet), padding: padding)
+        try Base64.append(decoding: bytes, to: &decoded, alphabet: alphabet, padding: padding, ignoringWhiteSpace: ignoringWhiteSpace)
         return decoded
+    }
+
+    /// The bytes that Base64 digits, as ASCII bytes, encode written at the
+    /// end of the buffer, with no array made; on a failure the buffer holds
+    /// what it did.
+    ///
+    /// ```sable
+    /// var buffer = ByteBuffer()
+    /// buffer.writeU8(1)
+    /// try! Base64.decode(bytes: "TWE=".utf8Bytes(), into: &buffer)
+    /// assert((try? Base64.decode(bytes: "TW*=".utf8Bytes(), into: &buffer)) == none)
+    /// assert(buffer.bytes == [1, 0x4D, 0x61])
+    /// ```
+    public static fn decode<W: BufferWriter>(bytes: U8[:], into buffer: inout W, alphabet: Alphabet = .Standard, padding: Padding = .Either, ignoringWhiteSpace: Bool = false) throws(DecodeError) {
+        let values = Base64.values(alphabet)
+        try writeOrThrow(reserving: Base64.decodedLength(bytes.count), into: &buffer) { (decoded, start) throws(DecodeError) in
+            if ignoringWhiteSpace {
+                return try Base64.writeDecodedLines(bytes, to: &decoded, at: start, values: values, padding: padding)
+            }
+
+            return try Base64.writeDecoded(bytes, to: &decoded, at: start, values: values, padding: padding, last: true)
+        }
+    }
+
+    /// How many bytes the text decodes to, or none where `decode` of it
+    /// throws: Base64 checked with nothing made. .NET's `Base64.IsValid`.
+    ///
+    /// ```sable
+    /// assert(Base64.decodedCount("TWE=") == 2)
+    /// assert(Base64.decodedCount("TW\nE=") == none)
+    /// assert(Base64.decodedCount("TW\nE=", ignoringWhiteSpace: true) == 2)
+    /// ```
+    public static fn decodedCount<S: StringProtocol>(_ text: S, alphabet: Alphabet = .Standard, padding: Padding = .Either, ignoringWhiteSpace: Bool = false) -> Int? {
+        return Base64.decodedCount(of: text.asSubstring, Base64.values(alphabet), padding, ignoringWhiteSpace)
+    }
+
+    // Of a piece that is an argument, whose bytes are read where its string
+    // has them.
+    static fn decodedCount(of piece: Substring, _ values: U8[:], _ padding: Padding, _ ignoringWhiteSpace: Bool) -> Int? {
+        let bytes = piece.base.utf8Slice()[piece.startIndex.utf8Offset..<piece.endIndex.utf8Offset]
+        let (end, padded, _) = Base64.endOfDigits(bytes, ignoringWhiteSpace: ignoringWhiteSpace)
+        var digits = 0
+        var last: U8 = 0
+        for i in 0..<end {
+            let byte = bytes[i]
+            let value = values[Int(byte)]
+            if value != notADigit {
+                digits += 1
+                last = value
+            } else if !ignoringWhiteSpace || !isAsciiWhiteSpace(byte) {
+                return none
+            }
+        }
+
+        let rest = digits % 4
+        if rest == 1 || rest == 2 && (last & 0x0F) != 0 || rest == 3 && (last & 0x03) != 0 {
+            return none
+        }
+
+        if padded > 0 ? padding == .Forbidden || rest + padded != 4 : rest > 0 && padding == .Required {
+            return none
+        }
+
+        return Base64.decodedLength(digits)
     }
 
     // ---- The work --------------------------------------------------------
@@ -199,8 +272,15 @@ public struct Base64 {
     /// The bytes a text encodes added to an array. Where it throws, the array
     /// has room for them all, and what was read before the error in it, for
     /// the caller to zero.
-    package static fn append(decoding text: U8[:], to bytes: inout U8[], alphabet: Alphabet = .Standard, padding: Padding = .Either) throws(DecodeError) {
-        try appendDecoded(text, to: &bytes, values: Base64.values(alphabet), padding: padding)
+    package static fn append(decoding text: U8[:], to bytes: inout U8[], alphabet: Alphabet = .Standard, padding: Padding = .Either, ignoringWhiteSpace: Bool = false) throws(DecodeError) {
+        let values = Base64.values(alphabet)
+        let start = bytes.count
+        let most = Base64.decodedLength(text.count)
+        bytes.append(repeating: 0, count: most)
+        let end = ignoringWhiteSpace
+            ? try Base64.writeDecodedLines(text, to: &bytes, at: start, values: values, padding: padding)
+            : try Base64.writeDecoded(text, to: &bytes, at: start, values: values, padding: padding, last: true)
+        bytes.removeLast(start + most - end)
     }
 
     // The bytes' digits appended.
@@ -377,18 +457,10 @@ public struct Base64 {
         return i
     }
 
-    // The bytes the digits encode, appended. With 'last' false they are
-    // from the middle of a stream: whole groups, with no padding.
-    static fn appendDecoded(_ text: U8[:], to bytes: inout U8[], values: U8[:], padding: Padding, last: Bool = true) throws(DecodeError) {
-        let start = bytes.count
-        let most = Base64.decodedLength(text.count)
-        bytes.append(repeating: 0, count: most)
-        let end = try Base64.writeDecoded(text, to: &bytes, at: start, values: values, padding: padding, last: last)
-        bytes.removeLast(start + most - end)
-    }
-
     // The bytes the digits encode written in place from 'start', where
-    // there is room for `decodedLength` of them; where they end.
+    // there is room for `decodedLength` of them; where they end. With
+    // 'last' false they are from the middle of a stream: whole groups, with
+    // no padding.
     static fn writeDecoded(_ text: U8[:], to bytes: inout U8[], at start: Int, values: U8[:], padding: Padding, last: Bool) throws(DecodeError) -> Int {
         var end = text.count
         var padded = 0
@@ -500,5 +572,138 @@ public struct Base64 {
         }
 
         return j
+    }
+
+    // The bytes the piece's digits encode, read where its string has them.
+    static fn decodeLines(_ piece: Substring, _ values: U8[:], _ padding: Padding) throws(DecodeError) -> U8[] {
+        var decoded: U8[] = []
+        let most = Base64.decodedLength(piece.utf8Count)
+        decoded.append(repeating: 0, count: most)
+        let end = try Base64.writeDecodedLines(piece.base.utf8Slice()[piece.startIndex.utf8Offset..<piece.endIndex.utf8Offset], to: &decoded, at: 0, values: values, padding: padding)
+        decoded.removeLast(most - end)
+        return decoded
+    }
+
+    // As `writeDecoded`, white space anywhere passed over and nothing copied
+    // without it: the whole groups of each run of digits are decoded where
+    // they lie, and a group that white space parts is put together from its
+    // digits. An offset counts the white space.
+    static fn writeDecodedLines(_ text: U8[:], to bytes: inout U8[], at start: Int, values: U8[:], padding: Padding) throws(DecodeError) -> Int {
+        let (end, padded, paddingStart) = Base64.endOfDigits(text, ignoringWhiteSpace: true)
+        var i = 0
+        var j = start
+        // The digits of a group begun: how many, their bits, and where the
+        // first and the last are.
+        var held = 0
+        var bits = 0
+        var first = 0
+        var last = 0
+        while i < end {
+            if isAsciiWhiteSpace(text[i]) {
+                i += 1
+                continue
+            }
+
+            // A control character that is no white space is a run of its own,
+            // which the loop below refuses.
+            let run = Base64.endOfRun(text, from: i, to: end).max(i + 1)
+            while i < run {
+                if held == 0 && run - i >= 4 {
+                    let whole = (run - i) & ~3
+                    do {
+                        j = try Base64.writeDecoded(text[i..<i + whole], to: &bytes, at: j, values: values, padding: .Forbidden, last: false)
+                    } catch {
+                        throw error.shifted(by: i)
+                    }
+
+                    i += whole
+                    continue
+                }
+
+                let value = values[Int(text[i])]
+                if value == notADigit {
+                    throw notADigitError(text, i)
+                }
+
+                first = held == 0 ? i : first
+                last = i
+                bits = bits << 6 | Int(value)
+                held += 1
+                i += 1
+                if held == 4 {
+                    bytes[j] = .truncating(bits >> 16)
+                    bytes[j + 1] = .truncating(bits >> 8)
+                    bytes[j + 2] = .truncating(bits)
+                    j += 3
+                    held = 0
+                    bits = 0
+                }
+            }
+        }
+
+        if held == 1 {
+            throw .InvalidLength(at: first)
+        }
+
+        if held == 2 && (bits & 0x0F) != 0 || held == 3 && (bits & 0x03) != 0 {
+            throw .TrailingBits(at: last)
+        }
+
+        if held >= 2 {
+            bytes[j] = .truncating(held == 2 ? bits >> 4 : bits >> 10)
+            j += 1
+        }
+
+        if held == 3 {
+            bytes[j] = .truncating(bits >> 2)
+            j += 1
+        }
+
+        if padded > 0 ? padding == .Forbidden || held + padded != 4 : held > 0 && padding == .Required {
+            throw .InvalidPadding(at: paddingStart)
+        }
+
+        return j
+    }
+
+    // Where the digits end, at most two '=' after them, how many of those
+    // there are, and where the first is, or should be.
+    static fn endOfDigits(_ text: U8[:], ignoringWhiteSpace: Bool) -> (Int, Int, Int) {
+        var end = text.count
+        var padded = 0
+        var paddingStart = end
+        while end > 0 {
+            let byte = text[end - 1]
+            if byte == paddingByte && padded < 2 {
+                padded += 1
+                paddingStart = end - 1
+            } else if !ignoringWhiteSpace || !isAsciiWhiteSpace(byte) {
+                break
+            }
+
+            end -= 1
+        }
+
+        return (end, padded, padded == 0 ? end : paddingStart)
+    }
+
+    // Where the first byte from 'start' that is a space or a control
+    // character is, or 'end': most of a line of Base64 has none.
+    static fn endOfRun(_ text: U8[:], from start: Int, to end: Int) -> Int {
+        var at = start
+        while end - at >= 16 {
+            let stops = SIMD<U8, 16>.load(from: text, at: at).lanesLess(than: SIMD(repeating: 0x21))
+            if stops.anyTrue {
+                return at + stops.firstTrue
+            }
+
+            at += 16
+        }
+
+        while at < end && text[at] > 0x20 {
+            at += 1
+        }
+
+        return at
     }
 }

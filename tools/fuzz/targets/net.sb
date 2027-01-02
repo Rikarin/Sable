@@ -1,14 +1,18 @@
 module FuzzNet
 
-// What Sable.Net reads from text: URLs, names and addresses; and what
-// Sable.Net.Tls reads from the wire: records and handshake messages.
+// What Sable.Net reads from text and off the wire: URLs, names, addresses and
+// headers of datagrams; what Sable.Net.Tls reads: records and handshake
+// messages; and what Sable.Net.Quic does: packets, frames and parameters.
 
 import Sable.Testing
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Net
+import Sable.Net.Quic
 import Sable.Net.Tls
 import Sable.Text
+import Sable.Time
 
 /// A URL, on its own and relative to another: what it is written as parses as
 /// it, and is written the same.
@@ -161,4 +165,165 @@ fn tlsRecord(_ data: U8[:]) {
     }
 
     assert(type == .ApplicationData && opened == content.toArray(), "a record opens otherwise than it was sealed")
+}
+
+/// What a datagram begins with: IPv4's header, IPv6's, and ICMP's message.
+@fuzz
+fn headers(_ data: U8[:]) {
+    if let header = Ipv4Header.parse(data) {
+        if header.payloadLength >= 0 {
+            guard let again = Ipv4Header.parse(header.bytes()) else {
+                fatalError("an IPv4 header does not read as it is written")
+            }
+
+            assert(again.bytes() == header.bytes(), "an IPv4 header is written otherwise the second time")
+        }
+    }
+
+    if let header = Ipv6Header.parse(data) {
+        assert(header.bytes() == data[0..<40].toArray(), "an IPv6 header is written otherwise than it was")
+    }
+
+    if let message = IcmpMessage.parse(data) {
+        var written = message.bytes()
+        written[2] = data[2]
+        written[3] = data[3]
+        assert(written == data.toArray(), "an ICMP message is written otherwise than it was")
+    }
+
+    var given = data.toArray()
+    Ipv4Header.restoreFromHostOrder(&given)
+}
+
+// ---- QUIC ---------------------------------------------------------------------
+
+/// A connection's transport parameters, a client's and a server's.
+@fuzz
+fn quicParameters(_ data: U8[:]) {
+    for fromServer in [false, true] {
+        if let parameters = try? QuicTransportParameters.parse(data, fromServer: fromServer) {
+            let written = parameters.encoded()
+            guard let again = try? QuicTransportParameters.parse(written, fromServer: fromServer) else {
+                fatalError("transport parameters do not read as they are written")
+            }
+
+            assert(again.encoded() == written, "transport parameters are written otherwise the second time")
+        }
+    }
+}
+
+/// The secrets of a connection, by their labels.
+@immutable
+final class Secrets: TlsKeyLogSink {
+    let lines: Mutex<[String: U8[]]> = Mutex([:])
+
+    fn log(_ label: String, clientRandom: U8[:], secret: U8[:]) {
+        lines.withLock { $0[label] = secret.toArray() }
+    }
+}
+
+/// Both ends of a connection once it is made, and the keys of what each sends:
+/// made once, and copied for each input.
+struct Connected: Sendable {
+    let server: QuicEngine
+    let client: QuicEngine
+    let toServer: QuicPacketKeys
+    let toClient: QuicPacketKeys
+}
+
+private let clientAddress = SocketAddress(.v4Loopback, port: 50000)
+private let serverAddress = SocketAddress(.v4Loopback, port: 4433)
+private let connected: Connected = connect()
+
+// A client that has had no answer yet.
+private let beginning: QuicEngine = QuicEngine(host: "localhost", address: serverAddress, options: QuicClientOptions(), now: .origin)
+
+fn connect() -> Connected {
+    let key = PrivateKey.Ed25519(try! Ed25519PrivateKey(seed: U8[](repeating: 7, count: 32)))
+    let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "localhost"), host: "localhost").selfSigned(with: key)
+    let secrets = Secrets()
+    var clientOptions = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([certificate])))
+    clientOptions.tls.applicationProtocols = ["fuzz"]
+    clientOptions.tls.keyLog = TlsKeyLog(secrets)
+    clientOptions.connection.maxDatagramFrameSize = 1200
+    var serverOptions = QuicListenerOptions(tls: TlsServerOptions(certificateChain: [certificate], privateKey: key))
+    serverOptions.tls.applicationProtocols = ["fuzz"]
+    serverOptions.connection.maxDatagramFrameSize = 1200
+    let now = Instant.origin
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: clientOptions, now: now)
+    guard var server = QuicEngine.accepting(client.poll(now: now)!, from: clientAddress, options: serverOptions, now: now) else {
+        fatalError("the connection to fuzz is not begun")
+    }
+
+    var moved = true
+    while moved {
+        moved = false
+        while let datagram = server.poll(now: now) {
+            client.receive(datagram, from: serverAddress, now: now)
+            moved = true
+        }
+
+        while let datagram = client.poll(now: now) {
+            server.receive(datagram, from: clientAddress, now: now)
+            moved = true
+        }
+    }
+
+    guard client.isEstablished && server.isEstablished, let suite = client.cipherSuite else {
+        fatalError("the connection to fuzz is not made")
+    }
+
+    let known = secrets.lines.withLock { $0 }
+    return Connected(
+        server: server, client: client,
+        toServer: QuicPacketKeys(suite, secret: SymmetricKey(known["CLIENT_TRAFFIC_SECRET_0"]!)),
+        toClient: QuicPacketKeys(suite, secret: SymmetricKey(known["SERVER_TRAFFIC_SECRET_0"]!)))
+}
+
+/// A datagram given to an end, then what it has to say, until it has no more.
+fn give(_ end: QuicEngine, _ datagram: U8[:], from address: SocketAddress) {
+    var engine = end
+    let now = Instant.origin + .seconds(1)
+    engine.receive(datagram, from: address, now: now)
+    _ = engine.error?.description()
+    while let id = engine.acceptStream() {
+        _ = try? engine.read(id, upTo: 65536)
+    }
+
+    _ = engine.receiveDatagram()
+    var sent = 0
+    while sent < 100 && engine.poll(now: now) != none {
+        sent += 1
+    }
+
+    if let timeout = engine.nextTimeout {
+        engine.handleTimeout(now: timeout)
+    }
+}
+
+/// A datagram as anyone may send it: to both ends of a connection, and to a
+/// client that has had no answer yet.
+@fuzz
+fn quicPackets(_ data: U8[:]) {
+    give(connected.server, data, from: clientAddress)
+    give(connected.client, data, from: serverAddress)
+    give(beginning, data, from: serverAddress)
+}
+
+/// The frames of a packet that the other end sealed: to a server, or to a
+/// client where the first byte is odd.
+@fuzz
+fn quicFrames(_ data: U8[:]) {
+    if data.isEmpty || data.count > 1300 {
+        return
+    }
+
+    let toClient = (data[0] & 1) != 0
+    let engine = toClient ? connected.client : connected.server
+    // A short header, and a packet number far past those of the handshake.
+    var header: U8[] = [0x43]
+    header.append(contentsOf: engine.localConnectionIds[0])
+    header.append(contentsOf: [0, 0, 1, 0])
+    let keys = toClient ? connected.toClient : connected.toServer
+    give(engine, keys.protect(header: header, numberLength: 4, packetNumber: 256, payload: data[1..<data.count]), from: toClient ? serverAddress : clientAddress)
 }

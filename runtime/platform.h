@@ -119,6 +119,11 @@ static bool line_sections(LineSections *sections);
 // a shell, on every platform.
 _Noreturn static void stop_trapped(void);
 
+// The message of the trap that is ending the program, and its place or NULL,
+// for the system's report of the crash: macOS's has it as 'asi' (Application
+// Specific Information). Nothing where the system has no place for it.
+static void trap_note(const char *message, size_t length, const char *site);
+
 // Ends the program with the status at once: nothing is done at exit, and no
 // loaded library's destructors are run.
 _Noreturn static void stop_at_once(int status);
@@ -1130,7 +1135,7 @@ enum {
     PROCESS_ERROR_PERMISSION = 2,
     PROCESS_ERROR_DIRECTORY = 3,
     PROCESS_ERROR_NOT_EXECUTABLE = 4,
-    PROCESS_ERROR_FILE = 5, // a stream's file; 'code' is which stream, 0 to 2
+    PROCESS_ERROR_FILE = 5, // a stream's file; 'code' is which stream, 0 to 2, and 'file' why
     PROCESS_ERROR_UNSUPPORTED = 6,
     PROCESS_ERROR_OTHER = 7,
     PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
@@ -1141,7 +1146,8 @@ enum {
 
 typedef struct ProcessError {
     int kind;
-    int64_t code; // the system's own: errno, or GetLastError
+    int64_t code;   // the system's own: errno, or GetLastError
+    FileError file; // for PROCESS_ERROR_FILE alone
 } ProcessError;
 
 // What to start, and how.
@@ -1152,6 +1158,7 @@ typedef struct ProcessSpec {
     const char *directory; // where it starts; NULL: where this program is
     int stdio[3];
     const char *files[3];  // for STDIO_FILE: read (0), or made and emptied (1, 2)
+    bool appends[3];       // for STDIO_FILE, 1 and 2: made or not, and written at its end as that is then
     intptr_t handles[3];   // for STDIO_HANDLE: a descriptor, or a HANDLE, this program keeps
     bool session;          // in a session of its own (setsid), or on Windows with no console (DETACHED_PROCESS)
     bool no_window;        // Windows: a console program given no window (CREATE_NO_WINDOW)
@@ -1198,9 +1205,18 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
 // Waits for the process to end, and leaves it unreaped: its identifier
 // stays its own until process_reap.
 static void process_wait(const PlatformProcess *process);
+// Has 'ended' called once, with the context, when the process has ended, and
+// leaves it unreaped too: on a thread the platform has for every process
+// watched so, or on this one, before it returns, where it has ended already.
+// False, and nothing called, where the system can say it only to a thread
+// that waits for that process alone (Linux before 5.3, Android), or has no
+// descriptor left.
+static bool process_on_end(const PlatformProcess *process, void (*ended)(void *context), void *context);
 // How the ended process ended — its exit code, and the signal that ended
-// it, or 0 — and the system's record of it let go. Once.
-static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal);
+// it, or 0 — and the system's record of it let go. Once. False, and nothing
+// done, where it is not over yet and 'waits' is not set: macOS says that a
+// process ends before that can be asked.
+static bool process_reap(PlatformProcess *process, bool waits, int64_t *code, int64_t *signal);
 // What is kept of a reaped process for process_signal_group, let go of: what
 // it started and left runs on.
 static void process_let_go(PlatformProcess *process);
@@ -1507,9 +1523,9 @@ static void signal_end(int signal);
 
 // A Windows service's part with the Service Control Manager: 0 connects to
 // it, waiting until it has (a stop it asks for is SIGTERM's, signal_raise's);
-// 1, 2 and 3 tell it the service is running, stopping and stopped. 0 done, 1
-// the program is not a service, 2 it failed, 3 there are no Windows services
-// here.
+// 1, 2 and 3 tell it the service is running, stopping and stopped, and 4 that
+// it is stopped having failed. 0 done, 1 the program is not a service, 2 it
+// failed, 3 there are no Windows services here.
 static int service_control(int call);
 
 // ---- The terminal ----------------------------------------------------------

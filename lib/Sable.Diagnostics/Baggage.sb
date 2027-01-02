@@ -175,20 +175,19 @@ public struct Baggage: Sendable {
             return Baggage()
         }
 
-        var bytes: U8[] = []
-        bytes.append(utf8: text)
+        let count = text.utf8Count
         var names: String[] = []
         var values: String[] = []
         var start = 0
-        while start < bytes.count {
-            let end = Baggage.find(0x2C, bytes, start, bytes.count)
+        while start < count {
+            let end = firstByte(text, start, count, equalTo: 0x2C)
             if end > Baggage.maxBytes {
                 break
             }
 
-            let last = Baggage.find(0x3B, bytes, start, end)
-            let at = Baggage.find(0x3D, bytes, start, last)
-            let name = at < last ? Baggage.decoded(bytes, start, at) : ""
+            let last = firstByte(text, start, end, equalTo: 0x3B)
+            let at = firstByte(text, start, last, equalTo: 0x3D)
+            let name = at < last ? Baggage.decoded(text, start, at) : ""
             start = end + 1
             if name.isEmpty {
                 continue
@@ -200,7 +199,7 @@ public struct Baggage: Sendable {
                 continue
             }
 
-            let value = Baggage.decoded(bytes, at + 1, last)
+            let value = Baggage.decoded(text, at + 1, last)
             if let i = known {
                 values[i] = value
             } else {
@@ -212,83 +211,29 @@ public struct Baggage: Sendable {
         return Baggage(names: names, values: values)
     }
 
-    // Where the byte first is between the two places, or the second.
-    static fn find(_ byte: U8, _ bytes: U8[], _ from: Int, _ to: Int) -> Int {
-        return bytes[from..<to].firstIndex(of: byte).map { from + $0 } ?? to
-    }
-
-    // The text with every byte but a letter, a digit and "!#$&'*+-.^_`|~"
-    // written as '%' and two hex digits.
+    // The text with every byte but those characters percent-encoded.
     static fn encoded(_ text: String) -> String {
-        var escapes = 0
-        for b in text.utf8 {
-            escapes += Baggage.isPlain(b) ? 0 : 1
-        }
-
-        if escapes == 0 {
-            return text
-        }
-
-        var bytes: U8[] = []
-        bytes.reserveCapacity(text.utf8Count + 2 * escapes)
-        for b in text.utf8 {
-            if Baggage.isPlain(b) {
-                bytes.append(b)
-            } else {
-                bytes.append(0x25)
-                bytes.append(Baggage.hex(b >> 4))
-                bytes.append(Baggage.hex(b & 15))
-            }
-        }
-
-        unsafe {
-            // All of it ASCII.
-            return Runtime.stringFromValidUtf8(bytes)
-        }
+        return PercentEncoding.encode(text, keeping: Baggage.plain)
     }
 
-    static fn isPlain(_ b: U8) -> Bool {
-        return b.isAsciiAlphanumeric
-            || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x26 || b == 0x27 || b == 0x2A || b == 0x2B || b == 0x2D
-            || b == 0x2E || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
-    }
+    // The characters written as they are, those of an HTTP token but '%'.
+    static let plain: CharSet = CharSet.asciiAlphanumerics.union(CharSet("!#$&'*+-.^_`|~"))
 
-    static fn hex(_ digit: U8) -> U8 => digit < 10 ? digit + 0x30 : digit + 0x37
-
-    // The bytes between the two places as text, less the blanks around them:
-    // each '%' and two hex digits as the byte they write, and what is not
-    // UTF-8 then as U+FFFD.
-    package static fn decoded(_ bytes: U8[], _ from: Int, _ to: Int) -> String {
-        var i = from
+    // The text's bytes between the two places, less the blanks around them,
+    // percent-decoded.
+    package static fn decoded(_ text: String, _ from: Int, _ to: Int) -> String {
+        let bytes = text.utf8
+        var start = from
         var end = to
-        while i < end && Baggage.isBlank(bytes[i]) {
-            i += 1
+        while start < end && Baggage.isBlank(bytes[start]) {
+            start += 1
         }
 
-        while i < end && Baggage.isBlank(bytes[end - 1]) {
+        while start < end && Baggage.isBlank(bytes[end - 1]) {
             end -= 1
         }
 
-        if Baggage.find(0x25, bytes, i, end) == end {
-            return .fromUtf8Lossy(bytes[i..<end])
-        }
-
-        var made: U8[] = []
-        made.reserveCapacity(end - i)
-        while i < end {
-            if bytes[i] == 0x25 && i + 2 < end {
-                if let high = bytes[i + 1].digitValue(radix: 16), let low = bytes[i + 2].digitValue(radix: 16) {
-                    made.append(U8(high * 16 + low))
-                    i += 3
-                    continue
-                }
-            }
-
-            made.append(bytes[i])
-            i += 1
-        }
-
-        return .fromUtf8Lossy(made)
+        return PercentEncoding.decodeText(text, from: start, to: end)
     }
 
     static fn isBlank(_ b: U8) -> Bool => b == 0x20 || (b >= 0x09 && b <= 0x0D)

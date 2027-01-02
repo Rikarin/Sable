@@ -399,3 +399,169 @@ fn aCharacterIsFoundLastInEveryRange(_ wanted: Char) {
         assertEqual(offset(part.firstIndex(of: wanted)), -1, "\(n) bytes")
     }
 }
+
+// ---- Closures that throw, and that change what is the caller's ------------
+
+struct Refused: Error { }
+
+// Throws at 'z', and is true of 'b'.
+fn isB(_ c: Char) throws -> Bool {
+    if c == 'z' {
+        throw Refused()
+    }
+
+    return c == 'b'
+}
+
+fn expectRefused(_ body: () throws -> Void) {
+    expectThrows(Refused.self) { try body() }
+}
+
+// Each of the members that take a test, half way through "aézb" or at the
+// end the test is asked at first.
+@test
+fn aTestThatThrowsEndsEachSearch() {
+    for text in ["aézb", "éaéz"] {
+        expectRefused { _ = try text.contains(where: { try isB($0) }) }
+        expectRefused { _ = try text.firstIndex(where: { try isB($0) }) }
+        expectRefused { _ = try text.count(where: { try isB($0) }) }
+        expectRefused { _ = try text.split(where: { try isB($0) }) }
+        expectRefused { _ = try text.replacing(where: { try isB($0) }, with: "-") }
+        expectRefused { _ = try text.replacing(where: { try isB($0) }, with: { "<\($0)>" }) }
+        expectRefused { _ = try text.prefix(while: { try !isB($0) }) }
+        expectRefused { _ = try text.drop(while: { try !isB($0) }) }
+        expectRefused { _ = try text.trimmed(where: { try !isB($0) }) }
+        expectRefused { _ = try text.trimmedStart(where: { try !isB($0) }) }
+        expectRefused { _ = try text.trimmedEnd(where: { try !isB($0) || $0 == 'b' }) }
+        expectRefused { _ = try text.asSubstring.lastIndex(where: { try isB($0) && false }) }
+    }
+
+    expectRefused { _ = try "za".hasPrefix(where: { try isB($0) }) }
+    expectRefused { _ = try "az".hasSuffix(where: { try isB($0) }) }
+}
+
+@test
+fn aTestThatCouldThrowButDoesNotSaysWhatItFinds() throws {
+    expect(try "aéb".contains(where: { try isB($0) }) && !"aé".contains(where: { try isB($0) }))
+    expect(try "ba".hasPrefix(where: { try isB($0) }) && !"".hasPrefix(where: { try isB($0) }))
+    expect(try "éb".hasSuffix(where: { try isB($0) }) && !"".hasSuffix(where: { try isB($0) }))
+    expect(try "abbé".count(where: { try isB($0) }) == 2)
+}
+
+// A test is lent for the call, so it may change what its caller was lent.
+fn countingAs(_ text: String, _ asked: inout Int) -> Int {
+    return text.count(where: { c in
+        asked += 1
+        return c == 'a'
+    })
+}
+
+fn firstAskedOf(_ text: String, _ asked: inout Int) -> String.Index? {
+    return text.firstIndex(where: { c in
+        asked += 1
+        return c == 'c'
+    })
+}
+
+@test
+fn aTestMayChangeAnInoutParameter() {
+    var asked = 0
+    assertEqual(countingAs("abca", &asked), 2)
+    assertEqual(asked, 4)
+    expect(firstAskedOf("abca", &asked)?.utf8Offset == 2)
+    assertEqual(asked, 7)
+}
+
+// ---- Replacing by what a closure makes ------------------------------------
+
+@test
+fn aMatchIsReplacedByWhatTheClosureMakesOfIt() {
+    assertEqual("a1b2".replacing(where: { $0.isAsciiDigit }, with: { m in "<\(m)>" }), "a<1>b<2>")
+    assertEqual("ünï".asSubstring.dropFirst().replacing(where: { !$0.isAscii }, with: { "\($0.codePoint)" }), "n239")
+    assertEqual("none".replacing(where: { $0.isAsciiDigit }, with: { _ in "!" }), "none")
+    assertEqual("a-b--c".replacing("-", with: { "[\($0)]" }), "a[-]b[-][-]c")
+    assertEqual("a1é2".replacing(CharSet.asciiDigits, with: { "\($0)\($0)" }), "a11é22")
+    assertEqual("".replacing("x", with: { _ in "!" }), "")
+}
+
+@test
+fn atMostMaxCountMatchesAreGivenToTheClosure() {
+    var given = 0
+    let text = "a-b-c-d".replacing("-", maxCount: 2, with: { _ in
+        given += 1
+        return "\(given)"
+    })
+
+    assertEqual(text, "a1b2c-d")
+    assertEqual(given, 2)
+    assertEqual("a-b".replacing("-", maxCount: 0, with: { _ in "!" }), "a-b")
+    assertEqual("a-b".replacing("-", maxCount: -1, with: { _ in "!" }), "a-b")
+}
+
+@test
+fn anEmptyMatchIsReplacedBetweenEachTwoScalars() {
+    assertEqual("aé".replacing("", with: { "(\($0))" }), "()a()é()")
+    assertEqual("aé".replacing("", with: { _ in "." }), "aé".replacing("", with: "."))
+    assertEqual("".replacing("", with: { _ in "." }), ".")
+}
+
+@test
+fn aReplacementThatThrowsEndsIt() {
+    for at in 0..<3 {
+        var left = at
+        expectRefused {
+            _ = try "a-b-c-d".replacing("-", with: { _ in
+                if left == 0 {
+                    throw Refused()
+                }
+
+                left -= 1
+                return "+"
+            })
+        }
+
+        left = at
+        expectRefused {
+            _ = try "a-b-c-d".replacing(where: { $0 == '-' }, with: { _ in
+                if left == 0 {
+                    throw Refused()
+                }
+
+                left -= 1
+                return "+"
+            })
+        }
+    }
+}
+
+// ---- What two texts both begin with ---------------------------------------
+
+@test
+fn theCommonPrefixOfTwoTexts() {
+    assertEqual("abcd".commonPrefix(with: "abxy"), "ab")
+    assertEqual("abcd".commonPrefix(with: "ab"), "ab")
+    assertEqual("ab".commonPrefix(with: "abcd"), "ab")
+    assertEqual("abc".commonPrefix(with: "xbc"), "")
+    assertEqual("".commonPrefix(with: "abc"), "")
+    assertEqual("same é".commonPrefix(with: "same é"), "same é")
+    // The two have their first byte in common, or their first three.
+    assertEqual("é".commonPrefix(with: "è"), "")
+    assertEqual("né".commonPrefix(with: "nèx"), "n")
+    assertEqual("😀".commonPrefix(with: "😁"), "")
+    assertEqual("→→😀".commonPrefix(with: "→→😁"), "→→")
+}
+
+@test
+fn theCommonPrefixOfPiecesIsAPiece() {
+    let text = "--ünïcode"
+    let prefix = text.asSubstring.dropFirst(2).commonPrefix(with: "x:ünïx".asSubstring.dropFirst(2))
+    expect(prefix == "ünï" && prefix.base == text && prefix.startIndex.utf8Offset == 2)
+}
+
+@test
+fn theCommonPrefixOfLongTexts() {
+    for at in [0, 1, 7, 8, 15, 16, 17, 31, 63, 64, 200] {
+        let shared = repeated("a", at)
+        assertEqual((shared + "é" + repeated("b", 30)).commonPrefix(with: shared + "è" + repeated("b", 30)), shared)
+    }
+}

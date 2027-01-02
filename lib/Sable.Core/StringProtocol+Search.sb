@@ -3,7 +3,8 @@ module Sable.Core
 // Searching text, and what is built on it: splitting, replacing, counting,
 // prefixes — of a String or a Substring, written once over the text as a
 // Substring (StringProtocol.sb). Each takes a Pattern — a Char, a String, a
-// CharSet — or, in its 'where:' form, a closure that tests a character.
+// CharSet — or, in its 'where:' form, a closure that tests a character, and
+// may throw: then so does the call, as Sequence's do.
 // Positions are String.Index, so each search is linear in the text it looks
 // through, whatever the text; a String pattern is found sixteen bytes at a
 // time. The pieces a cut gives are the text's own kind: Strings of a
@@ -29,8 +30,9 @@ extension StringProtocol {
     }
 
     /// Whether a character the test accepts occurs in the text.
-    public fn contains(where test: @escaping (Char) -> Bool) -> Bool {
-        return self.contains(CharPredicate { test: test })
+    public fn contains(where test: (Char) throws -> Bool) rethrows -> Bool {
+        let text = self.asSubstring
+        return try text.firstOffset(from: text.start, where: test) >= 0
     }
 
     /// Whether the text begins with the pattern.
@@ -46,13 +48,15 @@ extension StringProtocol {
     }
 
     /// Whether the text's first character is one the test accepts.
-    public fn hasPrefix(where test: @escaping (Char) -> Bool) -> Bool {
-        return self.hasPrefix(CharPredicate { test: test })
+    public fn hasPrefix(where test: (Char) throws -> Bool) rethrows -> Bool {
+        let text = self.asSubstring
+        return try text.start < text.end && test(text.base.scalar(at: text.start))
     }
 
     /// Whether the text's last character is one the test accepts.
-    public fn hasSuffix(where test: @escaping (Char) -> Bool) -> Bool {
-        return self.hasSuffix(CharPredicate { test: test })
+    public fn hasSuffix(where test: (Char) throws -> Bool) rethrows -> Bool {
+        let text = self.asSubstring
+        return try text.start < text.end && test(text.base.scalar(at: text.base.offsetBefore(text.end)))
     }
 
     /// Where the pattern first occurs, or none.
@@ -71,8 +75,10 @@ extension StringProtocol {
     }
 
     /// Where the first character the test accepts is, or none.
-    public fn firstIndex(where test: @escaping (Char) -> Bool) -> String.Index? {
-        return self.firstIndex(of: CharPredicate { test: test })
+    public fn firstIndex(where test: (Char) throws -> Bool) rethrows -> String.Index? {
+        let text = self.asSubstring
+        let at = try text.firstOffset(from: text.start, where: test)
+        return at < 0 ? none : String.Index(utf8Offset: at)
     }
 
     /// Where the pattern last occurs, or none.
@@ -85,8 +91,10 @@ extension StringProtocol {
     }
 
     /// Where the last character the test accepts is, or none.
-    public fn lastIndex(where test: @escaping (Char) -> Bool) -> String.Index? {
-        return self.lastIndex(of: CharPredicate { test: test })
+    public fn lastIndex(where test: (Char) throws -> Bool) rethrows -> String.Index? {
+        let text = self.asSubstring
+        let at = try text.lastOffset(before: text.end, where: test)
+        return at < 0 ? none : String.Index(utf8Offset: at)
     }
 
     /// The first match of the pattern, or none.
@@ -143,10 +151,10 @@ extension StringProtocol {
     }
 
     /// How many characters the test accepts.
-    public fn count(where test: @escaping (Char) -> Bool) -> Int {
+    public fn count(where test: (Char) throws -> Bool) rethrows -> Int {
         var count = 0
         for character in self {
-            if test(character) {
+            if try test(character) {
                 count = count + 1
             }
         }
@@ -212,9 +220,75 @@ extension StringProtocol {
         }
     }
 
+    /// The text with the pattern's matches replaced, left to right, at most
+    /// 'maxCount' of them, each by what the closure makes of it, as a String;
+    /// the text itself when there are none.
+    ///
+    /// ```sable
+    /// let vowels = CharSet("aeiou")
+    /// assert("sable".replacing(vowels, with: { "<\($0)>" }) == "s<a>bl<e>")
+    /// ```
+    public fn replacing(_ pattern: some Pattern, maxCount: Int = 9223372036854775807, with replacement: (Substring) throws -> String) rethrows -> String {
+        let text = self.asSubstring
+        guard maxCount > 0, let first = pattern.firstMatch(in: text, from: text.startIndex) else {
+            return self.toString()
+        }
+
+        unsafe {
+            var writer = StringWriter.allocate(capacity: text.utf8Count)
+            do {
+                var start = text.start
+                var found = first
+                var replaced = 0
+                while true {
+                    // Another's pattern may give a wrong place.
+                    let lower = found.lowerBound.utf8Offset
+                    let piece = Substring.checked(text.base, lower, found.upperBound.utf8Offset, within: start, text.end)
+                    writer.append(utf8: text.base, from: start, to: lower)
+                    let made = try replacement(piece)
+                    writer.append(utf8: made, from: 0, to: made.utf8Count)
+                    start = piece.end
+                    replaced += 1
+                    let from = text.offsetPast(found)
+                    if replaced >= maxCount || from > text.end {
+                        break
+                    }
+
+                    guard let next = pattern.firstMatch(in: text, from: String.Index(utf8Offset: from)) else {
+                        break
+                    }
+
+                    found = next
+                }
+
+                writer.append(utf8: text.base, from: start, to: text.end)
+            } catch {
+                writer.discard()
+                throw error
+            }
+
+            return writer.finish()
+        }
+    }
+
     /// The text with each character the test accepts replaced.
-    public fn replacing(where test: @escaping (Char) -> Bool, with replacement: String) -> String {
-        return self.replacing(CharPredicate { test: test }, with: replacement)
+    public fn replacing(where test: (Char) throws -> Bool, with replacement: String) rethrows -> String {
+        return try replacingCharacters(self.asSubstring, test) { _, writer in
+            writer.append(utf8: replacement, from: 0, to: replacement.utf8Count)
+        }
+    }
+
+    /// The text with each character the test accepts replaced by what the
+    /// closure makes of it.
+    ///
+    /// ```sable
+    /// assert("a1b2".replacing(where: { $0.isAsciiDigit }, with: { "<\($0)>" }) == "a<1>b<2>")
+    /// ```
+    public fn replacing(where test: (Char) throws -> Bool, with replacement: (Char) throws -> String) rethrows -> String {
+        return try replacingCharacters(self.asSubstring, test) { character, writer in
+            let made = try replacement(character)
+            writer.append(utf8: made, from: 0, to: made.utf8Count)
+        }
     }
 
     // ---- Splitting --------------------------------------------------------
@@ -260,14 +334,34 @@ extension StringProtocol {
     }
 
     /// The runs between the characters the test accepts, as `split` makes them.
-    public fn split(maxSplits: Int = 9223372036854775807, omittingEmpty: Bool = false, where test: @escaping (Char) -> Bool) -> Self[] {
-        return self.split(CharPredicate { test: test }, maxSplits: maxSplits, omittingEmpty: omittingEmpty)
+    public fn split(maxSplits: Int = 9223372036854775807, omittingEmpty: Bool = false, where test: (Char) throws -> Bool) rethrows -> Self[] {
+        let text = self.asSubstring
+        var parts: Self[] = []
+        var start = text.start
+        while parts.count < maxSplits {
+            let end = try text.firstOffset(from: start, where: test)
+            if end < 0 {
+                break
+            }
+
+            if !omittingEmpty || end > start {
+                parts.append(self.cut(start, end))
+            }
+
+            start = text.base.offsetAfter(end)
+        }
+
+        if !omittingEmpty || start < text.end {
+            parts.append(self.cut(start, text.end))
+        }
+
+        return parts
     }
 
     /// The runs between white space, none of them empty: the words, as
     /// Rust's split_whitespace has them.
     public fn splitWhitespace() -> Self[] {
-        return self.split(CharPredicate { test: { c in c.isWhitespace } }, omittingEmpty: true)
+        return self.split(omittingEmpty: true, where: { c in c.isWhitespace })
     }
 
     /// The text before the pattern's first match and the text after it;
@@ -355,6 +449,25 @@ extension StringProtocol {
         return self
     }
 
+    /// The characters this text and the other both begin with.
+    ///
+    /// ```sable
+    /// assert("abcd".commonPrefix(with: "abxy") == "ab")
+    /// assert("né".commonPrefix(with: "nè") == "n")
+    /// ```
+    public fn commonPrefix(with other: some StringProtocol) -> Self {
+        let text = self.asSubstring
+        let second = other.asSubstring
+        let shorter = text.utf8Count < second.utf8Count ? text.utf8Count : second.utf8Count
+        var end = text.start + sharedRun(text.base, text.start, second.base, second.start, shorter)
+        // Two scalars that differ may begin with the same bytes.
+        while !text.base.isScalarBoundary(utf8Offset: end) {
+            end -= 1
+        }
+
+        return self.cut(text.start, end)
+    }
+
     // A String's or a Substring's own prefix, suffix, dropFirst and dropLast
     // give text of its kind, as trimming does, not Sequence's Char[], which
     // would interpolate as an array (#1209). They count characters as
@@ -380,9 +493,9 @@ extension StringProtocol {
     /// ```sable
     /// assert("123abc".prefix(while: { $0.isAsciiDigit }) == "123")
     /// ```
-    public fn prefix(while test: (Char) -> Bool) -> Self {
+    public fn prefix(while test: (Char) throws -> Bool) rethrows -> Self {
         let text = self.asSubstring
-        return self.cut(text.start, text.offset(from: text.start, while: test))
+        return self.cut(text.start, try text.offset(from: text.start, while: test))
     }
 
     /// The text after its first n characters, the first alone when no n is
@@ -405,9 +518,9 @@ extension StringProtocol {
     /// ```sable
     /// assert("  indented".drop(while: { $0 == ' ' }) == "indented")
     /// ```
-    public fn drop(while test: (Char) -> Bool) -> Self {
+    public fn drop(while test: (Char) throws -> Bool) rethrows -> Self {
         let text = self.asSubstring
-        return self.cut(text.offset(from: text.start, while: test), text.end)
+        return self.cut(try text.offset(from: text.start, while: test), text.end)
     }
 
     /// The last n characters, or the whole text when it has fewer; none
@@ -475,10 +588,10 @@ extension Substring {
 
     /// The offset of the first scalar from 'offset' on for which the
     /// closure is false, or the piece's end.
-    fn offset(from offset: Int, while test: (Char) -> Bool) -> Int {
+    fn offset(from offset: Int, while test: (Char) throws -> Bool) rethrows -> Int {
         var at = offset
         while at < end {
-            if !test(StringIterator.scalar(base, at)) {
+            if !(try test(StringIterator.scalar(base, at))) {
                 break
             }
 
@@ -486,6 +599,35 @@ extension Substring {
         }
 
         return at
+    }
+
+    /// The offset of the first scalar from 'offset' on for which the closure
+    /// is true, or -1.
+    fn firstOffset(from offset: Int, where test: (Char) throws -> Bool) rethrows -> Int {
+        var at = offset
+        while at < end {
+            if try test(base.scalar(at: at)) {
+                return at
+            }
+
+            at = base.offsetAfter(at)
+        }
+
+        return -1
+    }
+
+    /// The offset of the last scalar before 'offset' for which the closure
+    /// is true, or -1.
+    fn lastOffset(before offset: Int, where test: (Char) throws -> Bool) rethrows -> Int {
+        var at = offset
+        while at > start {
+            at = base.offsetBefore(at)
+            if try test(base.scalar(at: at)) {
+                return at
+            }
+        }
+
+        return -1
     }
 }
 
@@ -499,5 +641,34 @@ extension Substring {
         }
 
         return end < self.end ? base.offsetAfter(end) : end + 1
+    }
+}
+
+/// The text with each character the test accepts replaced by what 'add'
+/// writes for it, as a String; the text itself when there are none.
+fn replacingCharacters(_ text: Substring, _ test: (Char) throws -> Bool, _ add: (Char, inout StringWriter) throws -> Void) rethrows -> String {
+    var at = try text.firstOffset(from: text.start, where: test)
+    if at < 0 {
+        return text.toString()
+    }
+
+    unsafe {
+        var writer = StringWriter.allocate(capacity: text.utf8Count)
+        do {
+            var start = text.start
+            while at >= 0 {
+                writer.append(utf8: text.base, from: start, to: at)
+                try add(text.base.scalar(at: at), &writer)
+                start = text.base.offsetAfter(at)
+                at = try text.firstOffset(from: start, where: test)
+            }
+
+            writer.append(utf8: text.base, from: start, to: text.end)
+        } catch {
+            writer.discard()
+            throw error
+        }
+
+        return writer.finish()
     }
 }

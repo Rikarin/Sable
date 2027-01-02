@@ -326,7 +326,7 @@ fn aMissingPageIsNoticed() throws(AudioError) {
     // One page twice.
     var twice = pages(U8[][](packets[0..<3]))
     twice.append(contentsOf: page([0xFC], segments: [1], type: 0, granule: 4800, serial: 0x1234, sequence: 4))
-    expectThrows(AudioError.Corrupt("Ogg page 4 where page 5 of the stream should be")) { _ = try OggOpusFile(parsing: twice) }
+    expectThrows(AudioError.Corrupt("an Ogg stream carrying on past its end")) { _ = try OggOpusFile(parsing: twice) }
 }
 
 // A stream recorded from a broadcast begins at any position.
@@ -412,4 +412,80 @@ fn aFileReadInBlocksIsTheFileDecoded(_ name: String, _ channels: Int) throws(Aud
     try reader.seek(toFrame: .max)
     assertEqual(reader.position, count)
     expect(try readAll(&reader, by: 10).isEmpty)
+}
+
+// ---- Streams chained ---------------------------------------------------------------
+
+// A stream of the packets, its pages of a serial of its own.
+fn stream(_ packets: U8[][], _ serial: Int, head header: U8[], from start: Int = 0, end: Int) -> U8[] {
+    var writer = OggWriter()
+    writer.serial = serial
+    writer.write([header], granule: 0, first: true)
+    writer.write([tags()], granule: 0)
+    for (k, packet) in packets.enumerated() {
+        // No position but the last page's, after the first's.
+        let first = k == 0 ? start + decodedDirectly([packet]).count / 2 : -1
+        writer.write([packet], granule: first)
+    }
+
+    // The end in a page of no packet.
+    writer.bytes.append(contentsOf: page([], segments: [], type: 4, granule: start + end, serial: serial, sequence: writer.sequence))
+    return writer.bytes
+}
+
+@test
+fn everyStreamOfAChainIsDecoded() throws(AudioError) {
+    let celt = excerptPackets("celt")
+    let hybrid = excerptPackets("hybrid")
+    let one = decodedDirectly(celt)
+    let two = decodedDirectly(hybrid)
+    let (ends, skips) = ((one.count / 2 - 300, two.count / 2 - 100), (312, 1000))
+    var bytes = stream(celt, 1, head: head(), end: ends.0)
+    bytes.append(contentsOf: stream(hybrid, 2, head: head(preSkip: skips.1, gain: 1541), from: 48000, end: ends.1))
+    bytes.append(contentsOf: stream([], 3, head: head(), end: 0))
+    bytes.append(contentsOf: stream(celt, 4, head: head(), end: ends.0))
+    let file = try OggOpusFile(parsing: bytes)
+    expect(file.streamCount == 4 && file.preSkip == 312 && file.outputGain == 0)
+    let whole = try file.decode()
+    let first = ends.0 - skips.0
+    let second = ends.1 - skips.1
+    assertEqual(whole.frameCount, 2 * first + second)
+    expect(whole.frames(0..<first).samples == one[2 * skips.0..<2 * ends.0])
+    expect(whole.frames(first + second..<2 * first + second).samples == one[2 * skips.0..<2 * ends.0])
+    let louder = whole.frames(first..<first + second).samples
+    expect((0..<louder.count).allSatisfy { (louder[$0] - 2 * two[2 * skips.1 + $0]).abs() < 0.0001 })
+
+    var reader = try file.reader()
+    expect(try readAll(&reader, by: 777) == whole.samples)
+    for at in [first + 10, 5, first, first + second - 1, first + second, 2 * first + second - 7, first - 1, 2 * first + second] {
+        try reader.seek(toFrame: at)
+        assertEqual(reader.position, at)
+        let got = try readAll(&reader, by: 1000)
+        expect(got.count == whole.samples.count - 2 * at)
+        expect((0..<got.count).allSatisfy { (got[$0] - whole.samples[2 * at + $0]).abs() < 0.01 })
+    }
+
+    expectThrows(AudioError.LimitExceeded(first + 1)) { _ = try file.decode(limit: first + 1) }
+}
+
+@test
+fn aChainThatCannotBeDecodedIsRefused() {
+    let packets = excerptPackets("celt")
+    let good = stream(packets, 1, head: head(), end: 5000)
+
+    fn chained(_ second: U8[]) -> U8[] {
+        var bytes = good
+        bytes.append(contentsOf: second)
+        return bytes
+    }
+
+    expectThrows(AudioError.Unsupported("a chain of Opus streams of more than one channel count")) {
+        _ = try OggOpusFile(parsing: chained(stream(packets, 2, head: head(channels: 1), end: 5000)))
+    }
+    expectThrows(AudioError.Corrupt("no OpusHead first")) {
+        _ = try OggOpusFile(parsing: chained(page([1, 2, 3], segments: [3], type: 2, granule: 0, serial: 2, sequence: 0)))
+    }
+    expectThrows(AudioError.Corrupt("no OpusTags second")) {
+        _ = try OggOpusFile(parsing: chained(page(head(), segments: [19], type: 6, granule: 0, serial: 2, sequence: 0)))
+    }
 }

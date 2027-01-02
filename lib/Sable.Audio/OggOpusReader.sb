@@ -9,7 +9,8 @@ import Sable.Math
 /// A seek first decodes the half second before the frame it goes to, where
 /// RFC 7845 §4.6 asks for 80 ms: what is read is mostly to the bit what
 /// `decode()` gives there, and else within what can be heard; in the file's
-/// first half second it is the same.
+/// first half second it is the same. Each stream of a chain is decoded on
+/// its own, from its start.
 ///
 /// ```sable
 /// fn fromTheMiddle(_ file: OggOpusFile, _ block: inout F32[]) throws(AudioError) -> Int {
@@ -20,22 +21,37 @@ import Sable.Math
 /// ```
 public struct OggOpusReader: AudioReader, BlockReader {
     let file: OggOpusFile
-    let gain: F32
+    var gain: F32
     var decoder: OpusDecoder
 
-    // The next packet, and how many frames are decoded of those before it,
-    // the pre-skip's included.
+    // The stream being decoded, its next packet, and how many frames are
+    // decoded of those before it, the pre-skip's included.
+    var stream: Int
     var index: Int
     var decoded: Int
     var held: HeldBlock<F32>
 
     init(_ file: OggOpusFile) throws(AudioError) {
         self.file = file
-        gain = file.outputGain == 0 ? 1 : F32(F64.pow(10, F64(file.outputGain) / (20 * 256)))
+        gain = OggOpusReader.gain(of: file.streams[0])
         decoder = try OpusDecoder(sampleRate: 48000, channels: file.channels)
+        stream = 0
         index = 0
         decoded = 0
         held = HeldBlock()
+    }
+
+    static fn gain(of stream: OggOpusStream) -> F32 {
+        return stream.outputGain == 0 ? 1 : F32(F64.pow(10, F64(stream.outputGain) / (20 * 256)))
+    }
+
+    // To the first packet of a stream of the file.
+    mutating fn begin(_ number: Int) {
+        stream = number
+        index = 0
+        decoded = 0
+        gain = OggOpusReader.gain(of: file.streams[number])
+        decoder.reset()
     }
 
     public var sampleRate: Int => 48000
@@ -57,12 +73,20 @@ public struct OggOpusReader: AudioReader, BlockReader {
 
     public mutating fn seek(toFrame frame: Int) throws(AudioError) {
         precondition(frame >= 0, "OggOpusReader.seek: frame \(frame)")
-        let wanted = frame.min(file.end - file.preSkip.min(file.end)) + file.preSkip
-        index = 0
-        decoded = 0
+        // The stream it is in, and where that starts.
+        var number = 0
+        var before = 0
+        while number + 1 < file.streams.count && frame - before >= file.streams[number].frameCount {
+            before += file.streams[number].frameCount
+            number += 1
+        }
+
+        begin(number)
+        let current = file.streams[number]
+        let wanted = (frame - before).min(current.end - current.preSkip.min(current.end)) + current.preSkip
         var start = 0
         var size = OggOpusFile.leastFrame
-        for (i, packet) in file.packets.enumerated() {
+        for (i, packet) in current.packets.enumerated() {
             if start > wanted - OggOpusReader.preRoll {
                 break
             }
@@ -72,24 +96,27 @@ public struct OggOpusReader: AudioReader, BlockReader {
             start += OggOpusFile.frames(of: packet, &size)
         }
 
-        decoder.reset()
-        restart(at: (decoded - file.preSkip).max(0))
+        restart(at: before + (decoded - current.preSkip).max(0))
         try passOver(to: frame)
     }
 
     mutating fn next(into samples: inout F32[]) throws(AudioError) -> Bool {
-        if index == file.packets.count || decoded >= file.end {
-            return false
+        while index == file.streams[stream].packets.count || decoded >= file.streams[stream].end {
+            if stream + 1 == file.streams.count {
+                return false
+            }
+
+            begin(stream + 1)
         }
 
         let first = samples.count
         let start = decoded
-        let frames = try decoder.decode(file.packets[index], into: &samples)
+        let frames = try decoder.decode(file.streams[stream].packets[index], into: &samples)
         index += 1
         decoded += frames
         // What is past the end, and then what is before the pre-skip's.
-        let kept = frames.min(file.end - start)
-        let early = (file.preSkip - start).max(0).min(kept)
+        let kept = frames.min(file.streams[stream].end - start)
+        let early = (file.streams[stream].preSkip - start).max(0).min(kept)
         for i in first..<first + (kept - early) * channels {
             samples[i] = samples[early * channels + i] * gain
         }

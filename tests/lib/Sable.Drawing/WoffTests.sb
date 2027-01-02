@@ -9,6 +9,7 @@ import Sable.Drawing
 import Sable.IO
 import Sable.IO.Compression
 import Sable.Testing
+import Sable.Text
 
 fn bytesOf(_ name: String) -> U8[] => try! File.readBytes(drawingData("fonts/" + name))
 
@@ -139,4 +140,392 @@ fn aWoffFontIsUnpackedWithinLimits() {
 
     small.append(contentsOf: [0, 0, 0, 0])
     expectThrows(FontError.Unsupported("a WOFF font of 1048576 bytes")) { _ = try Font(small) }
+}
+
+// ---- WOFF2 -------------------------------------------------------------------------
+
+/// The tables of the sfnt at the offset, and their tags.
+fn tablesOf(_ sfnt: U8[], at start: Int = 0) -> (String, U8[])[] {
+    return (0..<Int(sfnt.readU16(at: start + 4, endian: .Big))).map { k in
+        let record = start + 12 + 16 * k
+        let offset = Int(sfnt.readU32(at: record + 8, endian: .Big))
+        let length = Int(sfnt.readU32(at: record + 12, endian: .Big))
+        return (.fromUtf8Lossy(sfnt[record..<record + 4]), sfnt[offset..<offset + length].toArray())
+    }
+}
+
+/// A number of one to three bytes, a word where `wide` or one is needed.
+fn packed(_ v: Int, wide: Bool = false) -> U8[] {
+    return match v {
+        case 0..<253 where !wide   => [U8(v)]
+        case 253..<506 where !wide => [255, U8(v - 253)]
+        case 506..<762 where !wide => [254, U8(v - 506)]
+        case _                     => [253, U8(v >> 8), U8(v & 0xFF)]
+    }
+}
+
+fn base128(_ v: Int) -> U8[] {
+    var bytes = [U8(v & 0x7F)]
+    var rest = v >> 7
+    while rest > 0 {
+        bytes.insert(U8(rest & 0x7F | 0x80), at: 0)
+        rest >>= 7
+    }
+
+    return bytes
+}
+
+/// The step between two points: its flag without the curve's bit, and its
+/// bytes. In the shortest form, or where `long` in the longest.
+fn triplet(_ dx: Int, _ dy: Int, long: Bool) -> (Int, U8[]) {
+    let x = dx.abs()
+    let y = dy.abs()
+    let signs = (dx > 0 ? 1 : 0) + (dy > 0 ? 2 : 0)
+    if long || x >= 4096 || y >= 4096 {
+        return (124 + signs, [U8(x >> 8), U8(x & 0xFF), U8(y >> 8), U8(y & 0xFF)])
+    }
+
+    if x == 0 && y < 1280 {
+        return ((y >> 8) * 2 + (dy > 0 ? 1 : 0), [U8(y & 0xFF)])
+    }
+
+    if y == 0 && x < 1280 {
+        return (10 + (x >> 8) * 2 + (dx > 0 ? 1 : 0), [U8(x & 0xFF)])
+    }
+
+    if x > 0 && y > 0 && x <= 64 && y <= 64 {
+        return (20 + (x - 1) / 16 * 16 + (y - 1) / 16 * 4 + signs, [U8((x - 1) % 16 * 16 + (y - 1) % 16)])
+    }
+
+    if x > 0 && y > 0 && x <= 768 && y <= 768 {
+        return (84 + (x - 1) / 256 * 12 + (y - 1) / 256 * 4 + signs, [U8((x - 1) & 0xFF), U8((y - 1) & 0xFF)])
+    }
+
+    return (120 + signs, [U8(x >> 4), U8((x & 15) << 4 | y >> 8), U8(y & 0xFF)])
+}
+
+/// The glyf table taken apart as WOFF2 says; every third glyph with its box,
+/// every fifth with its steps in the longest form and its counts as words.
+fn takenApart(_ glyf: U8[], _ loca: U8[], long: Bool) -> U8[] {
+    let count = loca.count / (long ? 4 : 2) - 1
+    var streams = U8[][](repeating: [], count: 7)
+    var boxes: U8[] = []
+    var boxed = U8[](repeating: 0, count: (count + 31) / 32 * 4)
+    var overlaps = U8[](repeating: 0, count: (count + 7) / 8)
+    fn at(_ g: Int) -> Int => long ? Int(loca.readU32(at: 4 * g, endian: .Big)) : 2 * Int(loca.readU16(at: 2 * g, endian: .Big))
+    fn word(_ at: Int) -> Int => Int(glyf.readU16(at: at, endian: .Big))
+    for g in 0..<count {
+        let start = at(g)
+        if start == at(g + 1) {
+            put16(&streams[0], 0)
+            continue
+        }
+
+        let contours = word(start)
+        put16(&streams[0], contours)
+        let wide = g % 5 == 0
+        if contours == 0xFFFF || g % 3 == 0 {
+            boxed[g / 8] |= 0x80 >> U8(g % 8)
+            boxes.append(contentsOf: glyf[start + 2..<start + 10])
+        }
+
+        var p = start + 10
+        if contours == 0xFFFF {
+            var flags = 0x20
+            var instructed = false
+            while (flags & 0x20) != 0 {
+                flags = word(p)
+                instructed |= (flags & 0x100) != 0
+                let size = 4 + ((flags & 1) != 0 ? 4 : 2) + ((flags & 8) != 0 ? 2 : (flags & 0x40) != 0 ? 4 : (flags & 0x80) != 0 ? 8 : 0)
+                streams[4].append(contentsOf: glyf[p..<p + size])
+                p += size
+            }
+
+            if instructed {
+                // A font made without its hints may still say that it has them.
+                let length = p + 2 <= at(g + 1) ? word(p) : 0
+                streams[3].append(contentsOf: packed(length, wide: wide))
+                streams[6].append(contentsOf: glyf[p + 2..<p + 2 + length])
+            }
+
+            continue
+        }
+
+        var last = -1
+        for _ in 0..<contours {
+            streams[1].append(contentsOf: packed(word(p) - last, wide: wide))
+            last = word(p)
+            p += 2
+        }
+
+        let instructions = glyf[p + 2..<p + 2 + word(p)]
+        p += 2 + instructions.count
+        var flags: U8[] = []
+        while flags.count <= last {
+            let repeats = (glyf[p] & 8) != 0 ? Int(glyf[p + 1]) : 0
+            flags.append(repeating: glyf[p], count: 1 + repeats)
+            p += repeats > 0 || (glyf[p] & 8) != 0 ? 2 : 1
+        }
+
+        if (flags[0] & 0x40) != 0 {
+            overlaps[g / 8] |= 0x80 >> U8(g % 8)
+        }
+
+        var steps: Int[][] = []
+        for (short, same) in [(2 as U8, 16 as U8), (4, 32)] {
+            steps.append(flags.map { flag in
+                if (flag & short) != 0 {
+                    p += 1
+                    return (flag & same) != 0 ? Int(glyf[p - 1]) : -Int(glyf[p - 1])
+                }
+
+                if (flag & same) != 0 {
+                    return 0
+                }
+
+                p += 2
+                return Int(glyf.readI16(at: p - 2, endian: .Big))
+            })
+        }
+
+        for i in 0..<flags.count {
+            let (flag, bytes) = triplet(steps[0][i], steps[1][i], long: wide)
+            streams[2].append(U8(flag) | (flags[i] & 1 ^ 1) << 7)
+            streams[3].append(contentsOf: bytes)
+        }
+
+        streams[3].append(contentsOf: packed(instructions.count, wide: wide))
+        streams[6].append(contentsOf: instructions)
+    }
+
+    streams[5] = boxed
+    streams[5].append(contentsOf: boxes)
+    var table: U8[] = []
+    put16(&table, 0)
+    put16(&table, 1)
+    put16(&table, count)
+    put16(&table, long ? 1 : 0)
+    for stream in streams {
+        put32(&table, stream.count)
+    }
+
+    for stream in streams {
+        table.append(contentsOf: stream)
+    }
+
+    table.append(contentsOf: overlaps)
+    return table
+}
+
+/// A table of a WOFF2 file: its tag, the version of its transform, its length
+/// before it, and its bytes.
+struct Packed {
+    var tag: String
+    var version: Int
+    var length: Int
+    var bytes: U8[]
+}
+
+/// The sfnt's tables, glyf and loca transformed where there are any, and hmtx
+/// where its bearings are the glyphs' least x.
+fn packedTables(_ tables: (String, U8[])[]) -> Packed[] {
+    fn table(_ tag: String) -> U8[]? => tables.first { $0.0 == tag }.map { $0.1 }
+    return tables.map { (tag, bytes) in
+        if let glyf = table("glyf"), let loca = table("loca") {
+            let long = table("head")![51] == 1
+            if tag == "glyf" {
+                return Packed(tag: tag, version: 0, length: bytes.count, bytes: takenApart(glyf, loca, long: long))
+            }
+
+            if tag == "loca" {
+                return Packed(tag: tag, version: 0, length: bytes.count, bytes: [])
+            }
+
+            let advances = Int(table("hhea")!.readU16(at: 34, endian: .Big))
+            if tag == "hmtx" {
+                var bearings = true
+                for g in 0..<loca.count / (long ? 4 : 2) - 1 {
+                    let at = long ? Int(loca.readU32(at: 4 * g, endian: .Big)) : 2 * Int(loca.readU16(at: 2 * g, endian: .Big))
+                    let end = long ? Int(loca.readU32(at: 4 * g + 4, endian: .Big)) : 2 * Int(loca.readU16(at: 2 * g + 2, endian: .Big))
+                    let x = at == end ? 0 as I16 : glyf.readI16(at: at + 2, endian: .Big)
+                    bearings = bearings && x == bytes.readI16(at: g < advances ? 4 * g + 2 : 2 * advances + 2 * g, endian: .Big)
+                }
+
+                if bearings {
+                    var widths: U8[] = [3]
+                    for g in 0..<advances {
+                        widths.append(contentsOf: bytes[4 * g..<4 * g + 2])
+                    }
+
+                    return Packed(tag: tag, version: 1, length: bytes.count, bytes: widths)
+                }
+            }
+        }
+
+        return Packed(tag: tag, version: tag == "glyf" || tag == "loca" ? 3 : 0, length: bytes.count, bytes: bytes)
+    }
+}
+
+/// The WOFF2 file of the tables: of one font, or of a collection whose faces
+/// are of the tables of these indices.
+fn woff2(_ tables: Packed[], flavor: Int = 0x00010000, faces: Int[][] = []) -> U8[] {
+    var file: U8[] = [0x77, 0x4F, 0x46, 0x32]
+    put32(&file, faces.isEmpty ? flavor : 0x74746366)
+    put32(&file, 0)
+    put16(&file, tables.count)
+    file.append(repeating: 0, count: 34)
+    var data: U8[] = []
+    for table in tables {
+        let known = ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "cvt ", "fpgm", "glyf", "loca"].firstIndex(of: table.tag)
+        file.append(U8(table.version << 6 | (known ?? 63)))
+        if known == none {
+            file.append(contentsOf: table.tag.utf8.toArray())
+        }
+
+        file.append(contentsOf: base128(table.length))
+        if table.tag == "glyf" || table.tag == "loca" ? table.version != 3 : table.version != 0 {
+            file.append(contentsOf: base128(table.bytes.count))
+        }
+
+        data.append(contentsOf: table.bytes)
+    }
+
+    if !faces.isEmpty {
+        put32(&file, 0x00010000)
+        file.append(contentsOf: packed(faces.count))
+        for face in faces {
+            file.append(contentsOf: packed(face.count))
+            put32(&file, flavor)
+            for k in face {
+                file.append(contentsOf: packed(k))
+            }
+        }
+    }
+
+    let stream = Brotli.compress(data)
+    set32(&file, 20, stream.count)
+    file.append(contentsOf: stream)
+    set32(&file, 8, file.count)
+    return file
+}
+
+@test(arguments: ["SableTestSans.ttf", "SableTestCff.otf", "SableTestVar.ttf", "SableTestVarCff.otf", "test_glyphs-glyf_colr_1.ttf", "chromacheck-sbix.ttf"])
+fn aWoff2FontIsTheFontItWasMadeOf(_ name: String) throws {
+    let sfnt = bytesOf(name)
+    let file = woff2(packedTables(tablesOf(sfnt)), flavor: Int(sfnt.readU32(at: 0, endian: .Big)))
+    let font = try Font(file)
+    expectSame(font, try Font(sfnt))
+    expect(try Font.collectionCount(file) == 1)
+    expectSame(try Font(font.sfntData), font)
+    expectThrows(FontError.Corrupt("face 1 of a font that is no collection")) { _ = try Font(file, index: 1) }
+}
+
+@test
+fn theFacesOfAWoff2CollectionShareTables() throws {
+    let sans = bytesOf("SableTestSans.ttf")
+    let handwriting = bytesOf("test_glyphs-glyf_colr_1.ttf")
+    var tables = packedTables(tablesOf(sans))
+    let first = tables.count
+    tables.append(contentsOf: packedTables(tablesOf(handwriting)))
+    // The third face is the first under the second's names.
+    var mixed = (0..<first).toArray()
+    let name = tables.lastIndex { $0.tag == "name" }!
+    mixed[tables.firstIndex { $0.tag == "name" }!] = name
+    let file = woff2(tables, faces: [(0..<first).toArray(), (first..<tables.count).toArray(), mixed])
+    expect(try Font.collectionCount(file) == 3)
+    expectSame(try Font(file), try Font(sans))
+    let second = try Font(file, index: 1)
+    expectSame(second, try Font(handwriting))
+    expect(second.collectionIndex == 1)
+    let third = try Font(file, index: 2)
+    expect(third.family == second.family && third.glyphCount == (try Font(sans)).glyphCount)
+    expectThrows(FontError.Corrupt("face 3 of a collection of 3")) { _ = try Font(file, index: 3) }
+    expectThrows(FontError.Corrupt("face -1 of a collection of 3")) { _ = try Font(file, index: -1) }
+    expectThrows(FontError.Corrupt("a WOFF2 face's table 0")) { _ = try Font(woff2(tables, faces: [[0, 0]])) }
+    expectThrows(FontError.Corrupt("a WOFF2 face's table 99")) { _ = try Font(woff2(tables, faces: [[0, 99]])) }
+}
+
+/// What reading the font throws.
+fn errorOf(_ file: U8[]) -> String {
+    do {
+        _ = try Font(file)
+        return "none"
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+fn malformedWoff2FontsAreTyped() {
+    let tables = packedTables(tablesOf(bytesOf("SableTestSans.ttf")))
+    let good = woff2(tables)
+    for cut in 0..<good.count - 1 where cut < 200 || cut % 97 == 0 {
+        expect(errorOf(good[..<cut].toArray()) == "the data ends before the font does", "cut to \(cut)")
+    }
+
+    fn changed(_ tag: String, _ change: (inout Packed) -> ()) -> String {
+        var bad = tables
+        change(&bad[bad.firstIndex { $0.tag == tag }!])
+        return errorOf(woff2(bad))
+    }
+
+    expect(changed("head") { $0.version = 1 } == "the font needs what is not supported: version 1 of a WOFF2 table's transform")
+    expect(changed("glyf") { $0.version = 2 } == "the font needs what is not supported: version 2 of a WOFF2 table's transform")
+    expect(changed("glyf") { table in
+        table.version = 3
+        table.length = table.bytes.count
+    } == "the font is corrupt: a WOFF2 font's loca or hmtx transformed, and no glyf")
+
+    expect(changed("loca") { table in
+        table.version = 3
+        table.length = table.bytes.count
+    } == "the font is corrupt: a WOFF2 font's glyf transformed, and no loca")
+
+    expect(changed("hhea") { $0.tag = "hhex" } == "the font is corrupt: a WOFF2 font's hmtx without hhea")
+    expect(changed("hmtx") { $0.bytes[0] = 0 }.hasPrefix("the font is corrupt: a WOFF2 font's hmtx of"))
+    expect(changed("hmtx") { $0.bytes[0] = 4 }.hasPrefix("the font is corrupt: a WOFF2 font's hmtx of"))
+    expect(changed("hmtx") { $0.bytes[0] = 2 } == "the data ends before the font does")
+    // A stream longer than the table, glyphs more than there are, and a
+    // glyph of too many contours.
+    expect(changed("glyf") { set32(&$0.bytes, 8, 1 << 30) } == "the data ends before the font does")
+    expect(changed("glyf") { $0.bytes[4] = 0xFF } == "the data ends before the font does")
+    expect(changed("glyf") { $0.bytes[36] = 0x80 }.hasPrefix("the font is corrupt: glyph 0 of a WOFF2 font"))
+
+    // A length of more than 32 bits, and one that starts with zeros.
+    for length in [[0xFF, 0xFF, 0xFF, 0xFF, 0x7F], [0x80, 0x01], [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]] as U8[][] {
+        var bad = good[..<49].toArray()
+        bad.append(contentsOf: length)
+        bad.append(contentsOf: good[50...])
+        expect(errorOf(bad) == "the font is corrupt: a WOFF2 table's length")
+    }
+
+    // What is unpacked is not as long as the tables are said to be.
+    var bad = good
+    bad[bad.count - 40] ^= 0x55
+    expect(errorOf(bad).hasPrefix("the font is corrupt: a WOFF2 font's tables"))
+    expect(errorOf(woff2([Packed(tag: "zero", version: 0, length: 200 << 20, bytes: [0])])) == "the font needs what is not supported: a WOFF2 font of \(200 << 20) bytes")
+    expect(errorOf(woff2([Packed(tag: "zero", version: 0, length: 2, bytes: [0])])) == "the font is corrupt: a WOFF2 font's tables of 1 bytes, not 2")
+}
+
+@test
+fn aDamagedGlyfTransformIsAnErrorOrAFont() {
+    let tables = packedTables(tablesOf(bytesOf("SableTestSans.ttf")))
+    let glyf = tables.firstIndex { $0.tag == "glyf" }!
+    let size = tables[glyf].bytes.count
+    var refused = 0
+    forAll(Gen.number(in: 0...size * 2 - 1), Gen.number(in: 1...255), cases: 300) { place, flip in
+        var bad = tables
+        // Half of them in the header and the first stream.
+        bad[glyf].bytes[place < size ? place : place % 300] ^= U8(flip)
+        do {
+            let font = try Font(woff2(bad))
+            for g in 0..<font.glyphCount {
+                _ = try? font.outline(of: GlyphID(U16(g)))
+            }
+        } catch {
+            refused += 1
+        }
+    }
+
+    expect(refused > 20)
 }

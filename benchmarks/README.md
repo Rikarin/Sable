@@ -24,11 +24,11 @@ A folder for each benchmark, with the Sable program and its ports side by side:
   run's summary and its artifact `concurrency.txt`.
 - `support/` — the .NET ports' project and runner, and the Rust, C and Go
   ports' shared sources.
-- `history.tsv` — the programs' times and ARC counts by commit, of the whole
-  process (`tools/bench/run.py --record`): the date, the commit, with `+` for
-  uncommitted changes, the program, milliseconds, allocations, retains and
-  releases. `sable bench --history` adds rows of the same columns, of an
-  operation.
+
+A benchmark's times and counts by commit are what `sable bench --history
+<file>` keeps (docs/05 §5.1): a row for each run. What a change costs is what
+the *Benchmarks* workflow says of it, run on its branch ("Branch over base"
+below).
 
 `tools/bench/compare.py` runs `library/` and `programs/` in every language and
 prints the tables; CI's *Benchmarks* runs have them as their summary and their

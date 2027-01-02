@@ -537,9 +537,9 @@ Status:
       came with the concurrency runtime's pool: the flag bit of docs/02
       §2.8, set where a value crosses tasks (see "Async, as implemented").
 
-Measured by `tools/bench/run.py` (`benchmarks/history.tsv`): against naive
-insertion, retains fall by 75% (binary trees), 92% (sort), 77% (shapes),
-71% (JSON), 49% (words) and 100% (n-body), and time by 7–44%; since then,
+Measured on the programs of `benchmarks/programs` and the JSON exit program:
+against naive insertion, retains fall by 75% (binary trees), 92% (sort), 77%
+(shapes), 71% (JSON), 49% (words) and 100% (n-body), and time by 7–44%; since then,
 by 100% (binary trees), 99.7% (shapes), 90% (words), 29% (sort) and 40%
 (JSON) more — see §3.8 for how, and for the overhead that is left.
 
@@ -1141,9 +1141,10 @@ allocations stay as they are; reuse across frames would be its own change.
 
 - [x] A benchmark suite exists and is tracked per-commit — `benchmarks/`
       (binary trees, n-body, shapes, sort, words, and the JSON exit
-      program), run by `tools/bench/run.py --record`, which appends time,
-      allocations, retains and releases per commit to
-      `benchmarks/history.tsv`
+      program): `sable bench --history` keeps a run's time, allocations,
+      retains and releases by commit, and the *Benchmarks* workflow holds a
+      branch's counts to its base's (benchmarks/README.md, "Branch over
+      base")
 - [x] ARC overhead on the suite < 5% vs a manually-managed equivalent —
       under 0.5% across the suite (`tools/bench/arc_overhead.py`, measured
       2026-12-30 on Windows x64: about 2% on sort, which counts 614K times in

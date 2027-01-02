@@ -11,12 +11,17 @@ import Sable.IO.Compression
 /// WhiteIsZero and BlackIsZero gray, RGB, a palette and separated CMYK, at 1,
 /// 2, 4, 8 and 16 bits each, and YCbCr at 8, subsampled or not.
 ///
+/// Gray and RGB may be floating-point too, of 16, 32 or 64 bits, with the
+/// floating-point predictor or without: heights and light are read as they
+/// are into `LF32` and `RgbaF32`, and held to 0 to 1 by the other pixels.
+///
 /// Each page is a frame of `decodeAnimation`; `decode` reads the first, and
 /// turns it as its Orientation tag says unless asked not to. A BigTIFF, whose
-/// counts and offsets are of 64 bits, is read as any other. Floating-point
-/// and signed samples are `.Unsupported`, as are JPEG of the old kind
+/// counts and offsets are of 64 bits, is read as any other. Signed samples,
+/// and integers of 32 bits, are `.Unsupported`, as are JPEG of the old kind
 /// (compression 6), other compressions, such as LogLuv and WebP, and other
 /// colors, such as CIE L*a*b*.
+///
 /// It writes 8 or 16 bits a sample, gray or RGB, with alpha (unassociated)
 /// where the pixels have it, uncompressed, PackBits, or LZW or Deflate with
 /// the predictor.
@@ -30,8 +35,8 @@ import Sable.IO.Compression
 /// ```
 public struct Tiff {
     /// The first page of the bytes, each pixel converted to the kind asked
-    /// for: 16-bit samples through `init(rgba16:)`, the others through
-    /// `init(rgba8:)`; turned as its Orientation tag says unless
+    /// for: 16-bit samples through `init(rgba16:)`, floating-point ones
+    /// through `init(rgbaF32:)`, the others through `init(rgba8:)`; turned as its Orientation tag says unless
     /// `applyOrientation` is false. The limit on bytes is on all that is
     /// held at once: the samples unpacked, a tile and where the strips or
     /// tiles are beside the pixels, or the pixels twice while they are
@@ -376,6 +381,9 @@ struct TiffPage {
     /// Whether the Predictor tag counts: it is of LZW and Deflate alone.
     var hasPredictor: Bool => compression == 5 || compression == 8 || compression == 32946
 
+    /// Whether the samples are floating-point.
+    var isFloat: Bool => sampleFormat == 3
+
     /// Whether the data is of one of CCITT's compressions.
     var isFax: Bool => compression >= 2 && compression <= 4
 
@@ -408,11 +416,7 @@ struct TiffPage {
             case _                         => throw .Unsupported("TIFF compression \(compression)")
         }
 
-        if sampleFormat == 3 {
-            throw .Unsupported("floating-point samples")
-        }
-
-        if sampleFormat != 1 {
+        if sampleFormat != 1 && sampleFormat != 3 {
             throw .Unsupported("TIFF sample format \(sampleFormat)")
         }
 
@@ -429,8 +433,12 @@ struct TiffPage {
             }
         }
 
-        if depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16 {
-            throw .Unsupported("\(depth) bits a sample")
+        if isFloat ? depth != 16 && depth != 32 && depth != 64 : depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16 {
+            throw .Unsupported("\(depth) bits a \(isFloat ? "floating-point sample" : "sample")")
+        }
+
+        if isFloat && (photometric > 2 || compression == 7) {
+            throw .Unsupported("floating-point samples of photometric interpretation \(photometric), compression \(compression)")
         }
 
         if isFax && (depth != 1 || planar == 1 && samples != 1) {
@@ -494,15 +502,11 @@ struct TiffPage {
         }
 
         if hasPredictor {
-            if predictor == 3 {
-                throw .Unsupported("the floating-point predictor")
+            if predictor < 1 || predictor > 3 || predictor == 3 && !isFloat {
+                throw .Corrupt("predictor \(predictor)\(predictor == 3 ? " of whole numbers" : "")")
             }
 
-            if predictor != 1 && predictor != 2 {
-                throw .Corrupt("predictor \(predictor)")
-            }
-
-            if predictor == 2 && depth < 8 {
+            if predictor == 2 && (depth < 8 || depth > 16) {
                 throw .Unsupported("the horizontal predictor at \(depth) bits")
             }
         }
@@ -654,6 +658,10 @@ struct TiffPage {
             return try page.pixels(raw, layout, rowBytes, form.endian, colors)
         }
 
+        if isFloat {
+            return floats(raw, layout, rowBytes, form.endian)
+        }
+
         return try pixels(raw, layout, rowBytes, form.endian, colors)
     }
 
@@ -729,7 +737,44 @@ struct TiffPage {
     fn tiffUndo(_ chunk: inout U8[:], _ chunkRowBytes: Int, _ perPixel: Int, _ depth: Int, _ endian: Endian) {
         if hasPredictor && predictor == 2 {
             tiffUndoPredictor(&chunk, chunkRowBytes, perPixel, depth, endian)
+        } else if hasPredictor && predictor == 3 {
+            tiffUndoFloats(&chunk, chunkRowBytes, perPixel, depth / 8, endian)
         }
+    }
+
+    /// The pixels of floating-point samples, of gray or RGB.
+    fn floats<P: Pixel>(_ raw: U8[:], _ layout: TiffLayout, _ rowBytes: Int, _ endian: Endian) -> Image<P> {
+        let size = layout.depth / 8
+        // From a pixel to the next, and from a sample of it to the next.
+        let step = planar == 1 ? samples * size : size
+        let apart = planar == 1 ? size : rowBytes * height
+        fn sample(_ at: Int) -> F32 {
+            return match size {
+                case 2 => F32(raw.readF16(at: at, endian: endian))
+                case 4 => raw.readF32(at: at, endian: endian)
+                case _ => F32(raw.readF64(at: at, endian: endian))
+            }
+        }
+
+        var all: P[] = []
+        all.reserveCapacity(width * height)
+        for y in 0..<height {
+            var at = y * rowBytes
+            for _ in 0..<width {
+                let first = sample(at)
+                let r = photometric == 0 ? 1 - first : first
+                let c = RgbaF32(
+                    r: r,
+                    g: layout.color == 1 ? r : sample(at + apart),
+                    b: layout.color == 1 ? r : sample(at + 2 * apart),
+                    a: layout.alpha >= 0 ? sample(at + layout.alpha * apart) : 1,
+                )
+                all.append(P(rgbaF32: layout.associated ? c.unpremultiplied() : c))
+                at += step
+            }
+        }
+
+        return Image(width: width, height: height, pixels: all)
     }
 
     /// The pixels of the planes as they are stored, `colorMap` the colors
@@ -1017,6 +1062,27 @@ fn tiffUndoPredictor(_ chunk: inout U8[:], _ rowBytes: Int, _ perPixel: Int, _ d
             chunk[hi] = U8(v >> 8)
             chunk[lo] = U8(v & 0xFF)
             i += 2
+        }
+    }
+}
+
+/// The floating-point predictor undone (Adobe's TIFF Technical Note 3): of
+/// each row the samples' highest bytes are first, then their next, and each
+/// byte is the difference from that of the pixel before.
+fn tiffUndoFloats(_ chunk: inout U8[:], _ rowBytes: Int, _ perPixel: Int, _ size: Int, _ endian: Endian) {
+    let count = rowBytes / size
+    var row = U8[](repeating: 0, count: rowBytes)
+    for r in 0..<chunk.count / rowBytes {
+        let start = r * rowBytes
+        for i in 0..<rowBytes {
+            row[i] = i < perPixel ? chunk[start + i] : chunk[start + i] &+ row[i - perPixel]
+        }
+
+        for b in 0..<size {
+            let place = start + (endian == .Big ? b : size - 1 - b)
+            for i in 0..<count {
+                chunk[place + i * size] = row[b * count + i]
+            }
         }
     }
 }

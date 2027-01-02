@@ -102,6 +102,12 @@ def pillow():
         path = IMAGES / f"tiff-fax-{name}.tif"
         fax.save(path, compression=compression, tiffinfo={262: 0, **tags})
         print(path.name, path.stat().st_size)
+    # Heights of 32-bit floats, with the floating-point predictor.
+    heights = Image.new("F", (19, 13))
+    heights.putdata([x * 100.25 - y * 1000.5 for y in range(13) for x in range(19)])
+    path = IMAGES / "tiff-float32-lzw-predictor.tif"
+    heights.save(path, compression="tiff_lzw", tiffinfo={317: 3})
+    print(path.name, path.stat().st_size)
     # JPEG of YCbCr, chroma halved each way, in strips of 16 rows whose tables
     # are the page's.
     slope = Image.new("RGB", (60, 40))

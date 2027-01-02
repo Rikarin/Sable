@@ -64,10 +64,10 @@ in strips and in tiles; chunky and planar; little- and big-endian), must
 decode, page by page, to what the small TIFF reader below makes of it, and
 come back the same from the TIFF encoder; what the reader refuses as
 unsupported must be refused as unsupported, and what it finds broken
-refused. What it leaves to libtiff (BigTIFF, fax, JPEG, YCbCr) is held to what Pillow, where
-it is installed, makes of it. Where tiff2rgba is on PATH, each of one page without extra
-samples must also be within 1/255 of what libtiff's TIFFRGBAImage makes of
-it."""
+refused. What it leaves to libtiff (BigTIFF, fax, JPEG, YCbCr,
+floating-point samples) is held to what Pillow, where it is installed, makes
+of it. Where tiff2rgba is on PATH, each of one page without extra samples
+must also be within 1/255 of what libtiff's TIFFRGBAImage makes of it."""
 
 import configparser
 import lzma
@@ -924,6 +924,8 @@ def tiff_page(data, order, tags):
         raise TiffElsewhere("YCbCr")
     if compression not in TIFF_COMPRESSIONS:
         raise TiffRefused(True, f"compression {compression}")
+    if one(339, 1) == 3 and photometric in (0, 1, 2) and depth in (16, 32, 64):
+        raise TiffElsewhere("floating-point samples")
     if one(339, 1) != 1:
         raise TiffRefused(True, f"sample format {one(339)}")
     if any(b != depth for b in bits) or depth not in (1, 2, 4, 8, 16):
@@ -1131,12 +1133,21 @@ def tiff_pillow(part, path, reply, scratch, tally, why):
         tally.check(part, False, f"{path.name} ({why}): {reply}")
         return
     try:
-        from PIL import Image, ImageSequence
+        from PIL import Image, ImageSequence, UnidentifiedImageError
     except ImportError:
         tally.skip(part, f"{why}, and no Pillow")
         return
-    with Image.open(path) as opened:
-        pages = [page.convert("RGBA") for page in ImageSequence.Iterator(opened)]
+    def rgba(page):
+        if page.mode == "F":
+            # Pillow's own conversion holds them to 0 to 255, not to 1.
+            page = Image.frombytes("L", page.size, bytes(round(min(max(v, 0), 1) * 255) for v in page.getdata()))
+        return page.convert("RGBA")
+    try:
+        with Image.open(path) as opened:
+            pages = [rgba(page) for page in ImageSequence.Iterator(opened)]
+    except UnidentifiedImageError:
+        tally.skip(part, f"{why}, which Pillow does not read")
+        return
     theirs = b"".join(page.tobytes() for page in pages)
     shape = "".join(f" {page.width}x{page.height}" for page in pages)
     made = (scratch / (path.stem + ".rgba16")).read_bytes()

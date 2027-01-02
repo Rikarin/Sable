@@ -411,11 +411,11 @@ was fetched; GitLab makes its archives as they are asked for, so the tag is
 what counts): libtiff's license; not copied here, and nothing in it run.
 Each of its 30 TIFFs is decoded, page by page, and compared with what a
 small TIFF reader in `run.py`, written from TIFF 6.0 on Python's zlib, makes
-of it, and encoded again by `Tiff.encodeAnimation`, in each compression it writes;
-BigTIFF, CCITT fax, JPEG and YCbCr are compared with what libtiff makes of it through Pillow, where it
-is installed, and what the reader refuses as unsupported (old-style JPEG,
-SGILog, WebP, floating-point samples, old-style LZW) must be refused as unsupported,
-and an IFD chain that loops refused. Where libtiff's `tiffcp` is on PATH
+of it, and encoded again by `Tiff.encodeAnimation`, in each compression it
+writes; BigTIFF, CCITT fax, JPEG, YCbCr and floating-point samples are compared
+with what libtiff makes of them through Pillow, where it is installed, and what
+the reader refuses as unsupported (old-style JPEG, SGILog, WebP, old-style LZW)
+must be refused as unsupported, and an IFD chain that loops refused. Where libtiff's `tiffcp` is on PATH
 (4.7.2, Homebrew, macOS, when it was run), each of the images of 40000
 pixels or fewer that the reader reads is copied by it in 48 ways (none,
 PackBits, LZW and Deflate, with the predictor and without; strips of 7 rows
